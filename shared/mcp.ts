@@ -28,6 +28,8 @@ export interface McpMethodSpec {
   params?: Record<string, unknown>;
   /** The capability a server must declare for this method to be published. */
   capability?: "tools" | "resources" | "prompts" | "logging" | "completions";
+  /** A notification: the envelope carries no `id`, and a request with one is not this operation. */
+  notification?: boolean;
 }
 
 /**
@@ -97,6 +99,28 @@ export const MCP_METHODS: McpMethodSpec[] = [
       properties: { name: { type: "string", maxLength: 256 }, arguments: { type: "object" } },
     },
   },
+  {
+    method: "logging/setLevel",
+    summary: "Set the level of log messages the server sends",
+    capability: "logging",
+    params: { type: "object", required: ["level"], properties: { level: { type: "string", maxLength: 16 } } },
+  },
+  {
+    method: "completion/complete",
+    summary: "Complete a prompt or resource-template argument",
+    capability: "completions",
+    params: { type: "object", required: ["ref", "argument"], properties: { ref: { type: "object" }, argument: { type: "object" } } },
+  },
+  /*
+   * The notifications a client sends. Without them every real client broke on its second message:
+   * `notifications/initialized` follows `initialize` unconditionally, and the gateway answered it
+   * `-32601` because it was not an operation (api-lifecycle-qualification, MCP passthrough). They
+   * carry no `id` and the server answers 202 with no body; they need no capability.
+   */
+  { method: "notifications/initialized", summary: "The client finished initializing", params: { type: "object" }, notification: true },
+  { method: "notifications/cancelled", summary: "The client cancelled a request", params: { type: "object" }, notification: true },
+  { method: "notifications/progress", summary: "Progress of a request the server made", params: { type: "object" }, notification: true },
+  { method: "notifications/roots/list_changed", summary: "The client's roots changed", params: { type: "object" }, notification: true },
 ];
 
 /**
@@ -120,7 +144,7 @@ export function operationsFromManifest(binding: McpBinding): ApiOperation[] {
         ? {
             requestBody: {
               required: true,
-              content: { "application/json": rpcEnvelopeSchema(spec.method, spec.params) },
+              content: { "application/json": rpcEnvelopeSchema(spec.method, spec.params, spec.notification) },
             },
           }
         : {}),
@@ -147,16 +171,21 @@ export function operationsFromManifest(binding: McpBinding): ApiOperation[] {
 }
 
 /** The whole JSON-RPC envelope, so `jsonrpc`, `method` and `params` are all checked at once. */
-function rpcEnvelopeSchema(method: string, params: Record<string, unknown>): Record<string, unknown> {
+function rpcEnvelopeSchema(
+  method: string,
+  params: Record<string, unknown>,
+  notification = false,
+): Record<string, unknown> {
   return {
     type: "object",
     required: ["jsonrpc", "method"],
     properties: {
       jsonrpc: { const: "2.0" },
-      id: { type: ["string", "number", "null"] },
+      ...(notification ? {} : { id: { type: ["string", "number", "null"] } }),
       method: { const: method },
       params,
     },
+    ...(notification ? { not: { required: ["id"] } } : {}),
   };
 }
 

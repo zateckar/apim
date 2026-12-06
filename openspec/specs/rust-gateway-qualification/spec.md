@@ -671,6 +671,14 @@ The gateway SHALL attach lifecycle notices to responses after matching a depreca
 - **THEN** the response SHALL include `deprecation: true`
 - **AND** when a valid `sunsetAt` is set the response SHALL include `sunset` as a GMT HTTP date
 
+#### Scenario: A request matches a retired route
+
+- **GIVEN** a version whose lifecycle is `retired`, which refuses new subscriptions but keeps the
+  ones it has (`api-subscription-management`)
+- **WHEN** an existing subscriber calls it
+- **THEN** the gateway SHALL serve the route as it serves a deprecated one, with the same notices
+- **AND** the route SHALL count as supported, so readiness is unaffected
+
 ### Requirement: Apply registered credentials to backend attempts
 
 The gateway SHALL apply outbound authentication using credentials registered in the active configuration.

@@ -292,7 +292,7 @@ describe("the derived unit lists equal their pre-registry values", () => {
           "streamed cannot be retried, so this applies with no body or with a buffered one.",
         defaultValue: {
           attempts: 1,
-          on: ["502", "503", "504", "timeout", "connect"],
+          on: ["502", "503", "504", "connect"],
           idempotentOnly: true,
         },
       },

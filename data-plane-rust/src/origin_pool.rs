@@ -43,6 +43,12 @@ impl Retry {
                 "502" => statuses.push(Status::BAD_GATEWAY),
                 "503" => statuses.push(Status::SERVICE_UNAVAILABLE),
                 "504" => statuses.push(Status::GATEWAY_TIMEOUT),
+                // Accepted and inert. Every attempt shares the exchange deadline, so an attempt
+                // that timed out has left no time for another (backend-integration-surface, "A
+                // request times out"; this spec's "never answers" scenario answers 504 without a
+                // second attempt). Refusing it made the control plane's own default `retries`
+                // value an unsupported route (api-lifecycle-qualification).
+                "timeout" => {}
                 _ => return Err("unsupported retry condition"),
             }
         }

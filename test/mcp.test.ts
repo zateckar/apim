@@ -94,6 +94,9 @@ describe("discovery", () => {
       expect(ids).toContain("tools/list");
       expect(ids).toContain("resources/read");
       expect(ids).toContain("prompts/get");
+      // The notification every client sends after initialize; without it passthrough broke on a
+      // real client's second message.
+      expect(ids).toContain("notifications/initialized");
       // Nothing beyond what the protocol defines and the server declared: a method invented here
       // would be an operation the server answers -32601 to, published as if it worked.
       expect(ids).not.toContain("sampling/createMessage");

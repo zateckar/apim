@@ -1,0 +1,119 @@
+# api-lifecycle-qualification Specification
+
+## Purpose
+
+Define the end-to-end qualification of the product as an operator uses it: an API taken from
+nothing to served, changed, versioned, promoted, retired and deleted through the management API
+alone, and served by the production gateway (Rust, behind NGINX `http`). The suite is `lifecycle/`,
+run by `scripts/lifecycle.sh`.
+
+The other suites test parts: `test/` tests control-plane behaviour in process and writes its
+database to set up a state; `cargo test` tests the gateway against hand-written configuration
+documents. Neither notices when the control plane accepts what the gateway refuses, when a state
+that every unit test sets directly cannot be reached through the API, or when NGINX changes what a
+stream looks like. This capability owns those seams.
+
+The behaviours asserted are specified by their own capabilities (`api-publish-flow`,
+`api-subscription-management`, `api-versioning-and-stage`, `api-policy-controls`,
+`data-plane-gateway`, `rust-gateway-qualification`, `ai-gateway-mcp-a2a`). This spec states what
+the qualification covers and the rules it runs by, not those behaviours again.
+
+## Requirements
+
+### Requirement: Drive the product only through its management API
+
+The suite SHALL set up and change every state through the control plane's HTTP API, signed in as
+the person whose action it is, and SHALL NOT import control-plane code or write its database.
+
+#### Scenario: A subscription is approved
+
+- GIVEN a consumer's subscription request to another application's product
+- WHEN the suite approves it
+- THEN it SHALL find the approval request through `GET /api/integration-events` and decide it as
+  the product's owner through `POST /api/integration-events/:id/decision`
+- AND it SHALL wait for the subscription to become `active` through the subscriptions list, which
+  requires every enrolled replica to have acknowledged the configuration
+
+#### Scenario: A gateway replica is provisioned
+
+- GIVEN an environment of the promotion chain
+- WHEN the suite starts a replica
+- THEN it SHALL enrol it through `POST /api/targets/:environment/instances` as an administrator
+- AND start the production gateway binary with the minted token in a file
+
+#### Scenario: The development directory supplies the people
+
+- GIVEN `AUTH_PROVIDERS=dev`
+- WHEN the control plane starts
+- THEN its development users and applications SHALL be the only state the suite does not create
+  through the API, as the directory provides them in a deployment
+
+### Requirement: Run against the production gateway and the production front
+
+The suite SHALL run the gateway binary built by the gateway image's own build stage, and SHALL put
+NGINX `http`, configured as `data-plane-rust/README.md` prescribes, in front of each environment's
+first replica when NGINX is installed.
+
+#### Scenario: A consumer call is asserted
+
+- GIVEN a published, subscribed API
+- WHEN the suite asserts that it is served
+- THEN it SHALL call it through NGINX and directly on each replica
+- AND a difference between the two SHALL fail the test
+
+#### Scenario: A change is known to have arrived
+
+- GIVEN a change made through the management API
+- WHEN the suite asserts its effect
+- THEN it SHALL first wait until every replica's `/healthz` reports the configuration digest the
+  control plane reports for the environment, or until the effect is observed on the wire
+- AND it SHALL NOT assert on a replica that may still be serving the previous document
+
+### Requirement: Cover each resource kind's lifecycle
+
+The suite SHALL cover, at minimum:
+
+- REST: publish through `/api/publish` (idempotent, operation reaching `complete`) and step by step;
+  subscribe, approve, reveal; secondary key minting; primary key rotation; undeclared paths;
+  a revision released and rolled back; a policy change without a release; promotion with its plan
+  blockers; a second version beside the first; deprecation with sunset; retirement; revocation;
+  deletion.
+- SOAP: a WSDL published with XSD validation both ways; routing on SOAPAction and Body; mismatched
+  action and invalid body answered as faults.
+- Streaming: SSE events delivered as produced; an LLM-style SSE completion and an NDJSON token
+  stream, each longer than the route's `timeoutMs`, delivered token by token through NGINX.
+- MCP passthrough: discovery into one operation per tool; initialize and session; the
+  `notifications/initialized` notification; tools/list; tools/call with argument validation and
+  unknown tools; the server's SSE stream; session end.
+- Backend pools: round-robin, weights, failover past a refused connection, a retried 503.
+
+#### Scenario: A streamed answer is asserted
+
+- GIVEN a backend that produces a stream over several seconds
+- WHEN the suite reads it through the gateway
+- THEN it SHALL assert when the first token arrived, not only that every token did
+
+### Requirement: Whatever the control plane accepts, the gateway serves
+
+For every policy unit that needs no external identity provider, Kafka cluster or stored credential,
+the suite SHALL publish an API with that unit alone and with every pair of such units. Each document
+the control plane accepts SHALL be served by the production gateway without a "requires a different
+gateway" refusal; a document it refuses is consistent and only reported.
+
+#### Scenario: A combination is accepted but not served
+
+- GIVEN a pair of units the control plane accepted for a REST API
+- WHEN the gateway answers that route with 503 "Route requires a different gateway"
+- THEN the qualification SHALL fail, naming the combination
+- AND the fix SHALL be in whichever of the two disagrees with the specs: the control plane's
+  validator refusing the document, or the gateway serving it
+
+#### Scenario: Each unit's effect is observed
+
+- GIVEN one API per unit
+- WHEN the suite calls it
+- THEN it SHALL observe that unit's effect on the wire: headers set both ways, the base path kept
+  or stripped, an address refused, a CORS preflight answered for one origin and not another, a
+  precondition refusing, validation refusing a request and a response, a cached answer not reaching
+  the origin, a rate limit's 429 with Retry-After, a fleet quota's 403, a 504 past `timeoutMs`, a
+  concurrency refusal with Retry-After, and problem+json errors

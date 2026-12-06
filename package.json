@@ -12,6 +12,7 @@
     "test": "bun test ./test && cd ui && bun test ./test",
     "test:ui": "cd ui && bun test ./test",
     "test:e2e": "playwright test",
+    "test:lifecycle": "bash scripts/lifecycle.sh",
     "typecheck": "tsc --noEmit && cd ui && bun run typecheck",
     "build:ui": "cd ui && bun install && bun run build",
     "dev:ui": "cd ui && bun run dev",

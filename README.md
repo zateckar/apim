@@ -691,6 +691,20 @@ Playwright, read-only, against a stack that is already up. It needs a browser on
 it publishes, promotes, subscribes or deletes, because the stack it runs against is usually shared.
 
 ```bash
+bash scripts/lifecycle.sh
+```
+
+The API lifecycle, end to end, on a Linux host with Docker (the WSL lab, CI). It builds the
+production gateway with the gateway image's own build stage, then runs `lifecycle/` in a container
+holding that binary, Bun and NGINX: a real control plane process, gateway replicas enrolled through
+the admin API, NGINX `http` in front with the settings in `data-plane-rust/README.md`, and local
+upstreams. Every step goes through the management API — publish, subscribe and approve, rotate,
+revise and roll back, promote, version, deprecate, retire, revoke, delete — for REST, SOAP, SSE,
+LLM-style token streams and MCP passthrough, plus backend pools, each policy unit's effect, and
+every pair of units the control plane accepts. About a minute; extra arguments go to `bun test`.
+`openspec/specs/api-lifecycle-qualification/spec.md` says what it covers.
+
+```bash
 cd formal && lake build
 ```
 
@@ -765,6 +779,8 @@ tools/          the local upstreams (REST/SOAP/SSE/WebSocket, MCP, A2A, Kafka RE
 scripts/        seed · stack · demo · mint-instance
 test/           bun test — control plane, data plane, shared
 ui/test/        bun test — the parts of the interface that are decisions rather than markup
+lifecycle/       bun test in a container — every lifecycle step through the management API, on the
+                Rust gateway behind NGINX (`bash scripts/lifecycle.sh`)
 e2e/            Playwright — read-only smoke tests against a running stack
 formal/         Lean 4 — the lifecycle state machines, modelled and proved
 reports/        gateway-capacity.md, the one kept measurement; anything else here is ignored

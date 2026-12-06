@@ -1291,6 +1291,12 @@ function validateRetries(value: unknown): string[] {
     );
   }
   boolField(value.idempotentOnly, "retries.idempotentOnly", errors);
+  // The gateway never replays a write (rust-gateway-qualification, "a write SHALL NOT be
+  // replayed"), and refused the whole route when told to. Refused here instead, where the publisher
+  // sees why, rather than accepted and turned into a 503 for every caller.
+  if (value.idempotentOnly === false) {
+    errors.push("retries.idempotentOnly: the gateway never retries a request that may have changed state; leave it true");
+  }
   return errors;
 }
 
@@ -1690,6 +1696,13 @@ export function lintDocument(
         "Attach a circuit breaker so a sick backend is taken out rather than retried into.",
     );
   }
+  if (isPlainObject(retries) && Array.isArray(retries.on) && retries.on.includes("timeout")) {
+    warnings.push(
+      "`retries.on` names `timeout`, which never causes a retry: every attempt shares the route's " +
+        "`timeoutMs`, so an attempt that timed out has left no time for another. A timeout still " +
+        "counts against the circuit breaker.",
+    );
+  }
   if (breaker && retries === undefined) {
     // The rule is in plan section 8.3: a failure is a connection error, a timeout, or a 5xx that
     // `retries.on` names. Without a `retries` unit no status is named, so a backend answering 503
@@ -2058,7 +2071,9 @@ const UNITS = {
     description:
       "Additional attempts, each on the next backend in the pool. A request whose body was already " +
       "streamed cannot be retried, so this applies with no body or with a buffered one.",
-    defaultValue: { attempts: 1, on: ["502", "503", "504", "timeout", "connect"], idempotentOnly: true },
+    // No "timeout": attempts share one deadline, so a timed-out attempt leaves no time for another.
+    // The value is still accepted, and inert, so documents that carry it keep their route.
+    defaultValue: { attempts: 1, on: ["502", "503", "504", "connect"], idempotentOnly: true },
     global: true,
     validate: validateRetries,
   },

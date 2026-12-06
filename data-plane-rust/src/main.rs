@@ -433,9 +433,23 @@ impl AsRef<[u8]> for ChargedBytes {
     }
 }
 
+/// The longest a relayed response body may run once its headers have arrived. A token stream from
+/// an inference backend is an ordinary chunked response, not SSE, and routinely outlives any
+/// sensible `timeoutMs`; the lifecycle suite's NDJSON stream was cut mid-answer at the exchange
+/// deadline. An hour bounds a body that never ends without bounding a generation that is merely
+/// long; the 30 s write stall still cuts a client that stops reading.
+const RELAYED_BODY_LIFETIME: Duration = Duration::from_secs(3600);
+
+/// A response body under the route's `timeoutMs` as an idle bound: the timer restarts with every
+/// frame, so a stream that keeps producing is never cut, and a backend that stalls after its
+/// headers is cut `timeoutMs` after its last byte. Before the headers the whole-exchange deadline
+/// applies unchanged (`timeout_at` around the exchange), so "accepts and never answers" is still a
+/// 504 at `timeoutMs`.
 struct TimedBody {
     body: Body,
     timer: Pin<Box<Sleep>>,
+    idle: Duration,
+    until: Instant,
     // Keep an admitted exchange charged until even passthrough bodies finish or disconnect.
     _flight: Charge,
     _route_flight: Option<Charge>,
@@ -531,7 +545,12 @@ impl HttpBody for TimedBody {
             self.expired = true;
             return Poll::Ready(Some(Err("upstream response deadline exceeded".into())));
         }
-        Pin::new(&mut self.body).poll_frame(ctx)
+        let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(ctx));
+        if matches!(&frame, Some(Ok(frame)) if frame.is_data()) {
+            let next = (Instant::now() + self.idle).min(self.until);
+            self.timer.as_mut().reset(next);
+        }
+        Poll::Ready(frame)
     }
 
     fn is_end_stream(&self) -> bool {
@@ -1944,9 +1963,12 @@ impl Gateway {
         match tokio::time::timeout_at(deadline, exchange).await {
             Ok(Ok((result, Delivery::Http))) => {
                 let (parts, body) = result.into_parts();
+                let now = Instant::now();
                 let body = TimedBody {
                     body,
-                    timer: Box::pin(tokio::time::sleep_until(deadline)),
+                    timer: Box::pin(tokio::time::sleep_until(now + op.timeout)),
+                    idle: op.timeout,
+                    until: now + RELAYED_BODY_LIFETIME,
                     _flight: flight,
                     _route_flight: route_flight,
                     expired: false,

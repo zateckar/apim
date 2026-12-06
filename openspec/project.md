@@ -101,6 +101,8 @@ tools/          the local upstreams (REST/SOAP/SSE/WebSocket, MCP, A2A, Kafka RE
 scripts/        seed · stack · demo · mint-instance
 test/           bun test — control plane, data plane, shared
 ui/test/        bun test — the parts of the interface that are decisions rather than markup
+lifecycle/       bun test in a container — every lifecycle step through the management API, on the
+                Rust gateway behind NGINX (`bash scripts/lifecycle.sh`)
 e2e/            Playwright — read-only smoke tests against a running stack
 reports/        gateway-capacity.md, the one kept measurement; anything else here is ignored
 openspec/       the behavioural source of truth, and the only one
@@ -144,6 +146,7 @@ Modules named by more than one capability spec:
 | `control-plane-surface` | Durable operations, the reconciler, jobs, artifacts, retention |
 | `data-plane-gateway` | The poll, fail-static, the pipeline order, limits, rate limit, quota, cache |
 | `rust-gateway-qualification` | The production gateway: its contract, bounded body validation, PROXY protocol ingress |
+| `api-lifecycle-qualification` | The end-to-end suite: every lifecycle step through the management API, on Rust behind NGINX |
 | `gateway-settings` | The fleet's operational bounds, set centrally in three layers and applied without a restart |
 | `workspace-api-catalog` | My APIs, the Catalog, visibility, facets, search, ownership |
 | `api-publish-flow` | The three-step wizard and what a publish creates |

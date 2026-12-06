@@ -1116,7 +1116,7 @@ impl WireRoute {
         if (!matches!(self.kind.as_str(), "rest" | "soap") && rpc.is_none())
             || !matches!(
                 self.lifecycle.as_str(),
-                "" | "active" | "published" | "deprecated"
+                "" | "active" | "published" | "deprecated" | "retired"
             )
         {
             return Err("unsupported route lifecycle");
@@ -2271,7 +2271,9 @@ impl Control {
                         error_format: route.error_format().unwrap_or(ErrorFormat::Problem),
                         jsonrpc: route.jsonrpc(),
                         card: route.a2a.clone().filter(|_| route.kind == "a2a"),
-                        deprecated: route.lifecycle == "deprecated",
+                        // A retired version keeps serving the subscriptions it already has (catalog.ts refuses only
+                        // new ones), so it announces itself exactly as a deprecated one does.
+                        deprecated: matches!(route.lifecycle.as_str(), "deprecated" | "retired"),
                         sunset: route.sunset_header(),
                         log: Arc::new(RouteLog {
                             id: route.resource_id.clone(),

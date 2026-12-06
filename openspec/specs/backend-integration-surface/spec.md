@@ -108,6 +108,17 @@ presents. Backends live in `binding`, per environment, **never in policy**.
 - AND a request whose method is not safe to repeat SHALL not be retried after the backend has
   received it
 
+#### Scenario: A retries unit asks for what the gateway will not do
+
+- GIVEN a `retries` unit being written
+- WHEN it sets `idempotentOnly: false`
+- THEN the control plane SHALL refuse it, saying the gateway never retries a request that may have
+  changed state
+- AND WHEN `on` names `timeout`, it SHALL be accepted with a warning that a timeout never causes a
+  retry, because every attempt shares the route's deadline, and the gateway SHALL serve the route
+  treating that condition as inert
+- AND the unit's default SHALL NOT name `timeout`
+
 #### Scenario: A request times out
 
 - GIVEN a `timeoutMs` unit, defaulting to `DEFAULT_TIMEOUT_MS` and capped at `MAX_TIMEOUT_MS`
@@ -115,8 +126,19 @@ presents. Backends live in `binding`, per environment, **never in policy**.
 - THEN the request SHALL be failed with the timeout reported as such, distinguishable from an error
   the backend returned
 - AND retries SHALL share the same deadline
-- AND the deadline SHALL cover the upstream body on ordinary HTTP responses
+- AND once the response headers have arrived, the deadline SHALL bound the upstream body on
+  ordinary HTTP responses as an idle time: a body that produces nothing for `timeoutMs` SHALL be
+  cut, and a body that keeps producing SHALL run for at most one hour
 - AND the listener SHALL allow enough idle time for the configured deadline to take effect
+
+#### Scenario: A backend streams tokens as an ordinary chunked response
+
+- GIVEN a route without `passthrough.sse` and an upstream answering with a chunked body, such as an
+  inference backend's `application/x-ndjson` token stream
+- WHEN the backend answers before the deadline and keeps sending chunks past it
+- THEN the gateway SHALL relay each chunk as it arrives, through a buffering front included
+- AND SHALL NOT cut the stream while the gap between chunks stays under `timeoutMs`
+  (api-lifecycle-qualification found the whole-exchange deadline cutting such a stream mid-answer)
 
 #### Scenario: A backend establishes an event stream
 

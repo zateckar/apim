@@ -64,6 +64,9 @@ variant uses and letting the rest of the spine work unchanged.
   prompt, logging and completion methods the server's capabilities declare — SHALL be an operation
   with a fixed schema for its `params`
 - AND each tool SHALL additionally be an operation selected by `tools/call:<tool-name>`
+- AND the notifications a client sends — `notifications/initialized`, `notifications/cancelled`,
+  `notifications/progress` and `notifications/roots/list_changed` — SHALL be operations whose
+  envelope carries no `id`, so a client's second message after `initialize` is passed through
 - AND a method whose capability the server does not declare SHALL NOT be published
 
 #### Scenario: A publisher rate limits one method differently

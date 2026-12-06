@@ -66,6 +66,8 @@ tools/          the local upstreams (REST/SOAP/SSE/WebSocket, MCP, A2A, Kafka RE
 scripts/        seed · stack · demo · mint-instance
 test/           bun test — control plane, data plane, shared
 ui/test/        bun test — the parts of the interface that are decisions rather than markup
+lifecycle/       bun test in a container — every lifecycle step through the management API, on the
+                Rust gateway behind NGINX (`bash scripts/lifecycle.sh`)
 e2e/            Playwright — read-only smoke tests against a running stack
 formal/         Lean 4 — the lifecycle state machines, modelled and proved (`lake build`)
 reports/        gateway-capacity.md, the one kept measurement; anything else here is ignored
@@ -109,6 +111,7 @@ bun run test:ui   # the interface's decision tables and source-level rules
 bun run test      # both, in that order
 bun run typecheck # both projects
 bun run test:e2e  # Playwright smoke tests against a running stack
+bun run test:lifecycle  # the API lifecycle on Rust behind NGINX; Linux + Docker (the WSL lab)
 bun run build:ui  # enough on its own for a change to the interface — no stack cycle needed
 ```
 

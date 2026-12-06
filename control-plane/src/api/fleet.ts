@@ -2,13 +2,15 @@ import { writeAudit } from "../audit.ts";
 import { buildConfig } from "../config-build.ts";
 import { hashToken, mintInstanceToken } from "../crypto.ts";
 import { newId, nowIso, type DB } from "../db.ts";
+import { assertEnvironment } from "./common.ts";
 import {
+  admin,
   badRequest,
   conflict,
   json,
   notFound,
+  READ,
   readJson,
-  requireAdmin,
   Router,
   type App,
   type Ctx,
@@ -333,7 +335,7 @@ function gatewayView(ctx: Ctx, target: TargetRow) {
 
 export function registerFleetRoutes(router: Router): void {
   /** The chain, its targets and its gateways in one call — what the environment switcher reads. */
-  router.add("GET", "/api/environments", "session", (ctx) => {
+  router.add("GET", "/api/environments", READ, (ctx) => {
     const instances = instancesFor(ctx);
     return json({
       chain: ctx.app.config.promotionChain,
@@ -368,16 +370,16 @@ export function registerFleetRoutes(router: Router): void {
     });
   });
 
-  router.add("GET", "/api/targets/:environment/instances", "session", (ctx) =>
+  // Each replica by name, with its process report (memory, CPU, uptime) and the digest it serves,
+  // is the same estate-wide detail `/api/telemetry/instances` keeps to administrators. What anybody
+  // may know is the counts, which `/api/environments` and the gateway list already carry.
+  router.add("GET", "/api/targets/:environment/instances", admin("the replica list is admin-only"), (ctx) =>
     json({ items: instancesFor(ctx, ctx.params.environment!) }),
   );
 
-  router.add("POST", "/api/targets/:environment/instances", "session", async (ctx) => {
-    const user = requireAdmin(ctx, "minting a gateway instance token is admin-only");
-    const environment = ctx.params.environment!;
-    if (!ctx.app.config.promotionChain.includes(environment)) {
-      throw notFound(`unknown environment "${environment}"`);
-    }
+  router.add("POST", "/api/targets/:environment/instances", admin("minting a gateway instance token is admin-only"), async (ctx) => {
+    const user = ctx.user;
+    const environment = assertEnvironment(ctx.app.config, ctx.params.environment!, "path");
     const body = await readJson<{ name?: string; gateway?: string }>(ctx);
     // A replica belongs to one gateway, not to an environment. With one gateway the caller need
     // not say which — with two, guessing would mint a token for the wrong locality and the
@@ -442,8 +444,8 @@ export function registerFleetRoutes(router: Router): void {
     );
   });
 
-  router.add("DELETE", "/api/instances/:id", "session", (ctx) => {
-    const user = requireAdmin(ctx, "revoking a gateway instance is admin-only");
+  router.add("DELETE", "/api/instances/:id", admin("revoking a gateway instance is admin-only"), (ctx) => {
+    const user = ctx.user;
     const id = ctx.params.id!;
     const row = ctx.app.db
       .query<{ id: string; name: string }, [string]>(
@@ -471,8 +473,7 @@ export function registerFleetRoutes(router: Router): void {
   // page that said which gateways exist, where they are published, and what the proxy in front of
   // them is called. These four endpoints are that page's API; `/health` keeps only health.
 
-  router.add("GET", "/api/gateways", "session", (ctx) => {
-    requireAdmin(ctx, "gateway management is admin-only");
+  router.add("GET", "/api/gateways", admin("gateway management is admin-only"), (ctx) => {
     return json({
       items: ctx.app.config.promotionChain.flatMap((environment) =>
         gatewaysIn(ctx.app.db, environment).map((target) => gatewayView(ctx, target)),
@@ -482,8 +483,8 @@ export function registerFleetRoutes(router: Router): void {
     });
   });
 
-  router.add("POST", "/api/gateways", "session", async (ctx) => {
-    const user = requireAdmin(ctx, "creating a gateway is admin-only");
+  router.add("POST", "/api/gateways", admin("creating a gateway is admin-only"), async (ctx) => {
+    const user = ctx.user;
     const body = await readJson<{
       environment?: string;
       name?: string;
@@ -491,12 +492,7 @@ export function registerFleetRoutes(router: Router): void {
       publicUrl?: string;
       intranetUrl?: string;
     }>(ctx);
-    const environment = String(body.environment ?? "");
-    if (!ctx.app.config.promotionChain.includes(environment)) {
-      throw badRequest(
-        `environment: expected one of ${ctx.app.config.promotionChain.join(", ")}`,
-      );
-    }
+    const environment = assertEnvironment(ctx.app.config, String(body.environment ?? ""));
     const name = String(body.name ?? "").trim();
     if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(name)) {
       throw badRequest('name: expected lower-case letters, digits and hyphens, e.g. "onprem"');
@@ -508,9 +504,9 @@ export function registerFleetRoutes(router: Router): void {
     const intranetUrl = readPublicUrl(body.intranetUrl, "intranetUrl");
     const id = newId("tgt");
     ctx.app.db.run(
-      `INSERT INTO target (id, environment, name, adapter, config_json, enforce, paused,
+      `INSERT INTO target (id, environment, name, adapter, enforce, paused,
                            public_url, intranet_url, label)
-       VALUES (?, ?, ?, 'standalone', '{}', 1, 0, ?, ?, ?)`,
+       VALUES (?, ?, ?, 'standalone', 1, 0, ?, ?, ?)`,
       [id, environment, name, publicUrl, intranetUrl, (body.label ?? "").trim() || null],
     );
     writeAudit(ctx.app.db, {
@@ -525,16 +521,22 @@ export function registerFleetRoutes(router: Router): void {
     return json(gatewayView(ctx, gatewayIn(ctx, environment, name)), { status: 201 });
   });
 
-  router.add("PATCH", "/api/gateways/:environment/:name", "session", async (ctx) => {
-    const user = requireAdmin(ctx, "changing a gateway is admin-only");
+  router.add("PATCH", "/api/gateways/:environment/:name", admin("changing a gateway is admin-only"), async (ctx) => {
     const environment = ctx.params.environment!;
-    const target = gatewayIn(ctx, environment, ctx.params.name!);
+    gatewayIn(ctx, environment, ctx.params.name!);
     const body = await readJson<{
       label?: string | null;
       publicUrl?: string | null;
       intranetUrl?: string | null;
       paused?: boolean;
     }>(ctx);
+    // The row every unnamed column is written back from is read after the body, with nothing
+    // awaited before the UPDATE. Read before it, a label-only edit wrote back the `paused` it had
+    // seen — un-pausing a gateway another administrator had just paused, and with it every
+    // operation and reconcile `paused` exists to hold (`formal/Formal/StaleWrite.lean`,
+    // `pause_undone`).
+    const user = ctx.user;
+    const target = gatewayIn(ctx, environment, ctx.params.name!);
     const publicUrl =
       body.publicUrl === undefined ? target.public_url : readPublicUrl(body.publicUrl);
     const intranetUrl =
@@ -563,8 +565,8 @@ export function registerFleetRoutes(router: Router): void {
    * is still live or an API is still bound to it: an admin who meant "retire this locality" would
    * otherwise stop serving routes and find out from a consumer.
    */
-  router.add("DELETE", "/api/gateways/:environment/:name", "session", (ctx) => {
-    const user = requireAdmin(ctx, "removing a gateway is admin-only");
+  router.add("DELETE", "/api/gateways/:environment/:name", admin("removing a gateway is admin-only"), (ctx) => {
+    const user = ctx.user;
     const environment = ctx.params.environment!;
     const target = gatewayIn(ctx, environment, ctx.params.name!);
     const live = instancesFor(ctx, environment).filter(
@@ -597,7 +599,7 @@ export function registerFleetRoutes(router: Router): void {
   });
 
   /** What the demo and the UI wait on: every live instance reports the current digest. */
-  router.add("GET", "/api/targets/:environment/health", "session", (ctx) => {
+  router.add("GET", "/api/targets/:environment/health", READ, (ctx) => {
     const environment = ctx.params.environment!;
     targetFor(ctx, environment);
     return json(healthFor(ctx, environment)!);

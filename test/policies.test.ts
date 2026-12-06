@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { generateKeyPairSync, sign } from "node:crypto";
+import { constants, generateKeyPairSync, sign } from "node:crypto";
 import {
   makeCp,
   makeDp,
@@ -12,6 +12,7 @@ import {
 import type { DpConfig } from "../data-plane/src/server.ts";
 import type { DataPlane } from "../data-plane/src/server.ts";
 import type { Integrations } from "../control-plane/src/egress.ts";
+import { decodeJwt, JwksCache, verifyJwtSignature } from "../shared/jwt.ts";
 
 /**
  * Goal 3: the rest of design section 5's vocabulary, end to end.
@@ -229,6 +230,26 @@ function jwtFixture() {
 }
 
 describe("auth.jwt", () => {
+  test("RSA-PSS requires the JOSE padding and the matching digest-sized salt", async () => {
+    const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const jwk = { ...publicKey.export({ format: "jwk" }), kid: "pss", use: "sig" };
+    const fetchImpl = Object.assign(async () => Response.json({ keys: [jwk] }), { preconnect: fetch.preconnect });
+    const jwks = new JwksCache({ fetchImpl });
+    for (const [algorithm, hash] of [["PS256", "sha256"], ["PS384", "sha384"], ["PS512", "sha512"]] as const) {
+      const protectedHeader = Buffer.from(JSON.stringify({ alg: algorithm, kid: jwk.kid })).toString("base64url");
+      const input = `${protectedHeader}.e30`;
+      for (const [padding, saltLength, expected] of [
+        [constants.RSA_PKCS1_PSS_PADDING, constants.RSA_PSS_SALTLEN_DIGEST, true],
+        [constants.RSA_PKCS1_PADDING, constants.RSA_PSS_SALTLEN_DIGEST, false],
+        [constants.RSA_PKCS1_PSS_PADDING, 16, false],
+      ] as const) {
+        const signed = sign(hash, Buffer.from(input), { key: privateKey, padding, saltLength });
+        const jwt = decodeJwt(`${input}.${signed.toString("base64url")}`)!;
+        expect(await verifyJwtSignature(jwt, { jwksUrl: "https://idp.invalid/keys", allowedAlgorithms: [algorithm] }, jwks)).toBe(expected);
+      }
+    }
+  });
+
   test("the algorithm comes from the issuer, so alg:none and key confusion both die", async () => {
     const jwks = jwtFixture();
     cp.close();
@@ -669,6 +690,71 @@ describe("cors", () => {
 // --------------------------------------------------------------------------- cache
 
 describe("cache", () => {
+  test.each([204, 205, 304])("preserves bodyless status %i even with caching enabled", async (status) => {
+    const w = await world({ cache: { ttlSec: 60 } }, {
+      respondWith: () => new Response(null, { status }),
+    });
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const response = await get(w);
+        expect(response.status).toBe(status);
+        expect(response.body).toBeNull();
+        if (attempt === 1 && status < 300) expect(response.headers.get("x-cache")).toBe("hit");
+      }
+    } finally {
+      w.stop();
+    }
+  });
+
+  test.each([false, true])("streams a cache miss whole when inspection is capped (budget exhausted: %j)", async (exhausted) => {
+    const payload = "0123456789abcdef".repeat(96 * 1024);
+    const maxBodyBytes = 128 * 1024;
+    const w = await world({ cache: { ttlSec: 60, maxBodyBytes } }, {
+      respondWith: () => new Response(payload),
+    });
+    try {
+      if (exhausted) w.dp.budget.resize(maxBodyBytes - 1);
+      const response = await get(w);
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe(payload);
+      expect(w.dp.budget.inUse).toBe(0);
+      expect(w.dp.gate.inFlight).toBe(0);
+      expect(w.dp.cache.stats().entries).toBe(0);
+      expect(w.dp.counters.snapshot().sampleDropped).toBe(1);
+    } finally {
+      w.stop();
+    }
+  });
+
+  test.each([502, 504])("an incomplete body under inspection produces %i without caching", async (status) => {
+    const timeoutMs = 450;
+    let output!: ReadableStreamDefaultController<Uint8Array>;
+    const w = await world({ cache: { ttlSec: 60 }, timeoutMs }, {
+      respondWith: () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          output = controller;
+          controller.enqueue(new TextEncoder().encode("partial"));
+        },
+      })),
+    });
+    try {
+      const pending = get(w);
+      if (status === 502) {
+        const end = performance.now() + timeoutMs / 2;
+        while (w.dp.budget.inUse === 0 && performance.now() < end) await Bun.sleep(5);
+        expect(w.dp.budget.inUse).toBeGreaterThan(0);
+        output.error(new Error("upstream transfer aborted"));
+      }
+      const response = await pending;
+      expect(response.status).toBe(status);
+      expect(w.dp.budget.inUse).toBe(0);
+      expect(w.dp.gate.inFlight).toBe(0);
+      expect(w.dp.cache.stats().entries).toBe(0);
+    } finally {
+      w.stop();
+    }
+  });
+
   test("a hit is served without touching the backend, and only safe methods are stored", async () => {
     let n = 0;
     const w = await world(

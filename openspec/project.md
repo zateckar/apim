@@ -51,9 +51,10 @@ means the section of that name here.
 
 ### Data Plane
 
-- One Bun process per replica. `DP_PORT`, default `8081`. Several replicas may sit behind one
+- One Rust process per replica in the default deployment. A dedicated Bun deployment serves targets
+  that require Bun features. `DP_PORT` defaults to `8081`. Several replicas may sit behind one
   reverse proxy; that proxy is the **gateway**, and the replicas are its **instances**.
-- The instance polls `POST /api/gateway/poll` every `POLL_INTERVAL_SEC` (default 2 s) with a
+- The instance polls `POST /api/gateway/poll` every `POLL_INTERVAL_SEC` (default 5 s in Compose) with a
   bearer token minted by the control plane. See *The Gateway Poll Contract*.
 - It reserves exactly two paths of its own — `/healthz` and `/readyz` — and a route base path may
   not shadow them. Neither is counted as traffic.
@@ -140,6 +141,9 @@ Modules named by more than one capability spec:
 | `frontend-visual-system` | Tokens, tone vocabulary, and the rules `ui/test/hygiene.test.ts` enforces |
 | `control-plane-surface` | Durable operations, the reconciler, jobs, artifacts, retention |
 | `data-plane-gateway` | The poll, fail-static, the pipeline order, limits, rate limit, quota, cache |
+| `go-gateway-qualification` | The Go comparison instance and its qualified REST and SOAP subset |
+| `rust-gateway-qualification` | The Rust comparison instance, bounded body validation and the matching Go qualification |
+| `gateway-ingress-replay` | Bounded POST recovery across gateway instances under an explicit origin idempotency contract |
 | `gateway-settings` | The fleet's operational bounds, set centrally in three layers and applied without a restart |
 | `workspace-api-catalog` | My APIs, the Catalog, visibility, facets, search, ownership |
 | `api-publish-flow` | The three-step wizard and what a publish creates |
@@ -449,10 +453,15 @@ active configuration document; an unmatched path is a `404` in RFC-7807 shape.
 Tables, by the capability that owns them:
 
 - **Directory** — `principal`, `application`, `membership`, `session`, `auth_flow`.
-- **Catalogue** — `resource`, `revision`, `route`, `route_gateway`, `binding`,
-  `environment_override`, `release`, `release_plan`, `applied`, `artifact`.
+- **Catalogue** — `resource`, `revision`, `route`, `route_gateway`, `binding`, `release`,
+  `release_plan`, `artifact`. What is live is `release`; what a gateway has is the digest its
+  replicas report on `gateway_instance`. Schema-019 dropped `applied`, a per-gateway copy of the
+  first that nothing read.
 - **Selling** — `product`, `product_member`, `subscription`, `usage_counter`.
-- **Policy** — `policy_entry`, `global_policy_entry`.
+- **Policy** — `policy_entry`, `global_policy_entry`. A `policy_entry` is `origin = 'local'` when it
+  was set on its stage and `'seeded'` when a promotion carried it there (`seeded_from_env`); a stage
+  with any `'local'` unit keeps its own document on the next promotion (schema-018 dropped the
+  `environment_override` copy this used to be read from).
 - **Estate** — `target`, `gateway_instance`, `gateway_setting`, `telemetry_rollup`, `job`,
   `operation`. `gateway_setting` is sparse and keyed `(scope, scope_id, key)`: `scope_id` is `''`
   for the fleet, the environment's name, or a **target id**, so a gateway's overrides follow it
@@ -464,7 +473,7 @@ Tables, by the capability that owns them:
   `principal` — the username, the client id — is deliberately in the clear, so a listing can say
   which account a credential is without the key.
 - **Kafka** — `kafka_topic`, `kafka_access`, `kafka_message`. A topic carries `schema_type`,
-  `schema_json` and `certificate_id` (schema-016); `proxy_enabled` is no longer read. Schema-017
+  `schema_json` and `certificate_id` (schema-016); schema-019 dropped `proxy_enabled`. Schema-017
   gives a topic its `display_name`, `replication`, `retention_days`, `min_insync_replicas`,
   `compatibility`, `schema_text` (an Avro or Protobuf definition; JSON stays in `schema_json`),
   `schema_version` and `wiki_link`; gives a grant its `principal`, `auth_type`, `operation`,
@@ -480,6 +489,12 @@ Tables, by the capability that owns them:
 Migrations are numbered SQL files applied in order and recorded in `schema_version`. There is no
 down-migration: a schema change is forward-only, because the database holds keys and audit history
 that a rollback would have to invent.
+
+A column nothing reads is dropped rather than kept "for later" (schema-012, schema-019). Schema-019
+dropped `resource.derived_from`, `gateway_instance.last_ip`, `policy_entry.seeded_at` (always equal
+to `updated_at`), `subscription.decision_reason` (the reason is on the SkoNET event's result),
+`target.config_json`, and the session's `roles_json` and `applications_json`: a session carries a
+pointer to the directory and nothing else (`auth-and-access`).
 
 ## Canonical Algorithms And Constants
 
@@ -616,6 +631,15 @@ shape check accepts and the control plane refuses on every API but the ones it g
 A **unit** is the smallest thing that can independently exist or be absent; everything beneath a
 unit is its values and moves as one piece. Half a `rateLimit` is never merged.
 
+A unit is declared **once**, as one entry in `shared/policy.ts`'s `UNITS` registry — its
+validator, whether it is globally attachable, whether a per-operation override may carry it,
+whether it authenticates the caller, and (for the catalogue the UI reads) its title, description,
+default value, category and place in the gateway pipeline. `POLICY_UNITS`, `GLOBAL_UNITS`,
+`OPERATION_OVERRIDABLE`, `AUTH_UNITS`, `UNIT_CATALOGUE` and `validateUnit`'s dispatch are all
+derived from it, so adding a unit touches this one entry plus the pipeline stage that interprets
+it, rather than the roughly ten places a hand-kept list per fact used to require (`kafkaProduce`,
+commit 60f1a8a).
+
 ```
 POLICY_UNITS = auth.subscriptionKey · auth.basic · auth.jwt · auth.introspection · auth.mtls ·
                ipAllow · cors · preconditions · validate · rewrite · headers.request ·
@@ -623,17 +647,19 @@ POLICY_UNITS = auth.subscriptionKey · auth.basic · auth.jwt · auth.introspect
                retries · circuitBreaker · concurrency · backendAuth · passthrough · errorFormat
 ```
 
-- `GLOBAL_UNITS` — the seventeen a whole environment may carry. An allowlist, so a unit added
-  later is not globally attachable until somebody decides it should be. The seven that are missing
-  are per-API by nature: `errorFormat` is derived from the variant; `rewrite`, `transform`,
-  `kafkaProduce`, `backendAuth` and `cache` describe one backend and one contract; `passthrough`
-  changes what a route *is*.
+- `GLOBAL_UNITS` — the seventeen a whole environment may carry (`UNITS[key].global`). An
+  allowlist, so a unit added later is not globally attachable until somebody decides it should be.
+  The seven that are missing are per-API by nature: `errorFormat` is derived from the variant;
+  `rewrite`, `transform`, `kafkaProduce`, `backendAuth` and `cache` describe one backend and one
+  contract; `passthrough` changes what a route *is*.
 - `kafkaProduce` — `{ clusterId }`, `rest` only: turns `POST <base>/topics/{topic}` into a
   Confluent REST Proxy v3 produce call, and excludes `rewrite` and `transform` on the same
   document. See `api-policy-controls`.
-- `OPERATION_OVERRIDABLE` — `validate`, `rateLimit`, `quota`, `timeoutMs`, `cache`. A per-operation
-  key is written `operations["getPet"].rateLimit`, and no per-operation unit is globally
-  attachable, because an operation id means nothing outside the API that declares it.
+- `OPERATION_OVERRIDABLE` — `validate`, `cache`, `rateLimit`, `quota`, `timeoutMs`
+  (`UNITS[key].overridable`). A per-operation key is written `operations["getPet"].rateLimit`, and
+  no per-operation unit is globally attachable, because an operation id means nothing outside the
+  API that declares it. The data plane's `operationPolicy` reads this same list rather than
+  restating it.
 - `disabled` is a reserved key holding the unit keys a document carries but the gateway must not
   apply — turning a policy off and losing its configuration are different things. It is subtracted
   in the control plane, in `activeDocument`, so a disabled unit never reaches the wire and no
@@ -708,6 +734,11 @@ PollResponse = { wireVersion, unchanged, digest, acceptedWindows[], config?, quo
   the instance clears exactly those and no others.
 - Quota deltas are **best-effort**: a lost report under-counts and is never retried, because a
   retried delta would double-count a consumer into a 403.
+
+Upstream concurrency slots cover ordinary HTTP response transfer. Admitted SSE responses hand
+off to the stream registry, which enforces the route and instance stream ceilings.
+The WebSocket bridge can queue up to 32 messages and 1 MiB while opening the upstream socket
+and uses a 16 MiB backlog watermark on established sockets.
 
 Bounds (`TELEMETRY_DEFAULTS`): `maxSeries 2000`, `maxWindowsPerReport 15`,
 `maxReportBytes 1 MiB`, `maxRunsPerInstanceWindow 16`, `flushIntervalSec 10`,
@@ -862,12 +893,12 @@ it.
 ### The Access Log Line
 
 One JSON object per line, one line per request, written by the gateway to stdout or to
-`DP_ACCESS_LOG_PATH`, tailed by Logstash and shipped to the central ELK. Built in **one** place in
-`data-plane/src/pipeline.ts`, so no field can be present on the served path and missing on the
-refused one. Every field is always a key: `null` when the stage that would have filled it was never
-reached — a `404` has no operation, a rejection at the key check has no backend — because a field
-that sometimes disappears is a field the index maps inconsistently. The only exceptions are the two
-body fields, which are absent unless there is a body to carry.
+`DP_ACCESS_LOG_PATH`, tailed by Logstash and shipped to the central ELK. Built in **one** place,
+`Exchange.writeLog` in `data-plane/src/pipeline/exchange.ts`, so no field can be present on the
+served path and missing on the refused one. Every field is always a key: `null` when the stage that
+would have filled it was never reached — a `404` has no operation, a rejection at the key check has
+no backend — because a field that sometimes disappears is a field the index maps inconsistently.
+The only exceptions are the two body fields, which are absent unless there is a body to carry.
 
 | Field | Meaning | ELK field it lands in |
 |---|---|---|
@@ -1003,6 +1034,18 @@ names it and the setting that replaced it.
 |---|---|---|
 | `DP_NAME` | `dev-1` | this instance's name |
 | `DP_PORT` | `8081` | |
+| `DP_BIND_IP` (Rust) | `0.0.0.0` or `127.0.0.1` with `DP_UNIX_SOCKET` | bind to loopback for same-host NGINX with a shared network namespace |
+| `DP_UNIX_SOCKET` (Rust) | *(none)* | serve HTTP/1.1 from an absolute Unix socket path for a same-host proxy and reserve the loopback TCP listener for health probes |
+| `APIM_RUST_PROXY_HTTP2` | `0` | set to `1` for clear HTTP/2 from a trusted same-host proxy when the gateway binds only to loopback TCP |
+| `APIM_RUST_PROXY_PROTOCOL` (Rust) | `0` | set to `1` to read a PROXY protocol v1/v2 header from a trusted TLS-only front on the loopback TCP listener: client address, scheme, and the verified client certificate from TLVs `0xE0`–`0xE3` |
+| `APIM_RUST_HTTP2_CONN_WINDOW_MIB` (Rust) | `16` | HTTP/2 connection receive window in MiB, from 1 to 64 |
+| `APIM_RUST_HTTP2_STREAM_WINDOW_KIB` (Rust) | `512` | HTTP/2 stream receive window in KiB, from 64 to 16384 and no larger than the connection window |
+| `APIM_RUST_BODY_BUFFER_REUSE` (Rust) | `1` | bounded reuse of allocation capacity for blocking validation of known-length bodies; `0` disables it |
+| `APIM_RUST_GZIP_DIRECT_OUTPUT` | `0` | canary option to decode gzip into the blocking validation buffer |
+| `APIM_RUST_VALIDATION_WAIT_MS` (Rust) | `2000` | longest wait in milliseconds for a new request's blocking validation reservation while the shared budget is full, from 0 to 120000; `0` refuses at once. Responses always wait until the exchange deadline |
+| `APIM_RUST_WRITE_STALL_MS` (Rust) | `30000` | how long an ingress connection, or an HTTP/2 stream carrying a validated response, may accept no response byte before it is closed or reset, from 1000 to 600000 |
+| `DP_TLS_CERT_FILE`, `DP_TLS_KEY_FILE` (Rust) | *(none)* | PEM chain and private key, both required to enable direct TLS 1.3 ingress |
+| `DP_TLS_CLIENT_CA_FILE` (Rust) | *(none)* | PEM CA bundle for mandatory client-certificate verification on the direct TLS listener |
 | `GATEWAY_CP_URL` | `http://localhost:8080` | |
 | `GATEWAY_TOKEN` / `GATEWAY_TOKEN_FILE` | *(none)* | the minted instance token |
 | `GATEWAY_CONFIG_CACHE` | `.data/dp-<name>-config.json` | what fail-static serves from |

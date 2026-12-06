@@ -60,7 +60,7 @@ export class ArtifactCache {
 
   constructor(private readonly options: ArtifactCacheOptions) {
     mkdirSync(this.artifactDir, { recursive: true });
-    mkdirSync(this.certDir, { recursive: true });
+    mkdirSync(this.certDir, { recursive: true, mode: 0o700 });
     this.warnIfWorldReadable();
     this.indexDisk();
   }

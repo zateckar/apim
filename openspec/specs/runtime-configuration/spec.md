@@ -11,6 +11,25 @@ It also defines the other end of a process's life: how each plane stops when som
 
 ## Requirements
 
+### Requirement: Rust is the primary gateway deployment
+
+The default gateway Compose file SHALL run the Rust image. The Bun image SHALL remain available
+through its own Compose file for targets that require Bun features.
+
+#### Scenario: A Rust deployment polls a remote control plane
+
+- **WHEN** the operator configures an HTTPS control-plane origin
+- **THEN** the gateway SHALL verify the server name and chain against the host trust store
+- **AND** credentials SHALL only be sent over the verified connection
+
+#### Scenario: An assigned release has unsupported Rust operations
+
+- **WHEN** a default Rust deployment activates an incomplete snapshot
+- **THEN** readiness SHALL fail and health SHALL report the unsupported route and operation counts
+- **AND** the instance SHALL report the coverage failure to the control plane on its next successful poll
+- **AND** the activated routes SHALL refuse unsupported traffic without sending it to the origin
+- **AND** requests admitted by a fully supported prior snapshot SHALL finish under that snapshot
+
 ### Requirement: Configuration is explicit, with no fallback chains
 
 Configuration SHALL be read once at boot into a single typed object per plane, and a value that
@@ -243,8 +262,8 @@ a signal to PID 1 when no handler is installed for it, so a plane without one is
 - GIVEN a wind-down that blocks — a connection that will not drain, a disk that will not write
 - WHEN the grace period passes
 - THEN the process SHALL exit anyway, saying that it did not finish
-- AND the grace period SHALL be shorter than a container runtime's default patience, so the exit
-  is the process's own rather than a kill
+- AND the configured container stop timeout SHALL exceed the process grace period, so the exit is
+  the process's own rather than a kill
 - AND the reason SHALL be that a shutdown which hangs is the same outage as no handler at all,
   except that it looks handled
 
@@ -262,6 +281,9 @@ a signal to PID 1 when no handler is installed for it, so a plane without one is
 - WHEN it winds down
 - THEN it SHALL stop accepting, wait a bounded time for requests in flight, then stop polling,
   close its streams and **flush and close the access log last**
+- AND the drain budget SHALL be the maximum route timeout plus five seconds, with a further five
+  seconds of process grace for cleanup
+- AND the data-plane Compose deployment SHALL give the process at least 255 seconds to stop
 - AND the wait for in-flight work SHALL be bounded rather than graceful-until-done, because a
   passthrough stream may stay open for as long as its own ceilings allow and the log's final
   flush must not wait for it
@@ -285,6 +307,13 @@ The control plane SHALL serve the built SPA alongside `/api/**`.
 - WHEN the request reaches the control plane
 - THEN `UI_DIST`'s `index.html` SHALL be served, so a client-side route survives a hard refresh
 - AND paths under `/api/`, `/auth/`, `/healthz` and `/readyz` SHALL NOT be served by that fallback
+
+#### Scenario: An HTTP/1.0 control-plane probe omits Host
+
+- GIVEN a request whose origin-form target lacks an HTTP authority
+- WHEN it is `GET /healthz` or `GET /readyz`
+- THEN the control plane SHALL dispatch the probe and return its normal response
+- AND any other request without an authority SHALL return `400` before API or SPA routing
 
 #### Scenario: A development portal runs on its own origin
 

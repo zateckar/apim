@@ -219,11 +219,3 @@ export function stripVersionSegment(path: string, apiVersion: string | null | un
   if (slugify(segments[segments.length - 1] ?? "") === slug) segments.pop();
   return segments.join("/") || "/";
 }
-
-/** The reverse, for bucketing a catalog that still holds paths written before domains existed. */
-export function domainFromPath(path: string | null | undefined): Domain | undefined {
-  if (!path) return undefined;
-  const head = path.replace(/^\/+/, "").split("/")[0];
-  if (!head) return undefined;
-  return DOMAINS.find((domain) => slugify(domain.name) === slugify(head));
-}

@@ -1,0 +1,241 @@
+# Rust data plane
+
+The primary Linux gateway uses Tokio, Hyper and rustls. The default [Compose deployment](../docker-compose.data-plane.yml) serves HTTP/1.1 behind the ingress and supports HTTP, verified TLS and mTLS to origins. Check the [Rust gateway contract](../openspec/specs/rust-gateway-qualification/spec.md) and validate representative live contracts before assigning routes. Size container memory using both the blocking buffer budget and observed process RSS.
+
+## Route coverage and rollout
+
+Use a dedicated control-plane target for Rust. Monitor `/readyz` and the unsupported route and operation counts in `/healthz` before directing traffic to it. An unsupported change withdraws readiness and reports the coverage failure to the control plane. The new snapshot still applies, and the affected endpoints reject requests before proxying. In-flight requests keep their original snapshot.
+
+Rust accepts MCP and A2A routes that use supported JSON-RPC contracts and gateway policies. Configure SSE passthrough for MCP session access and A2A streaming methods. The JWT verifier supports RSA PKCS#1, RSA-PSS and ECDSA with the SHA-2 algorithms listed in the [Rust gateway contract](../openspec/specs/rust-gateway-qualification/spec.md). Keep the [Bun Compose deployment](../docker-compose.data-plane-bun.yml) available for issuer configurations outside the Rust contract and unsupported contract or policy shapes. [WSL catalog results](../reports/gateway-rust-parity-validation.md) · [Ingress and RPC validation](../reports/gateway-rust-ingress-and-rpc-validation.md)
+
+The default container mounts a private snapshot volume at `/var/lib/apim`. Assign one volume per replica, keep its gateway token stable, and restrict host access to both. The saved snapshot is authenticated and contains plaintext configuration secrets and backend certificate material. Monitor `servingFromCache` on `/healthz` after a control-plane outage. Set `GATEWAY_CONFIG_CACHE` to an absolute file path in a private directory when running outside Compose.
+
+For A2A discovery through a TLS-terminating ingress, configure its source CIDR in `TRUSTED_PROXY_CIDRS` and have the ingress overwrite `X-Forwarded-Proto` with the public scheme.
+
+To test clear HTTP/2 from local NGINX, use `APIM_RUST_PROXY_HTTP2=1`, `DP_BIND_IP=127.0.0.1` and `TRUSTED_PROXY_CIDRS=127.0.0.1/32`. Set `proxy_http_version 2` on the NGINX location being tested. Keep HTTP/1.1 on locations that use WebSocket upgrades.
+
+For an NGINX process on the same host, set `DP_BIND_IP=127.0.0.1` when both processes share the host network namespace. An isolated container can bind within its own namespace and publish only to host loopback.
+
+To use a Unix socket on the same host, set `DP_UNIX_SOCKET=/run/apim-ingress/gateway.sock`. Create the parent directory with mode `2750`, owned by the gateway user and the NGINX worker group. Mount it read-write in the gateway and read-only in NGINX. Point the NGINX upstream at `server unix:/run/apim-ingress/gateway.sock;` and retain the HTTP/1.1 upstream configuration. Have NGINX overwrite forwarded client addresses and schemes, and strip or overwrite certificate headers with values it verifies. Keep using the loopback TCP listener for health checks. Use one socket directory or path per instance, and keep the adjacent lock file in place while instances use that path.
+
+To terminate TLS in Rust, set `DP_TLS_CERT_FILE` and `DP_TLS_KEY_FILE` to the server's PEM chain and private key. The listener serves TLS 1.3 with HTTP/2 and HTTP/1.1. Set `DP_TLS_CLIENT_CA_FILE` to a PEM CA bundle to require trusted client certificates at the handshake for the entire listener. Per-route client-certificate policies use a trusted terminating proxy to supply verified certificate attributes. TLS files are read at startup. Rotate certificates with a rolling restart.
+
+## Production exposure: capacity and settings
+
+These are the measured zero-loss limits for one gateway on four vCPUs. The workload is the 1,000-route
+mixed estate with blocking validation in both directions, 500 KB to 40 MiB bodies, and 20 % of
+exchanges against a backend that waits 500 ms. Each limit held for a 10-minute soak with no failed
+exchange; the next step up failed within two minutes. The proxy ran on two physical cores of its
+own. Details are in [the four-vCPU report](../reports/rust-gateway-four-vcpu-optimization.md).
+
+| Topology | Zero-loss limit | Gateway CPU | Proxy CPU | Budget | Client certificates per route |
+|---|---|---|---|---|---|
+| Gateway terminates TLS itself | **1,150/s** | 3.3 | — | 384 MiB | listener-wide CA only |
+| NGINX `stream`, TLS only, PROXY v1 | **1,050/s** | 2.7 | 1.3 | 512 MiB | no |
+| NGINX `http`, settings below | **950/s** | 1.9 | 1.5 | 512 MiB | yes, through headers |
+
+Choose by what the routes need:
+
+- **NGINX `stream`** when no route asks the proxy for a client certificate. It only decrypts, so
+  HTTP/2 flow control, multiplexing and body admission stay the gateway's own.
+- **NGINX `http`** when a route needs client-certificate attributes that NGINX verifies.
+
+Above the limit, NGINX `http` is the bottleneck: at 1,000/s it lost 755 exchanges while the gateway
+used 2.0 vCPU. Give either NGINX cores of its own. On the gateway's four vCPUs NGINX stalls whole
+HTTP/2 connections whenever it is descheduled.
+
+Set the gateway's blocking budget, the `blockingBufferBudgetBytes` gateway setting, to 512 MiB
+behind NGINX. At 384 MiB the half-budget share for bodies of 4 MiB and more is full often enough to
+refuse a 40 MiB upload about once a minute. Size the container for 1 GiB RSS at these rates.
+
+### NGINX `stream`: TLS only
+
+```sh
+# gateway
+DP_BIND_IP=127.0.0.1
+TRUSTED_PROXY_CIDRS=127.0.0.1/32
+APIM_RUST_PROXY_HTTP2=1
+APIM_RUST_PROXY_PROTOCOL=1
+TOKIO_WORKER_THREADS=4
+```
+
+```nginx
+worker_processes 4;
+events { worker_connections 4096; }
+stream {
+    server {
+        listen 443 ssl;
+        ssl_certificate     /etc/nginx/gateway.pem;
+        ssl_certificate_key /etc/nginx/gateway.key;
+        ssl_protocols TLSv1.3;
+        ssl_alpn h2 http/1.1;
+        ssl_session_cache shared:TLS:10m;
+        proxy_pass 127.0.0.1:8081;
+        proxy_protocol on;
+        proxy_buffer_size 64k;
+        proxy_connect_timeout 2s;
+        # Longer than the gateway's 240 s exchange deadline and the longest idle SSE gap.
+        proxy_timeout 300s;
+    }
+}
+```
+
+NGINX must share the gateway's network namespace: the same host network, or
+`network_mode: service:gateway` in Compose. `APIM_RUST_PROXY_PROTOCOL=1` refuses to start on a
+listener that is not loopback.
+
+NGINX sends PROXY v1, which carries the client address. On these connections the gateway removes
+every `Forwarded`, `X-Forwarded-*` and certificate header the client wrote, so none of them can be
+spoofed. The gateway treats the scheme as `https`. A local health probe without a PROXY header
+still works, and the gateway treats it as the loopback peer's own request.
+
+HAProxy in `mode tcp` also terminates TLS. Its `bind … ssl crt` decrypts, and with
+`send-proxy-v2-ssl` and `set-proxy-v2-tlv-fmt` it can also pass the verified client certificate:
+
+- `0xE0`: the subject DN.
+- `0xE1`: the issuer DN.
+- `0xE2`: the fingerprint.
+- `0xE3`: the SANs.
+
+It took 2.2 vCPU at 1,050/s against NGINX's 1.3, and it has no passing soak in the lab.
+
+### NGINX `http`
+
+```sh
+# gateway
+DP_BIND_IP=127.0.0.1
+TRUSTED_PROXY_CIDRS=127.0.0.1/32
+TOKIO_WORKER_THREADS=4
+```
+
+```nginx
+worker_processes 4;
+events { worker_connections 4096; }
+http {
+    access_log off;            # or a buffered log
+    # Finite, so connections are recycled; clients must reconnect after GOAWAY.
+    keepalive_requests 10000;
+    upstream gateway {
+        server 127.0.0.1:8081;
+        keepalive 128;
+        keepalive_timeout 5s;
+    }
+    server {
+        listen 443 ssl;
+        http2 on;
+        ssl_certificate     /etc/nginx/gateway.pem;
+        ssl_certificate_key /etc/nginx/gateway.key;
+        ssl_protocols TLSv1.3;
+        ssl_session_cache shared:TLS:10m;
+        client_max_body_size 48m;       # at least the largest route body limit
+        client_body_timeout 180s;
+        # NGINX streams an unbuffered HTTP/2 upload through this one buffer and reopens the
+        # client's window only as it drains, so it is the per-stream window: at 64 KiB a 40 MiB
+        # upload took 5-16 s to arrive and held the gateway's budget throughout.
+        client_body_buffer_size 1m;
+        location / {
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $http_host;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_set_header X-Forwarded-For $remote_addr;
+            # Overwrite, never pass through: with ssl_verify_client, set these from
+            # $ssl_client_s_dn, $ssl_client_i_dn, $ssl_client_verify and $ssl_client_fingerprint.
+            proxy_set_header X-Client-Cert-Subject-DN "";
+            proxy_set_header X-Client-Cert-Issuer-DN "";
+            proxy_set_header X-Client-Cert-Verify "";
+            proxy_set_header X-Client-Cert-San "";
+            proxy_set_header X-Client-Cert-Fingerprint "";
+            proxy_request_buffering off;
+            # A complete validated response is taken at loopback speed, so the gateway releases
+            # its budget; streamed responses carry X-Accel-Buffering: no and are relayed as they come.
+            proxy_buffering on;
+            proxy_buffer_size 64k;
+            proxy_buffers 32 64k;
+            proxy_busy_buffers_size 256k;
+            proxy_max_temp_file_size 64m;   # keep proxy_temp on tmpfs
+            proxy_temp_file_write_size 256k;
+            proxy_next_upstream off;
+            proxy_read_timeout 250s;
+            proxy_send_timeout 250s;
+            proxy_pass http://gateway;
+        }
+    }
+}
+```
+
+WebSocket routes need their own location with the usual `Upgrade` and `Connection` mapping.
+
+### The gateway alone on the internet
+
+The gateway can terminate TLS itself (`DP_TLS_CERT_FILE`, `DP_TLS_KEY_FILE`) and is then the fastest
+topology. Exposing that listener to the internet directly needs the following first.
+
+What it already has:
+
+- TLS 1.3 only, through rustls, with a 10 s handshake timeout.
+- A 10 s timeout for an HTTP/1.1 request head, a 400 KB head buffer and 100 headers.
+- An HTTP/2 header list limit of 16 KiB.
+- Protection against HTTP/2 rapid-reset (20 pending remote resets) and MadeYouReset (1,024 local
+  error resets) in h2 0.4.21, with at most 128 concurrent streams per connection.
+- A 240 s exchange deadline, and the 30 s write-stall cut for clients that stop reading.
+- A bounded blocking budget, per-route body limits, and path-encoding checks.
+- No trust in client-supplied forwarded headers: direct TLS requires `TRUSTED_PROXY_CIDRS` to be
+  empty.
+
+What it would need:
+
+1. **Connection limits.** A cap on open connections, a per-client-address connection cap, and a
+   bound on concurrent TLS handshakes. Today the only limit is the file-descriptor limit.
+2. **Limits for unauthenticated traffic.** Rate limits and quotas are per subscription. A request
+   without a valid key, or to a keyless route, is not limited by client address.
+3. **Idle timeouts.** An HTTP/2 connection with no streams lives until the client closes it,
+   because no keep-alive ping or idle timeout is configured. HTTP/1.1 keep-alive needs an explicit
+   idle bound too.
+4. **A minimum upload rate.** A client that sends a body very slowly holds a request slot, and on a
+   blocking route budget bytes, until the 240 s deadline. It needs a read-side counterpart of
+   `APIM_RUST_WRITE_STALL_MS`.
+5. **Per-route client certificates.** `DP_TLS_CLIENT_CA_FILE` applies to the whole listener.
+   Routes with client-certificate policies need a trusted proxy today; the verified peer
+   certificate from rustls would have to reach the same checks.
+6. **Certificate operations.** Certificates are read at startup. The listener has no reload on
+   rotation, no ACME, no OCSP stapling and a single certificate (no SNI selection). Add TLS 1.2 if
+   older clients must connect.
+7. **Edge protection in front anyway.** Volumetric and layer-3/4 attacks have to be absorbed by
+   the network: a cloud load balancer in TCP pass-through mode or a scrubbing service. Bind 443
+   through the container's port mapping.
+8. **A security test of the listener.** Fuzzing and an external penetration test against the TLS,
+   HTTP/1.1 and HTTP/2 surfaces before it takes public traffic.
+
+Until items 1–5 exist, put NGINX `stream` in front. It costs 100/s of capacity (1,050 against
+1,150) and 1.3 vCPU of its own. It also covers items 1, 3 and 6 with `limit_conn`, `proxy_timeout`
+and NGINX's certificate handling.
+
+For fleet access logs, set `DP_ACCESS_LOG_PATH` to a file in a private writable directory when using a file-based shipper. The default sink is standard output. The gateway reads capture and telemetry settings from the control plane. Monitor `accessLog.lines`, `accessLog.errors` and `upstreamFailures.budget` on `/healthz`. [Rust observability validation](../reports/gateway-rust-observability-and-h2-validation.md)
+
+Allocation reuse is on by default; `APIM_RUST_BODY_BUFFER_REUSE=0` turns it off. Include up to 16 MiB per process for idle allocations when sizing the container. Compare `validationBufferReuse.reused` with `validationBufferReuse.eligible` on `/healthz`, along with RSS, verified throughput and `upstreamFailures.budget`. [Four-vCPU capacity measurements](../reports/gateway-large-body-capacity-goal.md)
+
+`APIM_RUST_VALIDATION_WAIT_MS` bounds the wait for blocking validation memory; it defaults to 2000. Watch `validationBufferAdmission` on `/healthz`: a growing `timedOut` means the budget is too small for the offered rate, and raising the wait past a few seconds only lets waiters convoy behind it. Set it to zero for immediate refusal.
+
+Use `APIM_RUST_GZIP_DIRECT_OUTPUT=1` on a canary to compare decoding into the final validation buffer. Compare gzip response latency, gateway CPU and `validationBufferUsage.gzipOutputRejections` at the same offered rate.
+
+## Build and check
+
+Use the Linux Rust 1.100.1 toolchain.
+
+```sh
+cd data-plane-rust
+cargo build --locked --release
+cargo test --locked --release
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --release profile_qualification_bodies -- --ignored --nocapture
+```
+
+Set `GATEWAY_CP_URL`, `GATEWAY_TOKEN_FILE`, `DP_NAME` and `DP_PORT` when running the executable behind the existing ingress. `POLL_INTERVAL_SEC` defaults to five seconds and `TOKIO_WORKER_THREADS` defaults to two workers per replica. The A/B baseline uses `APIM_RUST_BASELINE=1` to select the scalar validation scans and original accumulation path. Use the same binary and estate when comparing modes.
+
+Use an HTTPS control-plane origin on remote hosts. The gateway uses the container's trusted root
+store for that connection. A private control-plane CA must be installed in that store. The existing
+per-environment origin anchors and client identities apply only to backend connections.
+
+In the comparison lab, set `APIM_RUST_REQUIRE_FULL_COVERAGE=0` when deliberately measuring a
+subset of an assigned target. Unsupported endpoints still refuse traffic.

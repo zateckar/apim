@@ -5,7 +5,10 @@ A `release` row says which revision of an API is live in one environment. Two pa
 and the model has one step per statement:
 
 * `request` — `api/promotion.ts`: a confirmed release is inserted `pending` and a reconcile job is
-  queued for it.
+  queued for it, in one transaction with the plan's single-use check and the revision's freeze.
+  Until that transaction existed the step was four autocommits, so the model's one atomic step was
+  not what ran: a crash between the insert and the enqueue left a `pending` row no job would ever
+  settle, a state this model cannot reach.
 * `reconcile` — `jobs.ts` `reconcile`, intent `apply`: every other `converged` release of the key
   becomes `superseded`, then this one becomes `converged`.
 * `goStale` — the same job, when a release inserted after this one has already reached the fleet:

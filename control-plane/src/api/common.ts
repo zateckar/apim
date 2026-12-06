@@ -42,6 +42,14 @@ export function getResource(ctx: Ctx, id: string): ResourceRow {
 }
 
 /**
+ * The owner resolver for every route under `/api/resources/:id` — `owner("…", resourceOwner)`. A
+ * missing resource is a `404` from here, before any ownership is judged.
+ */
+export function resourceOwner(ctx: Ctx): string {
+  return getResource(ctx, ctx.params.id!).application_id;
+}
+
+/**
  * The documentation link a write is asking for, or `undefined` for "leave it alone".
  *
  * Only an absolute http(s) URL is accepted: this is rendered as a link a reader clicks, and the
@@ -69,9 +77,58 @@ export function readDocsUrl(value: string | null | undefined): string | null | u
   return trimmed;
 }
 
+/**
+ * The one rule for a name an owner types — an API, a product, a certificate, a trust anchor, a
+ * credential (openspec/project.md "Constants", API name pattern; api-publish-flow). It was written
+ * out at every writer, which is how a rule ends up with nine copies that only agree by accident.
+ */
+export const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{1,60}$/;
+export const NAME_RULE = "expected 2-61 lowercase letters, digits or hyphens";
+
+/** `name` if it satisfies {@link NAME_PATTERN}, otherwise a 400 naming `field`. */
+export function assertName(name: string | null | undefined, field = "name"): string {
+  if (!name || !NAME_PATTERN.test(name)) throw badRequest(`${field}: ${NAME_RULE}`);
+  return name;
+}
+
+/**
+ * The owner rule for a *second* object a handler names after its body — a certificate a binding
+ * uses, the application an API is handed to. A route's own owner is declared where it is
+ * registered (`owner` / `ownerInBody` in `router.ts`), not asserted here.
+ */
 export function assertCan(user: User | null, applicationId: string | null | undefined, what: string): void {
   if (!can(user, applicationId)) {
     throw forbidden(`${what}: you are not a member of the owning application and not an admin`);
+  }
+}
+
+/**
+ * A certificate a backend may present as its client identity, held to one rule whichever path sets
+ * it: publish, configure and `PUT /binding`. The rule used to live only on the publish path, so the
+ * binding endpoint accepted what publishing refused. The certificate must be:
+ *
+ * - in the binding's environment;
+ * - not yet expired, because a binding to a dead identity fails every handshake;
+ * - the API's own application's. That is not the owner rule, and it binds an administrator too. An
+ *   upstream that trusts a certificate trusts the application it was issued to. The expiry warnings
+ *   go to that application, and it cannot delete its certificate while somebody else's API still
+ *   names it (app-certificates).
+ */
+export function assertClientCertificate(ctx: Ctx, id: string, environment: string, applicationId: string): void {
+  const cert = ctx.app.db
+    .query<{ name: string; environment: string; application_id: string; not_after: string }, [string]>(
+      "SELECT name, environment, application_id, not_after FROM certificate WHERE id = ?",
+    )
+    .get(id);
+  if (!cert) throw badRequest(`clientCertRef: no certificate "${id}"`);
+  if (cert.environment !== environment) {
+    throw badRequest(`clientCertRef: "${cert.name}" is a ${cert.environment} certificate, not ${environment}`);
+  }
+  if (Date.parse(cert.not_after) <= Date.now()) {
+    throw badRequest(`clientCertRef: "${cert.name}" expired at ${cert.not_after}; bind its renewal instead`);
+  }
+  if (cert.application_id !== applicationId) {
+    throw badRequest("clientCertRef: the client certificate must belong to the API's own application");
   }
 }
 
@@ -109,15 +166,27 @@ export function assertIfMatch(ctx: Ctx, row: { id: string; updated_at: string })
   }
 }
 
-export function environmentOf(ctx: Ctx, fallbackToQuery = true): string {
-  const fromQuery = fallbackToQuery ? ctx.url.searchParams.get("environment") : null;
-  const environment = fromQuery ?? ctx.app.config.promotionChain[0]!;
-  if (!ctx.app.config.promotionChain.includes(environment)) {
-    throw badRequest(
-      `unknown environment "${environment}" (PROMOTION_CHAIN is ${ctx.app.config.promotionChain.join(",")})`,
-    );
+/**
+ * `environment` if it is a stage of the promotion chain. One check with one message, where there
+ * were two dozen with five wordings. `404` when the name is a segment of the address — the thing
+ * addressed does not exist — and `400` when it is a field of the request.
+ */
+export function assertEnvironment(
+  config: { promotionChain: string[] },
+  environment: string,
+  where: "field" | "path" = "field",
+): string {
+  if (!config.promotionChain.includes(environment)) {
+    const detail = `unknown environment "${environment}" (PROMOTION_CHAIN is ${config.promotionChain.join(",")})`;
+    throw where === "path" ? notFound(detail) : badRequest(detail);
   }
   return environment;
+}
+
+/** `?environment=`, defaulting to the first stage of the chain. */
+export function environmentOf(ctx: Ctx, fallbackToQuery = true): string {
+  const fromQuery = fallbackToQuery ? ctx.url.searchParams.get("environment") : null;
+  return assertEnvironment(ctx.app.config, fromQuery ?? ctx.app.config.promotionChain[0]!);
 }
 
 export interface Page {

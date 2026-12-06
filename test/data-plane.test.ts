@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { logTimestamp } from "../data-plane/src/accesslog.ts";
-import type { DataPlane, DpConfig } from "../data-plane/src/server.ts";
+import { startDataPlane, type DataPlane, type DpConfig } from "../data-plane/src/server.ts";
 import {
   FIXTURE_DOMAIN,
   FIXTURE_SUBDOMAIN,
+  getWithoutHost,
   makeCp,
   makeDp as newDataPlane,
   publishApi,
@@ -447,7 +448,8 @@ describe("limits and backend failures", () => {
     // A chunked request declares no length, so the header check cannot see it.
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(new TextEncoder().encode("x".repeat(2048)));
+        controller.enqueue(new Uint8Array(768).fill(120));
+        controller.enqueue(new Uint8Array(768).fill(120));
         controller.close();
       },
     });
@@ -463,6 +465,8 @@ describe("limits and backend failures", () => {
     );
     expect(response.status).toBe(413);
     expect((await response.json()).detail).toContain("while streaming");
+    expect(backend.requests).toHaveLength(0);
+    expect(dp.budget.inUse).toBe(0);
   });
 
   test("a slow backend is 504 and an unreachable one is 502", async () => {
@@ -496,6 +500,75 @@ describe("limits and backend failures", () => {
     const unreachable = await get(dp, "/gone/x", { "X-Api-Key": gone.key! });
     expect(unreachable.status).toBe(502);
   });
+});
+
+test("a large chunked upload begins reaching the backend before its sender finishes", async () => {
+  const firstChunk = new Uint8Array(256 * 1024).fill(17);
+  const remainder = new Uint8Array(2 * 1024 * 1024).fill(29);
+  const arrived = Promise.withResolvers<void>();
+  const sendRemainder = Promise.withResolvers<void>();
+  const origin = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      let total = 0;
+      let sum = 0;
+      for await (const chunk of req.body!) {
+        arrived.resolve();
+        total += chunk.byteLength;
+        for (const byte of chunk) sum += byte;
+      }
+      return Response.json({ total, sum });
+    },
+  });
+  const dp = makeDp();
+  const gateway = startDataPlane(dp);
+  const client = new AbortController();
+  try {
+    const api = await publishApi(cp, {
+      backendUrl: `http://127.0.0.1:${origin.port}`,
+      basePath: "/upload",
+      policy: { validate: { always: { contentType: ["application/octet-stream"], maxBodyBytes: 4 * 1024 * 1024 } } },
+      spec: {
+        openapi: "3.0.0",
+        info: { title: "Upload", version: "1.0.0" },
+        paths: { "/blob": { post: { responses: { "200": { description: "OK" } } } } },
+      },
+    });
+    expect(await dp.client.pollOnce()).toBe("updated");
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(firstChunk);
+        void sendRemainder.promise.then(() => {
+          if (client.signal.aborted) return;
+          controller.enqueue(remainder);
+          controller.close();
+        });
+      },
+    });
+    const request = fetch(`http://127.0.0.1:${gateway.port}${api.basePath}/blob`, {
+      method: "POST",
+      headers: { "content-type": "application/octet-stream" },
+      body,
+      signal: client.signal,
+    });
+    const result = await Promise.race([
+      arrived.promise.then(() => "streamed"),
+      request.then((response) => response.status),
+      Bun.sleep(2000).then(() => "deadline"),
+    ]);
+    expect(result).toBe("streamed");
+    expect(dp.budget.inUse).toBe(0);
+    sendRemainder.resolve();
+    expect(await (await request).json()).toEqual({
+      total: firstChunk.byteLength + remainder.byteLength,
+      sum: firstChunk.byteLength * 17 + remainder.byteLength * 29,
+    });
+  } finally {
+    client.abort();
+    sendRemainder.resolve();
+    gateway.stop(true);
+    origin.stop(true);
+  }
 });
 
 describe("config distribution", () => {
@@ -589,22 +662,37 @@ describe("config distribution", () => {
     expect(await dp.client.pollOnce()).toBe("unchanged");
   });
 
-  test("a policy change reaches the fleet on the next poll with no release", async () => {
+  test("an API and a policy change reach two live replicas when each polls", async () => {
     const published = await publishApi(cp, {
       backendUrl: backend.url,
       basePath: "/petstore",
       policy: { "auth.subscriptionKey": KEY_UNIT, rewrite: { stripBasePath: true } },
     });
-    const dp = makeDp();
-    await dp.client.pollOnce();
-    expect((await get(dp, "/petstore/x", { "X-Api-Key": published.key! })).status).toBe(200);
+    const fleet = cp.instances.filter((instance) => instance.environment === "dev")
+      .map((instance) => makeDp({ name: instance.name, token: instance.token }));
+    expect(fleet).toHaveLength(2);
+    expect(await Promise.all(fleet.map((dp) => dp.client.pollOnce()))).toEqual(["updated", "updated"]);
+    const ids = fleet.map((dp) => dp.health().runId);
+    const headers = { "X-Api-Key": published.key! };
+    for (const dp of fleet) expect((await get(dp, "/petstore/x", headers)).status).toBe(200);
 
-    await cp.call("PUT", `/api/resources/${published.resourceId}/policy/units/preconditions`, {
+    const changed = await cp.call("PUT", `/api/resources/${published.resourceId}/policy/units/preconditions`, {
       cookie: published.pavel,
       body: { value: CHECK_HEADER },
     });
-    expect(await dp.client.pollOnce()).toBe("updated");
-    expect((await get(dp, "/petstore/x", { "X-Api-Key": published.key! })).status).toBe(403);
+    expect(changed.status).toBe(200);
+    await publishApi(cp, { backendUrl: backend.url, basePath: "/new-api" });
+
+    const [first, second] = fleet as [DataPlane, DataPlane];
+    expect(await first.client.pollOnce()).toBe("updated");
+    expect((await get(first, "/petstore/x", headers)).status).toBe(403);
+    expect((await get(first, "/new-api/x")).status).toBe(200);
+    expect((await get(second, "/petstore/x", headers)).status).toBe(200);
+    expect((await get(second, "/new-api/x")).status).toBe(404);
+    expect(await second.client.pollOnce()).toBe("updated");
+    expect((await get(second, "/petstore/x", headers)).status).toBe(403);
+    expect((await get(second, "/new-api/x")).status).toBe(200);
+    expect(fleet.map((dp) => dp.health().runId)).toEqual(ids);
   });
 
   test("withdrawing an API stops it being served after the next poll", async () => {
@@ -641,6 +729,27 @@ describe("config distribution", () => {
     const fleet = await (await cp.call("GET", "/api/targets/dev/health", { cookie: alice })).json();
     expect(fleet.configDigest).toBe(health.configDigest);
     expect(fleet.inSync).toBe(true);
+  });
+
+  test("HTTP/1.0 probes without Host pass through the real listener", async () => {
+    const dp = makeDp();
+    const gateway = startDataPlane(dp);
+    const probe = (path: string) => getWithoutHost(gateway.port!, path);
+    const head = () => fetch(`http://127.0.0.1:${gateway.port}/readyz`, { method: "HEAD" });
+    try {
+      expect(await probe("/healthz")).toBe(200);
+      expect(await probe("/readyz")).toBe(503);
+      expect((await head()).status).toBe(503);
+      expect(await probe("/api")).toBe(400);
+      await dp.client.pollOnce();
+      expect(await probe("/readyz?probe=1")).toBe(200);
+      const ready = await head();
+      expect(ready.status).toBe(200);
+      expect(await ready.text()).toBe("");
+      expect(dp.health().requestsTotal).toBe(0);
+    } finally {
+      gateway.stop(true);
+    }
   });
 
   /*

@@ -5,12 +5,16 @@ import { readArtifact } from "../artifacts.ts";
 import { buildConfig } from "../config-build.ts";
 import { decrypt } from "../crypto.ts";
 import { nowIso } from "../db.ts";
+import { assertEnvironment } from "./common.ts";
 import {
+  admin,
   badRequest,
   HttpError,
+  INSTANCE,
   json,
   notFound,
-  requireAdmin,
+  PUBLIC,
+  reauthorize,
   Router,
   type Ctx,
 } from "../router.ts";
@@ -51,19 +55,23 @@ async function readReport(ctx: Ctx): Promise<PollRequest> {
  * second query that means to say the same thing as the config builder is a second source of truth,
  * and the two would drift the first time a route stopped being rendered for a reason the query did
  * not know about — an invalid effective policy, a missing binding, a lifecycle. Then an instance
- * could fetch a bundle for a route it will never be told about. Building the config is more work
- * than a join; it happens once per digest per instance per config change, which is rare by
- * construction because the digest is content-addressed.
+ * could fetch a bundle for a route it will never be told about. The poll and fetch channels
+ * share the same current target document.
  */
 function artifactReachableFrom(ctx: Ctx, digest: string): boolean {
-  const config = buildConfig(
-    ctx.app.db,
-    ctx.app.kek,
-    ctx.instance!.environment,
-    ctx.app.config,
-    ctx.instance!.targetId,
-  );
+  const config = ctx.app.gatewayConfig.forTarget(ctx.instance!.environment, ctx.instance!.targetId);
   return config.routes.some((route) => route.artifacts.some((ref) => ref.digest === digest));
+}
+
+/**
+ * Whether this instance's own document names the certificate — the same question, asked for the
+ * same reason, as {@link artifactReachableFrom}. It used to be the environment alone, so any
+ * instance token in an environment could fetch the decrypted private key of every client identity
+ * uploaded there, bound to a route it serves or not.
+ */
+function certificateReachableFrom(ctx: Ctx, id: string): boolean {
+  const config = ctx.app.gatewayConfig.forTarget(ctx.instance!.environment, ctx.instance!.targetId);
+  return config.certificates.some((certificate) => certificate.id === id);
 }
 
 /**
@@ -90,9 +98,14 @@ function recordActivationBlocked(ctx: Ctx, instanceId: string, reason: string): 
 }
 
 export function registerGatewayRoutes(router: Router): void {
-  router.add("POST", "/api/gateway/poll", "instance", async (ctx: Ctx) => {
+  router.add("POST", "/api/gateway/poll", INSTANCE, async (ctx) => {
     const instance = ctx.instance!;
     const body = await readReport(ctx);
+    // The token was checked before the report was read, and an instance revoked while it trickled
+    // the report in would otherwise be handed the document — backend secrets and all, including the
+    // ones rotated because it was revoked. Everything below is synchronous, so this check and the
+    // document share a tick (`formal/Formal/Revocation.lean`, `revocation_is_final`).
+    reauthorize(ctx);
 
     if (body.wireVersion !== CONFIG_VERSION) {
       // Recorded before it is refused. The instance cannot report its own block — every poll it
@@ -133,12 +146,11 @@ export function registerGatewayRoutes(router: Router): void {
 
     ctx.app.db.run(
       `UPDATE gateway_instance
-          SET last_seen_at = ?, config_digest = ?, last_ip = ?, process_json = ?
+          SET last_seen_at = ?, config_digest = ?, process_json = ?
         WHERE id = ?`,
       [
         nowIso(),
         body.instance?.activeDigest ?? null,
-        ctx.req.headers.get("x-forwarded-for") ?? null,
         JSON.stringify({
           ...(body.instance?.process ?? {}),
           requestsTotal: body.instance?.requestsTotal ?? 0,
@@ -161,13 +173,7 @@ export function registerGatewayRoutes(router: Router): void {
     // This gateway's config, not the environment's: an environment may hold several gateways and
     // an API says which of them it is published on, so handing a replica the whole environment
     // would have the on-premise gateway answering for routes nobody put there (v8).
-    const config = buildConfig(
-      ctx.app.db,
-      ctx.app.kek,
-      environment,
-      ctx.app.config,
-      instance.targetId,
-    );
+    const config = ctx.app.gatewayConfig.forTarget(environment, instance.targetId);
     const unchanged = body.instance?.activeDigest === config.digest;
     const quotaAggregates = ctx.app.quota.aggregatesFor(environment);
     const response: PollResponse = {
@@ -197,7 +203,7 @@ export function registerGatewayRoutes(router: Router): void {
    * fleet credential, and without the check any instance could enumerate every contract in the
    * estate (plan `[R2-16]`).
    */
-  router.add("GET", "/api/gateway/artifacts/:digest", "instance", (ctx) => {
+  router.add("GET", "/api/gateway/artifacts/:digest", INSTANCE, (ctx) => {
     const digest = ctx.params.digest!;
     if (!artifactReachableFrom(ctx, digest)) {
       // Not 403: whether the digest exists at all is exactly what an instance outside its scope
@@ -224,7 +230,11 @@ export function registerGatewayRoutes(router: Router): void {
    * writes it `0600` into a directory design section 8.7 requires to be encrypted at rest
    * (deviation D22).
    */
-  router.add("GET", "/api/gateway/certificates/:id", "instance", (ctx) => {
+  router.add("GET", "/api/gateway/certificates/:id", INSTANCE, (ctx) => {
+    if (!certificateReachableFrom(ctx, ctx.params.id!)) {
+      // Not 403, for the reason the artifact channel gives: existence is what is being withheld.
+      throw notFound(`no certificate ${ctx.params.id} is referenced by this instance's routes`);
+    }
     const row = ctx.app.db
       .query<
         {
@@ -271,20 +281,16 @@ export function registerGatewayRoutes(router: Router): void {
    * route's policy in one document (review V2-08). The fleet view reads summary data from
    * `/api/targets/:environment/health` instead.
    */
-  router.add("GET", "/api/environments/:environment/config", "session", (ctx) => {
-    requireAdmin(ctx, "the rendered gateway config is admin-only");
-    const environment = ctx.params.environment!;
-    if (!ctx.app.config.promotionChain.includes(environment)) {
-      throw notFound(`unknown environment "${environment}"`);
-    }
+  router.add("GET", "/api/environments/:environment/config", admin("the rendered gateway config is admin-only"), (ctx) => {
+    const environment = assertEnvironment(ctx.app.config, ctx.params.environment!, "path");
     return json(buildConfig(ctx.app.db, ctx.app.kek, environment, ctx.app.config), {
       headers: { "cache-control": "no-store" },
     });
   });
 
-  router.add("GET", "/healthz", "public", () => json({ ok: true, service: "control-plane" }));
+  router.add("GET", "/healthz", PUBLIC, () => json({ ok: true, service: "control-plane" }));
 
-  router.add("GET", "/readyz", "public", (ctx) => {
+  router.add("GET", "/readyz", PUBLIC, (ctx) => {
     const version = ctx.app.db
       .query<{ v: number }, []>("SELECT MAX(version) AS v FROM schema_version")
       .get();

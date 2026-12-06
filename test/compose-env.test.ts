@@ -29,6 +29,7 @@ function readsEnv(source: string): Set<string> {
     /process\.env\[["']([A-Z][A-Z0-9_]*)["']\]/g,
     /\benv\.([A-Z][A-Z0-9_]*)/g,
     /\b(?:intFromEnv|boolFromEnv|required)\(\s*\n?\s*"([A-Z][A-Z0-9_]*)"/g,
+    /\benv::var(?:_os)?\("([A-Z][A-Z0-9_]*)"\)/g,
   ];
   for (const pattern of patterns) {
     for (const match of source.matchAll(pattern)) found.add(match[1]!);
@@ -80,7 +81,7 @@ const PLANES: Record<string, Plane> = {
    * the other half — which settings exist, and that the poll interval is not one of them.
    */
   "data plane": {
-    file: "docker-compose.data-plane.yml",
+    file: "docker-compose.data-plane-bun.yml",
     sources: ["data-plane/src/server.ts"],
     atLeast: 12,
     notInCompose: {
@@ -88,6 +89,15 @@ const PLANES: Record<string, Plane> = {
         "environment variable is visible to every process in the container and `docker inspect` prints it",
       GATEWAY_CONFIG_CACHE: "set by the image, inside the volume",
       GATEWAY_ARTIFACT_CACHE: "set by the image, inside the volume",
+    },
+  },
+  "Rust data plane": {
+    file: "docker-compose.data-plane.yml",
+    sources: ["data-plane-rust/src/main.rs"],
+    atLeast: 9,
+    notInCompose: {
+      GATEWAY_TOKEN: "use the mounted GATEWAY_TOKEN_FILE",
+      APIM_RUST_BASELINE: "used only by the performance comparison",
     },
   },
 };
@@ -129,7 +139,7 @@ describe("the compose files and the environment contract", () => {
     });
   }
 
-  test("both files pull the published image rather than building one", () => {
+  test("all three files pull the published image", () => {
     // A `build:` section makes `docker compose up` build from a checkout when the image is not
     // already local, which is a different activity with different inputs — and the reason the
     // documented path used to need one. The images are what a deployment consumes.
@@ -138,6 +148,15 @@ describe("the compose files and the environment contract", () => {
       expect(source).toContain("image: ghcr.io/zateckar/apim/");
       expect(source).not.toMatch(/^\s*build:/m);
     }
+  });
+
+  test("default deployments use Rust with full coverage and Bun has a separate image", () => {
+    const rust = read(PLANES["Rust data plane"]!.file);
+    const bun = read(PLANES["data plane"]!.file);
+    expect(rust).toContain("image: ghcr.io/zateckar/apim/data-plane-rust:");
+    expect(rust).toContain('APIM_RUST_REQUIRE_FULL_COVERAGE: "1"');
+    expect(bun).toContain("image: ghcr.io/zateckar/apim/data-plane:");
+    expect(read(".github/workflows/images.yml")).toContain("plane: data-plane-rust");
   });
 
   test("the gateway repeats a default for every number it reads", () => {

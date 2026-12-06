@@ -96,6 +96,20 @@ describe("the circuit breaker", () => {
     expect(breaker.state("k", settings)).toBe("closed");
   });
 
+  test("a probe that learned nothing gives its slot back, so the next one is admitted", () => {
+    let now = 1_000_000;
+    const breaker = new CircuitBreaker(() => now);
+    for (let i = 0; i < 3; i++) breaker.onFailure("k", settings);
+    now += 30_000;
+    expect(breaker.tryAcquire("k", settings)).toBe(true);
+    // It ran out of time before it was sent, or its token could not be fetched. Neither is news
+    // about the backend, and without `release` the slot was held for good: half-open never goes
+    // back to open by itself (`formal/Formal/Breaker.lean`, `abandoned_probe_wedges`).
+    breaker.release("k", settings);
+    expect(breaker.state("k", settings)).toBe("half-open");
+    expect(breaker.tryAcquire("k", settings)).toBe(true);
+  });
+
   test("a failed probe reopens immediately and restarts the clock", () => {
     let now = 1_000_000;
     const breaker = new CircuitBreaker(() => now);

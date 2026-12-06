@@ -31,6 +31,14 @@ happen once, in one function, in a fixed order.
 - AND `session` routes SHALL additionally pass the origin check on mutating methods and the
   forced-password-change gate
 
+#### Scenario: A request names an environment that is not in the chain
+
+- GIVEN an environment name that is not a stage of `PROMOTION_CHAIN`
+- WHEN a handler reads it
+- THEN it SHALL be refused by one check with one message naming the chain
+- AND the status SHALL be `404` when the name is a segment of the address, because the thing
+  addressed does not exist, and `400` when it is a field or query parameter of the request
+
 ### Requirement: Every business change is a durable operation
 
 Publishing, configuring, promoting and subscribing SHALL be recorded as `operation` rows and
@@ -171,6 +179,9 @@ Long-running work SHALL happen in a job table, retried with backoff, never insid
 - GIVEN a job that is not a reconcile, and throws
 - WHEN it has been attempted `MAX_ATTEMPTS` (3) times
 - THEN it SHALL stop being retried and its failure SHALL be readable at `GET /api/jobs/:id`
+- AND that read SHALL be an administrator's. The row is the queue's machinery (payload, attempts,
+  the last error verbatim), and an owner follows their own work on the operation, which is
+  owner-scoped
 
 #### Scenario: A reconcile fails repeatedly
 
@@ -310,6 +321,9 @@ The document SHALL be derived from the database, never assembled incrementally o
   SHALL be removed
 - AND playground history SHALL be bounded per resource by `PLAYGROUND_HISTORY_PER_RESOURCE` and by
   `PLAYGROUND_HISTORY_RETENTION_DAYS`
+- AND a quota counter SHALL be removed once its window closed more than an hour ago and it has not
+  been written for an hour, because a closed window is never counted against again and the poll
+  reads the table on every call; the hour is for an instance whose clock is behind
 
 #### Scenario: Revisions are pruned
 

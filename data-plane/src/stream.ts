@@ -1,6 +1,7 @@
 import type { ServerWebSocket } from "bun";
 import type { PassthroughUnit } from "../../shared/policy.ts";
 import { logTimestamp } from "./accesslog.ts";
+import type { BackendTls } from "./pipeline/backend-tls.ts";
 
 /**
  * WebSocket and SSE passthrough (design section 5.8).
@@ -43,6 +44,8 @@ export interface StreamHandle {
 export type StreamCloseReason =
   | "client"
   | "backend"
+  | "backend-timeout"
+  | "backpressure"
   | "idle"
   | "max-connection"
   | "byte-budget"
@@ -57,6 +60,7 @@ export type StreamCloseReason =
  */
 export class StreamRegistry {
   private readonly streams = new Map<number, StreamHandle>();
+  private readonly perRoute = new Map<string, number>();
   private nextId = 1;
   peak = 0;
   closed: Record<string, number> = {};
@@ -77,9 +81,7 @@ export class StreamRegistry {
   }
 
   countFor(resourceId: string): number {
-    let count = 0;
-    for (const stream of this.streams.values()) if (stream.resourceId === resourceId) count++;
-    return count;
+    return this.perRoute.get(resourceId) ?? 0;
   }
 
   admit(resourceId: string, unit: PassthroughUnit | undefined): "ok" | "route-full" | "instance-full" {
@@ -92,12 +94,18 @@ export class StreamRegistry {
   open(handle: Omit<StreamHandle, "id">): StreamHandle {
     const stream: StreamHandle = { ...handle, id: this.nextId++ };
     this.streams.set(stream.id, stream);
+    this.perRoute.set(stream.resourceId, this.countFor(stream.resourceId) + 1);
     this.peak = Math.max(this.peak, this.streams.size);
     return stream;
   }
 
   close(id: number, reason: StreamCloseReason): void {
-    if (!this.streams.delete(id)) return;
+    const stream = this.streams.get(id);
+    if (!stream) return;
+    this.streams.delete(id);
+    const count = this.countFor(stream.resourceId);
+    if (count === 1) this.perRoute.delete(stream.resourceId);
+    else this.perRoute.set(stream.resourceId, count - 1);
     this.closed[reason] = (this.closed[reason] ?? 0) + 1;
   }
 
@@ -130,6 +138,7 @@ export class StreamRegistry {
 export interface UpgradeIntent {
   kind: "upgrade";
   target: string;
+  tls?: BackendTls;
   headers: Record<string, string>;
   resourceId: string;
   resourceName: string;
@@ -137,6 +146,7 @@ export interface UpgradeIntent {
   applicationId: string | null;
   requestId: string;
   passthrough: PassthroughUnit;
+  timeoutMs: number;
   startedMs: number;
   clientIp: string;
 }
@@ -146,22 +156,26 @@ export interface BridgeDeps {
   log?: (record: Record<string, unknown>) => void;
   record?: (bytesIn: number, bytesOut: number, durationMs: number, reason: StreamCloseReason) => void;
   /** Injectable for tests; `WebSocket` in production. */
-  connect?: (url: string, headers: Record<string, string>) => WebSocket;
+  connect?: (url: string, headers: Record<string, string>, tls?: BackendTls) => WebSocket;
 }
 
 /**
  * A bidirectional copy between an accepted client socket and one opened to the backend.
  *
- * Backpressure is inherent in the shape: messages are forwarded one at a time and a socket that is
- * not draining stops being written to, so a slow client throttles the backend rather than
- * accumulating here. Messages that arrive before the backend socket is open are held in a bounded
- * queue and dropped past it, because an unbounded queue is the accumulation this is avoiding.
+ * The socket APIs can queue sends. Bound that backlog in both directions and close the bridge
+ * when it runs out of room, so a client sees an interruption instead of missing messages.
  */
+const MAX_PENDING_MESSAGES = 32;
+const MAX_PENDING_BYTES = 1024 * 1024;
+const MAX_SOCKET_BACKLOG_BYTES = 16 * 1024 * 1024;
+
 export class WebSocketBridge {
   private upstream: WebSocket | null = null;
   private handle: StreamHandle | null = null;
   private readonly pending: Array<string | Uint8Array> = [];
+  private pendingBytes = 0;
   private closing = false;
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private lifeTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -172,10 +186,11 @@ export class WebSocketBridge {
   ) {}
 
   start(): void {
-    const connect = this.deps.connect ?? ((url, headers) => new WebSocket(url, { headers } as never));
+    const connect = this.deps.connect ?? ((url, headers, tls) =>
+      new WebSocket(url, ({ headers, tls } satisfies Bun.WebSocketOptions) as never));
     let upstream: WebSocket;
     try {
-      upstream = connect(this.intent.target, this.intent.headers);
+      upstream = connect(this.intent.target, this.intent.headers, this.intent.tls);
     } catch {
       this.client.close(1011, "the backend could not be reached");
       return;
@@ -194,28 +209,46 @@ export class WebSocketBridge {
     });
 
     upstream.onopen = () => {
+      if (this.handshakeTimer) clearTimeout(this.handshakeTimer);
+      if (this.closing) return;
       for (const message of this.pending) upstream.send(message as never);
       this.pending.length = 0;
+      this.pendingBytes = 0;
+      this.touch();
     };
     upstream.onmessage = (event) => {
       const data = normalize(event.data);
-      this.count(0, byteLength(data));
+      const bytes = byteLength(data);
+      this.count(0, bytes);
       if (this.closing) return;
-      this.client.send(data as never);
+      if (this.client.send(data as never) === 0 && bytes > 0) {
+        this.finish("backpressure");
+        return;
+      }
       this.touch();
     };
     upstream.onclose = () => this.finish("backend");
     upstream.onerror = () => this.finish("backend");
 
+    this.handshakeTimer = setTimeout(() => this.finish("backend-timeout"), this.intent.timeoutMs);
     this.armTimers();
   }
 
   fromClient(message: string | Uint8Array): void {
-    this.count(byteLength(message), 0);
+    const bytes = byteLength(message);
+    this.count(bytes, 0);
     if (this.closing) return;
     if (!this.upstream || this.upstream.readyState !== WebSocket.OPEN) {
-      // Bounded: the alternative is holding an unbounded queue for a backend that may never open.
-      if (this.pending.length < 32) this.pending.push(message);
+      if (this.pending.length >= MAX_PENDING_MESSAGES || this.pendingBytes + bytes > MAX_PENDING_BYTES) {
+        this.finish("backpressure");
+        return;
+      }
+      this.pending.push(message);
+      this.pendingBytes += bytes;
+      return;
+    }
+    if (this.upstream.bufferedAmount >= MAX_SOCKET_BACKLOG_BYTES) {
+      this.finish("backpressure");
       return;
     }
     this.upstream.send(message as never);
@@ -253,6 +286,9 @@ export class WebSocketBridge {
   private finish(reason: StreamCloseReason): void {
     if (this.closing) return;
     this.closing = true;
+    this.pending.length = 0;
+    this.pendingBytes = 0;
+    if (this.handshakeTimer) clearTimeout(this.handshakeTimer);
     if (this.idleTimer) clearTimeout(this.idleTimer);
     if (this.lifeTimer) clearTimeout(this.lifeTimer);
 
@@ -261,7 +297,11 @@ export class WebSocketBridge {
 
     try {
       // 1008 is "policy violation", which is what a revocation is from the client's point of view.
-      this.client.close(reason === "revoked" ? 1008 : 1000, reason);
+      const code = reason === "revoked" ? 1008
+        : reason === "backpressure" ? 1013
+        : reason === "backend-timeout" ? 1011
+        : 1000;
+      this.client.close(code, reason);
     } catch {
       // Already gone.
     }
@@ -320,19 +360,18 @@ export function superviseSse(
   let lifeTimer: ReturnType<typeof setTimeout> | null = null;
   let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
 
-  const stop = (reason: StreamCloseReason) => {
+  const stop = (reason: StreamCloseReason, failure?: { error: unknown }) => {
     if (finished) return;
     finished = true;
     if (idleTimer) clearTimeout(idleTimer);
     if (lifeTimer) clearTimeout(lifeTimer);
     registry.close(handle.id, reason);
     onClose(reason, bytes);
-    void reader.cancel(reason).catch(() => {});
-    try {
-      controllerRef?.close();
-    } catch {
-      // Already closed by the consumer.
-    }
+    if (reason === "backend") reader.releaseLock();
+    else void reader.cancel(reason).catch(() => {}).finally(() => reader.releaseLock());
+    if (reason === "client") return;
+    if (failure) controllerRef?.error(failure.error);
+    else controllerRef?.close();
   };
 
   const handle = registry.open({
@@ -360,15 +399,12 @@ export function superviseSse(
       controllerRef = controller;
     },
     async pull(controller) {
-      if (finished) {
-        controller.close();
-        return;
-      }
+      if (finished) return;
       try {
         const result = await reader.read();
+        if (finished) return;
         if (result.done) {
           stop("backend");
-          controller.close();
           return;
         }
         bytes += result.value.byteLength;
@@ -376,14 +412,12 @@ export function superviseSse(
         const budget = passthrough.maxBytesPerConnection ?? 0;
         if (budget > 0 && bytes > budget) {
           stop("byte-budget");
-          controller.close();
           return;
         }
         touch();
         controller.enqueue(result.value);
       } catch (err) {
-        stop("backend");
-        controller.error(err);
+        stop("backend", { error: err });
       }
     },
     cancel() {

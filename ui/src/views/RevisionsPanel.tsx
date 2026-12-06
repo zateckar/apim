@@ -1,5 +1,12 @@
 import { useState } from "react";
-import { api, type ModelDiff, type RevisionDiff, type RevisionList, type RevisionRow } from "../api";
+import {
+  api,
+  type ModelDiff,
+  type ReleaseDryRun,
+  type RevisionDiff,
+  type RevisionList,
+  type RevisionRow,
+} from "../api";
 import {
   Action,
   Panel,
@@ -318,7 +325,7 @@ function RollBackCard({
   onClose: () => void;
   onDone: () => void;
 }) {
-  const [plan, setPlan] = useState<ReleasePlan | null>(null);
+  const [dryRunResult, setDryRunResult] = useState<ReleaseDryRun | null>(null);
   const [done, setDone] = useState(false);
   const dryRun = useAction();
   const confirm = useAction();
@@ -348,15 +355,15 @@ function RollBackCard({
               : `Nothing is currently live in ${envLabel(environment)}.`}
           </p>
           <Notice kind="error">{dryRun.error ?? confirm.error}</Notice>
-          {plan && <PlanSummary plan={plan} />}
+          {dryRunResult && <PlanSummary dryRun={dryRunResult} />}
           <div className="native-actions">
             <button className="btn" onClick={onClose}>
               Cancel
             </button>
-            {plan ? (
+            {dryRunResult ? (
               <button
                 className="btn primary"
-                disabled={confirm.busy || (plan.blockers ?? []).length > 0}
+                disabled={confirm.busy || dryRunResult.plan.blockers.length > 0}
                 onClick={() =>
                   void confirm.run(async () => {
                     await api.post(`/api/resources/${resourceId}/releases`, {
@@ -365,7 +372,7 @@ function RollBackCard({
                       // Echoed back, so the control plane can refuse a confirmation whose plan no
                       // longer matches what it would do now — somebody may have released between
                       // the check and the click.
-                      planId: plan.planId,
+                      planId: dryRunResult.planId,
                     });
                     setDone(true);
                   })
@@ -379,8 +386,8 @@ function RollBackCard({
                 disabled={dryRun.busy}
                 onClick={() =>
                   void dryRun.run(async () =>
-                    setPlan(
-                      await api.post<ReleasePlan>(`/api/resources/${resourceId}/releases?dryRun=1`, {
+                    setDryRunResult(
+                      await api.post<ReleaseDryRun>(`/api/resources/${resourceId}/releases?dryRun=1`, {
                         revision: revision.rev,
                         environment,
                       }),
@@ -398,16 +405,15 @@ function RollBackCard({
   );
 }
 
-/** Whatever the release dry run tells us. Only the three fields this card renders are named. */
-interface ReleasePlan {
-  planId?: string;
-  warnings?: string[];
-  blockers?: string[];
-}
-
-function PlanSummary({ plan }: { plan: ReleasePlan }) {
-  const warnings = plan.warnings ?? [];
-  const blockers = plan.blockers ?? [];
+/**
+ * The blockers and warnings live inside `dryRun.plan` — the endpoint's envelope names the plan and
+ * its digest alongside it (`shared/promotion.ts`'s `ReleaseDryRun`) — not on the envelope itself.
+ * The previous local type here flattened the two, so `plan.warnings`/`plan.blockers` were always
+ * undefined and this card never actually showed either.
+ */
+function PlanSummary({ dryRun }: { dryRun: ReleaseDryRun }) {
+  const warnings = dryRun.plan.warnings;
+  const blockers = dryRun.plan.blockers;
   if (warnings.length === 0 && blockers.length === 0) {
     return (
       <p className="muted small">
@@ -421,7 +427,7 @@ function PlanSummary({ plan }: { plan: ReleasePlan }) {
         <Notice kind="error">
           <ul>
             {blockers.map((blocker) => (
-              <li key={blocker}>{blocker}</li>
+              <li key={blocker.code}>{blocker.detail}</li>
             ))}
           </ul>
         </Notice>

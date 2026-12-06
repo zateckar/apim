@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { headerRulesOf, headerUnitOf, summarize } from "../src/portal/PolicyForm.tsx";
+import { POLICY_PHASES, UNIT_CATALOGUE } from "../../shared/policy.ts";
+import { headerRulesOf, headerUnitOf, PHASES, summarize, unitsInPhase } from "../src/portal/PolicyForm.tsx";
 
 /**
  * The policy form's two pure decisions: what a stored unit reads as, and what a collapsed row says.
@@ -8,6 +9,32 @@ import { headerRulesOf, headerUnitOf, summarize } from "../src/portal/PolicyForm
  * knew about `set` and `remove` and not about `append` and `skip`, so a unit doing three things
  * read as doing none and two of the four actions could only be edited through the raw JSON.
  */
+
+describe("the pipeline sections", () => {
+  test("head every phase a unit can declare, and only those", () => {
+    expect(PHASES.map((phase) => phase.id)).toEqual([...POLICY_PHASES]);
+  });
+
+  test("every unit declares a phase the page heads and a position no other unit in it holds", () => {
+    // The phase is a field of the unit's registry entry, so a new unit cannot be left unplaced —
+    // but two units at one position would sort by accident, which is the order the page must not
+    // claim.
+    const headed = new Set<string>(PHASES.map((phase) => phase.id));
+    for (const unit of UNIT_CATALOGUE) {
+      expect(headed.has(unit.phase)).toBe(true);
+      expect(Number.isFinite(unit.order)).toBe(true);
+    }
+    const positions = UNIT_CATALOGUE.map((unit) => `${unit.phase}:${unit.order}`);
+    expect(new Set(positions).size).toBe(positions.length);
+    const placed = PHASES.flatMap((phase) => unitsInPhase(UNIT_CATALOGUE, phase.id));
+    expect(placed).toHaveLength(UNIT_CATALOGUE.length);
+  });
+
+  test("a catalogue entry from an older control plane is filed last under inbound, not dropped", () => {
+    const legacy = [{ key: "x" }, { key: "y", phase: "inbound", order: 10 }] as never[];
+    expect(unitsInPhase(legacy, "inbound").map((unit: { key: string }) => unit.key)).toEqual(["y", "x"]);
+  });
+});
 
 describe("reading a header unit as a list of rules", () => {
   test("all four actions come back, in the order the gateway applies them", () => {

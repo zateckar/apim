@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { openDb } from "../control-plane/src/db.ts";
 import { CONFIG_VERSION, type GatewayConfig } from "../shared/config-doc.ts";
-import { denyRule, makeCp, MINI_SPEC, poll, publishApi, type TestCp } from "./helpers.ts";
+import { denyRule, getWithoutHost, makeCp, MINI_SPEC, poll, publishApi, serveCp, type TestCp } from "./helpers.ts";
 
 let cp: TestCp;
 
@@ -9,6 +12,19 @@ beforeEach(() => {
 });
 afterEach(() => {
   cp.close();
+});
+
+test("the control-plane listener serves HTTP/1.0 health probes without Host", async () => {
+  const served = serveCp(cp);
+  const probe = (path: string) => getWithoutHost(served.server.port!, path);
+  try {
+    expect(await probe("/healthz")).toBe(200);
+    expect(await probe("/readyz?probe=1")).toBe(200);
+    expect(await probe("/api/me")).toBe(400);
+    expect(await probe("/")).toBe(400);
+  } finally {
+    served.stop();
+  }
 });
 
 /** Deviation D11: config comes down on the poll, so a "read the config" helper is a poll. */
@@ -230,6 +246,78 @@ describe("the config poll", () => {
     expect(config!.configVersion).toBe(CONFIG_VERSION);
     // Design section 5.1's always-block ceilings travel with the config, not per gateway.
     expect(config!.limits.xml.maxPrefixBytes).toBe(8192);
+  });
+
+  test("a warm target reuses its snapshot until a committed change from another connection", async () => {
+    const api = await publishApi(cp, { backendUrl: "http://127.0.0.1:9999" });
+    const { targetId, environment } = cp.app.db.query<{ targetId: string; environment: string }, []>(
+      "SELECT id AS targetId, environment FROM target WHERE environment = 'dev'",
+    ).get()!;
+    const current = () => cp.app.gatewayConfig.forTarget(environment, targetId);
+    const before = current();
+    expect((await poll(cp, { activeDigest: before.digest, requestsTotal: 7 })).payload!.unchanged).toBe(true);
+    expect(current()).toBe(before);
+    expect(cp.app.db.query<{ requests: number }, [string]>(
+      "SELECT json_extract(process_json, '$.requestsTotal') AS requests FROM gateway_instance WHERE id = ?",
+    ).get(cp.instances[0]!.id)?.requests).toBe(7);
+
+    const write = () => cp.app.db.run("UPDATE route SET base_path = ? WHERE resource_id = ?", ["/transient", api.resourceId]);
+    cp.app.db.exec("BEGIN");
+    try {
+      write();
+      expect(current().routes[0]!.basePath).toBe("/transient");
+    } finally {
+      cp.app.db.exec("ROLLBACK");
+    }
+    expect(current()).toBe(before);
+
+    const independent = openDb(cp.app.config.dbPath);
+    try {
+      independent.run("UPDATE route SET base_path = ? WHERE resource_id = ?", ["/committed", api.resourceId]);
+    } finally {
+      independent.close();
+    }
+    const { payload, config } = await poll(cp, { activeDigest: before.digest });
+    expect(payload!.unchanged).toBe(false);
+    expect(config!.routes[0]!.basePath).toBe("/committed");
+  });
+
+  test("an expired capture stops appearing without a database write", async () => {
+    const api = await publishApi(cp, { backendUrl: "http://127.0.0.1:9999" });
+    const opened = await cp.call("POST", "/api/logs/body-capture", {
+      cookie: api.pavel,
+      body: { resourceId: api.resourceId, environment: "dev", reason: "INC-145: record a validation failure" },
+    });
+    expect(opened.status).toBe(201);
+    const { expiresAt } = await opened.json();
+    const { id } = cp.app.db.query<{ id: string }, []>("SELECT id FROM target WHERE environment = 'dev'").get()!;
+    const current = (t: number) => cp.app.gatewayConfig.forTarget("dev", id, new Date(t));
+    const deadline = Date.parse(expiresAt);
+    const active = current(deadline - 2);
+    expect(active.routes[0]!.logBodiesUntil).toBe(expiresAt);
+    expect(current(deadline - 1)).toBe(active);
+    expect(current(deadline).routes[0]!.logBodiesUntil).toBeUndefined();
+    expect(current(deadline - 1).digest).toBe(active.digest);
+  });
+
+  test("a file-backed credential change takes effect on the next poll", async () => {
+    const secretFile = join(cp.dir, "backend-secret");
+    writeFileSync(secretFile, "first");
+    cp.app.config.integrations.sharedSecrets = { "backend-key": { file: secretFile } };
+    await publishApi(cp, {
+      backendUrl: "http://127.0.0.1:9999",
+      policy: { backendAuth: { type: "api-key", in: "header", name: "X-Backend-Key", credentialRef: "backend-key" } },
+    });
+    const first = (await poll(cp)).config!;
+    expect(first.references.secrets["backend-key"]).toBe("first");
+    writeFileSync(secretFile, "later");
+    const changed = await poll(cp, { activeDigest: first.digest });
+    expect(changed.config!.references.secrets["backend-key"]).toBe("later");
+    rmSync(secretFile);
+    const removed = await poll(cp, { activeDigest: changed.config!.digest });
+    expect(removed.config!.references.secrets["backend-key"]).toBeUndefined();
+    writeFileSync(secretFile, "first");
+    expect((await poll(cp, { activeDigest: removed.config!.digest })).config!.digest).toBe(first.digest);
   });
 
   test("a wire version this control plane does not speak is refused", async () => {

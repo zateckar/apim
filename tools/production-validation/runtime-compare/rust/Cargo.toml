@@ -1,0 +1,11 @@
+[package]
+name = "lab-transport"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+tokio = { version = "1", features = ["rt", "macros", "net"] }

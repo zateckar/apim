@@ -44,8 +44,6 @@ import { settingsFor } from "./settings.ts";
 import { liveAnchorsFor } from "./trust-store.ts";
 import { isPlatformRef } from "../../shared/kafka-proxy.ts";
 
-export const COMPILER_VERSION = "v3-1";
-
 interface RouteRow {
   resource_id: string;
   resource_name: string;
@@ -309,6 +307,7 @@ export function buildRoutes(
   limits: ConfigLimits,
   denyRules: DenyRule[],
   targetId?: string,
+  at = new Date(),
 ): { routes: ConfigRoute[]; errors: GatewayConfig["errors"] } {
   const rows = db
     .query<RouteRow, string[]>(
@@ -345,7 +344,7 @@ export function buildRoutes(
     )
     .all(...(targetId ? [environment, targetId] : [environment]));
 
-  const now = new Date().toISOString();
+  const now = at.toISOString();
   const routes: ConfigRoute[] = [];
   const errors: GatewayConfig["errors"] = [];
 
@@ -492,21 +491,23 @@ export function buildSubscriptions(db: DB, kek: Buffer, environment: string): Co
 }
 
 /**
- * The client identities routes in this environment reference. The certificate *material* is not
- * here — it travels on the same channel as artifacts, keyed `<id>-<thumbprint>` so a rotation is
- * a new cache entry and activation waits for it (plan `[R2-15]`).
+ * The client identities the rendered routes reference. The certificate *material* is not here — it
+ * travels on the same channel as artifacts, keyed `<id>-<thumbprint>` so a rotation is a new cache
+ * entry and activation waits for it (plan `[R2-15]`).
+ *
+ * Narrowed to `routes` — this gateway's document — rather than to every binding in the
+ * environment. This list is also what `GET /api/gateway/certificates/:id` serves from, and that
+ * response carries the decrypted private key: an identity bound to a route another gateway serves,
+ * or one not released anywhere yet, is not this instance's to fetch.
  */
-export function buildCertificates(db: DB, environment: string): ConfigCertificate[] {
+export function buildCertificates(db: DB, environment: string, routes: ConfigRoute[]): ConfigCertificate[] {
+  const named = new Set(routes.flatMap((route) => route.backend.clientCertRef ?? []));
   return db
     .query<{ id: string; name: string; thumbprint: string; not_after: string }, [string]>(
-      `SELECT DISTINCT c.id, c.name, c.thumbprint, c.not_after
-         FROM certificate c
-         JOIN binding b ON b.environment = c.environment
-        WHERE c.environment = ?
-          AND json_extract(b.backend_json, '$.clientCertRef') = c.id
-        ORDER BY c.id`,
+      `SELECT id, name, thumbprint, not_after FROM certificate WHERE environment = ? ORDER BY id`,
     )
     .all(environment)
+    .filter((row) => named.has(row.id))
     .map((row) => ({
       id: row.id,
       name: row.name,
@@ -543,6 +544,7 @@ export function buildReferences(
   integrations: Integrations,
   vault: CredentialVault = EMPTY_VAULT,
   missing: UnresolvedReference[] = [],
+  secretForRef = (ref: string) => resolveSecret(integrations, ref),
 ): ConfigReferences {
   const issuerRefs = new Set<string>();
   const providerRefs = new Set<string>();
@@ -601,7 +603,7 @@ export function buildReferences(
       absent(ref);
       continue;
     }
-    const credential = def.credentialRef ? resolveSecret(integrations, def.credentialRef) : null;
+    const credential = def.credentialRef ? secretForRef(def.credentialRef) : null;
     issuers[ref] = {
       issuer: def.issuer,
       algorithms: def.algorithms,
@@ -619,7 +621,7 @@ export function buildReferences(
       absent(ref);
       continue;
     }
-    const credential = resolveSecret(integrations, def.credentialRef);
+    const credential = secretForRef(def.credentialRef);
     if (credential === null) {
       absent(ref);
       continue;
@@ -650,8 +652,8 @@ export function buildReferences(
       absent(ref);
       continue;
     }
-    const appId = resolveSecret(integrations, def.appIdRef);
-    const appKey = resolveSecret(integrations, def.appKeyRef);
+    const appId = secretForRef(def.appIdRef);
+    const appKey = secretForRef(def.appKeyRef);
     if (appId === null || appKey === null) {
       absent(ref);
       continue;
@@ -664,7 +666,7 @@ export function buildReferences(
    * Never one standing in for the other.
    */
   const secretFor = (ref: string) =>
-    parseAppCredentialRef(ref) || isPlatformRef(ref) ? vault.secret(ref) : resolveSecret(integrations, ref);
+    parseAppCredentialRef(ref) || isPlatformRef(ref) ? vault.secret(ref) : secretForRef(ref);
 
   const secretHashes: Record<string, string> = {};
   for (const ref of hashRefs) {
@@ -705,6 +707,8 @@ export function buildConfig(
   environment: string,
   config: BuildInput,
   targetId?: string,
+  at = new Date(),
+  secretForRef?: (ref: string) => string | null,
 ): GatewayConfig {
   const { integrations } = config;
   const limits = limitsFor(integrations);
@@ -712,11 +716,12 @@ export function buildConfig(
     db,
     environment,
     limits,
-    denyRulesFor(db, config.publicUrl),
+    denyRulesFor(db, config.publicUrl, true),
     targetId,
+    at,
   );
   const subscriptions = buildSubscriptions(db, kek, environment);
-  const certificates = buildCertificates(db, environment);
+  const certificates = buildCertificates(db, environment, routes);
 
   /*
    * A reference nothing answers to, reported the way an invalid document and a blocked backend
@@ -736,6 +741,7 @@ export function buildConfig(
     integrations,
     credentialVault(db, kek, environment),
     unresolved,
+    secretForRef,
   );
   for (const { ref, routes: named } of unresolved) {
     for (const route of named) {
@@ -764,14 +770,14 @@ export function buildConfig(
     certificates,
     // Unlike `certificates`, not narrowed to what a route names: an anchor is not referenced by a
     // binding, it is what makes any backend in this environment verify (plan §8.2).
-    trustAnchors: liveAnchorsFor(db, environment),
+    trustAnchors: liveAnchorsFor(db, environment, at),
     references,
     errors,
   };
   return {
     ...body,
     digest: digestOf(body),
-    generatedAt: new Date().toISOString(),
+    generatedAt: at.toISOString(),
   };
 }
 
@@ -786,13 +792,4 @@ export function artifactDigestsFor(db: DB, environment: string, config: BuildInp
   const digests = new Set<string>();
   for (const route of routes) for (const artifact of route.artifacts) digests.add(artifact.digest);
   return digests;
-}
-
-/**
- * `applied_digest = hash(rendered output, compiler_version)` — a second digest, because changing
- * the renderer changes every rendered output while every `version_digest` stays identical
- * (design section 4).
- */
-export function appliedDigest(route: ConfigRoute): string {
-  return digestOf({ route, compilerVersion: COMPILER_VERSION });
 }

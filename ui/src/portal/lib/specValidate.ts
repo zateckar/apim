@@ -141,9 +141,10 @@ function extractJsonErrorLocation(message: string, text: string): { line: number
   return { line, col, offset };
 }
 
-// Structural validation. We accept either OpenAPI 3.x or Swagger 2.0 — APIM
-// supports both — and apply slightly different rules. Each diagnostic carries
-// a path inside the doc so the diagnostics panel can show "info.title" etc.
+// Structural validation. We accept either OpenAPI 3.x or Swagger 2.0 — the
+// control plane's importer reads both — and apply slightly different rules.
+// Each diagnostic carries a path inside the doc so the diagnostics panel can
+// show "info.title" etc.
 export function validateOpenApi(doc: unknown): SpecDiagnostic[] {
   const diagnostics: SpecDiagnostic[] = [];
   if (!isPlainObject(doc)) {
@@ -659,21 +660,4 @@ export function convertSource(text: string, from: SpecFormat, to: SpecFormat): s
   if (from === 'json' && to === 'yaml') return convertJsonToYaml(text);
   if (from === 'yaml' && to === 'json') return convertYamlToJson(text);
   throw new Error(`Unsupported conversion ${from} → ${to}`);
-}
-
-// Order-independent structural equality check, used to tell "user converted
-// JSON↔YAML" apart from "user edited the document". Plain JSON.stringify
-// would treat the two as different because keys round-trip in different
-// orders, so we serialise with sorted keys before comparing.
-export function deepEqualSpec(a: unknown, b: unknown): boolean {
-  return stableStringify(a) === stableStringify(b);
-}
-
-function stableStringify(v: unknown): string {
-  if (v === null || v === undefined) return JSON.stringify(v ?? null);
-  if (typeof v !== 'object') return JSON.stringify(v);
-  if (Array.isArray(v)) return `[${v.map(stableStringify).join(',')}]`;
-  const obj = v as Record<string, unknown>;
-  const keys = Object.keys(obj).sort((a, b) => a.localeCompare(b));
-  return `{${keys.map(k => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(',')}}`;
 }

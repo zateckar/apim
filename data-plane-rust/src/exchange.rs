@@ -1,0 +1,713 @@
+use crate::{
+    Body, BoxError, Charge, ContentEncoding,
+    access_log::{self, Excerpt, Line},
+    body_admission::Budget,
+    telemetry::{self, Telemetry},
+};
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use hyper::{
+    HeaderMap, StatusCode as Status, Uri,
+    body::{Body as HttpBody, Frame, Incoming, SizeHint},
+    header::{self, HeaderValue},
+};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde_json::{Value, json};
+use std::{
+    net::IpAddr,
+    pin::Pin,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+    task::{Context, Poll},
+    time::{Duration, Instant},
+};
+use time::OffsetDateTime;
+use tokio::sync::mpsc;
+
+#[derive(Default)]
+pub struct RouteLog {
+    pub id: String,
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub rev: Option<u64>,
+    pub capture_until: Option<OffsetDateTime>,
+    pub query_key: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Input {
+    bytes: AtomicUsize,
+    excerpt: OnceLock<Mutex<Excerpt>>,
+}
+
+pub struct RequestBody {
+    pub body: Incoming,
+    pub observer: Option<Arc<Input>>,
+}
+
+impl HttpBody for RequestBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(frame))) = &frame
+            && let Some(data) = frame.data_ref()
+            && let Some(input) = &self.observer
+        {
+            input.bytes.fetch_add(data.len(), Relaxed);
+            if let Some(excerpt) = input.excerpt.get() {
+                excerpt.lock().unwrap().extend(data);
+            }
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+struct LogContext {
+    permit: mpsc::OwnedPermit<Line>,
+    values: Value,
+    max_bytes: usize,
+    keep: usize,
+    trace: Option<Trace>,
+}
+
+pub struct LogIdentity<'a> {
+    pub request: &'a HeaderValue,
+    pub environment: &'a str,
+    pub gateway: &'a str,
+    pub instance: &'a str,
+    pub client: IpAddr,
+}
+
+struct Trace {
+    id: String,
+    parent: Option<String>,
+    span: String,
+    flags: String,
+}
+
+impl Trace {
+    fn new(headers: &HeaderMap) -> Option<Self> {
+        let incoming = headers
+            .get("traceparent")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| {
+                let mut fields = value.trim().split('-');
+                let (version, id, parent, flags) = (
+                    fields.next()?,
+                    fields.next()?,
+                    fields.next()?,
+                    fields.next()?,
+                );
+                let hex = |part: &str, len| {
+                    part.len() == len
+                        && part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                };
+                (version == "00"
+                    && hex(id, 32)
+                    && hex(parent, 16)
+                    && hex(flags, 2)
+                    && id.bytes().any(|b| b != b'0')
+                    && parent.bytes().any(|b| b != b'0')
+                    && fields.next().is_none())
+                .then(|| (id.to_owned(), Some(parent.to_owned()), flags.to_owned()))
+            });
+        let rng = SystemRandom::new();
+        let mut bytes = [0; 24];
+        rng.fill(&mut bytes).ok()?;
+        let encode = |bytes: &[u8]| {
+            use std::fmt::Write as _;
+            let mut text = String::with_capacity(bytes.len() * 2);
+            for byte in bytes {
+                write!(text, "{byte:02x}").unwrap();
+            }
+            text
+        };
+        let (id, parent, flags) =
+            incoming.unwrap_or_else(|| (encode(&bytes[..16]), None, "01".into()));
+        Some(Self {
+            id,
+            parent,
+            span: encode(&bytes[16..]),
+            flags,
+        })
+    }
+}
+
+pub struct Exchange {
+    started: Instant,
+    input: Option<Arc<Input>>,
+    log: Option<LogContext>,
+    telemetry: Option<(Arc<Telemetry>, usize, usize)>,
+    route: Option<Arc<RouteLog>>,
+    capture: bool,
+    subscription: String,
+    operation: Option<String>,
+    application: Option<String>,
+    status: Status,
+    outcome: Option<&'static str>,
+    backend: Option<(Instant, Option<Duration>, Option<Status>)>,
+    origin: Option<String>,
+    failure: Option<&'static str>,
+    duration: Duration,
+    stream_note: Option<&'static str>,
+    event_end: Option<Arc<OnceLock<&'static str>>>,
+    stream: bool,
+    rpc_limit: Option<RpcLimit>,
+    server_timing: bool,
+}
+
+impl Exchange {
+    pub fn new(
+        started: Instant,
+        telemetry: Option<(Arc<Telemetry>, usize, usize)>,
+        server_timing: bool,
+    ) -> Self {
+        Self {
+            started,
+            input: None,
+            log: None,
+            telemetry,
+            route: None,
+            capture: false,
+            subscription: String::new(),
+            operation: None,
+            application: None,
+            status: Status::SERVICE_UNAVAILABLE,
+            outcome: None,
+            backend: None,
+            origin: None,
+            failure: None,
+            duration: Duration::ZERO,
+            stream_note: None,
+            event_end: None,
+            stream: false,
+            rpc_limit: None,
+            server_timing,
+        }
+    }
+
+    pub fn enable_log(
+        &mut self,
+        permit: mpsc::OwnedPermit<Line>,
+        request: &hyper::Request<Incoming>,
+        id: LogIdentity<'_>,
+        limits: (usize, usize),
+    ) {
+        let trace = Trace::new(request.headers());
+        let uri = request.uri();
+        let values = json!({
+            "requestId": id.request.to_str().ok(), "traceId": trace.as_ref().map(|t| &t.id),
+            "spanId": trace.as_ref().map(|t| &t.span), "parentSpanId": trace.as_ref().and_then(|t| t.parent.as_ref()),
+            "environment": id.environment, "gateway": id.gateway, "instance": id.instance,
+            "method": request.method().as_str(), "path": uri.path(), "query": access_log::redact_query(uri.query(), None),
+            "host": request.headers().get(header::HOST).and_then(|host| host.to_str().ok()), "clientIp": id.client,
+        });
+        self.log = Some(LogContext {
+            permit,
+            values,
+            max_bytes: limits.0,
+            keep: limits.1,
+            trace,
+        });
+    }
+
+    pub fn request_body(&mut self, body: Incoming) -> RequestBody {
+        if (self.telemetry.is_some() || self.log.is_some()) && !body.is_end_stream() {
+            self.input = Some(Arc::default());
+        }
+        RequestBody {
+            body,
+            observer: self.input.clone(),
+        }
+    }
+
+    pub fn route(&mut self, route: &Arc<RouteLog>) {
+        if self.log.is_none() && self.telemetry.is_none() {
+            return;
+        }
+        self.route = Some(route.clone());
+    }
+
+    pub fn inspect_rpc(&mut self, cap: usize, budget: usize, pool: &Arc<Budget>) {
+        if self.log.is_some() || self.telemetry.is_some() {
+            self.rpc_limit = Some(RpcLimit {
+                cap,
+                budget,
+                pool: pool.clone(),
+            });
+        }
+    }
+
+    pub fn start_capture(&mut self, headers: &HeaderMap) {
+        self.capture = self.log.is_some()
+            && self
+                .route
+                .as_ref()
+                .and_then(|route| route.capture_until)
+                .is_some_and(|until| until > OffsetDateTime::now_utc());
+        if self.capture
+            && matches!(
+                crate::encoding(headers),
+                Some(crate::ContentEncoding::Identity)
+            )
+            && let Some(input) = &self.input
+        {
+            let _ = input.excerpt.set(Mutex::new(Excerpt::body()));
+        }
+    }
+
+    pub fn forwarded_headers(&self, headers: &mut HeaderMap) {
+        if self.capture {
+            headers.insert(
+                header::ACCEPT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
+        }
+        if let Some(trace) = self.log.as_ref().and_then(|log| log.trace.as_ref()) {
+            let value = format!("00-{}-{}-{}", trace.id, trace.span, trace.flags);
+            headers.insert(
+                "traceparent",
+                HeaderValue::from_str(&value).expect("validated trace context"),
+            );
+            let state = headers.remove("tracestate");
+            if trace.parent.is_some()
+                && let Some(state) = state.and_then(|value| {
+                    let text = value.to_str().ok()?.trim();
+                    (!text.is_empty() && text.len() <= 512)
+                        .then(|| HeaderValue::from_str(text).ok())
+                        .flatten()
+                })
+            {
+                headers.insert("tracestate", state);
+            }
+        }
+    }
+
+    pub fn redact_key(&mut self, uri: &Uri, key: Option<&str>) {
+        if let Some(log) = self.log.as_mut()
+            && key.is_some()
+        {
+            log.values["query"] = json!(access_log::redact_query(uri.query(), key));
+        }
+    }
+
+    pub fn subscriber(&mut self, id: &str, application: Option<&str>) {
+        if self.log.is_some() || self.telemetry.is_some() {
+            self.subscription = id.to_owned();
+        }
+        if self.log.is_some() {
+            self.application = application.map(str::to_owned);
+        }
+    }
+
+    pub fn operation(&mut self, id: &str) {
+        if self.log.is_some() && !id.is_empty() {
+            self.operation = Some(id.to_owned());
+        }
+    }
+
+    pub fn outcome(&mut self, value: &'static str) {
+        self.outcome = Some(value);
+    }
+    pub fn failure(&mut self, value: &'static str) {
+        self.failure = Some(value);
+    }
+    pub fn event_stream(&mut self) -> Option<Arc<OnceLock<&'static str>>> {
+        self.stream = true;
+        if self.log.is_some() || self.telemetry.is_some() {
+            self.event_end = Some(Arc::default());
+        }
+        self.event_end.clone()
+    }
+
+    pub fn upstream_attempt(&mut self, uri: &Uri) {
+        if self.telemetry.is_none() && self.log.is_none() && !self.server_timing {
+            return;
+        }
+        self.backend
+            .get_or_insert_with(|| (Instant::now(), None, None));
+        if self.log.is_some() {
+            self.origin = uri.authority().map(|value| value.to_string());
+        }
+    }
+
+    pub fn upstream_status(&mut self, status: Status) {
+        if let Some((started, elapsed, code)) = &mut self.backend {
+            *elapsed = Some(started.elapsed());
+            *code = Some(status);
+        }
+    }
+
+    pub fn take_websocket(&mut self, response: &mut hyper::Response<Body>) -> Option<Completion> {
+        std::mem::replace(self, Self::new(self.started, None, false)).observe(response)
+    }
+
+    pub fn observe(mut self, response: &mut hyper::Response<Body>) -> Option<Completion> {
+        self.status = response.status();
+        self.duration = self.started.elapsed();
+        if let Some((start, elapsed, _)) = &mut self.backend
+            && elapsed.is_none()
+        {
+            *elapsed = Some(start.elapsed());
+        }
+        if self.server_timing {
+            let backend = self.backend.and_then(|(_, elapsed, _)| elapsed);
+            let gw = ms(self.duration.saturating_sub(backend.unwrap_or_default()));
+            let value = backend.map_or_else(
+                || format!("gw;dur={gw:.3}"),
+                |time| format!("gw;dur={gw:.3}, backend;dur={:.3}", ms(time)),
+            );
+            response
+                .headers_mut()
+                .insert("server-timing", HeaderValue::from_str(&value).unwrap());
+        }
+        if self.log.is_none() && self.telemetry.is_none() {
+            return None;
+        }
+        let coding = crate::encoding(response.headers());
+        let supported_coding = coding.is_some();
+        let capture_response = self.capture && supported_coding;
+        let rpc = self.rpc_limit.take().and_then(|limit| {
+            let coding = coding?;
+            let length = response.body().size_hint().lower();
+            if self.outcome.is_some()
+                || self.status.as_u16() >= 400
+                || self.stream
+                || !crate::matches_media(
+                    response.headers(),
+                    &["application/json", "application/*+json"],
+                )
+                || length > limit.cap as u64
+            {
+                return None;
+            }
+            RpcBody::new(limit, coding)
+        });
+        let compressed_excerpt =
+            coding.filter(|coding| *coding != ContentEncoding::Identity && capture_response);
+        let excerpt = if compressed_excerpt.is_some() {
+            Some(Excerpt::new(64 << 10))
+        } else if capture_response {
+            Some(Excerpt::body())
+        } else {
+            None
+        };
+        Some(Completion {
+            exchange: Some(self),
+            excerpt,
+            compressed_excerpt,
+            rpc,
+            bytes: 0,
+        })
+    }
+}
+
+fn ms(duration: Duration) -> f64 {
+    duration.as_micros() as f64 / 1000.0
+}
+
+impl Exchange {
+    fn finish(
+        &mut self,
+        completed: bool,
+        error: bool,
+        excerpt: Option<&Excerpt>,
+        rpc_error: bool,
+        (stream_input, bytes): (usize, usize),
+    ) {
+        let at = OffsetDateTime::now_utc();
+        let outcome = self.outcome.unwrap_or_else(|| {
+            if error {
+                return "backend-unreachable";
+            }
+            if !completed {
+                return "client-gone";
+            }
+            if self.stream && self.status.is_success() {
+                return "stream-closed";
+            }
+            if rpc_error {
+                return "rpc-error";
+            }
+            match self.status.as_u16() {
+                100..=399 => "ok",
+                _ if self
+                    .backend
+                    .is_some_and(|(_, _, status)| status == Some(self.status)) =>
+                {
+                    "upstream-error"
+                }
+                401 | 403 => "bad-credential",
+                404 => "no-operation",
+                413 => "body-too-large",
+                415 => "content-type",
+                429 => "rate-limited",
+                504 => "backend-timeout",
+                502 => "backend-unreachable",
+                503 => "validation-unavailable",
+                _ => "validation-rejected",
+            }
+        });
+        let (backend, backend_status) =
+            self.backend.map_or((None, None), |(_, duration, status)| {
+                (duration, status.map(|value| value.as_u16()))
+            });
+        let route = self.route.as_deref();
+        let bytes_in = self
+            .input
+            .as_ref()
+            .map_or(0, |input| input.bytes.load(Relaxed))
+            .saturating_add(stream_input);
+        if let Some(mut log) = self.log.take() {
+            let values = log.values.as_object_mut().expect("log object");
+            let extra = json!({ "ts": telemetry::timestamp(at), "status": self.status.as_u16(), "backendStatus": backend_status,
+                "outcome": outcome, "resourceId": route.map(|route| &route.id), "resourceName": route.and_then(|route| route.name.as_deref()),
+                "apiVersion": route.and_then(|route| route.version.as_deref()), "rev": route.and_then(|route| route.rev),
+                "operationId": self.operation, "subscriptionId": (!self.subscription.is_empty()).then_some(&self.subscription), "applicationId": self.application,
+                "durationMs": ms(self.duration), "backendMs": backend.map(ms), "note": self.stream_note.or(error.then_some("response body interrupted")),
+                "error": self.failure.map(|cause| json!({"name":"GatewayFailure", "message":cause, "cause":cause, "backend":self.origin})),
+            });
+            if let Value::Object(extra) = extra {
+                values.extend(extra);
+            }
+            if let Some(excerpt) = self.input.as_ref().and_then(|body| body.excerpt.get()) {
+                let (body, truncated) = excerpt.lock().unwrap().logged();
+                values.insert("requestBody".into(), json!(body));
+                values.insert("requestBodyTruncated".into(), json!(truncated));
+            }
+            if let Some(excerpt) = excerpt {
+                let (body, truncated) = excerpt.logged();
+                values.insert("responseBody".into(), json!(body));
+                values.insert("responseBodyTruncated".into(), json!(truncated));
+            }
+            log.permit.send(Line {
+                value: log.values,
+                max_bytes: log.max_bytes,
+                keep: log.keep,
+            });
+        }
+        if let Some((report, series, windows)) = self.telemetry.take() {
+            report.record(
+                telemetry::Sample {
+                    key: telemetry::Key {
+                        resource_id: route.map_or_else(String::new, |route| route.id.clone()),
+                        subscription_id: std::mem::take(&mut self.subscription),
+                        outcome,
+                        status: self.status.as_u16(),
+                    },
+                    duration: self.duration,
+                    backend,
+                    bytes_in,
+                    bytes_out: bytes,
+                },
+                at,
+                series,
+                windows,
+            );
+        }
+    }
+}
+
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        if self.log.is_some() || self.telemetry.is_some() {
+            self.duration = self.started.elapsed();
+            self.status = Status::from_u16(499).expect("valid client cancellation status");
+            self.outcome = Some("client-gone");
+            self.finish(false, false, None, false, (0, 0));
+        }
+    }
+}
+
+pub struct Completion {
+    exchange: Option<Exchange>,
+    excerpt: Option<Excerpt>,
+    compressed_excerpt: Option<ContentEncoding>,
+    rpc: Option<RpcBody>,
+    bytes: usize,
+}
+
+impl Completion {
+    fn finish(&mut self, completed: bool, error: bool) {
+        if let Some(mut exchange) = self.exchange.take() {
+            if let Some(reason) = &exchange.event_end {
+                exchange.stream_note =
+                    Some(reason.get().copied().unwrap_or(if completed || error {
+                        "backend"
+                    } else {
+                        "client"
+                    }));
+                exchange.duration = exchange.started.elapsed();
+                exchange.outcome = Some("stream-closed");
+            }
+            let decoded = self.compressed_excerpt.and_then(|coding| {
+                self.excerpt
+                    .as_ref()
+                    .and_then(|excerpt| excerpt.decoded(coding, 8192))
+            });
+            let excerpt = if self.compressed_excerpt.is_some() {
+                decoded.as_ref()
+            } else {
+                self.excerpt.as_ref()
+            };
+            let rpc_error = completed && self.rpc.take().is_some_and(RpcBody::has_error);
+            exchange.finish(completed, error, excerpt, rpc_error, (0, self.bytes));
+        }
+    }
+
+    pub fn finish_websocket(mut self, summary: crate::streaming::TunnelSummary) {
+        if let Some(mut exchange) = self.exchange.take() {
+            exchange.duration = exchange.started.elapsed();
+            exchange.outcome = Some("stream-closed");
+            exchange.stream_note = Some(summary.reason);
+            exchange.finish(
+                true,
+                false,
+                None,
+                false,
+                (summary.bytes_in, summary.bytes_out),
+            );
+        }
+    }
+
+    pub fn wrap(mut self, body: Body) -> Body {
+        if body.is_end_stream() {
+            self.finish(true, false);
+            body
+        } else {
+            ObservedBody {
+                body,
+                completion: self,
+            }
+            .boxed_unsync()
+        }
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        self.finish(false, false);
+    }
+}
+
+struct ObservedBody {
+    body: Body,
+    completion: Completion,
+}
+
+impl HttpBody for ObservedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        match &frame {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    self.completion.bytes = self.completion.bytes.saturating_add(data.len());
+                    if let Some(excerpt) = &mut self.completion.excerpt {
+                        excerpt.extend(data);
+                    }
+                    if self
+                        .completion
+                        .rpc
+                        .as_mut()
+                        .is_some_and(|rpc| !rpc.extend(data))
+                    {
+                        self.completion.rpc = None;
+                    }
+                }
+                if self.body.is_end_stream() {
+                    self.completion.finish(true, false);
+                }
+            }
+            Poll::Ready(Some(Err(_))) => self.completion.finish(false, true),
+            Poll::Ready(None) => self.completion.finish(true, false),
+            Poll::Pending => {}
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+struct RpcLimit {
+    cap: usize,
+    budget: usize,
+    pool: Arc<Budget>,
+}
+
+struct RpcBody {
+    limit: RpcLimit,
+    coding: ContentEncoding,
+    charge: Charge,
+    body: Vec<u8>,
+}
+
+impl RpcBody {
+    fn new(limit: RpcLimit, coding: ContentEncoding) -> Option<Self> {
+        let charge = limit.pool.try_charge(0, limit.budget)?;
+        Some(Self {
+            limit,
+            coding,
+            charge,
+            body: Vec::new(),
+        })
+    }
+
+    fn extend(&mut self, data: &[u8]) -> bool {
+        let size = self.body.len().saturating_add(data.len());
+        if size > self.limit.cap {
+            return false;
+        }
+        let capacity = self.body.capacity();
+        if size > capacity {
+            let target = size.max(capacity.saturating_mul(2).min(self.limit.cap));
+            if !self.charge.grow(target, self.limit.budget)
+                || self
+                    .body
+                    .try_reserve_exact(target - self.body.len())
+                    .is_err()
+            {
+                return false;
+            }
+        }
+        self.body.extend_from_slice(data);
+        true
+    }
+
+    fn has_error(self) -> bool {
+        if self.coding == ContentEncoding::Identity {
+            return crate::rpc::has_reply_error(&self.body);
+        }
+        let reserve = self.limit.cap.saturating_add(self.coding.scratch());
+        let Some(_decoded) = self.limit.pool.try_charge(reserve, self.limit.budget) else {
+            return false;
+        };
+        self.coding
+            .decompress(&self.body, self.limit.cap)
+            .is_ok_and(|bytes| crate::rpc::has_reply_error(&bytes))
+    }
+}

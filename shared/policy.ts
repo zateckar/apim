@@ -16,71 +16,12 @@
  */
 import { templateErrorsDeep } from "./template.ts";
 
-export const POLICY_UNITS = [
-  "auth.subscriptionKey",
-  "auth.basic",
-  "auth.jwt",
-  "auth.introspection",
-  "auth.mtls",
-  "ipAllow",
-  "cors",
-  "preconditions",
-  "validate",
-  "rewrite",
-  "headers.request",
-  "headers.response",
-  "transform",
-  "kafkaProduce",
-  "cache",
-  "rateLimit",
-  "quota",
-  "timeoutMs",
-  "retries",
-  "circuitBreaker",
-  "concurrency",
-  "backendAuth",
-  "passthrough",
-  "errorFormat",
-] as const;
-
-export type PolicyUnitKey = (typeof POLICY_UNITS)[number];
-
-/**
- * Which units may be attached to an environment's **global** tier (goal G2, deviation D18).
- *
- * An allowlist rather than an exclusion list, so a unit added later is not globally attachable
- * until somebody decides it should be `[R2-08]`. The seven that are missing are per-API by nature:
- * `errorFormat` is derived from the variant; `rewrite`, `transform`, `kafkaProduce`, `backendAuth`
- * and `cache` describe one backend and one contract; `passthrough` changes what a route *is*.
+/*
+ * The unit lists — `POLICY_UNITS`, `GLOBAL_UNITS`, `OPERATION_OVERRIDABLE`, `AUTH_UNITS`,
+ * `UNIT_CATALOGUE` — and `validateUnit`'s dispatch are all derived from one registry, `UNITS`, at
+ * the end of this file. It sits there rather than here because its defaults read constants
+ * (`DEFAULT_TIMEOUT_MS`) declared further down.
  */
-export const GLOBAL_UNITS: readonly string[] = [
-  "auth.subscriptionKey",
-  "auth.basic",
-  "auth.jwt",
-  "auth.introspection",
-  "auth.mtls",
-  "ipAllow",
-  "cors",
-  "preconditions",
-  "validate",
-  "headers.request",
-  "headers.response",
-  "rateLimit",
-  "quota",
-  "timeoutMs",
-  "retries",
-  "circuitBreaker",
-  "concurrency",
-];
-
-/** The units a per-operation override may carry (plan `[R2-04]`). */
-export const OPERATION_OVERRIDABLE: readonly string[] = [
-  "validate",
-  "rateLimit",
-  "quota",
-  "timeoutMs",
-  "cache",
-];
 
 const OPERATION_KEY = /^operations\["([A-Za-z0-9._:/{}-]{1,120})"\]\.(.+)$/;
 
@@ -515,10 +456,6 @@ export function parseAppCredentialRef(
   return match ? { applicationId: match[1]!, name: match[2]! } : null;
 }
 
-/** The reference a policy carries for one of an application's own credentials. */
-export function appCredentialRef(applicationId: string, name: string): string {
-  return `app:${applicationId}:${name}`;
-}
 const HTTP_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"];
 const IDEMPOTENT_METHODS = new Set(["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"]);
 
@@ -1527,63 +1464,13 @@ export function validateUnit(unitKey: string, value: unknown): string[] {
     return validateUnit(scoped.unit, value);
   }
 
-  switch (unitKey) {
-    case "auth.subscriptionKey":
-      return validateSubscriptionKey(value);
-    case "auth.basic":
-      return validateBasic(value);
-    case "auth.jwt":
-      return validateJwt(value);
-    case "auth.introspection":
-      return validateIntrospection(value);
-    case "auth.mtls":
-      return validateMtls(value);
-    case "ipAllow":
-      return validateIpAllow(value);
-    case "cors":
-      return validateCors(value);
-    case "preconditions":
-      return validatePreconditions(value);
-    case "validate":
-      return validateValidate(value);
-    case "rewrite":
-      return validateRewrite(value);
-    case "headers.request":
-      return validateHeaderRules(value, "headers.request");
-    case "headers.response":
-      return validateHeaderRules(value, "headers.response");
-    case "transform":
-      return validateTransform(value);
-    case "kafkaProduce":
-      return validateKafkaProduce(value);
-    case "cache":
-      return validateCache(value);
-    case "rateLimit":
-      return validateRateLimit(value);
-    case "quota":
-      return validateQuota(value);
-    case "timeoutMs":
-      return validateTimeout(value);
-    case "retries":
-      return validateRetries(value);
-    case "circuitBreaker":
-      return validateCircuitBreaker(value);
-    case "concurrency":
-      return validateConcurrency(value);
-    case "backendAuth":
-      return validateBackendAuth(value);
-    case "passthrough":
-      return validatePassthrough(value);
-    case "errorFormat":
-      return validateErrorFormat(value);
-    case DISABLED_KEY:
-      return validateDisabled(value);
-    default:
-      return [
-        `unknown policy unit "${unitKey}" (the vocabulary is closed; known units: ` +
-          `${POLICY_UNITS.join(", ")}, and operations["<id>"].{${OPERATION_OVERRIDABLE.join("|")}})`,
-      ];
-  }
+  if (unitKey === DISABLED_KEY) return validateDisabled(value);
+  // `hasOwn`, not `in`: the registry is a plain object, and "toString" is not a policy unit.
+  if (Object.hasOwn(UNITS, unitKey)) return UNITS[unitKey as PolicyUnitKey].validate(value);
+  return [
+    `unknown policy unit "${unitKey}" (the vocabulary is closed; known units: ` +
+      `${POLICY_UNITS.join(", ")}, and operations["<id>"].{${OPERATION_OVERRIDABLE.join("|")}})`,
+  ];
 }
 
 /**
@@ -1620,15 +1507,6 @@ export interface DocumentOptions {
    */
   tier?: "resource" | "global";
 }
-
-/** Exported because "this route authenticates nobody" is asked in three places (plan §6.3). */
-export const AUTH_UNITS = [
-  "auth.subscriptionKey",
-  "auth.basic",
-  "auth.jwt",
-  "auth.introspection",
-  "auth.mtls",
-];
 
 /**
  * Validates the assembled document, however it was produced (design section 5): authored, edited,
@@ -1837,90 +1715,174 @@ export function assembleDocument(
   return doc as PolicyDocument;
 }
 
-/** Drives the policy editor in the UI, so the form and the validator cannot disagree. */
-export const UNIT_CATALOGUE: Array<{
-  key: PolicyUnitKey;
+/** What a unit is *about*: the policy editor's category icon. */
+export type PolicyUnitGroup = "identity" | "traffic" | "shape" | "backend" | "protocol";
+
+/**
+ * *When* a unit happens, as the policy editor sections its page: on the request before the backend
+ * is called, in how the call to the backend is made, or on the response on its way back.
+ */
+export const POLICY_PHASES = ["inbound", "upstream", "outbound"] as const;
+export type PolicyPhase = (typeof POLICY_PHASES)[number];
+
+/**
+ * Everything the platform decides about one unit, declared once.
+ *
+ * Adding `kafkaProduce` (commit 60f1a8a) meant editing a unit list, the global allowlist, the
+ * catalogue entry and its separate `global` flag, the validator switch and the editor's own list
+ * of units by pipeline phase — five hand-kept lists in two files that nothing held equal. Each is
+ * now a field here, and every list the rest of the system reads is derived from this one table.
+ */
+interface UnitSpec {
   title: string;
-  group: "identity" | "traffic" | "shape" | "backend" | "protocol";
+  group: PolicyUnitGroup;
+  /**
+   * Where the editor files the unit. A unit that straddles the boundary is filed where it is
+   * decided: `validate` and `cache` are inbound even though both also touch the response, because
+   * that is where the request either continues or does not.
+   */
+  phase: PolicyPhase;
+  /**
+   * Its position within `phase` on the editor page, which is the order the gateway runs them — a
+   * list sorted alphabetically, or by when each unit was added, would teach the reader something
+   * false about their own route. Spaced by ten so a new unit slots in without renumbering.
+   */
+  order: number;
   description: string;
   defaultValue: unknown;
   /** Which variants offer this unit. Absent means every kind. */
   appliesToKinds?: string[];
+  /**
+   * Attachable to an environment's **global** tier (goal G2, deviation D18). Required rather than
+   * defaulted, so a unit added later is not globally attachable until somebody decides it should
+   * be `[R2-08]`. The ones that are not are per-API by nature: `errorFormat` is derived from the
+   * variant; `rewrite`, `transform`, `kafkaProduce`, `backendAuth` and `cache` describe one backend
+   * and one contract; `passthrough` changes what a route *is*.
+   */
   global: boolean;
-}> = [
-  {
-    key: "auth.subscriptionKey",
+  /**
+   * A per-operation override may carry it (plan `[R2-04]`). `OPERATION_OVERRIDABLE` lists these in
+   * the registry's order; the pre-registry literal had its own, but only error messages ever read
+   * the order, and a second ordering to keep in step is what the registry exists to remove.
+   */
+  overridable?: true;
+  /** It authenticates the caller: "this route authenticates nobody" is asked of these (plan §6.3). */
+  auth?: true;
+  /**
+   * The caller's side of the contract: how to present a credential and how much may be called.
+   * These are what a consumer is shown of another application's policy. The rest name the owner's
+   * credentials, certificates, header rules and upstream behaviour, which are how the API is wired,
+   * not what it promises (api-edit-properties, "A per-environment detail is hidden from a
+   * non-owner").
+   */
+  consumer?: true;
+  /** The unit's own value check; the cross-unit rules are `validateDocument`'s. */
+  validate: (value: unknown) => string[];
+}
+
+/**
+ * The registry. Its insertion order is `POLICY_UNITS`' order, and so the order every derived list
+ * and the validator's "known units" message are in; the editor's order is `phase` then `order`.
+ */
+const UNITS = {
+  "auth.subscriptionKey": {
     title: "Subscription key",
     group: "identity",
+    phase: "inbound",
+    order: 10,
     description:
       "Attached means a subscription key is required on this route. Absent means the route is open.",
     defaultValue: { in: "header", name: "X-Api-Key", forwardCredentials: false },
     global: true,
+    auth: true,
+    consumer: true,
+    validate: validateSubscriptionKey,
   },
-  {
-    key: "auth.basic",
+  "auth.basic": {
     title: "Basic authentication",
     group: "identity",
+    phase: "inbound",
+    order: 20,
     description:
       "HTTP Basic against one of this application's own credentials, or one an administrator " +
       "registered. The comparison is constant-time; the secret is never written into the policy.",
     defaultValue: { credentialRef: "", realm: "api" },
     global: true,
+    auth: true,
+    consumer: true,
+    validate: validateBasic,
   },
-  {
-    key: "auth.jwt",
+  "auth.jwt": {
     title: "JWT",
     group: "identity",
+    phase: "inbound",
+    order: 30,
     description:
       "Verifies a bearer token against an admin-registered issuer's JWKS, with the algorithm " +
       "allowlist, audience and scopes that issuer declares. scopeMap adds per-operation scopes.",
     defaultValue: { issuerRef: "", headerName: "Authorization", scheme: "Bearer", audience: [] },
     global: true,
+    auth: true,
+    consumer: true,
+    validate: validateJwt,
   },
-  {
-    key: "auth.introspection",
+  "auth.introspection": {
     title: "Token introspection",
     group: "identity",
+    phase: "inbound",
+    order: 40,
     description:
       "RFC 7662 introspection against an admin-registered issuer, with a per-instance cache whose " +
       "TTL bounds revocation lag.",
     defaultValue: { issuerRef: "", cacheTtlSec: 60 },
     global: true,
+    auth: true,
+    consumer: true,
+    validate: validateIntrospection,
   },
-  {
-    key: "auth.mtls",
+  "auth.mtls": {
     title: "Client certificate",
     group: "identity",
+    phase: "inbound",
+    order: 50,
     description:
       "Reads the verified client certificate the reverse proxy passes in headers. The gateway " +
       "refuses to activate a config using this without a trusted-proxy boundary configured.",
     defaultValue: { allowedIssuers: [], allowedSubjectCns: [] },
     global: true,
+    auth: true,
+    consumer: true,
+    validate: validateMtls,
   },
-  {
-    key: "ipAllow",
+  ipAllow: {
     title: "IP allowlist",
     group: "identity",
+    phase: "inbound",
+    order: 60,
     description:
       "CIDR ranges the effective client IP must fall inside. Behind a proxy that is the rightmost " +
       "untrusted address in X-Forwarded-For, not the proxy's own.",
     defaultValue: ["10.0.0.0/8"],
     global: true,
+    validate: validateIpAllow,
   },
-  {
-    key: "cors",
+  cors: {
     title: "CORS",
     group: "shape",
+    phase: "inbound",
+    order: 80,
     description:
       "Preflight and response headers. The headers are added to every response including the " +
       "gateway's own rejections, so a browser sees a 401 rather than an opaque CORS failure.",
     defaultValue: { origins: ["https://portal.example"], methods: ["GET"], maxAgeSec: 600 },
     global: true,
+    validate: validateCors,
   },
-  {
-    key: "preconditions",
+  preconditions: {
     title: "Preconditions",
     group: "identity",
+    phase: "inbound",
+    order: 70,
     description:
       // Design section 5.2, step 10.
       "Ordered requirements on the request, checked after authentication and the limits. The first one a request fails refuses it.",
@@ -1935,32 +1897,39 @@ export const UNIT_CATALOGUE: Array<{
       },
     ],
     global: true,
+    validate: validatePreconditions,
   },
-  {
-    key: "validate",
+  validate: {
     title: "Validation",
     group: "shape",
+    phase: "inbound",
+    order: 130,
     description:
       "Request and response validation against this API's own definition. Blocking by default — " +
       "this is the one unit whose absence is not 'off', it is 'at the defaults'. Downgrading " +
       "requires a reason and is listed in the governance report.",
     defaultValue: { request: "blocking", response: "disabled" },
     global: true,
+    overridable: true,
+    validate: (value) => validateValidate(value),
   },
-  {
-    key: "rewrite",
+  rewrite: {
     title: "Rewrite",
     group: "shape",
+    phase: "inbound",
+    order: 140,
     description:
       "Strip the base path, rewrite the path from the matched operation's parameters, and set or " +
       "remove query parameters.",
     defaultValue: { stripBasePath: true },
     global: false,
+    validate: validateRewrite,
   },
-  {
-    key: "headers.request",
+  "headers.request": {
     title: "Request headers",
     group: "shape",
+    phase: "inbound",
+    order: 160,
     // The four actions are named for what they do to the header, not for the JSON key that stores
     // them: "remove, then set, then append, then skip" read as a sequence of steps rather than as
     // a choice, and nobody could tell `set` from `append` from `skip` without the pipeline source.
@@ -1969,21 +1938,25 @@ export const UNIT_CATALOGUE: Array<{
       "Values may use ${...} template variables.",
     defaultValue: { set: { "X-Subscription-Name": "${subscription.name}" } },
     global: true,
+    validate: (value) => validateHeaderRules(value, "headers.request"),
   },
-  {
-    key: "headers.response",
+  "headers.response": {
     title: "Response headers",
     group: "shape",
+    phase: "outbound",
+    order: 10,
     description:
       "The same four actions — remove, overwrite, append, set if missing — applied to the " +
       "response on its way out.",
     defaultValue: { set: { "X-Served-By": "integration-portal" } },
     global: true,
+    validate: (value) => validateHeaderRules(value, "headers.response"),
   },
-  {
-    key: "transform",
+  transform: {
     title: "Transform",
     group: "shape",
+    phase: "inbound",
+    order: 170,
     description:
       // Deviation D21.
       "Convert a SOAP response body to JSON. A JSON request is not turned into SOAP: that would mean " +
@@ -1991,21 +1964,41 @@ export const UNIT_CATALOGUE: Array<{
     defaultValue: { request: "none", response: "soap-to-json" },
     appliesToKinds: ["soap"],
     global: false,
+    validate: validateTransform,
   },
-  {
-    key: "cache",
+  kafkaProduce: {
+    title: "Kafka produce",
+    group: "backend",
+    // Where rewrite runs, and in its place: it writes the upstream path and body.
+    phase: "inbound",
+    order: 150,
+    description:
+      "Sends the request body to a Kafka topic through a Confluent REST Proxy. The topic is taken " +
+      "from the path, the JSON body becomes the record's value, and the proxy's answer is passed " +
+      "back as it is. Replaces Rewrite and Transform on the same API.",
+    defaultValue: { clusterId: "" },
+    appliesToKinds: ["rest"],
+    global: false,
+    validate: validateKafkaProduce,
+  },
+  cache: {
     title: "Response cache",
     group: "traffic",
+    phase: "inbound",
+    order: 120,
     description:
       "Per instance, in memory, bounded, keyed under the active config digest so activating a new " +
       "config empties it. GET and HEAD only.",
     defaultValue: { ttlSec: 60, varyBySubscription: true, downstream: "private" },
     global: false,
+    overridable: true,
+    validate: validateCache,
   },
-  {
-    key: "rateLimit",
+  rateLimit: {
     title: "Rate limit",
     group: "traffic",
+    phase: "inbound",
+    order: 90,
     description:
       // Design section 5.7.
       "A fixed window of calls per subscription, counted by each gateway on its own — so with N " +
@@ -2019,11 +2012,15 @@ export const UNIT_CATALOGUE: Array<{
       emitHeaders: true,
     },
     global: true,
+    overridable: true,
+    consumer: true,
+    validate: validateRateLimit,
   },
-  {
-    key: "quota",
+  quota: {
     title: "Quota",
     group: "traffic",
+    phase: "inbound",
+    order: 100,
     description:
       "Counted across every gateway in the environment. Each gateway adds up its own calls and " +
       "reports them every few seconds, so a caller can go over by at most a few seconds of traffic.",
@@ -2036,75 +2033,78 @@ export const UNIT_CATALOGUE: Array<{
       emitHeaders: true,
     },
     global: true,
+    overridable: true,
+    consumer: true,
+    validate: validateQuota,
   },
-  {
-    key: "timeoutMs",
+  timeoutMs: {
     title: "Timeout",
     group: "backend",
+    phase: "upstream",
+    order: 20,
     description:
       "Milliseconds for the whole upstream exchange, retries included — so attempts do not " +
       "multiply what a caller waits.",
     defaultValue: DEFAULT_TIMEOUT_MS,
     global: true,
+    overridable: true,
+    validate: validateTimeout,
   },
-  {
-    key: "retries",
+  retries: {
     title: "Retries",
     group: "backend",
+    phase: "upstream",
+    order: 30,
     description:
       "Additional attempts, each on the next backend in the pool. A request whose body was already " +
       "streamed cannot be retried, so this applies with no body or with a buffered one.",
     defaultValue: { attempts: 1, on: ["502", "503", "504", "timeout", "connect"], idempotentOnly: true },
     global: true,
+    validate: validateRetries,
   },
-  {
-    key: "circuitBreaker",
+  circuitBreaker: {
     title: "Circuit breaker",
     group: "backend",
+    phase: "upstream",
+    order: 40,
     description:
       "Per instance, per backend. A backend that fails repeatedly is taken out and probed back in " +
       "after openSec, so one gateway's connectivity fault does not take the backend away from the others.",
     defaultValue: { failures: 5, windowSec: 60, openSec: 30, halfOpenProbes: 1 },
     global: true,
+    validate: validateCircuitBreaker,
   },
-  {
-    key: "concurrency",
+  concurrency: {
     title: "Concurrency limit",
     group: "backend",
+    phase: "inbound",
+    order: 110,
     description:
       "The most requests this route may have in flight to its backends on one instance. Past it, " +
       "requests are shed with 503 and Retry-After instead of queueing. This is what stops one " +
       "slow backend from consuming the whole gateway.",
     defaultValue: { maxInFlight: 64, per: "instance", retryAfterSec: 1 },
     global: true,
+    validate: validateConcurrency,
   },
-  {
-    key: "backendAuth",
+  backendAuth: {
     title: "Backend credential",
     group: "backend",
+    phase: "upstream",
+    order: 10,
     description:
       "A named scheme, selected by name; the gateway implements it. Credentials come from this " +
       "application's own; anything with a URL behind it stays administrator-registered, so no " +
       "owner writes an address the gateway will call.",
     defaultValue: { type: "none" },
     global: false,
+    validate: validateBackendAuth,
   },
-  {
-    key: "kafkaProduce",
-    title: "Kafka produce",
-    group: "backend",
-    description:
-      "Sends the request body to a Kafka topic through a Confluent REST Proxy. The topic is taken " +
-      "from the path, the JSON body becomes the record's value, and the proxy's answer is passed " +
-      "back as it is. Replaces Rewrite and Transform on the same API.",
-    defaultValue: { clusterId: "" },
-    appliesToKinds: ["rest"],
-    global: false,
-  },
-  {
-    key: "passthrough",
+  passthrough: {
     title: "Streaming",
     group: "protocol",
+    phase: "upstream",
+    order: 50,
     description:
       "WebSocket and SSE. The upgrade runs the whole request-side pipeline; after it, bytes are " +
       "copied and bounded in bytes and seconds, never per message.",
@@ -2115,15 +2115,56 @@ export const UNIT_CATALOGUE: Array<{
       maxConcurrentConnections: 50,
     },
     global: false,
+    validate: validatePassthrough,
   },
-  {
-    key: "errorFormat",
+  errorFormat: {
     title: "Error format",
     group: "protocol",
+    phase: "outbound",
+    order: 20,
     description:
       "How a gateway rejection is rendered. The default is derived from the variant; attach this " +
       "unit only to override it.",
     defaultValue: { shape: "problem+json" },
     global: false,
+    validate: validateErrorFormat,
   },
-];
+} satisfies Record<string, UnitSpec>;
+
+export type PolicyUnitKey = keyof typeof UNITS;
+
+const ENTRIES = Object.entries(UNITS) as Array<[PolicyUnitKey, UnitSpec]>;
+const keysWhere = (test: (spec: UnitSpec) => boolean): PolicyUnitKey[] =>
+  ENTRIES.filter(([, spec]) => test(spec)).map(([key]) => key);
+
+/** Every unit in the vocabulary. Anything else in a document is refused. */
+export const POLICY_UNITS: readonly PolicyUnitKey[] = keysWhere(() => true);
+
+/** Which units may be attached to an environment's global tier — see `UnitSpec.global`. */
+export const GLOBAL_UNITS: readonly string[] = keysWhere((spec) => spec.global);
+
+/** The units a per-operation override may carry (plan `[R2-04]`) — see `UnitSpec.overridable`. */
+export const OPERATION_OVERRIDABLE: readonly string[] = keysWhere((spec) => spec.overridable === true);
+
+/** Exported because "this route authenticates nobody" is asked in three places (plan §6.3). */
+export const AUTH_UNITS: string[] = keysWhere((spec) => spec.auth === true);
+
+/** What a non-owner is shown of an API's effective policy — see `UnitSpec.consumer`. */
+export const CONSUMER_UNITS: readonly string[] = keysWhere((spec) => spec.consumer === true);
+
+/** A consumer unit, or a per-operation override of one: a limit on one operation is still a limit. */
+export function isConsumerUnit(unitKey: string): boolean {
+  return CONSUMER_UNITS.includes(parseOperationUnitKey(unitKey)?.unit ?? unitKey);
+}
+
+/** One unit as the policy editor sees it: the registry entry without the parts only a plane runs. */
+export type UnitCatalogueEntry = { key: PolicyUnitKey } & Omit<UnitSpec, "validate" | "overridable" | "auth" | "consumer">;
+
+/**
+ * Drives the policy editor in the UI (served as `meta.policyUnits`), so the form and the
+ * validator cannot disagree — and, since `phase` and `order` came here from the editor's own
+ * list, neither can where a unit sits on the page.
+ */
+export const UNIT_CATALOGUE: UnitCatalogueEntry[] = ENTRIES.map(
+  ([key, { validate: _validate, overridable: _overridable, auth: _auth, consumer: _consumer, ...entry }]) => ({ key, ...entry }),
+);

@@ -2,14 +2,16 @@ import { randomBytes } from "node:crypto";
 import {
   Router,
   readJson,
-  requireUser,
   json,
   badRequest,
   notFound,
   conflict,
+  owner,
+  ownerInBody,
+  READ,
   type Ctx,
+  type SessionCtx,
 } from "./router.ts";
-import { assertCan } from "./api/common.ts";
 import { can } from "./auth.ts";
 import { newId, nowIso } from "./db.ts";
 import { emitIntegration, requestApproval } from "./integrations.ts";
@@ -230,6 +232,30 @@ function topic(ctx: Ctx): Topic {
   return t;
 }
 
+/**
+ * One configuration of a topic at a time. A PATCH writes every column back, and between reading
+ * the row and writing it there is an `await` it cannot drop — the configure of the topic's API,
+ * queued before the row changes so a schema the compiler refuses leaves both as they were. Two
+ * edits overlapping there each wrote back what they had read: one silently reverted the other,
+ * partitions went down past the rule that forbids it, and two different schemas were published as
+ * the same `schema_version` (`formal/Formal/StaleWrite.lean`). Refusing the second at the write
+ * would leave its API configure queued with the topic unchanged, so the edits are serialised
+ * instead; the control plane is one process (README, "a single writer"), so a map is the lock.
+ */
+const configuring = new Map<string, Promise<unknown>>();
+
+async function oneAtATime<T>(topicId: string, work: () => Promise<T>): Promise<T> {
+  const before = configuring.get(topicId) ?? Promise.resolve();
+  const mine = before.catch(() => {}).then(work);
+  const settled = mine.catch(() => {});
+  configuring.set(topicId, settled);
+  try {
+    return await mine;
+  } finally {
+    if (configuring.get(topicId) === settled) configuring.delete(topicId);
+  }
+}
+
 function label(environment: string): string {
   return environment.toUpperCase();
 }
@@ -267,7 +293,7 @@ function readHeaders(raw: unknown): Array<{ key: string; value: string }> {
 }
 
 export function registerKafkaRoutes(router: Router) {
-  router.add("GET", "/api/kafka/topics", "session", (ctx) => {
+  router.add("GET", "/api/kafka/topics", READ, (ctx) => {
     const name = ctx.url.searchParams.get("name");
     const all = name
       ? ctx.app.db.query<Topic, [string]>("SELECT * FROM kafka_topic WHERE name = ? ORDER BY created_at").all(name)
@@ -292,7 +318,7 @@ export function registerKafkaRoutes(router: Router) {
    * bootstrap host and one listener per way of authenticating. Unset is said as unset, with the
    * variable that sets it — an invented address would be copied into somebody's client config.
    */
-  router.add("GET", "/api/kafka/connection", "session", (ctx) => {
+  router.add("GET", "/api/kafka/connection", READ, (ctx) => {
     const environment = ctx.url.searchParams.get("environment") ?? "";
     if (!ctx.app.config.kafka.environments.includes(environment))
       throw badRequest("environment: one of " + ctx.app.config.kafka.environments.join(", "));
@@ -310,8 +336,29 @@ export function registerKafkaRoutes(router: Router) {
     });
   });
 
-  router.add("POST", "/api/kafka/topics", "session", async (ctx) => {
-    const u = requireUser(ctx),
+  router.add(
+    "POST",
+    "/api/kafka/topics",
+    ownerInBody<
+      {
+        applicationId?: string;
+        environment?: string;
+        name?: string;
+        displayName?: string;
+        version?: string;
+        size?: string;
+        partitions?: number;
+        replication?: number;
+        retentionDays?: number | null;
+        minInsyncReplicas?: number | null;
+        description?: string;
+        wikiLink?: string | null;
+        domain?: string;
+        subdomain?: string;
+      } & ContractInput
+    >("create a topic", (body) => body.applicationId, { maxBytes: () => 300_000 }),
+    async (ctx) => {
+    const u = ctx.user,
       body = await readJson<{
         applicationId?: string;
         environment?: string;
@@ -328,7 +375,6 @@ export function registerKafkaRoutes(router: Router) {
         domain?: string;
         subdomain?: string;
       } & ContractInput>(ctx, 300_000);
-    assertCan(u, body.applicationId, "create a topic");
     const chain = ctx.app.config.kafka.environments;
     const first = chain[0]!;
     // A topic starts in Kafka's first stage — TEST, there being no DEV cluster — and reaches the next
@@ -446,11 +492,17 @@ export function registerKafkaRoutes(router: Router) {
       });
     })();
     return json({ id, name, environment, state: "provisioning", simulated: true }, { status: 202 });
-  });
+    },
+  );
 
-  router.add("PATCH", "/api/kafka/topics/:id", "session", async (ctx) => {
-    const t = topic(ctx);
-    assertCan(ctx.user, t.application_id, "configure topic");
+  const topicOwner = (ctx: SessionCtx) => topic(ctx).application_id;
+
+  router.add(
+    "PATCH",
+    "/api/kafka/topics/:id",
+    owner("configure topic", topicOwner),
+    async (ctx) => {
+    const first = topic(ctx);
     const body = await readJson<{
       displayName?: string;
       description?: string;
@@ -462,128 +514,140 @@ export function registerKafkaRoutes(router: Router) {
       domain?: string;
       subdomain?: string | null;
     } & ContractInput>(ctx, 300_000);
-    if (t.state === "deleted") throw conflict("topic was deleted");
-    if (body.partitions !== undefined) {
-      intIn(body.partitions, "partitions", "partitions");
-      // A broker adds partitions and never takes one away: a record's partition is its order.
-      if (body.partitions < t.partitions) throw badRequest("partitions may only increase, up to 100");
-    }
-    if (body.replication !== undefined && body.replication !== t.replication)
-      throw badRequest("replication: fixed when the topic is created — changing it is a reassignment, not a setting");
-    // The name carries the domain, so moving the topic would leave a name that says the wrong thing
-    // on every consumer's configuration. A differently classified topic is a new topic.
-    if (
-      (body.domain !== undefined && (body.domain.trim() || null) !== t.domain) ||
-      (body.subdomain !== undefined && (body.subdomain?.trim() || null) !== t.subdomain)
-    )
-      throw badRequest("domain: fixed when the topic is created — its name carries it");
-    const retentionDays =
-      body.retentionDays === undefined
-        ? t.retention_days
-        : body.retentionDays === null
-          ? null
-          : intIn(body.retentionDays, "retentionDays", "retention (days)");
-    const minInsync =
-      body.minInsyncReplicas === undefined
-        ? t.min_insync_replicas
-        : body.minInsyncReplicas === null
-          ? null
-          : intIn(body.minInsyncReplicas, "minInsyncReplicas", "min.insync.replicas");
-    if (minInsync !== null && minInsync > t.replication)
-      throw badRequest("min.insync.replicas: at most the replication factor, or no write could ever succeed");
-    const displayName = body.displayName === undefined ? t.display_name : body.displayName.trim();
-    if (body.displayName !== undefined) {
-      const problem = displayNameError(displayName ?? "");
-      if (problem) throw badRequest(problem);
-    }
-    const wikiProblem = body.wikiLink === undefined ? null : wikiLinkError(body.wikiLink);
-    if (wikiProblem) throw badRequest(wikiProblem);
-    if (body.description !== undefined && body.description.length > 20_000)
-      throw badRequest("description: at most 20 000 characters");
-    const next = readContract(ctx.app.db, t, body);
-    const definitionChanged =
-      next.schema_type !== t.schema_type || next.schema_json !== t.schema_json || next.schema_text !== t.schema_text;
-    const hasSchema = Boolean(next.schema_json || next.schema_text);
-
-    /**
-     * A topic with an API in its stage carries that API with it (kafka-rest-proxy, "A schema edit
-     * regenerates the topic's API"): a new schema is a new definition and a new certificate a new
-     * binding, queued as an ordinary configure before the topic row changes — so a schema the
-     * compiler refuses leaves both as they were, rather than the topic saying one thing and its API
-     * another. What the API cannot run without cannot be taken off while it exists.
-     */
-    const api = topicApiOf(ctx.app.db, t);
-    let operation: unknown = null;
-    if (api && currentSnapshot(ctx, api.id, t.environment)) {
-      if (next.schema_type !== "json" || !next.schema_json || !next.certificate_id)
-        throw conflict(
-          `${t.name} has an API in ${label(t.environment)}, which needs a JSON schema and a ` +
-            "client certificate. Keep both, or retire the API first.",
-        );
-      const schemaChanged = next.schema_json !== t.schema_json;
-      const certificateChanged = next.certificate_id !== t.certificate_id;
-      if (schemaChanged || certificateChanged) {
-        const response = await configureResource(
-          ctx,
-          getResource(ctx, api.id),
-          {
-            environment: t.environment,
-            ...(schemaChanged
-              ? {
-                  spec: topicApiDefinition(
-                    t.name,
-                    parseSchema(next.schema_json)!,
-                    body.description ?? t.description,
-                  ),
-                }
-              : {}),
-            ...(certificateChanged ? { clientCertRef: next.certificate_id } : {}),
-          },
-          { generated: true, idempotencyKey: newId("kafka") },
-        );
-        operation = await response.json();
+    return oneAtATime(first.id, async () => {
+      // Read again inside the lock: every check below is against the row as it is now, not as it
+      // was before the body arrived or before the previous edit finished. `readJson` above already
+      // re-ran the declared owner check against this same fresh read once the body came in
+      // (`reauthorize`); this is the row the check and the write both use.
+      const t = topic(ctx);
+      if (t.state === "deleted") throw conflict("topic was deleted");
+      if (body.partitions !== undefined) {
+        intIn(body.partitions, "partitions", "partitions");
+        // A broker adds partitions and never takes one away: a record's partition is its order.
+        if (body.partitions < t.partitions) throw badRequest("partitions may only increase, up to 100");
       }
-    }
+      if (body.replication !== undefined && body.replication !== t.replication)
+        throw badRequest("replication: fixed when the topic is created — changing it is a reassignment, not a setting");
+      // The name carries the domain, so moving the topic would leave a name that says the wrong
+      // thing on every consumer's configuration. A differently classified topic is a new topic.
+      if (
+        (body.domain !== undefined && (body.domain.trim() || null) !== t.domain) ||
+        (body.subdomain !== undefined && (body.subdomain?.trim() || null) !== t.subdomain)
+      )
+        throw badRequest("domain: fixed when the topic is created — its name carries it");
+      const retentionDays =
+        body.retentionDays === undefined
+          ? t.retention_days
+          : body.retentionDays === null
+            ? null
+            : intIn(body.retentionDays, "retentionDays", "retention (days)");
+      const minInsync =
+        body.minInsyncReplicas === undefined
+          ? t.min_insync_replicas
+          : body.minInsyncReplicas === null
+            ? null
+            : intIn(body.minInsyncReplicas, "minInsyncReplicas", "min.insync.replicas");
+      if (minInsync !== null && minInsync > t.replication)
+        throw badRequest("min.insync.replicas: at most the replication factor, or no write could ever succeed");
+      const displayName = body.displayName === undefined ? t.display_name : body.displayName.trim();
+      if (body.displayName !== undefined) {
+        const problem = displayNameError(displayName ?? "");
+        if (problem) throw badRequest(problem);
+      }
+      const wikiProblem = body.wikiLink === undefined ? null : wikiLinkError(body.wikiLink);
+      if (wikiProblem) throw badRequest(wikiProblem);
+      if (body.description !== undefined && body.description.length > 20_000)
+        throw badRequest("description: at most 20 000 characters");
+      const next = readContract(ctx.app.db, t, body);
+      const definitionChanged =
+        next.schema_type !== t.schema_type || next.schema_json !== t.schema_json || next.schema_text !== t.schema_text;
+      const hasSchema = Boolean(next.schema_json || next.schema_text);
 
-    // A changed definition is the subject's next version, the way a registry numbers it; clearing
-    // the definition leaves the number where it was, because the registry keeps what it had.
-    const schemaVersion = definitionChanged && hasSchema ? t.schema_version + 1 : t.schema_version;
-    ctx.app.db.run(
-      `UPDATE kafka_topic SET description=?,partitions=?,retention_days=?,min_insync_replicas=?,display_name=?,wiki_link=?,
-         schema_type=?,schema_json=?,schema_text=?,compatibility=?,certificate_id=?,schema_version=? WHERE id=?`,
-      [
-        body.description ?? t.description,
-        body.partitions ?? t.partitions,
-        retentionDays,
-        minInsync,
-        displayName,
-        body.wikiLink === undefined ? t.wiki_link : body.wikiLink?.trim() || null,
-        next.schema_type,
-        next.schema_json,
-        next.schema_text,
-        next.compatibility,
-        next.certificate_id,
-        schemaVersion,
-        t.id,
-      ],
-    );
-    // The schema itself is not audited — it can be a quarter of a megabyte — only that it changed.
-    const { schema: _schema, schemaDefinition: _definition, description: _description, ...audited } = body;
-    writeAudit(ctx.app.db, {
-      actor: requireUser(ctx).id,
-      action: "kafka.configure",
-      subject: t.id,
-      outcome: "ok",
-      detail: {
-        applicationId: t.application_id,
-        ...audited,
-        ...(body.description !== undefined ? { descriptionChanged: body.description !== t.description } : {}),
-        ...(definitionChanged ? { schemaVersion } : {}),
-        simulated: true,
-      },
+      /**
+       * A topic with an API in its stage carries that API with it (kafka-rest-proxy, "A schema edit
+       * regenerates the topic's API"): a new schema is a new definition and a new certificate a new
+       * binding, queued as an ordinary configure before the topic row changes — so a schema the
+       * compiler refuses leaves both as they were, rather than the topic saying one thing and its
+       * API another. What the API cannot run without cannot be taken off while it exists.
+       */
+      const api = topicApiOf(ctx.app.db, t);
+      let operation: unknown = null;
+      if (api && currentSnapshot(ctx, api.id, t.environment)) {
+        if (next.schema_type !== "json" || !next.schema_json || !next.certificate_id)
+          throw conflict(
+            `${t.name} has an API in ${label(t.environment)}, which needs a JSON schema and a ` +
+              "client certificate. Keep both, or retire the API first.",
+          );
+        const schemaChanged = next.schema_json !== t.schema_json;
+        const certificateChanged = next.certificate_id !== t.certificate_id;
+        if (schemaChanged || certificateChanged) {
+          const response = await configureResource(
+            ctx,
+            getResource(ctx, api.id),
+            {
+              environment: t.environment,
+              ...(schemaChanged
+                ? {
+                    spec: topicApiDefinition(
+                      t.name,
+                      parseSchema(next.schema_json)!,
+                      body.description ?? t.description,
+                    ),
+                  }
+                : {}),
+              ...(certificateChanged ? { clientCertRef: next.certificate_id } : {}),
+            },
+            { generated: true, idempotencyKey: newId("kafka") },
+          );
+          operation = await response.json();
+        }
+      }
+
+      // A changed definition is the subject's next version, the way a registry numbers it; clearing
+      // the definition leaves the number where it was, because the registry keeps what it had.
+      const schemaVersion = definitionChanged && hasSchema ? t.schema_version + 1 : t.schema_version;
+      // The lock keeps other edits out; `state` guards against the one writer it does not hold —
+      // a delete, which is synchronous and refused while the topic has an API anyway.
+      const { changes } = ctx.app.db.run(
+        `UPDATE kafka_topic SET description=?,partitions=?,retention_days=?,min_insync_replicas=?,display_name=?,wiki_link=?,
+           schema_type=?,schema_json=?,schema_text=?,compatibility=?,certificate_id=?,schema_version=?
+         WHERE id=? AND state<>'deleted'`,
+        [
+          body.description ?? t.description,
+          body.partitions ?? t.partitions,
+          retentionDays,
+          minInsync,
+          displayName,
+          body.wikiLink === undefined ? t.wiki_link : body.wikiLink?.trim() || null,
+          next.schema_type,
+          next.schema_json,
+          next.schema_text,
+          next.compatibility,
+          next.certificate_id,
+          schemaVersion,
+          t.id,
+        ],
+      );
+      if (changes === 0) throw conflict("topic was deleted");
+      // The schema itself is not audited — it can be a quarter of a megabyte — only that it changed.
+      const { schema: _schema, schemaDefinition: _definition, description: _description, ...audited } = body;
+      writeAudit(ctx.app.db, {
+        actor: ctx.user.id,
+        action: "kafka.configure",
+        subject: t.id,
+        outcome: "ok",
+        detail: {
+          applicationId: t.application_id,
+          ...audited,
+          ...(body.description !== undefined ? { descriptionChanged: body.description !== t.description } : {}),
+          ...(definitionChanged ? { schemaVersion } : {}),
+          simulated: true,
+        },
+      });
+      return json({ id: t.id, schemaVersion, simulated: true, operation });
     });
-    return json({ id: t.id, schemaVersion, simulated: true, operation });
-  });
+    },
+  );
 
   /**
    * Stage a topic to the next stage of the chain (kafka-workspace, "A topic is staged along the
@@ -591,10 +655,9 @@ export function registerKafkaRoutes(router: Router) {
    * there by the broker integration like any topic. The certificate is not carried — a certificate
    * belongs to one stage — so an HTTP proxy there is its own decision.
    */
-  router.add("POST", "/api/kafka/topics/:id/stage", "session", (ctx) => {
+  router.add("POST", "/api/kafka/topics/:id/stage", owner("stage topic", topicOwner), (ctx) => {
     const t = topic(ctx);
-    const u = requireUser(ctx);
-    assertCan(u, t.application_id, "stage topic");
+    const u = ctx.user;
     if (t.state !== "ready") throw conflict(`${t.name} is ${t.state} in ${label(t.environment)}; stage it once it is ready`);
     const chain = ctx.app.config.kafka.environments;
     // A row in a stage with no cluster — written before Kafka had its own stages — goes nowhere.
@@ -651,9 +714,8 @@ export function registerKafkaRoutes(router: Router) {
     return json({ id, name: t.name, environment: next, state: "provisioning", simulated: true }, { status: 202 });
   });
 
-  router.add("DELETE", "/api/kafka/topics/:id", "session", (ctx) => {
+  router.add("DELETE", "/api/kafka/topics/:id", owner("delete topic", topicOwner), (ctx) => {
     const t = topic(ctx);
-    assertCan(ctx.user, t.application_id, "delete topic");
     if (ctx.app.db.query(`SELECT id FROM kafka_access WHERE topic_id=? AND state IN ${LIVE}`).get(t.id))
       throw conflict("revoke or cancel topic subscriptions first");
     // Its API would go on answering, bound to a topic that no longer exists and a certificate the
@@ -663,7 +725,7 @@ export function registerKafkaRoutes(router: Router) {
       throw conflict(`${t.name} has an API in ${label(t.environment)}; retire the API first`);
     ctx.app.db.run("UPDATE kafka_topic SET state='deleted' WHERE id=?", [t.id]);
     writeAudit(ctx.app.db, {
-      actor: requireUser(ctx).id,
+      actor: ctx.user.id,
       action: "kafka.delete",
       subject: t.id,
       outcome: "ok",
@@ -672,8 +734,8 @@ export function registerKafkaRoutes(router: Router) {
     return json({ id: t.id, state: "deleted", simulated: true });
   });
 
-  router.add("GET", "/api/kafka/access", "session", (ctx) => {
-    const user = requireUser(ctx);
+  router.add("GET", "/api/kafka/access", READ, (ctx) => {
+    const user = ctx.user;
     const topicId = ctx.url.searchParams.get("topicId");
     const rows = ctx.app.db
       .query<AccessRow & { topicName: string; publisher: string; environment: string }, []>(
@@ -707,9 +769,17 @@ export function registerKafkaRoutes(router: Router) {
    * together. A READ gets a consumer group of its own. The owner's own request needs nobody's
    * approval; anyone else's goes to the owner through SkoNET, once for the whole request.
    */
-  router.add("POST", "/api/kafka/topics/:id/subscribe", "session", async (ctx) => {
-    const t = topic(ctx),
-      u = requireUser(ctx);
+  router.add(
+    "POST",
+    "/api/kafka/topics/:id/subscribe",
+    ownerInBody<{
+      applicationId?: string;
+      purpose?: string;
+      authType?: string;
+      principal?: string;
+      operations?: string[];
+    }>("request topic access", (body) => body.applicationId),
+    async (ctx) => {
     const body = await readJson<{
       applicationId?: string;
       purpose?: string;
@@ -717,7 +787,13 @@ export function registerKafkaRoutes(router: Router) {
       principal?: string;
       operations?: string[];
     }>(ctx);
-    assertCan(u, body.applicationId, "request topic access");
+    // The topic is read after the body, with nothing awaited from here to the INSERT. Read before
+    // it, a delete that ran meanwhile found no access to refuse on — this row did not exist yet —
+    // and the grant was inserted on a deleted topic (`formal/Formal/Revocation.lean`,
+    // `deleted_topic_has_no_access`). `ownerInBody` above already re-checked applicationId's
+    // ownership against this same body once it arrived (`reauthorize`), fresh.
+    const t = topic(ctx),
+      u = ctx.user;
     if (t.state !== "ready") throw conflict("topic is not ready");
     const purpose = body.purpose?.trim() ?? "";
     if (purpose.length < 3 || purpose.length > 500) throw badRequest("purpose: 3–500 characters");
@@ -773,20 +849,32 @@ export function registerKafkaRoutes(router: Router) {
       });
     })();
     return json({ id: requestId, requestId, state, items, simulated: true }, { status: 201 });
-  });
+    },
+  );
+
+  function accessOr404(ctx: Ctx, id: string): AccessRow & { publisher: string } {
+    const row = ctx.app.db
+      .query<AccessRow & { publisher: string }, [string]>(
+        "SELECT ka.*,kt.application_id AS publisher FROM kafka_access ka JOIN kafka_topic kt ON kt.id=ka.topic_id WHERE ka.id=?",
+      )
+      .get(id);
+    if (!row) throw notFound("access request not found");
+    return row;
+  }
 
   /**
    * Take a grant away. A pending request is cancelled whole — it was asked for, and will be decided,
    * as one — and a granted operation is revoked on its own, so a consumer can drop WRITE and keep READ.
    */
-  router.add("DELETE", "/api/kafka/access/:id", "session", (ctx) => {
-    const row = ctx.app.db
-      .query<AccessRow & { publisher: string }, [string]>(
-        "SELECT ka.*,kt.application_id AS publisher FROM kafka_access ka JOIN kafka_topic kt ON kt.id=ka.topic_id WHERE ka.id=?",
-      )
-      .get(ctx.params.id!);
-    if (!row) throw notFound("access request not found");
-    if (!can(ctx.user, row.publisher)) assertCan(ctx.user, row.application_id, "revoke topic access");
+  router.add(
+    "DELETE",
+    "/api/kafka/access/:id",
+    owner("revoke topic access", (ctx: SessionCtx) => {
+      const row = accessOr404(ctx, ctx.params.id!);
+      return [row.publisher, row.application_id];
+    }),
+    (ctx) => {
+    const row = accessOr404(ctx, ctx.params.id!);
     const state =
       row.state === "pending"
         ? "cancelled"
@@ -807,14 +895,15 @@ export function registerKafkaRoutes(router: Router) {
       }
     })();
     writeAudit(ctx.app.db, {
-      actor: requireUser(ctx).id,
+      actor: ctx.user.id,
       action: "kafka.revoke",
       subject: row.id,
       outcome: "ok",
       detail: { applicationId: row.application_id, affected, simulated: true },
     });
     return json({ id: row.id, state, affected, simulated: true });
-  });
+    },
+  );
 
   /**
    * The playground (kafka-playground): one read or one write against the simulated broker, as one
@@ -823,9 +912,23 @@ export function registerKafkaRoutes(router: Router) {
    * the broker would check. Reads are group-less: a test must not move the offsets of the consumer
    * group a real client of this grant is reading through.
    */
-  router.add("POST", "/api/kafka/topics/:id/playground", "session", async (ctx) => {
-    const t = topic(ctx),
-      u = requireUser(ctx),
+  router.add(
+    "POST",
+    "/api/kafka/topics/:id/playground",
+    ownerInBody<{
+      applicationId?: string;
+      accessId?: string;
+      action?: string;
+      certificateId?: string | null;
+      partition?: number | null;
+      position?: { kind?: string; count?: number; offset?: number; at?: string } | null;
+      maxMessages?: number;
+      key?: string | null;
+      headers?: unknown;
+      value?: string;
+    }>("use this application playground", (body) => body.applicationId, { maxBytes: () => 65536 }),
+    async (ctx) => {
+    const u = ctx.user,
       body = await readJson<{
         applicationId?: string;
         accessId?: string;
@@ -838,7 +941,8 @@ export function registerKafkaRoutes(router: Router) {
         headers?: unknown;
         value?: string;
       }>(ctx, 65536);
-    assertCan(u, body.applicationId, "use this application playground");
+    // After the body, so what is validated below is the topic as it is now.
+    const t = topic(ctx);
     if (t.state !== "ready") throw conflict("topic is unavailable");
     if (body.action !== "produce" && body.action !== "consume") throw badRequest("action: produce or consume");
     const grant = body.accessId
@@ -963,5 +1067,6 @@ export function registerKafkaRoutes(router: Router) {
       // The latest N come newest first; a read from a position comes in the order it was written.
       items,
     });
-  });
+    },
+  );
 }

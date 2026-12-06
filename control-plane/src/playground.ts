@@ -1,10 +1,12 @@
 import type { ConfigOperation, ConfigRoute } from "../../shared/config-doc.ts";
+import type { PlaygroundGateway } from "../../shared/playground.ts";
 import type { User } from "./auth.ts";
 import { buildRoutes, limitsFor } from "./config-build.ts";
-import { gatewayUrlsFor, type GatewayUrl } from "./config.ts";
+import { gatewayUrlsFor } from "./config.ts";
+import { assertEnvironment } from "./api/common.ts";
 import { boundGatewayOrigins } from "./api/fleet.ts";
 import { decrypt } from "./crypto.ts";
-import { checkEgress } from "./egress.ts";
+import { checkEgress, readCapped } from "./egress.ts";
 import { denyRulesFor } from "./deny-rules.ts";
 import { badRequest, conflict, forbidden, notFound, type App } from "./router.ts";
 import { trustedFetch } from "./trust-store.ts";
@@ -63,7 +65,11 @@ export interface ComposedCall {
   body: string | null;
   route: ConfigRoute;
   operation: ConfigOperation | null;
-  gateway: GatewayUrl;
+  /**
+   * The whole address, not only its label and URL. `gatewayFor` has always returned one; the send
+   * response echoes it to the console as-is, so the type says what the JSON carries.
+   */
+  gateway: PlaygroundGateway;
   subscriptionId: string | null;
   keyKind: "primary" | "secondary" | "none";
   /** Caller headers that were dropped, named rather than silently removed (§5.2). */
@@ -95,11 +101,7 @@ const A2A_CARD_OPERATION = "__agent_card__";
 export function composeCall(app: App, user: User, request: PlaygroundRequest): ComposedCall {
   const resourceId = request.resourceId ?? "";
   const environment = request.environment ?? "";
-  if (!app.config.promotionChain.includes(environment)) {
-    throw badRequest(
-      `unknown environment "${environment}" (PROMOTION_CHAIN is ${app.config.promotionChain.join(",")})`,
-    );
-  }
+  assertEnvironment(app.config, environment);
 
   const resource = app.db
     .query<{ id: string; name: string; api_version: string; kind: string; application_id: string }, [string]>(
@@ -239,22 +241,6 @@ function reportableSearch(search: URLSearchParams, route: ConfigRoute, keyInQuer
   const copy = new URLSearchParams(search);
   copy.delete(route.policy["auth.subscriptionKey"]!.name);
   return copy.toString();
-}
-
-/**
- * One address the console may send to, and what it is.
- *
- * `label` is the whole contract with the browser: it is what the select shows and what comes back
- * on the send, and it is unique within an environment.
- */
-export interface PlaygroundGateway extends GatewayUrl {
-  /** The gateway (target) whose address this is, or `null` for a replica that names no gateway. */
-  gateway: string | null;
-  /**
-   * `internet` and `intranet` are the gateway's own published hostnames — the addresses a consumer
-   * is actually given. `replica` is one process behind it, from `config.gatewayUrls`.
-   */
-  kind: "internet" | "intranet" | "replica";
 }
 
 /**
@@ -575,7 +561,10 @@ export async function forwardCall(app: App, composed: ComposedCall): Promise<Pla
     };
   }
 
-  const { bytes, truncated } = await readCapped(response, app.config.playgroundMaxResponseBytes);
+  const { bytes, truncated } = (await readCapped(response, app.config.playgroundMaxResponseBytes)) ?? {
+    bytes: Buffer.alloc(0),
+    truncated: false,
+  };
   const durationMs = Math.round(performance.now() - started);
   const decoded = decodeBody(bytes);
   const responseHeaders: Record<string, string> = {};
@@ -592,31 +581,6 @@ export async function forwardCall(app: App, composed: ComposedCall): Promise<Pla
     bytesOut: bytes.length,
     error: null,
   };
-}
-
-async function readCapped(
-  response: Response,
-  max: number,
-): Promise<{ bytes: Buffer; truncated: boolean }> {
-  const reader = response.body?.getReader();
-  if (!reader) return { bytes: Buffer.alloc(0), truncated: false };
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  let truncated = false;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (size + value.byteLength > max) {
-      chunks.push(value.subarray(0, Math.max(0, max - size)));
-      size = max;
-      truncated = true;
-      await reader.cancel();
-      break;
-    }
-    chunks.push(value);
-    size += value.byteLength;
-  }
-  return { bytes: Buffer.concat(chunks), truncated };
 }
 
 function decodeBody(bytes: Buffer): { text: string | null; encoding: "utf-8" | "base64" } {

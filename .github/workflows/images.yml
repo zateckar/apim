@@ -1,4 +1,4 @@
-# Two images, built and pushed separately, because the two planes are separate programs that share
+# The images are built and pushed separately because the two planes are separate programs that share
 # one document and nothing else. A gateway image that carried the control plane's SQLite code and
 # its SPA would be a gateway whose attack surface included both.
 #
@@ -18,7 +18,7 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  BUN_VERSION: "1.4.2"
+  BUN_VERSION: "1.4.5"
 
 jobs:
   build:
@@ -33,8 +33,7 @@ jobs:
       attestations: write
 
     strategy:
-      # Both are attempted even when one fails: "the gateway image is broken" and "both images are
-      # broken" are different situations and the run should say which one this is.
+      # Attempt each image even when one fails.
       fail-fast: false
       matrix:
         include:
@@ -42,6 +41,8 @@ jobs:
             dockerfile: docker/control-plane.Dockerfile
           - plane: data-plane
             dockerfile: docker/data-plane.Dockerfile
+          - plane: data-plane-rust
+            dockerfile: docker/data-plane-rust.Dockerfile
 
     steps:
       - uses: actions/checkout@v4
@@ -84,8 +85,10 @@ jobs:
         run: bash .github/scripts/smoke-control-plane.sh apim-control-plane:smoke
 
       - name: Smoke-test the gateway
-        if: matrix.plane == 'data-plane'
-        run: bash .github/scripts/smoke-data-plane.sh apim-data-plane:smoke
+        if: matrix.plane != 'control-plane'
+        env:
+          SMOKE_IMAGE: apim-${{ matrix.plane }}:smoke
+        run: bash .github/scripts/smoke-data-plane.sh "$SMOKE_IMAGE"
 
       - name: Build and push
         id: push

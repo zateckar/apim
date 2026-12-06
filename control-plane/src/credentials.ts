@@ -3,6 +3,7 @@ import { decrypt } from "./crypto.ts";
 import { parseAppCredentialRef } from "../../shared/policy.ts";
 import { PLATFORM_KAFKA_KEY_REF } from "../../shared/kafka-proxy.ts";
 import { platformKafkaKey } from "./kafka-proxy.ts";
+import { NAME_PATTERN, NAME_RULE } from "./api/common.ts";
 
 /**
  * The credentials an application keeps for itself (migration v15).
@@ -57,8 +58,6 @@ export const CREDENTIAL_SHAPE: Record<
 };
 
 export class CredentialError extends Error {}
-
-const NAME = /^[a-z0-9][a-z0-9-]{1,60}$/;
 
 export interface CredentialRow {
   id: string;
@@ -128,9 +127,7 @@ export function parseCredentialDraft(input: {
 }
 
 export function assertCredentialName(name: string): void {
-  if (!NAME.test(name)) {
-    throw new CredentialError("name: expected 2-61 lowercase letters, digits or hyphens");
-  }
+  if (!NAME_PATTERN.test(name)) throw new CredentialError(`name: ${NAME_RULE}`);
 }
 
 /**

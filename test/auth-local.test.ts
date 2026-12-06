@@ -1,5 +1,11 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { ensureBootstrapAdmin, resetLoginRate } from "../control-plane/src/auth-local.ts";
+import {
+  acceptLocalLogin,
+  ensureBootstrapAdmin,
+  resetLoginRate,
+  setPassword,
+  verifyLocalLogin,
+} from "../control-plane/src/auth-local.ts";
 import { createPrincipal, principalById } from "../control-plane/src/principals.ts";
 import { makeCp, type TestCp } from "./helpers.ts";
 
@@ -15,6 +21,8 @@ import { makeCp, type TestCp } from "./helpers.ts";
 
 const PASSWORD = "correct-horse-battery-staple";
 const ADMIN = "root";
+/** `auth-local.ts`'s one refusal sentence. */
+const REFUSED = "that username and password were not accepted";
 
 /** A control plane whose only sign-in method is a username and a password. */
 async function localCp(overrides: Record<string, unknown> = {}): Promise<TestCp> {
@@ -289,6 +297,80 @@ describe("what a refusal reveals", () => {
   });
 });
 
+describe("a verified password is checked against the account once more before the session", () => {
+  // The verify is 18 ms of argon2 with the row already read. What happens to the account in those
+  // milliseconds is what `acceptLocalLogin` answers for; the route runs it and creates the session
+  // without an `await` between them (`formal/Formal/LocalLogin.lean`).
+  function rootId(cp: TestCp): string {
+    return cp.app.db.query<{ id: string }, [string]>("SELECT id FROM principal WHERE username = ?").get(ADMIN)!.id;
+  }
+
+  test("a reset during the verify refuses the sign-in it would otherwise have taken over", async () => {
+    const cp = await localCp();
+    try {
+      const verified = await verifyLocalLogin(cp.app, ADMIN, PASSWORD);
+      await setPassword(cp.app, principalById(cp.app.db, rootId(cp))!, "a-new-password-from-the-admin", {
+        mustChange: true,
+      });
+      expect(() => acceptLocalLogin(cp.app, verified)).toThrow(REFUSED);
+      expect(JSON.parse(auditFor(cp, "auth.login-failed").at(-1)!.detail!).why).toBe(
+        "password changed during sign-in",
+      );
+    } finally {
+      cp.close();
+    }
+  });
+
+  test("so does a disable, and a lock", async () => {
+    const cp = await localCp();
+    try {
+      const first = await verifyLocalLogin(cp.app, ADMIN, PASSWORD);
+      cp.app.db.run("UPDATE principal SET disabled_at = ? WHERE id = ?", [new Date().toISOString(), rootId(cp)]);
+      expect(() => acceptLocalLogin(cp.app, first)).toThrow(REFUSED);
+
+      cp.app.db.run("UPDATE principal SET disabled_at = NULL WHERE id = ?", [rootId(cp)]);
+      const second = await verifyLocalLogin(cp.app, ADMIN, PASSWORD);
+      cp.app.db.run("UPDATE principal SET locked_until = ? WHERE id = ?", [
+        new Date(Date.now() + 60_000).toISOString(),
+        rootId(cp),
+      ]);
+      expect(() => acceptLocalLogin(cp.app, second)).toThrow(REFUSED);
+    } finally {
+      cp.close();
+    }
+  });
+
+  test("an account nothing happened to is signed in, and its counter cleared", async () => {
+    const cp = await localCp();
+    try {
+      cp.app.db.run("UPDATE principal SET failed_count = 2 WHERE id = ?", [rootId(cp)]);
+      const accepted = acceptLocalLogin(cp.app, await verifyLocalLogin(cp.app, ADMIN, PASSWORD));
+      expect(accepted.id).toBe(rootId(cp));
+      expect(principalById(cp.app.db, rootId(cp))!.failed_count).toBe(0);
+    } finally {
+      cp.close();
+    }
+  });
+
+  test("a user's own change loses to an administrator's reset that landed while it was hashing", async () => {
+    const cp = await localCp();
+    try {
+      const before = principalById(cp.app.db, rootId(cp))!;
+      await setPassword(cp.app, before, "the-administrators-choice", { mustChange: true });
+      // The user's change was computed against the hash it read before the reset.
+      await expect(
+        setPassword(cp.app, before, "the-users-own-choice", {
+          mustChange: false,
+          replacing: before.password_hash,
+        }),
+      ).rejects.toThrow("changed by somebody else");
+      expect(principalById(cp.app.db, rootId(cp))!.must_change).toBe(1);
+    } finally {
+      cp.close();
+    }
+  });
+});
+
 describe("lockout and rate limiting", () => {
   test("enough wrong guesses locks the account, and the right password stops working", async () => {
     const cp = await localCp({ localLockoutThreshold: 3, localLockoutMinutes: 15 });
@@ -309,6 +391,31 @@ describe("lockout and rate limiting", () => {
       expect(
         JSON.parse(auditFor(cp, "auth.login-failed").at(-1)!.detail!).why,
       ).toBe("locked out");
+    } finally {
+      cp.close();
+    }
+  });
+
+  test("a burst of wrong guesses in verify together is counted guess by guess", async () => {
+    // Every one of these reads the row, then spends 18 ms in argon2 alongside the others. Counting
+    // "what I read, plus one" recorded the whole burst as one failure, and a straggler below the
+    // threshold wrote the lock back to NULL (`formal/Formal/LocalLogin.lean`, `burst_counts_once`).
+    const cp = await localCp({ localLockoutThreshold: 3, localLockoutMinutes: 15 });
+    try {
+      const refusals = await Promise.all(
+        Array.from({ length: 5 }, (_, i) => refusalOf(cp, ADMIN, `guess-${i}`)),
+      );
+      expect(refusals.every((r) => r.status === 401)).toBe(true);
+      const row = cp.app.db
+        .query<{ failed_count: number; locked_until: string | null }, [string]>(
+          "SELECT failed_count, locked_until FROM principal WHERE username = ?",
+        )
+        .get(ADMIN)!;
+      expect(row.locked_until).not.toBeNull();
+      expect(Date.parse(row.locked_until!)).toBeGreaterThan(Date.now());
+      // Three locked it and reset the count; the other two counted on from zero.
+      expect(row.failed_count).toBe(2);
+      expect((await refusalOf(cp, ADMIN, PASSWORD)).status).toBe(401);
     } finally {
       cp.close();
     }

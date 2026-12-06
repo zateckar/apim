@@ -17,6 +17,7 @@
  * Compilation produces plain JSON — the `xsd-set` artifact of design section 8.7 — so the data
  * plane never parses a WSDL.
  */
+import { regexFor } from "./regex.ts";
 import { childrenNamed, parseDocument, qnameOf, resolveQName, XmlError, type XmlNode } from "./xml.ts";
 
 export const XSD_NS = "http://www.w3.org/2001/XMLSchema";
@@ -667,16 +668,6 @@ interface VCtx {
   truncated: boolean;
 }
 
-const patternCache = new Map<string, RegExp>();
-function rx(source: string): RegExp {
-  let regex = patternCache.get(source);
-  if (!regex) {
-    regex = new RegExp(source, "u");
-    patternCache.set(source, regex);
-  }
-  return regex;
-}
-
 /** Validates one instance element (a SOAP body child, say) against a compiled bundle. */
 export function validateXmlElement(
   element: XmlNode,
@@ -1162,7 +1153,7 @@ function checkSimpleValue(raw: string, type: XsdSimpleType, path: string, ctx: V
   if (f.patterns) {
     // XSD says the value must match at least one pattern facet at each derivation step; flattened,
     // matching any of them is the reading that never rejects a value the author allowed.
-    if (!f.patterns.some((p) => rx(p).test(value))) {
+    if (!f.patterns.some((p) => regexFor(p, "u").test(value))) {
       addIssue(ctx, path, "pattern", `"${trim(value)}" does not match the declared pattern`);
     }
   }

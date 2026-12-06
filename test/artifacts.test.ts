@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalJson, sha256Hex } from "../shared/canonical.ts";
 import type { ValidationArtifact } from "../shared/artifact.ts";
@@ -279,6 +279,17 @@ describe("the instance-side cache", () => {
       maxBytes: 1024 * 1024,
     });
   }
+
+  test.skipIf(process.platform === "win32")("new certificate caches are private and existing permissions are preserved", () => {
+    const dir = join(cp.dir, "cache-certificate-mode");
+    const certs = join(dir, "certs");
+    cacheFor(dir);
+    expect(statSync(certs).mode & 0o777).toBe(0o700);
+
+    chmodSync(certs, 0o750);
+    cacheFor(dir);
+    expect(statSync(certs).mode & 0o777).toBe(0o750);
+  });
 
   test("a corrupted file is detected on read and evicted, not served", () => {
     const dir = join(cp.dir, "cache-corrupt");

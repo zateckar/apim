@@ -5,12 +5,14 @@ import {
   type AttentionRow,
   type AttentionSubject,
 } from "../../shared/attention.ts";
-import { AUTH_UNITS, operationUnitKey } from "../../shared/policy.ts";
+import { activeDocument, AUTH_UNITS, operationUnitKey } from "../../shared/policy.ts";
 import type { User } from "./auth.ts";
 import { buildRoutes, limitsFor } from "./config-build.ts";
 import { denyRulesFor } from "./deny-rules.ts";
 import type { DB } from "./db.ts";
+import { effectiveDocument, VALIDATION_DOWNGRADED } from "./globals.ts";
 import { MAX_ATTEMPTS } from "./jobs.ts";
+import { openWindowsOf } from "./quota.ts";
 import type { App } from "./router.ts";
 
 /**
@@ -378,17 +380,14 @@ export function ownerAttention(app: App, scope: Scope): AttentionRow[] {
     );
   }
 
-  // The same rule `GET /api/validation/downgrades` applies: a `request` that is set and is not
-  // blocking. `json_extract` returns NULL when the key is absent, and NULL fails the comparison.
+  // The same rule `GET /api/validation/downgrades` applies.
   const downgraded = db
     .query<EnvResourceRow & { request: string }, string[]>(
       `SELECT r.id, r.name, r.api_version, r.application_id, p.environment,
               json_extract(p.value_json, '$.request') AS request
          FROM policy_entry p
          JOIN resource r ON r.id = p.resource_id
-        WHERE p.unit_key = 'validate' AND p.environment IN (${placeholders(envs)})
-          AND json_extract(p.value_json, '$.request') IS NOT NULL
-          AND json_extract(p.value_json, '$.request') <> 'blocking'${owner.sql}
+        WHERE p.environment IN (${placeholders(envs)}) AND ${VALIDATION_DOWNGRADED}${owner.sql}
         ORDER BY r.name LIMIT ${RULE_LIMIT}`,
     )
     .all(...envs, ...owner.args);
@@ -602,23 +601,9 @@ export interface QuotaView {
  * floor rather than a ledger (D15), so the number is reported as such wherever it is shown.
  */
 export function quotaFor(app: App, subscription: SubscriptionRow, now: number): QuotaView {
-  const counters = app.db
-    .query<
-      { scope_kind: string; scope_id: string; period_sec: number; window_start: string; count: number },
-      [string, string]
-    >(
-      `SELECT scope_kind, scope_id, period_sec, window_start, count
-         FROM usage_counter
-        WHERE subscription_id = ? AND environment = ?
-        ORDER BY window_start DESC LIMIT 100`,
-    )
-    .all(subscription.id, subscription.environment);
-
   let worst: QuotaView = { limit: null, used: 0, fraction: null, resetsInSec: null, periodSec: null };
-  for (const counter of counters) {
-    const endsAt = Date.parse(counter.window_start) + counter.period_sec * 1000;
-    if (endsAt <= now) continue;
-    const limit = quotaLimit(app, subscription, counter.scope_kind, counter.scope_id);
+  for (const counter of openWindowsOf(app.db, subscription.id, subscription.environment, now)) {
+    const limit = quotaLimit(app, subscription, counter.scopeKind, counter.scopeId);
     const fraction = limit === null ? null : counter.count / limit;
     if (fraction === null) {
       if (worst.limit === null && counter.count > worst.used) worst = { ...worst, used: counter.count };
@@ -629,8 +614,8 @@ export function quotaFor(app: App, subscription: SubscriptionRow, now: number): 
         limit,
         used: counter.count,
         fraction,
-        resetsInSec: Math.max(0, Math.round((endsAt - now) / 1000)),
-        periodSec: counter.period_sec,
+        resetsInSec: Math.max(0, Math.round((counter.endsAt - now) / 1000)),
+        periodSec: counter.periodSec,
       };
     }
   }
@@ -642,6 +627,11 @@ export function quotaFor(app: App, subscription: SubscriptionRow, now: number): 
  * `applyQuota`): a `route` counter's scope id is the resource, a `product` counter's is the
  * product, and an `operation` counter's is `<resourceId>:<operationId>` and reads the
  * operation-scoped unit.
+ *
+ * Read from the document the gateway is served — `effectiveDocument`, then `activeDocument` — and
+ * not from `policy_entry` and `global_policy_entry` separately. The hand-written merge it replaced
+ * skipped the allowlist and `disabled`, so a quota an API had switched off still showed as a limit
+ * it was about to hit (api-policy-controls, "Merge two tiers by whole unit": one function).
  */
 function quotaLimit(
   app: App,
@@ -649,16 +639,18 @@ function quotaLimit(
   scopeKind: string,
   scopeId: string,
 ): number | null {
+  const served = (resourceId: string) =>
+    activeDocument(effectiveDocument(app.db, resourceId, subscription.environment) as Record<string, unknown>);
   if (scopeKind === "operation") {
     const separator = scopeId.lastIndexOf(":");
     if (separator > 0) {
-      const resourceId = scopeId.slice(0, separator);
-      const operationId = scopeId.slice(separator + 1);
-      const scoped = unitCalls(app, resourceId, subscription.environment, operationUnitKey(operationId, "quota"));
-      if (scoped !== null) return scoped;
+      const document = served(scopeId.slice(0, separator));
       // An operation counter under a route-level unit is legitimate: the override may have been
       // removed while a window it opened is still counting.
-      return unitCalls(app, resourceId, subscription.environment, "quota");
+      return (
+        callsOf(document, operationUnitKey(scopeId.slice(separator + 1), "quota")) ??
+        callsOf(document, "quota")
+      );
     }
   }
 
@@ -673,26 +665,15 @@ function quotaLimit(
           .map((r) => r.resource_id);
 
   for (const resourceId of resourceIds) {
-    const calls = unitCalls(app, resourceId, subscription.environment, "quota");
+    const calls = callsOf(served(resourceId), "quota");
     if (calls !== null) return calls;
   }
-  const global = app.db
-    .query<{ calls: number | null }, [string]>(
-      `SELECT json_extract(value_json, '$.calls') AS calls
-         FROM global_policy_entry WHERE environment = ? AND unit_key = 'quota'`,
-    )
-    .get(subscription.environment);
-  return global?.calls ?? null;
+  return null;
 }
 
-function unitCalls(app: App, resourceId: string, environment: string, unitKey: string): number | null {
-  const row = app.db
-    .query<{ calls: number | null }, [string, string, string]>(
-      `SELECT json_extract(value_json, '$.calls') AS calls
-         FROM policy_entry WHERE resource_id = ? AND environment = ? AND unit_key = ?`,
-    )
-    .get(resourceId, environment, unitKey);
-  return row?.calls ?? null;
+function callsOf(document: Record<string, unknown>, unitKey: string): number | null {
+  const calls = (document[unitKey] as { calls?: unknown } | undefined)?.calls;
+  return typeof calls === "number" ? calls : null;
 }
 
 export function consumerAttention(app: App, scope: Scope): AttentionRow[] {

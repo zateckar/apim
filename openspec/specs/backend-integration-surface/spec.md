@@ -81,6 +81,16 @@ presents. Backends live in `binding`, per environment, **never in policy**.
 - THEN that backend SHALL stop being selected until the breaker's probe interval elapses
 - AND the breaker SHALL be per instance per backend, with no coordination between instances
 
+#### Scenario: A probe ends without a verdict on the backend
+
+- GIVEN a half-open breaker that has admitted a probe
+- WHEN that request leaves without the backend having answered for itself — the client went away,
+  backend authentication could not be obtained, or anything else threw before a response
+- THEN the probe's slot SHALL be released, and nothing SHALL be counted as a success or a failure
+- AND the reason SHALL be that a slot nobody gives back leaves the breaker half-open and refusing
+  every request for good, and that a backend the gateway never reached has earned neither verdict
+  (`formal/Formal/Breaker.lean`, "Callers that leave without settling")
+
 #### Scenario: The breaker's state is read
 
 - GIVEN an open breaker
@@ -104,6 +114,22 @@ presents. Backends live in `binding`, per environment, **never in policy**.
 - WHEN the backend does not answer in time
 - THEN the request SHALL be failed with the timeout reported as such, distinguishable from an error
   the backend returned
+- AND retries SHALL share the same deadline
+- AND the deadline SHALL cover the upstream body on ordinary HTTP responses
+- AND the listener SHALL allow enough idle time for the configured deadline to take effect
+
+#### Scenario: A backend establishes an event stream
+
+- GIVEN `passthrough.sse` on the route and an upstream `text/event-stream` response with a body
+- WHEN the backend answers before the deadline and the stream is admitted
+- THEN the deadline and the HTTP transport's ordinary idle timeouts SHALL stop applying to it
+- AND the stream SHALL be governed by the configured stream limits, revocation and disconnects
+
+#### Scenario: An upstream WebSocket handshake stalls
+
+- GIVEN an accepted WebSocket passthrough upgrade
+- WHEN the gateway's handshake with the upstream exceeds the effective `timeoutMs`
+- THEN the gateway SHALL close the client connection with `1011` and record `backend-timeout`
 
 #### Scenario: The bounds are questioned
 

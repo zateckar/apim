@@ -272,12 +272,14 @@ export function pruneOldRows(app: App): string {
   // revoked or expired session is dead the moment it is. Left alone, `auth_flow` in particular
   // grows by one row per user who opens the sign-in page and changes their mind.
   const auth = pruneAuthRows(app);
+  // Quota counters whose window has closed (design §5.7: dropped when their window closes).
+  const usageCounters = app.quota.sweep();
 
   const summary =
     `pruned ${removed.telemetry} telemetry rows, ${removed.jobs} jobs, ${removed.plans} plans, ` +
     `${revisions.tombstoned} revisions (${revisions.artifactsDropped} artifacts), ` +
     `${playground} playground history entries, ${auth.flows} abandoned sign-ins, ` +
-    `${auth.sessions} dead sessions`;
+    `${auth.sessions} dead sessions, ${usageCounters} closed quota windows`;
   const total =
     removed.telemetry +
     removed.jobs +
@@ -286,7 +288,8 @@ export function pruneOldRows(app: App): string {
     revisions.artifactsDropped +
     playground +
     auth.flows +
-    auth.sessions;
+    auth.sessions +
+    usageCounters;
   if (total > 0) {
     writeAudit(db, {
       actor: "system",
@@ -300,6 +303,7 @@ export function pruneOldRows(app: App): string {
         playgroundEntries: playground,
         authFlows: auth.flows,
         sessions: auth.sessions,
+        usageCounters,
         telemetryCutoff,
         jobCutoff,
         at: nowIso(),

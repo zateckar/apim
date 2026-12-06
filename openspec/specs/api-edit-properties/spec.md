@@ -116,6 +116,23 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
 - THEN they SHALL be told those belong to the owning application and are not shown outside it
 - AND the reason SHALL be stated rather than the panel left empty
 
+#### Scenario: A non-owner reads the backend or the policy some other way
+
+- GIVEN a caller who is not a member of the owning application and not an administrator
+- WHEN they read the API outside the workspace
+- THEN `GET /api/resources/:id` SHALL list which environments have a binding and mark each
+  `redacted: true`, with no pool
+- AND `GET /api/resources/:id/binding` and `GET /api/resources/:id/policy` SHALL be refused as
+  owner reads
+- AND `GET /api/resources/:id/policy/effective` SHALL be served with only the units a consumer acts
+  on: the authentication units, `rateLimit` and `quota`, and any per-operation override of one of
+  them. It SHALL carry `redacted: true` and no lint warnings
+- AND the reason is that the workspace's redaction is only a redaction if it is the only way in:
+  backend addresses are internal topology, and the rest of the document names the owner's
+  credentials, certificates, header rules and upstream behaviour. The consumer-facing units are
+  what the subscribe wizard, the listing and the subscription page need to tell a consumer how to
+  call the API and what they are agreeing to
+
 ### Requirement: Edit the definition in place, with local validation
 
 #### Scenario: The definition panel renders
@@ -156,6 +173,16 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
 - THEN a **new revision** SHALL be written rather than the current one mutated
 - AND the operation index and the compiled validator artifacts SHALL be rebuilt from it
 - AND the revision SHALL not be serving anywhere until it is released
+
+#### Scenario: Two owners save the same resource together
+
+- GIVEN two edits of one resource, each sent with the `If-Match` of the ETag it was made against
+- WHEN the first is written while the second's body is still arriving
+- THEN the second SHALL be refused with `412`
+- AND the ETag, the caller's session and their right to change the resource SHALL be checked once
+  the body has arrived, not only when the request began
+- AND the reason SHALL be that a check made before the body is a check of a row the slower save
+  never saw change, so it silently undid the faster one (`formal/Formal/StaleWrite.lean`)
 
 ### Requirement: Show the operations the definition declares
 

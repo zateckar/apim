@@ -11,7 +11,12 @@ export function canonicalize(value: unknown): unknown {
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(src).sort()) {
     if (src[key] === undefined) continue;
-    out[key] = canonicalize(src[key]);
+    const member = canonicalize(src[key]);
+    if (key === "__proto__") {
+      Object.defineProperty(out, key, { value: member, enumerable: true, configurable: true, writable: true });
+    } else {
+      out[key] = member;
+    }
   }
   return out;
 }

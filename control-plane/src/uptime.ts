@@ -1,3 +1,4 @@
+import type { EnvironmentRollup, EnvironmentVerdict, HealthItem, HealthSnapshot } from "../../shared/health.ts";
 import { gatewayAddresses, gatewaysIn, instancesOf } from "./api/fleet.ts";
 import { MOCK_INTEGRATIONS } from "./integrations.ts";
 import { createLogSearch } from "./logs.ts";
@@ -22,65 +23,11 @@ import type { App } from "./router.ts";
  * The vocabulary is deliberately the *estate's*, not a monitoring tool's: the components are the
  * control plane, its database, each gateway's replicas, each gateway's published address, the log
  * index and the six external systems.
- */
-
-export type ComponentStatus = "up" | "down" | "disabled";
-
-export type ComponentKind =
-  | "control-plane"
-  | "database"
-  | "fleet"
-  | "gateway"
-  | "log-index"
-  | "integration";
-
-export interface HealthItem {
-  id: string;
-  label: string;
-  kind: ComponentKind;
-  /** `null` for components that are not per-environment — the control plane, its database. */
-  environment: string | null;
-  status: ComponentStatus;
-  latencyMs: number | null;
-  checkedAt: string;
-  /** One line: what was observed, or why it could not be. Always set for `down` and `disabled`. */
-  message: string | null;
-  /** A short capability tag that tells two probes of the same kind apart: `Simulated`, `HTTP`. */
-  tag: string | null;
-  /** True when nothing was really contacted. The screen marks these, and never counts them as evidence. */
-  simulated: boolean;
-}
-
-/**
- * One environment's verdict.
  *
- * `unknown` is not a failure to compute — it is the honest answer when an environment has no
- * probeable component at all, which is exactly what a chain stage looks like before a gateway has
- * been registered in it.
+ * The shapes it answers in — `HealthItem`, `EnvironmentRollup`, `HealthSnapshot` — are declared in
+ * `shared/health.ts`, because the Health screen reads the same JSON and a second declaration of it
+ * in the UI is how the two drift.
  */
-export type EnvironmentVerdict = "healthy" | "degraded" | "down" | "unknown";
-
-export interface EnvironmentRollup {
-  environment: string;
-  status: EnvironmentVerdict;
-  up: number;
-  down: number;
-  disabled: number;
-  total: number;
-  /** The components that are down, by label — what the hero card lists under its verdict. */
-  impact: string[];
-}
-
-export interface HealthSnapshot {
-  generatedAt: string;
-  /** What the screen should poll at, in milliseconds. The server owns the cadence, not the browser. */
-  intervalMs: number;
-  summary: { up: number; down: number; disabled: number; total: number };
-  environments: EnvironmentRollup[];
-  items: HealthItem[];
-  /** True while at least one probe has never produced a result — a cold start, not a healthy estate. */
-  warming: boolean;
-}
 
 /** What the browser polls at. Slower than any probe, so a poll never races a half-written snapshot. */
 export const SNAPSHOT_POLL_MS = 30_000;

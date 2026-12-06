@@ -17,6 +17,15 @@ and `data-plane-gateway` for what each bound does when it is reached.
 
 ## Requirements
 
+### Requirement: Apply the shared body-buffer budget on each instance
+
+#### Scenario: A gateway spends its body-buffer budget
+
+- GIVEN the centrally resolved `blockingBufferBudgetBytes` setting
+- WHEN requests, responses or queued samples consume memory for body inspection
+- THEN the gateway SHALL charge these reservations to that instance's shared budget
+- AND the listener's upload ceiling SHALL allow every supported live `maxBodyBytes` setting
+
 ### Requirement: Preview the value that clearing an override would restore
 
 #### Scenario: Inheritance is offered

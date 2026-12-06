@@ -1,6 +1,7 @@
 import { registerKafkaRoutes } from "./kafka.ts";
 import { registerKafkaProxyRoutes } from "./api/kafka-proxy.ts";
 import { registerOperationRoutes } from "./operations.ts";
+import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { join, normalize, resolve, sep } from "node:path";
 import {
@@ -15,10 +16,11 @@ import {
 import { ensureBootstrapAdmin } from "./auth-local.ts";
 import { loadOrCreateKek } from "./crypto.ts";
 import { newId, openDb } from "./db.ts";
+import { GatewayConfigCache } from "./gateway-config-cache.ts";
 import { startJobRunner } from "./jobs.ts";
 import { ensureDevDirectory } from "./principals.ts";
 import { QuotaService } from "./quota.ts";
-import { dispatch, Router, type App } from "./router.ts";
+import { dispatch, problemResponse, Router, type App } from "./router.ts";
 import { TelemetryAggregator } from "./telemetry.ts";
 import { registerAdminRoutes } from "./api/admin.ts";
 import { registerAuthRoutes } from "./api/auth.ts";
@@ -76,7 +78,8 @@ export function createApp(config: CpConfig): App {
   const kek = loadOrCreateKek(config.kekPath);
   const telemetry = new TelemetryAggregator(db, config.maxRunsPerInstanceWindow);
   const quota = new QuotaService(db, config.maxQuotaEntries);
-  const app: App = { db, config, kek, telemetry, quota };
+  const gatewayConfig = new GatewayConfigCache(db, kek, config);
+  const app: App = { db, config, kek, gatewayConfig, telemetry, quota };
   syncTargets(app);
   // The directory has to exist before anything can sign in, and both of these are idempotent and
   // no-ops unless their provider is enabled — so `AUTH_PROVIDERS=dev` on an empty database is
@@ -109,17 +112,16 @@ function syncTargets(app: App): void {
         )
         .get(target.environment, name) ?? adopt(app, target, name);
     if (existing) {
-      app.db.run("UPDATE target SET enforce = ?, paused = ?, config_json = ? WHERE id = ?", [
+      app.db.run("UPDATE target SET enforce = ?, paused = ? WHERE id = ?", [
         target.enforce ? 1 : 0,
         target.paused ? 1 : 0,
-        JSON.stringify(target.config ?? {}),
         existing.id,
       ]);
     } else {
       app.db.run(
-        `INSERT INTO target (id, environment, name, adapter, config_json, enforce, paused,
+        `INSERT INTO target (id, environment, name, adapter, enforce, paused,
                              public_url, intranet_url, label)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           // Random rather than derived from the name: a gateway can be renamed, and an id that
           // spelled its old name would collide with the row that later takes it.
@@ -127,7 +129,6 @@ function syncTargets(app: App): void {
           target.environment,
           name,
           target.adapter,
-          JSON.stringify(target.config ?? {}),
           target.enforce ? 1 : 0,
           target.paused ? 1 : 0,
           target.publicUrl ?? null,
@@ -230,9 +231,18 @@ export function startServer(app: App, router = createRouter()) {
      */
     development: false,
     fetch: (req) => {
-      const url = new URL(req.url);
+      const url = URL.parse(req.url);
+      if (!url) {
+        const path = req.url.split("?", 1)[0];
+        // A legacy health probe can have only a path. Only these public GETs may dispatch
+        // with a synthetic authority, so a hostless request cannot fall through to the SPA.
+        if (req.method === "GET" && (path === "/healthz" || path === "/readyz")) {
+          return dispatch(app, router, req, new URL(req.url, app.config.publicUrl));
+        }
+        return problemResponse(400, "Bad Request", "the request target has no usable HTTP authority", randomUUID());
+      }
       if (API_PREFIXES.some((p) => url.pathname === p || url.pathname.startsWith(p + "/"))) {
-        return dispatch(app, router, req);
+        return dispatch(app, router, req, url);
       }
       if (req.method !== "GET") return new Response("Method Not Allowed", { status: 405 });
       return serveStatic(url.pathname, app.config.uiDist);

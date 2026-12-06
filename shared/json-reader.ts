@@ -1,10 +1,9 @@
 /**
- * A bounded JSON reader, not a general parser — the JSON half of design section 5.1's `always`
- * block, which is enforced in all three validation states and cannot be turned off by any policy.
+ * The bounded JSON reader enforces the JSON half of design section 5.1's `always` block in all
+ * three validation states.
  *
- * `JSON.parse` cannot do this job. It silently keeps the last of a set of duplicate keys, bounds
- * no nesting depth beyond the engine's own stack, and bounds no array length — so a body that is
- * legal JSON can still be a denial of service or an interpretation mismatch. Two parsers reading
+ * The structural scan runs before materialization. It bounds nesting, arrays and objects, and
+ * sees duplicate names before the runtime could collapse them. Two parsers reading
  * `{"a":1,"a":2}` differently is the whole class of smuggling bug the `duplicateKeys` rule exists
  * to close: this gateway must see what the backend will see, or its validation verdict is about a
  * different document.
@@ -65,17 +64,29 @@ const enum C {
 /**
  * Parses `text` under `limits`. Throws `JsonError` on anything malformed or over a bound.
  *
- * Written as a hand-rolled scanner rather than `JSON.parse` plus a walk, because duplicate keys
- * are gone by the time a walk could see them, and because a walk would have to visit a structure
- * that was already fully materialised — which is the cost the depth and length bounds exist to
- * avoid paying.
+ * Only build a value after checking syntax, decoded key uniqueness and bounds on the original
+ * text. The runtime can materialize validated strings and objects more efficiently.
  */
 export function readJsonBounded(text: string, limits: Partial<JsonLimits> = {}): unknown {
+  checkJsonBounded(text, limits);
+  return JSON.parse(text);
+}
+
+/** Enforces the same syntax and limits when the caller only needs a structural verdict. */
+export function checkJsonBounded(text: string, limits: Partial<JsonLimits> = {}): void {
   const l: JsonLimits = { ...JSON_DEFAULT_LIMITS, ...limits };
   let i = 0;
   const n = text.length;
+  let stringEnd: RegExp | undefined;
+  // Build JSON pointers only on failure. The hot path needs just one segment per depth.
+  const segments: (string | number)[] = [];
 
-  const fail = (message: string, path = ""): never => {
+  const fail = (message: string, depth = 1): never => {
+    let path = "";
+    for (let level = 1; level < depth; level++) {
+      const segment = segments[level]!;
+      path += "/" + (typeof segment === "number" ? segment : segment.replace(/[~/]/g, c => c === "~" ? "~0" : "~1"));
+    }
     throw new JsonError(message, i, path);
   };
 
@@ -87,61 +98,69 @@ export function readJsonBounded(text: string, limits: Partial<JsonLimits> = {}):
     }
   };
 
-  const literal = (word: string, value: unknown): unknown => {
+  const literal = (word: string): void => {
     if (text.startsWith(word, i)) {
       i += word.length;
-      return value;
+      return;
     }
     return fail(`unexpected character "${text[i]}"`);
   };
 
-  const readString = (): string => {
+  const readString = (keep: boolean): string => {
     // The opening quote is the caller's problem; this consumes it.
     i++;
     let out = "";
     let chunkStart = i;
+    let bulkAt = i + 12;
     for (;;) {
+      // Short runs stay in the loop. For a longer run, find the next character the parser
+      // must handle: a closing quote, the start of an escape, or a forbidden control character.
+      if (i === bulkAt) {
+        stringEnd ??= /["\\\u0000-\u001f]/g;
+        stringEnd.lastIndex = i;
+        i = stringEnd.test(text) ? stringEnd.lastIndex - 1 : n;
+      }
       if (i >= n) fail("unterminated string");
       const c = text.charCodeAt(i);
       if (c === C.Quote) {
-        out += text.slice(chunkStart, i);
+        if (keep) out += text.slice(chunkStart, i);
         i++;
         return out;
       }
       if (c === C.Backslash) {
-        out += text.slice(chunkStart, i);
+        if (keep) out += text.slice(chunkStart, i);
         i++;
         if (i >= n) fail("unterminated escape sequence");
         const esc = text[i]!;
         switch (esc) {
           case '"':
-            out += '"';
+            if (keep) out += '"';
             break;
           case "\\":
-            out += "\\";
+            if (keep) out += "\\";
             break;
           case "/":
-            out += "/";
+            if (keep) out += "/";
             break;
           case "b":
-            out += "\b";
+            if (keep) out += "\b";
             break;
           case "f":
-            out += "\f";
+            if (keep) out += "\f";
             break;
           case "n":
-            out += "\n";
+            if (keep) out += "\n";
             break;
           case "r":
-            out += "\r";
+            if (keep) out += "\r";
             break;
           case "t":
-            out += "\t";
+            if (keep) out += "\t";
             break;
           case "u": {
             const hex = text.slice(i + 1, i + 5);
             if (hex.length < 4 || !/^[0-9a-fA-F]{4}$/.test(hex)) fail("invalid \\u escape");
-            out += String.fromCharCode(parseInt(hex, 16));
+            if (keep) out += String.fromCharCode(parseInt(hex, 16));
             i += 4;
             break;
           }
@@ -150,6 +169,7 @@ export function readJsonBounded(text: string, limits: Partial<JsonLimits> = {}):
         }
         i++;
         chunkStart = i;
+        bulkAt = i + 12;
         continue;
       }
       // Unescaped control characters are not legal JSON, and accepting them is how a header or a
@@ -159,15 +179,37 @@ export function readJsonBounded(text: string, limits: Partial<JsonLimits> = {}):
     }
   };
 
-  const readNumber = (): number => {
-    const start = i;
+  const skipString = (): void => {
+    // The structural pass only needs the end of a plain value string.
+    let end = i + 1;
+    const scalarEnd = Math.min(end + 8, n);
+    for (; end < scalarEnd; end++) {
+      const code = text.charCodeAt(end);
+      if (code === C.Quote) {
+        i = end + 1;
+        return;
+      }
+      if (code === C.Backslash || code < 0x20) return void readString(false);
+    }
+    stringEnd ??= /["\\\u0000-\u001f]/g;
+    stringEnd.lastIndex = end;
+    if (stringEnd.test(text) && text.charCodeAt(stringEnd.lastIndex - 1) === C.Quote) {
+      i = stringEnd.lastIndex;
+      return;
+    }
+    // The general reader handles escapes and reports malformed strings from the original offset.
+    readString(false);
+  };
+
+  const readNumber = (): void => {
     if (text.charCodeAt(i) === C.Minus) i++;
     if (i >= n) fail("truncated number");
-    if (text.charCodeAt(i) === C.Zero) {
+    const first = text.charCodeAt(i);
+    if (first === C.Zero) {
       i++;
     } else {
-      const c = text.charCodeAt(i);
-      if (c < C.Zero || c > C.Nine) fail("expected a digit");
+      if (first < C.Zero || first > C.Nine) fail("expected a digit");
+      i++;
       while (i < n) {
         const d = text.charCodeAt(i);
         if (d < C.Zero || d > C.Nine) break;
@@ -195,36 +237,36 @@ export function readJsonBounded(text: string, limits: Partial<JsonLimits> = {}):
       }
       if (i === expStart) fail("expected a digit in the exponent");
     }
-    return Number(text.slice(start, i));
   };
 
-  const readValue = (depth: number, path: string): unknown => {
-    if (depth > l.maxDepth) fail(`nested deeper than ${l.maxDepth} levels`, path);
+  const readValue = (depth: number): void => {
+    if (depth > l.maxDepth) fail(`nested deeper than ${l.maxDepth} levels`, depth);
     ws();
-    if (i >= n) fail("unexpected end of input", path);
+    if (i >= n) fail("unexpected end of input", depth);
     const c = text.charCodeAt(i);
 
-    if (c === C.Quote) return readString();
+    if (c === C.Quote) return skipString();
     if (c === C.Minus || (c >= C.Zero && c <= C.Nine)) return readNumber();
-    if (c === 116) return literal("true", true);
-    if (c === 102) return literal("false", false);
-    if (c === 110) return literal("null", null);
+    if (c === 116) return literal("true");
+    if (c === 102) return literal("false");
+    if (c === 110) return literal("null");
 
     if (c === C.LBracket) {
       i++;
-      const out: unknown[] = [];
+      let length = 0;
       ws();
       if (i < n && text.charCodeAt(i) === C.RBracket) {
         i++;
-        return out;
+        return;
       }
       for (;;) {
-        if (out.length >= l.maxArrayLength) {
-          fail(`array longer than ${l.maxArrayLength} elements`, path);
+        if (length >= l.maxArrayLength) {
+          fail(`array longer than ${l.maxArrayLength} elements`, depth);
         }
-        out.push(readValue(depth + 1, `${path}/${out.length}`));
+        segments[depth] = length++;
+        readValue(depth + 1);
         ws();
-        if (i >= n) fail("unterminated array", path);
+        if (i >= n) fail("unterminated array", depth);
         const next = text.charCodeAt(i);
         if (next === C.Comma) {
           i++;
@@ -232,45 +274,54 @@ export function readJsonBounded(text: string, limits: Partial<JsonLimits> = {}):
         }
         if (next === C.RBracket) {
           i++;
-          return out;
+          return;
         }
-        fail(`expected "," or "]" in an array`, path);
+        fail(`expected "," or "]" in an array`, depth);
       }
     }
 
     if (c === C.LBrace) {
       i++;
-      const out: Record<string, unknown> = {};
       let keys = 0;
       ws();
       if (i < n && text.charCodeAt(i) === C.RBrace) {
         i++;
-        return out;
+        return;
       }
+      const rejectDuplicates = l.duplicateKeys === "reject";
+      let firstKey: string | undefined;
+      let secondKey: string | undefined;
+      let seen: Set<string> | undefined;
       for (;;) {
         ws();
-        if (i >= n || text.charCodeAt(i) !== C.Quote) fail("expected a quoted object key", path);
+        if (i >= n || text.charCodeAt(i) !== C.Quote) fail("expected a quoted object key", depth);
         const keyAt = i;
-        const key = readString();
-        if (++keys > l.maxObjectKeys) fail(`object with more than ${l.maxObjectKeys} keys`, path);
-        if (Object.prototype.hasOwnProperty.call(out, key)) {
-          if (l.duplicateKeys === "reject") {
+        const key = readString(true);
+        if (++keys > l.maxObjectKeys) fail(`object with more than ${l.maxObjectKeys} keys`, depth);
+        if (rejectDuplicates) {
+          // Small records can compare their decoded names directly. Build a set only when
+          // the record grows beyond two keys.
+          const duplicate = keys === 1 ? false : keys === 2 ? key === firstKey
+            : (seen ??= new Set([firstKey!, secondKey!])).has(key);
+          if (duplicate) {
             i = keyAt;
             fail(
               `duplicate object key "${key}": two parsers can disagree about which value wins, ` +
                 "so the document is refused rather than interpreted",
-              path,
+              depth,
             );
           }
+          if (keys === 1) firstKey = key;
+          else if (keys === 2) secondKey = key;
+          else seen?.add(key);
         }
         ws();
-        if (i >= n || text.charCodeAt(i) !== C.Colon) fail(`expected ":" after key "${key}"`, path);
+        if (i >= n || text.charCodeAt(i) !== C.Colon) fail(`expected ":" after key "${key}"`, depth);
         i++;
-        // A key containing "/" or "~" would make an ambiguous JSON pointer; RFC 6901's escapes.
-        const childPath = `${path}/${key.replace(/~/g, "~0").replace(/\//g, "~1")}`;
-        out[key] = readValue(depth + 1, childPath);
+        segments[depth] = key;
+        readValue(depth + 1);
         ws();
-        if (i >= n) fail("unterminated object", path);
+        if (i >= n) fail("unterminated object", depth);
         const next = text.charCodeAt(i);
         if (next === C.Comma) {
           i++;
@@ -278,17 +329,16 @@ export function readJsonBounded(text: string, limits: Partial<JsonLimits> = {}):
         }
         if (next === C.RBrace) {
           i++;
-          return out;
+          return;
         }
-        fail(`expected "," or "}" in an object`, path);
+        fail(`expected "," or "}" in an object`, depth);
       }
     }
 
     return fail(`unexpected character "${text[i]}"`);
   };
 
-  const value = readValue(1, "");
+  readValue(1);
   ws();
   if (i < n) fail("trailing content after the JSON value");
-  return value;
 }

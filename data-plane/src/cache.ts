@@ -17,7 +17,7 @@ export interface CachedResponse {
   status: number;
   headers: Array<[string, string]>;
   /** Always a buffer this process allocated: `Response` refuses a shared-memory view. */
-  body: Uint8Array<ArrayBuffer>;
+  body: Uint8Array<ArrayBuffer> | null;
   storedAtMs: number;
   expiresAtMs: number;
 }
@@ -26,6 +26,7 @@ export interface CacheKeyInput {
   configDigest: string;
   routeId: string;
   method: string;
+  host?: string;
   /** The inbound path and query, before any rewrite: the rewrite is a pure function of it. */
   pathAndQuery: string;
   subscriptionId: string | null;
@@ -39,11 +40,29 @@ export function cacheKeyFor(input: CacheKeyInput): string {
     input.configDigest,
     input.routeId,
     input.method.toUpperCase(),
+    input.host ?? input.headers.get("host") ?? "",
     input.pathAndQuery,
   ];
   if (input.unit.varyBySubscription) parts.push(`sub=${input.subscriptionId ?? "-"}`);
-  for (const name of input.vary) parts.push(`${name.toLowerCase()}=${input.headers.get(name) ?? ""}`);
-  return parts.join("|");
+  return JSON.stringify([parts, input.vary.map((name) => [name.toLowerCase(), input.headers.get(name)])]);
+}
+
+const cacheBypassHeaders = [
+  "authorization", "cookie", "range", "cache-control", "pragma", "if-match", "if-none-match",
+  "if-modified-since", "if-unmodified-since", "if-range",
+];
+
+export function cacheableRequest(headers: Headers): boolean {
+  return !cacheBypassHeaders.some((name) => headers.has(name));
+}
+
+export function cacheableResponse(status: number, headers: Headers, unit: CacheUnit): boolean {
+  if (status < 200 || status >= 300 || status === 206 || headers.has("set-cookie")) return false;
+  const control = headers.get("cache-control");
+  if (control?.split(",").some((directive) =>
+    ["no-store", "no-cache", "private"].includes(directive.split("=", 1)[0]!.trim().toLowerCase()))) return false;
+  const allowed = new Set(unit.vary?.map((name) => name.toLowerCase()));
+  return !headers.get("vary")?.split(",").some((name) => !allowed.has(name.trim().toLowerCase()));
 }
 
 export class ResponseCache {
@@ -93,9 +112,9 @@ export class ResponseCache {
 
   set(key: string, entry: CachedResponse): void {
     const existing = this.entries.get(key);
-    if (existing) this.bytes -= existing.body.byteLength;
+    this.bytes -= existing?.body?.byteLength ?? 0;
     this.entries.set(key, entry);
-    this.bytes += entry.body.byteLength;
+    this.bytes += entry.body?.byteLength ?? 0;
     while (this.entries.size > this.maxEntries || this.bytes > this.maxBytes) {
       const oldest = this.entries.keys().next();
       if (oldest.done) break;
@@ -106,7 +125,7 @@ export class ResponseCache {
   private drop(key: string): void {
     const entry = this.entries.get(key);
     if (!entry) return;
-    this.bytes -= entry.body.byteLength;
+    this.bytes -= entry.body?.byteLength ?? 0;
     this.entries.delete(key);
   }
 

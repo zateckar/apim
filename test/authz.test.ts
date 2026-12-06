@@ -71,10 +71,12 @@ describe("list visibility", () => {
       cookie: published.pavel,
     });
     expect(revoke.status).toBe(403);
-    // Both sides named, because "you cannot do this" without saying which relationship is missing
-    // sends somebody to ask the wrong application for access.
+    // The declared `owner` rule (router.ts) raises the one generic message every owner check does —
+    // it no longer names both applications the way the handwritten `assertMayRevoke` used to, but it
+    // is still the same refusal: neither side of this subscription is his.
     const problem = await revoke.json();
-    expect(problem.detail).toContain("neither the application that owns");
+    expect(problem.detail).toContain("revoke this subscription");
+    expect(problem.detail).toContain("not a member of the owning application");
   });
 
   test("an admin sees everything", async () => {

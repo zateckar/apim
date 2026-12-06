@@ -13,7 +13,7 @@ import {
   type SettingScope,
   type SettingValue,
 } from "../../../shared/gateway-settings.ts";
-import { badRequest, json, readJson, requireAdmin, Router } from "../router.ts";
+import { admin, badRequest, json, READ, readJson, Router } from "../router.ts";
 import {
   listSettingOverrides,
   readSettingOverrides,
@@ -22,7 +22,7 @@ import {
 import { gatewaysIn } from "./fleet.ts";
 
 export function registerSettingsRoutes(router: Router): void {
-  router.add("GET", "/api/gateway-settings", "session", (ctx) => {
+  router.add("GET", "/api/gateway-settings", READ, (ctx) => {
     const overrides = readSettingOverrides(ctx.app.db);
     const environments = ctx.app.config.promotionChain;
     const gateways = environments.flatMap((environment) =>
@@ -65,8 +65,8 @@ export function registerSettingsRoutes(router: Router): void {
     });
   });
 
-  router.add("PATCH", "/api/gateway-settings", "session", async (ctx) => {
-    const user = requireAdmin(ctx, "changing gateway settings is admin-only");
+  router.add("PATCH", "/api/gateway-settings", admin("changing gateway settings is admin-only"), async (ctx) => {
+    const user = ctx.user;
     const body = await readJson<{
       scope?: string;
       scopeId?: string | null;

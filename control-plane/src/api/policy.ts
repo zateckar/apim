@@ -3,6 +3,7 @@ import {
   DISABLED_KEY,
   disabledUnits,
   GLOBAL_UNITS,
+  isConsumerUnit,
   isGloballyAttachable,
   lintDocument,
   UNIT_CATALOGUE,
@@ -10,6 +11,7 @@ import {
   validateUnit,
 } from "../../../shared/policy.ts";
 import { writeAudit } from "../audit.ts";
+import { can } from "../auth.ts";
 import { policyFor } from "../config-build.ts";
 import { nowIso } from "../db.ts";
 import { displayNames } from "../principals.ts";
@@ -17,22 +19,23 @@ import { namesPlatformRef } from "../operations.ts";
 import {
   effectiveWithOrigin,
   globalDocument,
+  globalUnits,
   resourcesInEnvironment,
   resourceUnits,
+  VALIDATION_DOWNGRADED,
 } from "../globals.ts";
 import {
+  admin,
   badRequest,
   conflict,
   forbidden,
   json,
-  notFound,
+  READ,
   readJson,
-  requireAdmin,
-  requireUser,
   Router,
   type Ctx,
 } from "../router.ts";
-import { environmentOf, getResource } from "./common.ts";
+import { assertEnvironment, environmentOf, getResource } from "./common.ts";
 
 /**
  * The global policy tier (goal G2, deviation D18) and the governance reads that go with it.
@@ -57,13 +60,8 @@ import { environmentOf, getResource } from "./common.ts";
  * is not actionable.
  */
 
-// `requireAdmin` moved to `router.ts` in v5, where all seven admin carve-outs now live.
-
-function assertEnvironment(ctx: Ctx, environment: string): void {
-  if (!ctx.app.config.promotionChain.includes(environment)) {
-    throw notFound(`unknown environment "${environment}"`);
-  }
-}
+// Each global-tier route below declares `admin(...)` where it is registered rather than calling
+// `requireAdmin` in the handler — the rule a reviewer reads off the route table, not off the body.
 
 /**
  * Whether this global document leaves every resource in the environment valid. Returns the first
@@ -98,9 +96,8 @@ function conflictsFor(
 export function registerPolicyRoutes(router: Router): void {
   // ---------------------------------------------------------------- the global tier
 
-  router.add("GET", "/api/policy/global", "session", (ctx) => {
+  router.add("GET", "/api/policy/global", READ, (ctx) => {
     const environment = environmentOf(ctx);
-    assertEnvironment(ctx, environment);
     const rows = ctx.app.db
       .query<
         { unit_key: string; value_json: string; updated_by: string; updated_at: string },
@@ -138,77 +135,77 @@ export function registerPolicyRoutes(router: Router): void {
     });
   });
 
-  router.add("PUT", "/api/policy/global/units/:unitKey", "session", async (ctx) => {
-    const user = requireAdmin(
-      ctx,
-      "the global policy tier is admin-only: it changes every API in the environment at once",
-    );
-    const environment = environmentOf(ctx);
-    assertEnvironment(ctx, environment);
-    const unitKey = ctx.params.unitKey!;
-    if (!isGloballyAttachable(unitKey)) {
-      throw badRequest(
-        `"${unitKey}" may not be attached globally (globally attachable: ${GLOBAL_UNITS.join(", ")}). ` +
-          "A unit is not globally attachable until somebody decides it should be, because an " +
-          "environment-wide default is a different decision from a per-API one",
-      );
-    }
+  router.add(
+    "PUT",
+    "/api/policy/global/units/:unitKey",
+    admin("the global policy tier is admin-only: it changes every API in the environment at once"),
+    async (ctx) => {
+      const user = ctx.user;
+      const environment = environmentOf(ctx);
+      const unitKey = ctx.params.unitKey!;
+      if (!isGloballyAttachable(unitKey)) {
+        throw badRequest(
+          `"${unitKey}" may not be attached globally (globally attachable: ${GLOBAL_UNITS.join(", ")}). ` +
+            "A unit is not globally attachable until somebody decides it should be, because an " +
+            "environment-wide default is a different decision from a per-API one",
+        );
+      }
 
-    const body = await readJson<{ value?: unknown }>(ctx);
-    const unitErrors = validateUnit(unitKey, body.value);
-    if (unitErrors.length > 0) throw badRequest(unitErrors.join("; "));
-    // Not even here: a global unit reaches every API in the environment, and the portal's own key is
-    // presented only on the APIs the portal generates (kafka-rest-proxy).
-    if (namesPlatformRef(body.value)) {
-      throw forbidden(`${unitKey}: a "platform:" reference is the portal's own credential and only the portal writes one`);
-    }
+      const body = await readJson<{ value?: unknown }>(ctx);
+      const unitErrors = validateUnit(unitKey, body.value);
+      if (unitErrors.length > 0) throw badRequest(unitErrors.join("; "));
+      // Not even here: a global unit reaches every API in the environment, and the portal's own key is
+      // presented only on the APIs the portal generates (kafka-rest-proxy).
+      if (namesPlatformRef(body.value)) {
+        throw forbidden(`${unitKey}: a "platform:" reference is the portal's own credential and only the portal writes one`);
+      }
 
-    const globals = globalUnitsOf(ctx, environment);
-    globals.set(unitKey, body.value);
-    const conflicts = conflictsFor(ctx, environment, globals);
-    if (conflicts.length > 0) {
-      const first = conflicts[0]!;
-      throw conflict(
-        `attaching ${unitKey} globally would leave ${conflicts.length} API(s) with an invalid ` +
-          `effective policy, starting with ${first.resourceName}: ${first.errors.join("; ")}`,
-      );
-    }
+      const globals = globalUnits(ctx.app.db,environment);
+      globals.set(unitKey, body.value);
+      const conflicts = conflictsFor(ctx, environment, globals);
+      if (conflicts.length > 0) {
+        const first = conflicts[0]!;
+        throw conflict(
+          `attaching ${unitKey} globally would leave ${conflicts.length} API(s) with an invalid ` +
+            `effective policy, starting with ${first.resourceName}: ${first.errors.join("; ")}`,
+        );
+      }
 
-    const at = nowIso();
-    ctx.app.db.run(
-      `INSERT INTO global_policy_entry (environment, unit_key, value_json, updated_by, updated_at)
+      const at = nowIso();
+      ctx.app.db.run(
+        `INSERT INTO global_policy_entry (environment, unit_key, value_json, updated_by, updated_at)
        VALUES (?, ?, ?, ?, ?)
        ON CONFLICT (environment, unit_key) DO UPDATE SET
          value_json = excluded.value_json, updated_by = excluded.updated_by,
          updated_at = excluded.updated_at`,
-      [environment, unitKey, JSON.stringify(body.value), user.id, at],
-    );
-    writeAudit(ctx.app.db, {
-      actor: user.id,
-      action: "global-policy.set",
-      subject: `environment:${environment}`,
-      outcome: "ok",
-      detail: { environment, unitKey, value: body.value },
-    });
-    return json({
-      environment,
-      unitKey,
-      value: body.value,
-      updatedAt: at,
-      affectedResources: resourcesInEnvironment(ctx.app.db, environment).length,
-      overriddenBy: overrideCount(ctx, environment, unitKey),
-    });
-  });
+        [environment, unitKey, JSON.stringify(body.value), user.id, at],
+      );
+      writeAudit(ctx.app.db, {
+        actor: user.id,
+        action: "global-policy.set",
+        subject: `environment:${environment}`,
+        outcome: "ok",
+        detail: { environment, unitKey, value: body.value },
+      });
+      return json({
+        environment,
+        unitKey,
+        value: body.value,
+        updatedAt: at,
+        affectedResources: resourcesInEnvironment(ctx.app.db, environment).length,
+        overriddenBy: overrideCount(ctx, environment, unitKey),
+      });
+    },
+  );
 
-  router.add("DELETE", "/api/policy/global/units/:unitKey", "session", (ctx) => {
-    const user = requireAdmin(ctx, "the global policy tier is admin-only");
+  router.add("DELETE", "/api/policy/global/units/:unitKey", admin("the global policy tier is admin-only"), (ctx) => {
+    const user = ctx.user;
     const environment = environmentOf(ctx);
-    assertEnvironment(ctx, environment);
     const unitKey = ctx.params.unitKey!;
 
     // Detaching can invalidate too: an API relying on a global `auth.subscriptionKey` to satisfy
     // its own `rateLimit` loses it here, and finding that out at the next poll would be worse.
-    const globals = new Map([...globalUnitsOf(ctx, environment)].filter(([key]) => key !== unitKey));
+    const globals = new Map([...globalUnits(ctx.app.db,environment)].filter(([key]) => key !== unitKey));
     const conflicts = conflictsFor(ctx, environment, globals);
     if (conflicts.length > 0) {
       const first = conflicts[0]!;
@@ -237,17 +234,15 @@ export function registerPolicyRoutes(router: Router): void {
    * revision — the two environments differ in exactly the ways a global policy expresses — so
    * moving it is this: explicit, diffed, and refused if it would break an API in the destination.
    */
-  router.add("POST", "/api/policy/global/copy-from", "session", async (ctx) => {
-    const user = requireAdmin(ctx, "the global policy tier is admin-only");
+  router.add("POST", "/api/policy/global/copy-from", admin("the global policy tier is admin-only"), async (ctx) => {
+    const user = ctx.user;
     const environment = environmentOf(ctx);
-    assertEnvironment(ctx, environment);
     const body = await readJson<{ from?: string; dryRun?: boolean }>(ctx);
-    const from = body.from ?? "";
-    assertEnvironment(ctx, from);
+    const from = assertEnvironment(ctx.app.config, body.from ?? "");
     if (from === environment) throw badRequest("from: must be a different environment");
 
-    const source = globalUnitsOf(ctx, from);
-    const target = globalUnitsOf(ctx, environment);
+    const source = globalUnits(ctx.app.db,from);
+    const target = globalUnits(ctx.app.db,environment);
     const changes: Array<{ unitKey: string; before: unknown; after: unknown }> = [];
     for (const [unitKey, after] of source) {
       const before = target.get(unitKey);
@@ -301,10 +296,9 @@ export function registerPolicyRoutes(router: Router): void {
    * The document that will actually be served, with the origin of every unit. The whole reason the
    * global tier is tolerable: an API's own page answers "why is this API rate limited".
    */
-  router.add("GET", "/api/resources/:id/policy/effective", "session", (ctx) => {
+  router.add("GET", "/api/resources/:id/policy/effective", READ, (ctx) => {
     const row = getResource(ctx, ctx.params.id!);
     const environment = environmentOf(ctx);
-    assertEnvironment(ctx, environment);
     const units = effectiveWithOrigin(ctx.app.db, row.id, environment);
     const stored = policyFor(ctx.app.db, row.id, environment);
     // `document` is what the gateway will be served, which is the question this endpoint exists to
@@ -312,14 +306,29 @@ export function registerPolicyRoutes(router: Router): void {
     // because "off" and "never configured" look identical from the document alone and are not the
     // same fact about a route.
     const document = activeDocument(stored as Record<string, unknown>);
-    return json({
-      environment,
+    const all = {
       document,
       disabled: disabledUnits(stored as Record<string, unknown>),
       units: units.filter((unit) => unit.unitKey !== DISABLED_KEY),
-      warnings: lintDocument(document, { environment }),
       // What an owner may do about a global unit: override it on this API, and nothing else.
       globalUnits: units.filter((unit) => unit.origin === "global").map((unit) => unit.unitKey),
+    };
+    if (can(ctx.user, row.application_id)) {
+      return json({ environment, ...all, warnings: lintDocument(document, { environment }) });
+    }
+    // Anybody may ask what calling this API takes — the subscribe wizard, the listing and the
+    // subscription page all do — but only the owner may see how it is wired: the rest of the
+    // document names credentials, certificates, header rules and upstream behaviour
+    // (api-edit-properties, "A per-environment detail is hidden from a non-owner"). The lint is the
+    // owner's to act on, so it goes with them.
+    return json({
+      environment,
+      document: Object.fromEntries(Object.entries(all.document).filter(([key]) => isConsumerUnit(key))),
+      disabled: all.disabled.filter(isConsumerUnit),
+      units: all.units.filter((unit) => isConsumerUnit(unit.unitKey)),
+      globalUnits: all.globalUnits.filter(isConsumerUnit),
+      warnings: [],
+      redacted: true,
     });
   });
 
@@ -330,8 +339,7 @@ export function registerPolicyRoutes(router: Router): void {
    * gave. The list design section 5.1 asks for: a downgrade is allowed, and being on this list is
    * the price.
    */
-  router.add("GET", "/api/validation/downgrades", "session", (ctx) => {
-    requireUser(ctx);
+  router.add("GET", "/api/validation/downgrades", READ, (ctx) => {
     const environment = ctx.url.searchParams.get("environment");
     const rows = ctx.app.db
       .query<
@@ -345,27 +353,20 @@ export function registerPolicyRoutes(router: Router): void {
           updated_by: string;
           updated_at: string;
         },
-        []
+        string[]
       >(
         `SELECT p.resource_id, r.name AS resource_name, r.api_version, r.kind, p.environment,
                 p.value_json, p.updated_by, p.updated_at
            FROM policy_entry p JOIN resource r ON r.id = p.resource_id
-          WHERE p.unit_key = 'validate'
+          WHERE ${VALIDATION_DOWNGRADED}${environment !== null ? " AND p.environment = ?" : ""}
           ORDER BY r.name, p.environment`,
       )
-      .all();
+      .all(...(environment !== null ? [environment] : []));
 
     const items = [];
     const names = displayNames(ctx.app.db, rows.map((row) => row.updated_by));
     for (const row of rows) {
-      if (environment !== null && row.environment !== environment) continue;
-      let unit: { request?: string; response?: string; downgradeReason?: string };
-      try {
-        unit = JSON.parse(row.value_json);
-      } catch {
-        continue;
-      }
-      if (unit.request === undefined || unit.request === "blocking") continue;
+      const unit = JSON.parse(row.value_json) as { request: string; response?: string; downgradeReason?: string };
       items.push({
         resourceId: row.resource_id,
         resourceName: `${row.resource_name} ${row.api_version}`,
@@ -420,15 +421,6 @@ export function registerPolicyRoutes(router: Router): void {
 
     return json({ items, unvalidatable });
   });
-}
-
-function globalUnitsOf(ctx: Ctx, environment: string): Map<string, unknown> {
-  const rows = ctx.app.db
-    .query<{ unit_key: string; value_json: string }, [string]>(
-      "SELECT unit_key, value_json FROM global_policy_entry WHERE environment = ? ORDER BY unit_key",
-    )
-    .all(environment);
-  return new Map(rows.map((row) => [row.unit_key, JSON.parse(row.value_json)]));
 }
 
 /** How many APIs in this environment attach the same unit themselves, and so ignore the global. */

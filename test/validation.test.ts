@@ -493,12 +493,12 @@ describe("SOAP bodies validate against the WSDL's inline schema", () => {
     return `<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>${inner}</s:Body></s:Envelope>`;
   }
 
-  async function soapWorld() {
+  async function soapWorld(policy: Record<string, unknown> = {}, reply =
+    envelope(`<tns:GetPetResponse xmlns:tns="urn:apim:petstore"><tns:petId>1</tns:petId><tns:name>doggie</tns:name><tns:status>available</tns:status></tns:GetPetResponse>`),
+  ) {
     const backend = startBackend(() =>
       new Response(
-        envelope(
-          `<tns:GetPetResponse xmlns:tns="urn:apim:petstore"><tns:petId>1</tns:petId><tns:name>doggie</tns:name><tns:status>available</tns:status></tns:GetPetResponse>`,
-        ),
+        reply,
         { headers: { "content-type": "text/xml; charset=utf-8" } },
       ),
     );
@@ -511,12 +511,14 @@ describe("SOAP bodies validate against the WSDL's inline schema", () => {
       policy: {
         "auth.subscriptionKey": { in: "header", name: "X-Api-Key" },
         rewrite: { stripBasePath: true },
+        ...policy,
       },
     });
     const dp = makeDp(cpServer.url, cp.token, cp.dir);
     await dp.start();
     if (!dp.client.table) throw new Error(`did not activate: ${dp.client.activationBlocked}`);
-    const call = (body: string) =>
+    /** A string is sent with its length; a stream is chunked, and declares none. */
+    const call = (body: string | ReadableStream<Uint8Array>) =>
       dp.fetchHttp(
         new Request(`http://gw${api.basePath}`, {
           method: "POST",
@@ -526,7 +528,8 @@ describe("SOAP bodies validate against the WSDL's inline schema", () => {
             soapaction: `"urn:apim:petstore:GetPet"`,
           },
           body,
-        }),
+          duplex: "half",
+        } as RequestInit),
         "127.0.0.1",
       );
     return {
@@ -577,6 +580,92 @@ describe("SOAP bodies validate against the WSDL's inline schema", () => {
     } finally {
       w.stop();
     }
+  });
+
+  test("blocking validation keeps inherited namespaces and refuses an incomplete envelope", async () => {
+    const world = await soapWorld();
+    try {
+      const request = envelope(`<tns:GetPetRequest><tns:petId>1</tns:petId></tns:GetPetRequest>`)
+        .replace("<s:Envelope", '<s:Envelope xmlns:tns="urn:apim:petstore"');
+      expect((await world.call(request)).status).toBe(200);
+      const response = await world.call(request.slice(0, request.indexOf("</tns:petId>")));
+      expect(response.status).toBe(400);
+      expect(await response.text()).toContain("unexpected end of document");
+      expect(world.backend.requests).toHaveLength(1);
+    } finally {
+      world.stop();
+    }
+  });
+
+  test("blocking response validation requires the operation's declared body element", async () => {
+    const request = envelope(`<tns:GetPetRequest xmlns:tns="urn:apim:petstore"><tns:petId>1</tns:petId></tns:GetPetRequest>`);
+    const world = await soapWorld({ validate: { response: "blocking" } }, request);
+    try {
+      const response = await world.call(request);
+      expect(response.status).toBe(502);
+      expect(await response.text()).toContain("expected the SOAP body element");
+    } finally {
+      world.stop();
+    }
+  });
+
+  describe("in warning mode, a chunked envelope streams on while its copy is sampled", () => {
+    // Over the envelope scan's 8 KiB prefix, so the scan finishes and the rest is still streaming.
+    const CAP = 16_384;
+    function chunked(text: string): ReadableStream<Uint8Array> {
+      const bytes = new TextEncoder().encode(text);
+      let offset = 0;
+      return new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (offset >= bytes.byteLength) return controller.close();
+          controller.enqueue(bytes.slice(offset, offset + 1024));
+          offset += 1024;
+        },
+      });
+    }
+    /** An envelope of about `size` bytes whose operation element is in the first few hundred. */
+    function padded(petId: string, size: number): string {
+      const head = envelope(
+        `<tns:GetPetRequest xmlns:tns="urn:apim:petstore"><tns:petId>${petId}</tns:petId></tns:GetPetRequest>`,
+      );
+      return `${head}<!--${"x".repeat(Math.max(0, size - head.length - 7))}-->`;
+    }
+    const warning = {
+      validate: {
+        request: "warning",
+        downgradeReason: "asserting what warning mode forwards",
+        always: { maxBodyBytes: CAP },
+        sample: { rate: 1 },
+      },
+    };
+
+    test("the backend gets the whole body, and a non-conforming one is observed rather than refused", async () => {
+      const w = await soapWorld(warning);
+      try {
+        const body = padded("seven", 12_000);
+        const response = await w.call(chunked(body));
+        expect(response.status).toBe(200);
+        expect(w.backend.requests).toHaveLength(1);
+        expect(w.backend.requests[0]!.body).toBe(body);
+        // The sample is validated off the request path.
+        for (let i = 0; i < 50 && w.dp.counters.snapshot().observed === 0; i++) await Bun.sleep(10);
+        expect(w.dp.counters.snapshot().observed).toBeGreaterThan(0);
+        expect(w.dp.counters.snapshot().rejected).toBe(0);
+      } finally {
+        w.stop();
+      }
+    });
+
+    test("a body over the cap is a 413, not an empty POST to the backend", async () => {
+      const w = await soapWorld(warning);
+      try {
+        const response = await w.call(chunked(padded("1", CAP * 2)));
+        expect(response.status).toBe(413);
+        expect(w.backend.requests.filter((r) => r.body === "")).toHaveLength(0);
+      } finally {
+        w.stop();
+      }
+    });
   });
 
   test("a rejection on a soap route is a fault carrying the real HTTP status", async () => {
@@ -670,6 +759,46 @@ describe("sampling", () => {
 });
 
 describe("the bounded validation pool and the blocking budget", () => {
+  test("blocking validation charges buffered bytes below the route limit", async () => {
+    const w = await world({ validate: { request: "blocking", response: "blocking" } });
+    try {
+      w.dp.budget.resize(64);
+      const response = await post(w, VALID_BODY);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ orderId: "ord_1" });
+      expect(w.backend.requests).toHaveLength(1);
+      expect(w.dp.budget.inUse).toBe(0);
+    } finally {
+      w.stop();
+    }
+  });
+
+  test("optional validation replays the prefix and remaining response after budget exhaustion", async () => {
+    const prefix = '{"orderId":"';
+    const suffix = 'x'.repeat(200) + '"}';
+    const w = await world({
+      validate: { request: "blocking", response: "warning", sample: { rate: 1 } },
+    }, () => new Response(new ReadableStream({
+      async start(controller) {
+        const encoder = new TextEncoder();
+        controller.enqueue(encoder.encode(prefix));
+        await Bun.sleep(20);
+        controller.enqueue(encoder.encode(suffix));
+        controller.close();
+      },
+    }), { headers: { "content-type": "application/json" } }));
+    try {
+      w.dp.budget.resize(64);
+      const response = await post(w, VALID_BODY);
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe(prefix + suffix);
+      expect(w.dp.counters.snapshot().sampleDropped).toBe(1);
+      expect(w.dp.budget.inUse).toBe(0);
+    } finally {
+      w.stop();
+    }
+  });
+
   test("a saturated pool drops the sample and counts it; the request is unaffected", async () => {
     const w = await world(
       {

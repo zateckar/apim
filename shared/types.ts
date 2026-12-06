@@ -131,8 +131,6 @@ export const INTEGRATION_EVENT_STATES = [
 ] as const;
 export type IntegrationEventState = (typeof INTEGRATION_EVENT_STATES)[number];
 
-export type PolicyOrigin = "local" | "seeded";
-
 /** Normalized API model (design section 4.1). Everything downstream reads this, not the upload. */
 export interface ApiModel {
   title: string;

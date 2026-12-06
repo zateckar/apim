@@ -1,5 +1,5 @@
-import type { App, Ctx } from "./router.ts";
-import { json, requireUser, Router } from "./router.ts";
+import type { App } from "./router.ts";
+import { json, READ, Router } from "./router.ts";
 import { assertCan } from "./api/common.ts";
 
 /**
@@ -228,8 +228,10 @@ export function registerNotificationRoutes(router: Router): void {
    * to one application, which is what the shell asks for — the bell counts what is unread *here*,
    * not across every application somebody happens to be a member of.
    */
-  router.add("GET", "/api/notifications", "session", (ctx: Ctx) => {
-    const user = requireUser(ctx);
+  // `?applicationId` is an optional narrowing, checked in the handler rather than declared: every
+  // other caller (no `applicationId`) reads their own scope instead of one named application.
+  router.add("GET", "/api/notifications", READ, (ctx) => {
+    const user = ctx.user;
     const applicationId = ctx.url.searchParams.get("applicationId");
     if (applicationId) assertCan(user, applicationId, "read this application's notifications");
     const asked = Number(ctx.url.searchParams.get("limit") ?? 50);

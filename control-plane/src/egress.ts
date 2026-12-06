@@ -8,6 +8,7 @@ import {
   ipv6ToBytes,
   mappedIpv4,
 } from "../../shared/net.ts";
+import { badRequest } from "./errors.ts";
 
 /**
  * Design section 5.3, as revised in v1.4.0: moving a URL out of policy does not close SSRF, because
@@ -324,6 +325,93 @@ export async function checkEgress(
   const denied = await resolvesIntoDeniedRange(url.hostname, scope.integrations.denyCidrs);
   if (denied) return [`${where}: resolves to ${denied.ip}, inside denied range ${denied.cidr}`];
   return [];
+}
+
+export interface BoundedFetchOptions {
+  /** Checked before anything is sent; `null` only when the caller already checked this exact URL. */
+  egress: { where: string; scope: EgressScope } | null;
+  fetchImpl: typeof fetch;
+  init?: Omit<RequestInit, "redirect" | "signal">;
+  timeoutMs: number;
+  /** Who is refused in the redirect message: "`subject` redirected to …". */
+  subject: string;
+  /** What a request that got no answer at all becomes. Thrown as returned. */
+  unreachable: (err: Error) => Error;
+}
+
+/**
+ * One outbound request to an owner-supplied URL, on design section 5.3's terms: `checkEgress`
+ * first, a redirect refused rather than followed, and a deadline. The spec import, A2A card
+ * discovery and the MCP handshake each wrote this out, and three copies of an SSRF boundary are
+ * three places for one of them to forget a step. What a non-2xx status means is left to the
+ * caller, because it differs: an import refuses it, card discovery tries the next location.
+ */
+export async function boundedFetch(url: string, options: BoundedFetchOptions): Promise<Response> {
+  if (options.egress) {
+    const errors = await checkEgress(url, options.egress.where, options.egress.scope);
+    if (errors.length > 0) throw badRequest(errors.join("; "));
+  }
+  let response: Response;
+  try {
+    response = await options.fetchImpl(url, {
+      ...options.init,
+      redirect: "manual",
+      signal: AbortSignal.timeout(options.timeoutMs),
+    });
+  } catch (err) {
+    throw options.unreachable(err as Error);
+  }
+  if (response.status >= 300 && response.status < 400) {
+    throw badRequest(
+      `${options.subject} redirected to ${response.headers.get("location") ?? "elsewhere"}; ` +
+        "redirects are never followed (design section 5.3)",
+    );
+  }
+  return response;
+}
+
+/**
+ * At most `maxBytes` of a body, and whether there was more; `null` when there is no body at all.
+ * The reader is cancelled at the cap, so an endless stream costs `maxBytes` and not the connection.
+ */
+export async function readCapped(
+  response: Response,
+  maxBytes: number,
+): Promise<{ bytes: Buffer; truncated: boolean } | null> {
+  const reader = response.body?.getReader();
+  if (!reader) return null;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  let truncated = false;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (size + value.byteLength > maxBytes) {
+      chunks.push(value.subarray(0, Math.max(0, maxBytes - size)));
+      truncated = true;
+      await reader.cancel().catch(() => {});
+      break;
+    }
+    chunks.push(value);
+    size += value.byteLength;
+  }
+  return { bytes: Buffer.concat(chunks), truncated };
+}
+
+/**
+ * The whole body as text, or a 400. A contract that stopped at the cap would be a different
+ * contract, so an import refuses what the playground merely truncates.
+ */
+export async function readBounded(
+  response: Response,
+  maxBytes: number,
+  what: string,
+  tooLarge = `${what} returned more than MAX_SPEC_BYTES (${maxBytes}) bytes`,
+): Promise<string> {
+  const read = await readCapped(response, maxBytes);
+  if (!read) throw badRequest(`${what} returned an empty body`);
+  if (read.truncated) throw badRequest(tooLarge);
+  return new TextDecoder().decode(read.bytes);
 }
 
 /**

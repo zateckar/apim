@@ -4,6 +4,8 @@ import {
   DISABLED_KEY,
   disabledUnits,
   MAX_TIMEOUT_MS,
+  type PolicyPhase,
+  type UnitCatalogueEntry,
 } from "../../../shared/policy";
 import { Field, Link, Modal, Notice } from "../components";
 import * as I from "./icons";
@@ -16,9 +18,11 @@ import * as I from "./icons";
  * Three properties are the point.
  *
  * **The catalogue drives it.** The unit list comes from `meta.policyUnits`, which is
- * `shared/policy.ts`'s `UNIT_CATALOGUE` — the same table the validator reads. A unit added to the
- * platform appears here without anybody editing this file, and the editor cannot offer something
- * the control plane will refuse.
+ * `shared/policy.ts`'s `UNIT_CATALOGUE` — derived from the same registry the validator reads — so
+ * a unit's title, description, default and place on the page need no edit here, and the editor
+ * cannot offer something the control plane will refuse. The page's sections used to be a second
+ * list of every unit kept in this file, which a new unit had to be added to by hand; the phase and
+ * the position within it are now fields of the unit's registry entry.
  *
  * **Order on the page is order at the gateway.** The sections are the pipeline — inbound,
  * upstream, outbound — and within a section the rows are in the order the units actually run. A
@@ -58,19 +62,9 @@ export const EMPTY_CATALOGUE: CredentialCatalogue = {
   registered: { secrets: [], hmacSchemes: [], issuers: [], tokenProviders: [] },
 };
 
-export interface UnitDef {
-  key: string;
-  title: string;
-  group: "identity" | "traffic" | "shape" | "backend" | "protocol";
-  description: string;
-  defaultValue: unknown;
-  appliesToKinds?: string[];
-  global: boolean;
-}
-
 // Category colour helps scan the catalogue; the title remains the identifier.
 const GROUP_ICONS = { identity: I.Shield, traffic: I.Activity, shape: I.Edit, backend: I.Server, protocol: I.Globe };
-function PolicyIcon({ group }: { group: UnitDef["group"] }) {
+function PolicyIcon({ group }: { group: UnitCatalogueEntry["group"] }) {
   const Icon = GROUP_ICONS[group];
   return <span className={`policy-category policy-category-${group}`} aria-hidden="true"><Icon size={18} /></span>;
 }
@@ -81,52 +75,31 @@ function PolicyIcon({ group }: { group: UnitDef["group"] }) {
  * page is actually asking — the order on screen has to be the order at the gateway or the list
  * teaches the wrong thing.
  *
- * A unit that straddles the boundary is filed where it is decided: `validate` and `cache` are
- * inbound even though both also touch the response, because that is where the request either
- * continues or does not.
+ * Which phase a unit is in, and where within it, is the unit's own registry entry (`phase`,
+ * `order` in `shared/policy.ts`); this list is only how each phase is headed on the page. It names
+ * every value of `PolicyPhase`, and `ui/test/policy-form.test.ts` holds it to that.
  */
-const PHASES: Array<{ id: string; label: string; note: string; units: string[] }> = [
-  {
-    id: "inbound",
-    label: "Inbound",
-    note: "on the request, before the backend is called",
-    units: [
-      "auth.subscriptionKey",
-      "auth.basic",
-      "auth.jwt",
-      "auth.introspection",
-      "auth.mtls",
-      "ipAllow",
-      "preconditions",
-      "cors",
-      "rateLimit",
-      "quota",
-      "concurrency",
-      "cache",
-      "validate",
-      "rewrite",
-      // Where rewrite runs, and in its place: it writes the upstream path and body.
-      "kafkaProduce",
-      "headers.request",
-      "transform",
-    ],
-  },
-  {
-    id: "upstream",
-    label: "Upstream",
-    note: "how the call to the backend is made",
-    units: ["backendAuth", "timeoutMs", "retries", "circuitBreaker", "passthrough"],
-  },
-  {
-    id: "outbound",
-    label: "Outbound",
-    note: "on the response, on the way back",
-    units: ["headers.response", "errorFormat"],
-  },
+export const PHASES: Array<{ id: PolicyPhase; label: string; note: string }> = [
+  { id: "inbound", label: "Inbound", note: "on the request, before the backend is called" },
+  { id: "upstream", label: "Upstream", note: "how the call to the backend is made" },
+  { id: "outbound", label: "Outbound", note: "on the response, on the way back" },
 ];
 
-function phaseOf(unitKey: string): string {
-  return PHASES.find((phase) => phase.units.includes(unitKey))?.id ?? "inbound";
+/**
+ * One phase's units from `units`, in the order the gateway runs them.
+ *
+ * The catalogue arrives from the running control plane, not the bundle, so a portal built ahead of
+ * a control-plane restart can be handed entries without `phase`. Those are filed last under
+ * inbound rather than dropped: a card missing from the page would read as a policy that is not
+ * attached.
+ */
+export function unitsInPhase<T extends Pick<UnitCatalogueEntry, "phase" | "order">>(
+  units: T[],
+  phase: PolicyPhase,
+): T[] {
+  return units
+    .filter((unit) => (unit.phase ?? "inbound") === phase)
+    .sort((a, b) => (a.order ?? Infinity) - (b.order ?? Infinity));
 }
 
 /**
@@ -525,7 +498,7 @@ export function PolicyForm({
   value: string;
   onChange: (value: string) => void;
   disabled: boolean;
-  units: UnitDef[];
+  units: UnitCatalogueEntry[];
   kind: string;
   isAdmin: boolean;
   instances: number;
@@ -561,7 +534,10 @@ export function PolicyForm({
   }
 
   const offered = units.filter((unit) => !unit.appliesToKinds || unit.appliesToKinds.includes(kind));
-  const known = new Set(offered.map((unit) => unit.key));
+  // A document may carry a key this build's registry does not (a promotion from a newer control
+  // plane, or a hand-edited document) — `attached` is unwidened `string[]`, so `known` has to be
+  // one too, or an unrecognised key would fail to compile rather than render as unrecognised.
+  const known = new Set<string>(offered.map((unit) => unit.key));
   const attached = attachedKeys(document).filter((key) => key !== DISABLED_KEY);
   /** Units in the document that this build has no card for: shown, never silently dropped. */
   const unrecognised = attached.filter((key) => !known.has(key));
@@ -620,11 +596,9 @@ export function PolicyForm({
       )}
 
       {PHASES.map((phase) => {
-        // Sorted by the phase's own list, so the page reads top to bottom in the order the
-        // gateway runs them rather than in the order somebody happened to add them.
-        const section = cards
-          .filter((unit) => phaseOf(unit.key) === phase.id)
-          .sort((a, b) => phase.units.indexOf(a.key) - phase.units.indexOf(b.key));
+        // Sorted by each unit's declared position, so the page reads top to bottom in the order
+        // the gateway runs them rather than in the order somebody happened to add them.
+        const section = unitsInPhase(cards, phase.id);
         if (section.length === 0) return null;
         return (
           <div className="policy-section" key={phase.id}>
@@ -706,9 +680,7 @@ export function PolicyForm({
           {/* Grouped by pipeline phase, the same way the attached list is: a policy that appears
               under Inbound when you add it should not appear under something else afterwards. */}
           {PHASES.map((phase) => {
-            const section = available
-              .filter((unit) => phaseOf(unit.key) === phase.id)
-              .sort((a, b) => phase.units.indexOf(a.key) - phase.units.indexOf(b.key));
+            const section = unitsInPhase(available, phase.id);
             if (section.length === 0) return null;
             return (
               <div key={phase.id}>
@@ -782,7 +754,7 @@ function PolicyCard({
   onCertificate,
   catalogue,
 }: {
-  unit: UnitDef;
+  unit: UnitCatalogueEntry;
   value: unknown;
   summary: string | null;
   enabled: boolean;

@@ -1,4 +1,4 @@
-import { createPublicKey, verify as verifySignature } from "node:crypto";
+import { constants, createPublicKey, verify as verifySignature } from "node:crypto";
 
 /**
  * The JWT primitives both planes need, in one place.
@@ -36,14 +36,14 @@ export interface JwkKey {
  */
 export const ALG_TO_HASH: Record<
   string,
-  { hash: string; padding?: number; dsaEncoding?: "ieee-p1363" }
+  { hash: string; pss?: true; dsaEncoding?: "ieee-p1363" }
 > = {
   RS256: { hash: "sha256" },
   RS384: { hash: "sha384" },
   RS512: { hash: "sha512" },
-  PS256: { hash: "sha256", padding: 1 },
-  PS384: { hash: "sha384", padding: 1 },
-  PS512: { hash: "sha512", padding: 1 },
+  PS256: { hash: "sha256", pss: true },
+  PS384: { hash: "sha384", pss: true },
+  PS512: { hash: "sha512", pss: true },
   ES256: { hash: "sha256", dsaEncoding: "ieee-p1363" },
   ES384: { hash: "sha384", dsaEncoding: "ieee-p1363" },
   ES512: { hash: "sha512", dsaEncoding: "ieee-p1363" },
@@ -177,7 +177,7 @@ export async function verifyJwtSignature(
       Buffer.from(decoded.signingInput, "utf8"),
       {
         key,
-        ...(spec.padding ? { padding: spec.padding, saltLength: 32 } : {}),
+        ...(spec.pss ? { padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: constants.RSA_PSS_SALTLEN_DIGEST } : {}),
         ...(spec.dsaEncoding ? { dsaEncoding: spec.dsaEncoding } : {}),
       } as never,
       decoded.signature,
@@ -223,10 +223,6 @@ export function claimAt(claims: Record<string, unknown>, path: string): unknown 
 }
 
 /** A claim that should be a list of strings, tolerating the single-string shape some IdPs use. */
-export function stringListAt(claims: Record<string, unknown>, path: string): string[] {
-  return listOfStrings(claimAt(claims, path));
-}
-
 function listOfStrings(value: unknown): string[] {
   if (Array.isArray(value)) return value.filter((v): v is string => typeof v === "string");
   if (typeof value === "string") return value.split(/\s+/).filter(Boolean);

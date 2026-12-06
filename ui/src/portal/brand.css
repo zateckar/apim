@@ -567,7 +567,7 @@ a { color: inherit; text-decoration: none; }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px;
 }
 
-/* --- API testing playground (Edit › Playground tab) — APIM Test-console style --- */
+/* --- API testing playground (Edit › Playground tab): operations list beside a request console --- */
 .pg { display: flex; flex-direction: column; gap: 12px; padding: 16px 0; }
 
 /* Two-pane: operations list (left) + request console (right) */
@@ -602,7 +602,7 @@ a { color: inherit; text-decoration: none; }
 .pg-body { width: 100%; resize: vertical; }
 .pg-keyhint { font-size: 11.5px; color: var(--fg-subtle); margin-top: 4px; }
 
-/* APIM-style key/value rows */
+/* Key/value rows: the playgrounds' headers and parameters */
 .pg-kv { display: flex; flex-direction: column; gap: 6px; }
 .pg-kv-row { display: flex; align-items: center; gap: 8px; }
 .pg-kv-key { flex: 0 0 34%; }
@@ -2562,7 +2562,7 @@ a { color: inherit; text-decoration: none; }
   color: var(--fg-faint);
 }
 
-/* Failed state — the env's catalog fetch errored (APIM timeout / 429 / 5xx),
+/* Failed state — the env's catalog fetch errored (timeout / 429 / 5xx),
    so availability is UNKNOWN, not "unavailable". Red fill + red label signals
    a platform problem (not the user's fault); the button carries the error
    detail in its title and is non-interactive. */
@@ -2643,10 +2643,10 @@ a { color: inherit; text-decoration: none; }
 .field textarea { font-family: var(--font-mono); font-size: 12px; min-height: 120px; resize: vertical; }
 .field .hint { font-size: 11.5px; color: var(--fg-subtle); }
 /* A read-only value rendered as plain text (no input chrome) — used for
-   auto-generated / computed values like the Agent ID and the APIM endpoint
+   auto-generated / computed values like the Agent ID and the gateway endpoint
    URLs, so they read as facts rather than editable fields. */
 .ro-value { font-family: var(--font-mono); font-size: 12.5px; color: var(--fg); word-break: break-all; padding: 2px 0; user-select: text; }
-/* A labelled read-only endpoint (agent call vs agent card) inside the APIM
+/* A labelled read-only endpoint (agent call vs agent card) inside the gateway
    endpoint section — a small caption over the URL so the two are clearly
    distinct rather than two bare lines. */
 .endpoint-row .lbl { font-size: 11px; color: var(--fg-subtle); text-transform: uppercase; letter-spacing: 0.04em; font-weight: 500; display: block; margin-bottom: 4px; }
@@ -3518,7 +3518,7 @@ a { color: inherit; text-decoration: none; }
 .fixme-errors-first li { margin: 3px 0; }
 .fixme-errors-first-host { font-size: 11px; color: var(--fg-muted); }
 
-/* Runs history (Azure DevOps build history — see FixMeHistory). */
+/* FixMe's runs history. */
 .fixme-history { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 12px; }
 .fixme-history-head { font-weight: 600; margin-bottom: 8px; }
 .fixme-history-hint { font-weight: 400; font-size: 12px; color: var(--fg-muted); }

@@ -81,6 +81,23 @@ variant uses and letting the rest of the spine work unchanged.
 - AND resolution SHALL happen after authentication and authorization, because parsing a body is
   work an unauthenticated caller must not be able to cause
 
+### Requirement: Name a refusal in JSON-RPC's own terms
+
+#### Scenario: The gateway refuses an RPC call
+
+- GIVEN a single-endpoint route whose error format is `jsonrpc`
+- WHEN the gateway refuses the call itself
+- THEN the response SHALL carry the real HTTP status and a JSON-RPC error body
+- AND the error code SHALL name what was wrong:
+  - `-32700` for a body that is not JSON, including one past a bound the gateway will not parse beyond
+  - `-32600` for JSON that is not a single request, such as a batch or a missing `"jsonrpc": "2.0"`
+  - `-32602` for a request whose `params` fail validation
+  - `-32601` for a method or tool the API does not declare
+- AND only where the refusal names no code of its own SHALL the code follow from the status
+- AND the reason SHALL be that all of the first three are 400s, and a client reads the code, not the
+  status, to know which of its own mistakes to fix
+- AND the `id` SHALL be the request's once the body has been parsed, and `null` before
+
 ### Requirement: The gateway serves the agent card itself, rewritten
 
 #### Scenario: A consumer fetches the agent card

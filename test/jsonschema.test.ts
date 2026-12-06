@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { JsonError, readJsonBounded } from "../shared/json-reader.ts";
+import { checkJsonBounded, JsonError, readJsonBounded } from "../shared/json-reader.ts";
 import {
   coerceParameter,
   formatError,
@@ -37,11 +37,41 @@ describe("the bounded JSON reader (design section 5.1 `always`)", () => {
     expect(readJsonBounded(text)).toEqual(JSON.parse(text));
   });
 
+  test("materializes bounded numbers with native JSON rounding", () => {
+    for (const text of ["0", "-0", "-3456", "999999999999999", "1000000000000000",
+      "9007199254740993", "-9007199254740993", "2.2250738585072014e-308", "1e400", "-0.0"]) {
+      expect(Object.is(readJsonBounded(text), JSON.parse(text))).toBe(true);
+      expect(checkJsonBounded(text)).toBeUndefined();
+    }
+  });
+
   test("refuses duplicate keys, which JSON.parse silently collapses", () => {
     expect(JSON.parse('{"a":1,"a":2}')).toEqual({ a: 2 });
     expect(() => readJsonBounded('{"a":1,"a":2}')).toThrow(/duplicate object key "a"/);
     // The policy is a setting, because a backend that tolerates them may need to be reached.
     expect(readJsonBounded('{"a":1,"a":2}', { duplicateKeys: "last-wins" })).toEqual({ a: 2 });
+  });
+
+  test("recognizes decoded duplicate keys when the object grows past two names", () => {
+    const text = '{"rows":[{"":1,"other":2,"\\u006fther":3}]}';
+    for (const scan of [checkJsonBounded, readJsonBounded]) {
+      expect(() => scan(text)).toThrow(expect.objectContaining({
+        path: "/rows/0", offset: text.indexOf('"\\u006fther"'),
+      }));
+    }
+    expect(checkJsonBounded('{"":1,"other":2,"third":3,"fourth":4}')).toBeUndefined();
+    expect(readJsonBounded(text, { duplicateKeys: "last-wins" })).toEqual(JSON.parse(text));
+  });
+
+  test("reads the prototype accessor name as a literal JSON key", () => {
+    const text = '{"__proto__":{"field":1}}';
+    const result = readJsonBounded(text) as Record<string, unknown>;
+    expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
+    expect(Object.keys(result)).toEqual(["__proto__"]);
+    expect(result["__proto__"]).toEqual({ field: 1 });
+    const repeated = '{"__proto__":1,"\\u005f_proto__":2}';
+    expect(() => readJsonBounded(repeated)).toThrow(/duplicate object key "__proto__"/);
+    expect(readJsonBounded(repeated, { duplicateKeys: "last-wins" })).toEqual(JSON.parse(repeated));
   });
 
   test("bounds depth, array length and object width", () => {
@@ -57,6 +87,47 @@ describe("the bounded JSON reader (design section 5.1 `always`)", () => {
     expect(() => readJsonBounded("{")).toThrow(JsonError);
   });
 
+  test("long string runs retain escape semantics and error offsets", () => {
+    const prefix = '"' + "z".repeat(12_000);
+    const text = prefix + '\\"\\u00e9' + "a".repeat(300) + '"';
+    expect(readJsonBounded(text)).toBe(JSON.parse(text));
+    try {
+      readJsonBounded(prefix + '\n"');
+      throw new Error("expected a throw");
+    } catch (error) {
+      expect(error).toBeInstanceOf(JsonError);
+      expect((error as JsonError).offset).toBe(prefix.length);
+    }
+    expect(() => readJsonBounded(prefix)).toThrow("unterminated string");
+  });
+
+  test("long runs stop on the first escape or forbidden character in both scan modes", () => {
+    const run = "é😀".repeat(60);
+    const prefix = '{"description":"' + run + '\\t' + run;
+    const valid = prefix + '\\u0000\\\"' + run + '"}';
+    expect(readJsonBounded(valid)).toEqual(JSON.parse(valid));
+    expect(checkJsonBounded(valid)).toBeUndefined();
+    for (const scan of [checkJsonBounded, readJsonBounded]) {
+      for (const suffix of ['\u0001"}', '\\', '']) {
+        expect(() => scan(prefix + suffix)).toThrow(expect.objectContaining({
+          offset: prefix.length + Number(suffix === "\\"),
+        }));
+      }
+    }
+  });
+
+  test("preserves string escapes and offsets at the value scan boundary", () => {
+    for (const length of [7, 8, 9]) {
+      const prefix = '"' + "a".repeat(length);
+      const escaped = prefix + '\\"tail"';
+      expect(readJsonBounded(escaped)).toBe(JSON.parse(escaped));
+      expect(checkJsonBounded(escaped)).toBeUndefined();
+      expect(() => checkJsonBounded(prefix + '\u0001"')).toThrow(expect.objectContaining({
+        offset: prefix.length,
+      }));
+    }
+  });
+
   test("reports a JSON pointer to the offending value", () => {
     try {
       readJsonBounded('{"pets":[{"id":1},{"id":[1,2,3]}]}', { maxArrayLength: 2 });
@@ -65,9 +136,63 @@ describe("the bounded JSON reader (design section 5.1 `always`)", () => {
       expect((err as JsonError).path).toBe("/pets/1/id");
     }
   });
+
+  test("escapes slashes and tildes in error pointers", () => {
+    try {
+      readJsonBounded('{"a~/b":[1,2]}', { maxArrayLength: 1 });
+      throw new Error("expected a throw");
+    } catch (error) {
+      expect((error as JsonError).path).toBe("/a~0~1b");
+    }
+  });
+
+  test("checks large JSON without materializing it and preserves structural failures", () => {
+    const text = JSON.stringify({ "a~/b": [{ id: 1, body: "é".repeat(200_000) }, { id: 2 }] });
+    expect(checkJsonBounded(text)).toBeUndefined();
+    for (const scan of [checkJsonBounded, readJsonBounded]) {
+      expect(() => scan(text, { maxArrayLength: 1 })).toThrow(expect.objectContaining({ path: "/a~0~1b" }));
+      expect(() => scan(text, { maxDepth: 3 })).toThrow(expect.objectContaining({ path: "/a~0~1b/0/id" }));
+      expect(() => scan(text, { maxObjectKeys: 1 })).toThrow(expect.objectContaining({ path: "/a~0~1b/0" }));
+      expect(() => scan('{"__proto__":1,"\\u005f_proto__":2}')).toThrow(/duplicate object key/);
+      expect(() => scan('{"__proto__":1,"\\u005f_proto__":2}', { duplicateKeys: "last-wins" })).not.toThrow();
+      expect(() => scan(text.slice(0, -1) + ',"bad":"\\u00pz"}')).toThrow(/invalid \\u escape/);
+    }
+  });
 });
 
 describe("the JSON Schema subset", () => {
+  test("reports escaped branch and sibling pointers while walking nested values", () => {
+    const result = check({
+      properties: {
+        "items/~": { items: { anyOf: [
+          { properties: { "a/": { type: "integer" } } },
+          { required: ["~b"] },
+        ] } },
+        "next/~": { type: "integer" },
+      },
+    }, { "items/~": [{ "a/": "bad" }], "next/~": false });
+    expect(result.issues.map(({ path, rule }) => ({ path, rule }))).toEqual([
+      { path: "/items~1~0/0", rule: "anyOf" },
+      { path: "/next~1~0", rule: "type" },
+    ]);
+    expect(result.issues[0]?.message).toContain("/items~1~0/0/a~1: expected integer");
+    expect(result.issues[0]?.message).toContain("/items~1~0/0/~0b: required property");
+  });
+
+  test("string limits count supplementary characters and preserve lone surrogates", () => {
+    const schema = { type: "string", minLength: 4, maxLength: 4 };
+    expect(check(schema, "a🙂\ud800🙂").ok).toBe(true);
+    expect(check(schema, "a🙂🙂").issues[0]?.rule).toBe("minLength");
+    expect(check(schema, "aaaa🙂").issues[0]?.rule).toBe("maxLength");
+  });
+
+  test("literal object property names participate in schemas and equality", () => {
+    const schema = JSON.parse('{"type":"object","properties":{"__proto__":{"type":"integer"}},"additionalProperties":false}');
+    expect(check(schema, readJsonBounded('{"__proto__":1}')).ok).toBe(true);
+    expect(check(schema, readJsonBounded('{"__proto__":"one"}')).issues[0]?.rule).toBe("type");
+    expect(check({ const: {} }, readJsonBounded('{"__proto__":1}')).issues[0]?.rule).toBe("const");
+    expect(check({ uniqueItems: true }, readJsonBounded('[{}, {"__proto__":1}]')).ok).toBe(true);
+  });
   test("type, including the integer/number distinction", () => {
     expect(check({ type: "integer" }, 3).ok).toBe(true);
     expect(check({ type: "integer" }, 3.5).ok).toBe(false);

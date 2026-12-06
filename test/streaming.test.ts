@@ -212,15 +212,16 @@ interface WsWorld {
 }
 
 /** A backend that speaks WebSocket, and records the upgrade request so headers stay assertable. */
-function wsBackend() {
+function wsBackend(beforeUpgrade?: () => Promise<void>) {
   const upgrades: Array<Record<string, string>> = [];
   const received: string[] = [];
   const sockets: Array<ServerWebSocket<undefined>> = [];
   const server = Bun.serve<undefined, never>({
     port: 0,
     idleTimeout: 30,
-    fetch(req, server) {
+    async fetch(req, server) {
       upgrades.push({ ...Object.fromEntries(req.headers), ":path": new URL(req.url).pathname });
+      if (beforeUpgrade) await beforeUpgrade();
       if (server.upgrade(req)) return undefined;
       return new Response("expected a websocket upgrade", { status: 400 });
     },
@@ -245,10 +246,10 @@ function wsBackend() {
 
 async function wsWorld(
   passthrough: Record<string, unknown>,
-  options: { dp?: Partial<DpConfig>; policy?: Record<string, unknown> } = {},
+  options: { dp?: Partial<DpConfig>; policy?: Record<string, unknown>; beforeUpgrade?: () => Promise<void> } = {},
 ): Promise<WsWorld> {
   const basePath = `/w-${++seq}`;
-  const backend = wsBackend();
+  const backend = wsBackend(options.beforeUpgrade);
   const cpServer = serveCp(cp);
   const api = await publishApi(cp, {
     backendUrl: backend.url,
@@ -416,6 +417,35 @@ describe("§5.8's exclusion table, at write time", () => {
 // --------------------------------------------------------------------------- SSE
 
 describe("passthrough.sse", () => {
+  test("the HTTP deadline ends at admission and stream policy governs the live socket", async () => {
+    const source = eventSource();
+    const timeoutMs = 250;
+    const w = await sseWorld(
+      { sse: true, streamIdleTimeoutSec: 2 },
+      () => source.response(),
+      { policy: { timeoutMs } },
+    );
+    const gateway = startDataPlane(w.dp);
+    try {
+      const response = await fetch(`http://127.0.0.1:${gateway.port}${w.basePath}/events`, {
+        headers: { "x-api-key": w.key },
+      });
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      expect(await chunk(reader)).toBe(PREAMBLE);
+      expect(w.dp.gate.inFlight).toBe(0);
+      expect(w.dp.streams.snapshot().open).toBe(1);
+      await Bun.sleep(timeoutMs + 50);
+      source.send("data: after deadline\n\n");
+      expect(await chunk(reader)).toBe("data: after deadline\n\n");
+      source.end();
+      expect(await chunk(reader)).toBeNull();
+    } finally {
+      gateway.stop(true);
+      w.stop();
+    }
+  });
+
   test("an event reaches the client before the backend has finished the stream", async () => {
     const source = eventSource();
     const w = await sseWorld({ sse: true }, () => source.response());
@@ -673,6 +703,43 @@ describe("passthrough.sse", () => {
 // --------------------------------------------------------------------------- WebSocket
 
 describe("passthrough.websocket", () => {
+  test("a stalled upstream upgrade closes when its route's deadline expires", async () => {
+    const handshake = Promise.withResolvers<void>();
+    const w = await wsWorld({ websocket: true }, {
+      beforeUpgrade: () => handshake.promise,
+      policy: { timeoutMs: 200 },
+    });
+    try {
+      const client = wsClient(`${w.url}/ws?key=${w.key}`);
+      await client.opened;
+      expect(await client.closed).toEqual({ code: 1011, reason: "backend-timeout" });
+      expect(w.dp.streams.snapshot().open).toBe(0);
+    } finally {
+      handshake.resolve();
+      w.stop();
+    }
+  });
+
+  test("a pending upstream upgrade cannot queue more than its byte budget", async () => {
+    const handshake = Promise.withResolvers<void>();
+    const w = await wsWorld({ websocket: true }, {
+      beforeUpgrade: () => handshake.promise,
+    });
+    try {
+      const client = wsClient(`${w.url}/ws?key=${w.key}`);
+      await client.opened;
+      const message = new Uint8Array(700 * 1024);
+      client.socket.send(message);
+      client.socket.send(message);
+      expect(await client.closed).toEqual({ code: 1013, reason: "backpressure" });
+      expect(w.dp.streams.snapshot().open).toBe(0);
+      expect(w.dp.streams.snapshot().closed.backpressure).toBe(1);
+    } finally {
+      handshake.resolve();
+      w.stop();
+    }
+  });
+
   test("the upgrade runs the request pipeline first: no key, no socket", async () => {
     const w = await wsWorld({ websocket: true });
     try {

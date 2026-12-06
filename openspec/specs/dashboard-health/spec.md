@@ -151,6 +151,9 @@ there has been. Plus the telemetry both read from.
 - WHEN it renders below the matrix
 - THEN what configuration each gateway's replicas are running, and anything one has refused, SHALL
   be shown to administrators only
+- AND the gate SHALL be on the server as well: `GET /api/targets/:environment/instances`, which lists
+  each replica with its process report, SHALL be an administrator's read, as `/api/telemetry/instances`
+  is. A member keeps the counts `/api/environments` carries
 - AND the replicas SHALL be listed under the gateway they belong to, each gateway a section of its
   environment's panel with its sync state, whether it is paused, its routes and its digest, because a
   disagreement between replicas lives in one gateway rather than in the environment

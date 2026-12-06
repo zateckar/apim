@@ -25,18 +25,21 @@ import {
   parseAnchor,
 } from "../trust-store.ts";
 import {
+  admin,
   badRequest,
   conflict,
   forbidden,
   json,
   notFound,
+  owner,
+  ownerInBody,
+  READ,
   readJson,
-  requireAdmin,
-  requireUser,
   Router,
   type Ctx,
+  type SessionCtx,
 } from "../router.ts";
-import { assertCan, environmentOf, getResource, touch } from "./common.ts";
+import { assertEnvironment, assertName, environmentOf, getResource, touch } from "./common.ts";
 
 /**
  * Trust, in the two directions it runs (design sections 4.3 and 5.4).
@@ -76,10 +79,33 @@ function parseOrRefuse(input: Partial<DenyRuleDraft>): DenyRuleDraft {
 
 // `requireAdmin` moved to `router.ts` in v5, where all seven admin carve-outs now live.
 
+interface CertificateRow {
+  id: string;
+  application_id: string;
+  environment: string;
+  name: string;
+  thumbprint: string;
+  subject: string;
+  not_after: string;
+}
+
+/** The owner resolver for every route under `/api/certificates/:id` — a missing certificate is a
+ * `404` from here, before any ownership is judged. */
+function certificateById(ctx: { app: { db: import("../db.ts").DB } }, id: string): CertificateRow {
+  const row = ctx.app.db
+    .query<CertificateRow, [string]>(
+      `SELECT id, application_id, environment, name, thumbprint, subject, not_after
+         FROM certificate WHERE id = ?`,
+    )
+    .get(id);
+  if (!row) throw notFound(`no certificate ${id}`);
+  return row;
+}
+
 export function registerTrustRoutes(router: Router): void {
   // ---------------------------------------------------------------- certificates (section 4.3)
 
-  router.add("GET", "/api/certificates", "session", (ctx) => {
+  router.add("GET", "/api/certificates", READ, (ctx) => {
     const environment = environmentOf(ctx);
     const rows = ctx.app.db
       .query<
@@ -128,8 +154,13 @@ export function registerTrustRoutes(router: Router): void {
     });
   });
 
-  router.add("POST", "/api/certificates", "session", async (ctx) => {
-    const user = requireUser(ctx);
+  const newCertificateOwner = ownerInBody<{ applicationId?: string }>(
+    "upload a certificate for this application",
+    (body) => body.applicationId,
+  );
+
+  router.add("POST", "/api/certificates", newCertificateOwner, async (ctx) => {
+    const user = ctx.user;
     const body = await readJson<{
       environment?: string;
       applicationId?: string;
@@ -139,16 +170,9 @@ export function registerTrustRoutes(router: Router): void {
       keyPem?: string;
     }>(ctx, 1024 * 1024);
 
-    const environment = body.environment ?? environmentOf(ctx);
-    if (!ctx.app.config.promotionChain.includes(environment)) {
-      throw badRequest(`unknown environment "${environment}"`);
-    }
+    const environment = assertEnvironment(ctx.app.config, body.environment ?? environmentOf(ctx));
     const applicationId = body.applicationId ?? "";
-    assertCan(user, applicationId, "upload a certificate for this application");
-    const name = body.name ?? "";
-    if (!/^[a-z0-9][a-z0-9-]{1,60}$/.test(name)) {
-      throw badRequest("name: expected 2-61 lowercase letters, digits or hyphens");
-    }
+    const name = assertName(body.name);
 
     let parsed;
     try {
@@ -245,27 +269,14 @@ export function registerTrustRoutes(router: Router): void {
    *  - **an already-expired certificate**, for the same reason `GET /api/gateway/certificates/:id`
    *    refuses to hand one out.
    */
-  router.add("POST", "/api/certificates/:id/renew", "session", async (ctx) => {
-    const user = requireUser(ctx);
-    const row = ctx.app.db
-      .query<
-        {
-          id: string;
-          application_id: string;
-          environment: string;
-          name: string;
-          thumbprint: string;
-          subject: string;
-          not_after: string;
-        },
-        [string]
-      >(
-        `SELECT id, application_id, environment, name, thumbprint, subject, not_after
-           FROM certificate WHERE id = ?`,
-      )
-      .get(ctx.params.id!);
-    if (!row) throw notFound(`no certificate ${ctx.params.id}`);
-    assertCan(user, row.application_id, "renew this certificate");
+  const certificateOwner = (ctx: SessionCtx) => certificateById(ctx, ctx.params.id!).application_id;
+
+  router.add("POST", "/api/certificates/:id/renew", owner("renew this certificate", certificateOwner), async (ctx) => {
+    const user = ctx.user;
+    // Read once, before the body: the checks below and the `WHERE` guard on the `UPDATE` are made
+    // against this same snapshot, so a renewal that started against stale material is refused
+    // rather than silently overwriting a faster one (see the block comment above).
+    const row = certificateById(ctx, ctx.params.id!);
 
     const body = await readJson<{ certPem?: string; chainPem?: string | null; keyPem?: string }>(
       ctx,
@@ -305,11 +316,15 @@ export function registerTrustRoutes(router: Router): void {
     }
 
     const at = nowIso();
-    ctx.app.db.run(
+    // Over the material the checks above were made against, and nothing else: "must extend the
+    // runway" was decided on the `not_after` read before the body, and two renewals in flight
+    // together both passed it — the slower one replacing newer material with a shorter-lived
+    // certificate (`formal/Formal/StaleWrite.lean`, `monotone`).
+    const { changes } = ctx.app.db.run(
       `UPDATE certificate
           SET cert_pem = ?, chain_pem = ?, key_enc = ?, thumbprint = ?, issuer = ?,
               not_before = ?, not_after = ?, created_by = ?, created_at = ?
-        WHERE id = ?`,
+        WHERE id = ? AND thumbprint = ? AND not_after = ?`,
       [
         parsed.certPem,
         parsed.chainPem,
@@ -321,8 +336,16 @@ export function registerTrustRoutes(router: Router): void {
         user.id,
         at,
         row.id,
+        row.thumbprint,
+        row.not_after,
       ],
     );
+    if (changes === 0) {
+      throw conflict(
+        `${row.name} was renewed or removed while this renewal was being made — reload it and ` +
+          "check whether this certificate still extends the runway",
+      );
+    }
 
     const used = bindingsUsing(ctx, row.id);
     writeAudit(ctx.app.db, {
@@ -359,15 +382,9 @@ export function registerTrustRoutes(router: Router): void {
     });
   });
 
-  router.add("DELETE", "/api/certificates/:id", "session", (ctx) => {
-    const user = requireUser(ctx);
-    const row = ctx.app.db
-      .query<{ id: string; application_id: string; name: string; environment: string }, [string]>(
-        "SELECT id, application_id, name, environment FROM certificate WHERE id = ?",
-      )
-      .get(ctx.params.id!);
-    if (!row) throw notFound(`no certificate ${ctx.params.id}`);
-    assertCan(user, row.application_id, "delete this certificate");
+  router.add("DELETE", "/api/certificates/:id", owner("delete this certificate", certificateOwner), (ctx) => {
+    const user = ctx.user;
+    const row = certificateById(ctx, ctx.params.id!);
 
     // Deleting one a binding still names would break that route's next handshake, with nothing on
     // the route to say why. The binding has to be changed first.
@@ -398,8 +415,7 @@ export function registerTrustRoutes(router: Router): void {
    * owner's decision, and deciding *whose* certificates verify is the same decision seen from the
    * other side.
    */
-  router.add("GET", "/api/trust/anchors", "session", (ctx) => {
-    requireAdmin(ctx, "the trust store is admin-only (design section 5.4)");
+  router.add("GET", "/api/trust/anchors", admin("the trust store is admin-only (design section 5.4)"), (ctx) => {
     const environment = environmentOf(ctx);
     const includeRemoved = ctx.url.searchParams.get("includeRemoved") === "1";
     const now = Date.now();
@@ -444,8 +460,7 @@ export function registerTrustRoutes(router: Router): void {
   });
 
   /** Parse only. Nothing is stored, so an admin can see what they are about to trust. */
-  router.add("POST", "/api/trust/anchors/preview", "session", async (ctx) => {
-    requireAdmin(ctx, "the trust store is admin-only (design section 5.4)");
+  router.add("POST", "/api/trust/anchors/preview", admin("the trust store is admin-only (design section 5.4)"), async (ctx) => {
     const body = await readJson<{ pem?: string }>(ctx, 64 * 1024);
     const parsed = parseAnchorOrRefuse(body.pem ?? "");
     return json({
@@ -461,14 +476,11 @@ export function registerTrustRoutes(router: Router): void {
     });
   });
 
-  router.add("POST", "/api/trust/anchors", "session", async (ctx) => {
-    const user = requireAdmin(ctx, "registering a trust anchor is admin-only (design section 5.4)");
+  router.add("POST", "/api/trust/anchors", admin("registering a trust anchor is admin-only (design section 5.4)"), async (ctx) => {
+    const user = ctx.user;
     const body = await readJson<{ environment?: string; name?: string; pem?: string }>(ctx, 64 * 1024);
-    const environment = environmentIn(ctx, body.environment ?? environmentOf(ctx));
-    const name = body.name ?? "";
-    if (!/^[a-z0-9][a-z0-9-]{1,60}$/.test(name)) {
-      throw badRequest("name: expected 2-61 lowercase letters, digits or hyphens");
-    }
+    const environment = assertEnvironment(ctx.app.config, body.environment ?? environmentOf(ctx));
+    const name = assertName(body.name);
     const parsed = parseAnchorOrRefuse(body.pem ?? "");
     assertAnchorRoom(ctx, environment);
 
@@ -533,8 +545,8 @@ export function registerTrustRoutes(router: Router): void {
     );
   });
 
-  router.add("DELETE", "/api/trust/anchors/:id", "session", (ctx) => {
-    const user = requireAdmin(ctx, "removing a trust anchor is admin-only");
+  router.add("DELETE", "/api/trust/anchors/:id", admin("removing a trust anchor is admin-only"), (ctx) => {
+    const user = ctx.user;
     const row = ctx.app.db
       .query<{ id: string; environment: string; name: string; thumbprint: string; removed_at: string | null }, [string]>(
         "SELECT id, environment, name, thumbprint, removed_at FROM trust_anchor WHERE id = ?",
@@ -563,16 +575,16 @@ export function registerTrustRoutes(router: Router): void {
    * design section 6.3 has it for policy: `dryRun` unless it is explicitly `false`. Trusting a CA
    * in PROD is a PROD decision, so nothing propagates along the promotion chain on its own.
    */
-  router.add("POST", "/api/trust/anchors/copy-from", "session", async (ctx) => {
-    const user = requireAdmin(ctx, "copying trust anchors is admin-only");
+  router.add("POST", "/api/trust/anchors/copy-from", admin("copying trust anchors is admin-only"), async (ctx) => {
+    const user = ctx.user;
     const body = await readJson<{
       fromEnvironment?: string;
       environment?: string;
       ids?: string[];
       dryRun?: boolean;
     }>(ctx);
-    const from = environmentIn(ctx, body.fromEnvironment ?? "");
-    const to = environmentIn(ctx, body.environment ?? "");
+    const from = assertEnvironment(ctx.app.config, body.fromEnvironment ?? "");
+    const to = assertEnvironment(ctx.app.config, body.environment ?? "");
     if (from === to) throw badRequest("fromEnvironment and environment must differ");
     const ids = body.ids ?? [];
     if (ids.length === 0) {
@@ -675,7 +687,7 @@ export function registerTrustRoutes(router: Router): void {
 
   // ---------------------------------------------------------------- TLS exceptions (section 5.4)
 
-  router.add("GET", "/api/trust/exceptions", "session", (ctx) => {
+  router.add("GET", "/api/trust/exceptions", READ, (ctx) => {
     const environment = ctx.url.searchParams.get("environment");
     const includeExpired = ctx.url.searchParams.get("includeExpired") === "1";
     const rows = ctx.app.db
@@ -732,10 +744,10 @@ export function registerTrustRoutes(router: Router): void {
     return json({ items });
   });
 
-  router.add("POST", "/api/trust/exceptions", "session", async (ctx) => {
-    // Admin-only, and that is the whole point of the table: an owner may not decide to stop
-    // verifying their own backend.
-    const user = requireAdmin(ctx, "creating a TLS exception is admin-only (design section 5.4)");
+  // Admin-only, and that is the whole point of the table: an owner may not decide to stop
+  // verifying their own backend.
+  router.add("POST", "/api/trust/exceptions", admin("creating a TLS exception is admin-only (design section 5.4)"), async (ctx) => {
+    const user = ctx.user;
     const body = await readJson<{
       resourceId?: string;
       environment?: string;
@@ -748,10 +760,7 @@ export function registerTrustRoutes(router: Router): void {
     }>(ctx);
 
     const resource = getResource(ctx, body.resourceId ?? "");
-    const environment = body.environment ?? environmentOf(ctx);
-    if (!ctx.app.config.promotionChain.includes(environment)) {
-      throw badRequest(`unknown environment "${environment}"`);
-    }
+    const environment = assertEnvironment(ctx.app.config, body.environment ?? environmentOf(ctx));
 
     const mode = String(body.mode ?? "");
     if (!MODES.includes(mode as ExceptionMode)) {
@@ -850,8 +859,8 @@ export function registerTrustRoutes(router: Router): void {
     return json({ id, resourceId: resource.id, environment, backendUrl, mode, reason, expiresAt: expires }, { status: 201 });
   });
 
-  router.add("DELETE", "/api/trust/exceptions/:id", "session", (ctx) => {
-    const user = requireAdmin(ctx, "revoking a TLS exception is admin-only");
+  router.add("DELETE", "/api/trust/exceptions/:id", admin("revoking a TLS exception is admin-only"), (ctx) => {
+    const user = ctx.user;
     const row = ctx.app.db
       .query<{ id: string; resource_id: string; revoked_at: string | null }, [string]>(
         "SELECT id, resource_id, revoked_at FROM tls_exception WHERE id = ?",
@@ -884,8 +893,7 @@ export function registerTrustRoutes(router: Router): void {
    * environment's anchor set and **no exception**, and reports what happened. A computed claim
    * would be a guess wearing a number.
    */
-  router.add("POST", "/api/trust/exceptions/:id/check", "session", async (ctx) => {
-    requireAdmin(ctx, "probing a backend is admin-only");
+  router.add("POST", "/api/trust/exceptions/:id/check", admin("probing a backend is admin-only"), async (ctx) => {
     const row = ctx.app.db
       .query<
         { id: string; resource_id: string; environment: string; backend_url: string | null; mode: string },
@@ -936,8 +944,7 @@ export function registerTrustRoutes(router: Router): void {
    * and a rule that is holding twelve routes down look identical otherwise, and they are not the
    * same object to anybody deciding whether to remove one.
    */
-  router.add("GET", "/api/trust/deny-rules", "session", (ctx) => {
-    requireAdmin(ctx, "the egress deny rules are admin-only");
+  router.add("GET", "/api/trust/deny-rules", admin("the egress deny rules are admin-only"), (ctx) => {
     const items = listDenyRules(ctx.app.db).map((rule) => ({
       ...rule,
       blocking: routesMatchingRule(ctx.app.db, rule),
@@ -961,8 +968,7 @@ export function registerTrustRoutes(router: Router): void {
    * showing a copy's difference before applying it (`egress-governance`, *Show what a rule would
    * block before it is saved*).
    */
-  router.add("POST", "/api/trust/deny-rules/preview", "session", async (ctx) => {
-    requireAdmin(ctx, "the egress deny rules are admin-only");
+  router.add("POST", "/api/trust/deny-rules/preview", admin("the egress deny rules are admin-only"), async (ctx) => {
     const body = await readJson<Partial<DenyRuleDraft>>(ctx);
     // The reason is not required to preview: an administrator is entitled to ask what a pattern
     // would do before they have decided whether to justify it.
@@ -971,10 +977,10 @@ export function registerTrustRoutes(router: Router): void {
     return json({ blocking, count: blocking.length });
   });
 
-  router.add("POST", "/api/trust/deny-rules", "session", async (ctx) => {
-    const user = requireAdmin(ctx, "creating an egress deny rule is admin-only");
+  router.add("POST", "/api/trust/deny-rules", admin("creating an egress deny rule is admin-only"), async (ctx) => {
+    const user = ctx.user;
     const draft = parseOrRefuse(await readJson<Partial<DenyRuleDraft>>(ctx));
-    if (draft.environment !== null) environmentIn(ctx, draft.environment);
+    if (draft.environment !== null) assertEnvironment(ctx.app.config, draft.environment);
 
     const live = liveDenyRules(ctx.app.db).length;
     if (live >= ctx.app.config.maxEgressDenyRules) {
@@ -1032,8 +1038,8 @@ export function registerTrustRoutes(router: Router): void {
     return json({ id, ...draft, blocking }, { status: 201 });
   });
 
-  router.add("DELETE", "/api/trust/deny-rules/:id", "session", (ctx) => {
-    const user = requireAdmin(ctx, "removing an egress deny rule is admin-only");
+  router.add("DELETE", "/api/trust/deny-rules/:id", admin("removing an egress deny rule is admin-only"), (ctx) => {
+    const user = ctx.user;
     if (ctx.params.id === SELF_RULE_ID) {
       throw forbidden(
         "this rule is stated by the platform rather than by an administrator: it denies the " +
@@ -1069,8 +1075,7 @@ export function registerTrustRoutes(router: Router): void {
    * callers by CN alone." One page, because the question is asked about the estate rather than
    * about an API, and answering it per API means never asking it.
    */
-  router.add("GET", "/api/governance/exceptions", "session", (ctx) => {
-    requireAdmin(ctx, "the governance report is admin-only");
+  router.add("GET", "/api/governance/exceptions", admin("the governance report is admin-only"), (ctx) => {
     const now = Date.now();
 
     const tls = ctx.app.db
@@ -1224,15 +1229,6 @@ function parseAnchorOrRefuse(pem: string) {
     if (err instanceof CertificateError) throw badRequest(err.message);
     throw err;
   }
-}
-
-function environmentIn(ctx: Ctx, value: string): string {
-  if (!ctx.app.config.promotionChain.includes(value)) {
-    throw badRequest(
-      `unknown environment "${value}" (PROMOTION_CHAIN is ${ctx.app.config.promotionChain.join(",")})`,
-    );
-  }
-  return value;
 }
 
 /**

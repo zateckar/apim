@@ -445,6 +445,37 @@ describe("the per-unit policy merge (design section 6.3)", () => {
     });
     expect(dev.status).toBe(202);
   });
+
+  test("a confirmation that fails before its job is queued leaves no pending release behind", async () => {
+    const api = await published();
+    await prepareEnvironment(cp, api.pavel, api.resourceId, "test", "/promo", BACKEND);
+    const dry = await (
+      await cp.call("POST", `/api/resources/${api.resourceId}/releases?dryRun=1`, {
+        cookie: api.pavel,
+        body: { revision: 1, environment: "test" },
+      })
+    ).json();
+    const count = (sql: string) => cp.app.db.query<{ n: number }, []>(sql).get()!.n;
+    const releasesBefore = count("SELECT count(*) AS n FROM release");
+
+    // The last write of the confirmation fails, as a crash between the statements would.
+    cp.app.db.run("CREATE TEMP TRIGGER no_jobs BEFORE INSERT ON job BEGIN SELECT RAISE(ABORT, 'boom'); END");
+    const failed = await cp.call("POST", `/api/resources/${api.resourceId}/releases`, {
+      cookie: api.pavel,
+      body: { revision: 1, environment: "test", planId: dry.planId },
+    });
+    expect(failed.status).toBe(500);
+    expect(count("SELECT count(*) AS n FROM release")).toBe(releasesBefore);
+    cp.app.db.run("DROP TRIGGER no_jobs");
+
+    // And the plan is still unused, so the same confirmation goes through once the fault is gone.
+    const retried = await cp.call("POST", `/api/resources/${api.resourceId}/releases`, {
+      cookie: api.pavel,
+      body: { revision: 1, environment: "test", planId: dry.planId },
+    });
+    expect(retried.status).toBe(202);
+    expect((await retried.json()).state).toBe("converged");
+  });
 });
 
 describe("copy-from and divergence (design section 6.3, 6.4)", () => {

@@ -207,6 +207,10 @@ export class ConfigClient {
      * failure path has anything to undo — `takeDeltas` zeroed the counters as it read them, which
      * is the whole of the mechanism — so every one of them simply returns.
      */
+    // What this report says, and when it was read: after the round trip only that much is taken
+    // back, because the counters went on counting while the poll was away.
+    const readAtMs = Date.now();
+    const request = this.body();
     let response: Response;
     try {
       response = await fetch(`${this.options.cpUrl}/api/gateway/poll`, {
@@ -215,7 +219,7 @@ export class ConfigClient {
           authorization: `Bearer ${this.options.token}`,
           "content-type": "application/json",
         },
-        body: JSON.stringify(this.body()),
+        body: JSON.stringify(request),
         signal: AbortSignal.timeout(10_000),
       });
     } catch (err) {
@@ -278,10 +282,13 @@ export class ConfigClient {
       return "blocked";
     }
 
-    // Only what the control plane acknowledged, and only closed windows, are cleared.
-    this.options.telemetry.clearAccepted(payload.acceptedWindows ?? []);
-    // The validation counters are not windowed, so "accepted" is simply "the report arrived".
-    this.options.validation?.clear();
+    // Only what the control plane acknowledged, and only windows that were closed here when the
+    // report was read, are cleared.
+    this.options.telemetry.clearAccepted(payload.acceptedWindows ?? [], readAtMs);
+    // The validation counters are not windowed, so "accepted" is simply "the report arrived" — and
+    // what arrived is the snapshot it carried, not whatever has been counted since.
+    const sentValidation = request.telemetry?.validation;
+    if (sentValidation) this.options.validation?.acknowledge(sentValidation);
     // The fleet's counts replace ours; the delta we just sent is inside them.
     this.options.quota?.applyAggregates(payload.quotaAggregates ?? []);
     this.decommissioned = false;

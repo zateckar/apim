@@ -6,7 +6,8 @@ import {
   roundMs,
   SERVED_OUTCOMES,
 } from "../../../shared/telemetry.ts";
-import { badRequest, json, Router, requireAdmin, requireUser, type Ctx } from "../router.ts";
+import { admin, badRequest, json, Router, requireUser, type Ctx, type SessionAccess } from "../router.ts";
+import { environmentOf } from "./common.ts";
 
 /**
  * Reading telemetry back (plan G4).
@@ -41,14 +42,6 @@ export interface Row {
 
 /** Aggregating in the process keeps the bucket maths in one place; the window bounds the scan. */
 export const MAX_SCANNED_ROWS = 200_000;
-
-function environmentOf(ctx: Ctx): string {
-  const environment = ctx.url.searchParams.get("environment") ?? ctx.app.config.promotionChain[0]!;
-  if (!ctx.app.config.promotionChain.includes(environment)) {
-    throw badRequest(`unknown environment "${environment}"`);
-  }
-  return environment;
-}
 
 function sinceOf(ctx: Ctx): { sinceIso: string; sinceMin: number } {
   const raw = ctx.url.searchParams.get("sinceMin");
@@ -212,13 +205,12 @@ export function groupBy(rows: Row[], key: (row: Row) => string): Map<string, Tot
  * answers anyone is a gate that is not there (finding 2). The member-facing use of this data is
  * the dashboard, which calls `rowsFor` directly and is unaffected.
  */
-function requireEstateReader(ctx: Ctx): void {
-  requireAdmin(ctx, "estate-wide telemetry is admin-only; your own traffic is on the dashboard");
-}
+const estateReader: SessionAccess = admin(
+  "estate-wide telemetry is admin-only; your own traffic is on the dashboard",
+);
 
 export function registerTelemetryRoutes(router: Router): void {
-  router.add("GET", "/api/telemetry/summary", "session", (ctx) => {
-    requireEstateReader(ctx);
+  router.add("GET", "/api/telemetry/summary", estateReader, (ctx) => {
     const environment = environmentOf(ctx);
     const { sinceIso, sinceMin } = sinceOf(ctx);
     const rows = rowsFor(ctx, environment, sinceIso);
@@ -256,8 +248,7 @@ export function registerTelemetryRoutes(router: Router): void {
     });
   });
 
-  router.add("GET", "/api/telemetry/resources", "session", (ctx) => {
-    requireEstateReader(ctx);
+  router.add("GET", "/api/telemetry/resources", estateReader, (ctx) => {
     const environment = environmentOf(ctx);
     const { sinceIso, sinceMin } = sinceOf(ctx);
     const rows = rowsFor(ctx, environment, sinceIso);
@@ -290,8 +281,7 @@ export function registerTelemetryRoutes(router: Router): void {
     });
   });
 
-  router.add("GET", "/api/telemetry/consumers", "session", (ctx) => {
-    requireEstateReader(ctx);
+  router.add("GET", "/api/telemetry/consumers", estateReader, (ctx) => {
     const environment = environmentOf(ctx);
     const { sinceIso, sinceMin } = sinceOf(ctx);
     const rows = rowsFor(ctx, environment, sinceIso).filter((row) => row.subscription_id !== "");
@@ -327,8 +317,7 @@ export function registerTelemetryRoutes(router: Router): void {
     });
   });
 
-  router.add("GET", "/api/telemetry/instances", "session", (ctx) => {
-    requireEstateReader(ctx);
+  router.add("GET", "/api/telemetry/instances", estateReader, (ctx) => {
     const environment = environmentOf(ctx);
     const { sinceIso, sinceMin } = sinceOf(ctx);
     const rows = rowsFor(ctx, environment, sinceIso);

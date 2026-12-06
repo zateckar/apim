@@ -13,6 +13,7 @@ import {
   type Scope,
 } from "./attention.ts";
 import { healthFor } from "./api/fleet.ts";
+import { VALIDATION_DOWNGRADED } from "./globals.ts";
 import {
   emptyTotals,
   fold,
@@ -321,11 +322,6 @@ function adminCounts(ctx: Ctx) {
   return {
     failedJobs: one("SELECT COUNT(*) AS n FROM job WHERE state = 'failed'"),
     staleReleases: one("SELECT COUNT(*) AS n FROM release WHERE state IN ('failed', 'stale')"),
-    downgrades: one(
-      `SELECT COUNT(*) AS n FROM policy_entry
-        WHERE unit_key = 'validate'
-          AND json_extract(value_json, '$.request') IS NOT NULL
-          AND json_extract(value_json, '$.request') <> 'blocking'`,
-    ),
+    downgrades: one(`SELECT COUNT(*) AS n FROM policy_entry p WHERE ${VALIDATION_DOWNGRADED}`),
   };
 }

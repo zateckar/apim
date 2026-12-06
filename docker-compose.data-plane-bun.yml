@@ -1,0 +1,174 @@
+# One Bun gateway, for targets that require Bun features.
+#
+# This is the plane that carries traffic and holds nothing: no database, no volume worth backing up,
+# no state that is not derived from the config document it polls for. It scales horizontally, it is
+# disposable, and it keeps serving its last activated config through an unbounded control-plane
+# outage — which is why it deploys separately from the control plane rather than beside it.
+#
+# On one machine, run both files as one project:
+#
+#   docker compose -f docker-compose.control-plane.yml -f docker-compose.data-plane-bun.yml up -d
+#
+# On its own host:
+#
+#   GATEWAY_CP_URL=https://portal.example.com docker compose -f docker-compose.data-plane-bun.yml up -d
+#
+# Either way the token has to exist first. It is minted by the control plane — from the Gateways
+# screen, or from a shell on the control-plane host:
+#
+#   docker compose -f docker-compose.control-plane.yml run --rm --no-deps control-plane \
+#       bun run scripts/mint-instance.ts dev dev-1 > .secrets/dev-1
+#   chmod 600 .secrets/dev-1
+#
+# and copied to this host. There is deliberately no enrolment secret and no self-enrolment: that
+# would be a second credential to protect, with no owner and no revocation story, to save one
+# command.
+#
+# `.secrets/dev-1` is mounted as a *file*, and Docker silently creates an empty *directory* at that
+# path if it does not exist yet. The gateway then fails to read its token, and the message blames
+# the token rather than the missing file. Mint before you bring this up.
+#
+# ---------------------------------------------------------------------------------------------
+# Every variable the gateway reads is below, in two groups: the one with no default, which
+# `docker compose` refuses to start without and names, and the ones with one. The list is complete
+# and it is closed — `test/compose-env.test.ts` fails when this file names a variable the gateway
+# does not read, or omits one it does.
+#
+# **The list is short since v6, and that is the point.** What is left is what a process must know
+# before it can poll: who it is, where the control plane is, where its own files go, and what the
+# network in front of it is. The ceilings, the caches and the counters used to be here too — a
+# fleet's configuration was the union of N copies of this file, and drift between them was
+# invisible until it produced a symptom. They are the control plane's now, resolved per gateway
+# from a fleet, environment and gateway layer, and set on the portal's gateway settings screen.
+#
+# **A retired variable still set here is a startup failure that names it and says where the
+# setting went.** That is deliberate rather than tidy: this file used to set MAX_BODY_BYTES to
+# 48 MiB and MAX_CONCURRENT_REQUESTS to 8192, both well above the code defaults, so ignoring them
+# on upgrade would quietly lower a running estate's limits. Set them on the settings screen before
+# upgrading, or afterwards while the gateway refuses to start; either way nothing changes silently.
+#
+# **Every number below repeats its default, and that is not decoration.** The gateway reads its
+# integers with `Number(process.env.X ?? default)`, and `Number("")` is `0`, not the default —
+# while compose substitutes an empty string for an unset variable. Only the settings read as a
+# *comparison* — `=== "1"`, `!== "0"` — and the two comma-separated lists are safe to pass
+# through, and those are the ones written `${VAR:-}` here. `openspec/project.md` § Environment
+# Variables is where the numbers come from.
+#
+# `${VAR:-}` rather than `${VAR}` throughout: the two mean the same thing to the container, and the
+# second makes compose print "the VAR variable is not set" for every one of them at every `up`.
+
+name: apim
+
+services:
+  gateway:
+    # The published image, not a local build — see the note in docker-compose.control-plane.yml.
+    # The two planes are versioned independently but ship from one commit, so keep the tags equal
+    # unless you are deliberately running a gateway a version behind the portal.
+    image: ghcr.io/zateckar/apim/data-plane:${APIM_VERSION:-1.2}
+    restart: unless-stopped
+    # Allow the process to drain accepted requests and flush its access log before Docker kills it.
+    stop_grace_period: 255s
+    ports:
+      # DP_PORT names the **host** port here and the container always listens on 8081; a second
+      # gateway on this host publishes a different one. The variable of the same name in the
+      # environment below is the port inside the container, which is why it is a literal.
+      - "${DP_PORT:-8081}:8081"
+    environment:
+      # ═══════════════════════════════════════════════════════════ required: no default anywhere
+      # No default, on purpose. `http://control-plane:8080` is right only when this file was passed
+      # to the same `docker compose` as the control plane's; on its own host it is a real URL, and a
+      # gateway that silently polled a name that does not resolve would look like a network fault.
+      GATEWAY_CP_URL: ${GATEWAY_CP_URL:?required — http://control-plane:8080 when running both compose files together, otherwise the portal's URL}
+
+      # ═══════════════════════════════════════════════════════════════════ optional: identity
+      # This instance's name, unique within its environment. A second gateway needs its own name,
+      # its own token file, its own volume and its own published port.
+      DP_NAME: ${DP_NAME:-dev-1}
+      DP_PORT: 8081
+      # A file, not a value. An environment variable is visible to every process in the container
+      # and `docker inspect` prints it. `GATEWAY_TOKEN` exists in the code and is deliberately not
+      # offered here for that reason; point GATEWAY_TOKEN_PATH at the minted file instead.
+      GATEWAY_TOKEN_FILE: /run/secrets/gateway-token
+
+      # ════════════════════════════════════════════════════════════════════ optional: polling
+      # How often this gateway asks for configuration and reports telemetry. The one cadence that
+      # is *not* a central setting: it is the channel every other setting arrives on, so a mistake
+      # in it would slow down its own correction.
+      POLL_INTERVAL_SEC: ${POLL_INTERVAL_SEC:-5}
+
+      # ═══════════════════════════════════════════════════════ optional: the runtime's own ceiling
+      # Read by the runtime at startup, not by the gateway, which is why it cannot be a central
+      # setting: nothing the control plane sends can change it. It must be at least the fleet's
+      # maxConcurrentRequests setting, or the runtime's shared outbound queue binds before this
+      # gateway's own ceiling and one slow backend delays every other route. The gateway refuses to
+      # start when it is lower, and refuses to *activate* a document that raises the setting past
+      # it — so a browser cannot configure a fleet into the failure this variable guards against.
+      BUN_CONFIG_MAX_HTTP_REQUESTS: ${BUN_CONFIG_MAX_HTTP_REQUESTS:-16384}
+
+      # ══════════════════════════════════════════════════════════════ optional: where the log goes
+      # Empty means stdout, which is what the container's own log driver collects. Set it to a path
+      # on the volume below when a shipper — Logstash, Filebeat — tails the file instead: this
+      # process then rotates it itself, renaming and reopening rather than truncating, because a
+      # truncation loses whatever the shipper had not read yet. **One path per instance**, which is
+      # why this is here and not a central setting: two gateways writing one file would interleave
+      # their buffers and race each other's rotation. Whether there are lines at all, how large the
+      # file grows and how many are kept are the fleet's decisions, on the settings screen.
+      DP_ACCESS_LOG_PATH: ${DP_ACCESS_LOG_PATH:-}
+
+      # ══════════════════════════════════════════════════════════ optional: what is in front of it
+      # Empty means "trust nothing about X-Forwarded-For". Set it to the reverse proxy's CIDRs, or
+      # every client IP the gateway logs and rate-limits on is one the caller chose. Split on
+      # commas and filtered, so an empty value is correct and this passes straight through.
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
+      # The headers a TLS-terminating proxy presents a client certificate in, as `key=value` pairs.
+      # Unset keeps the defaults.
+      TRUSTED_PROXY_CLIENT_CERT_HEADERS: ${TRUSTED_PROXY_CLIENT_CERT_HEADERS:-}
+      # `0` trusts only the environment's own trust anchors. Read as `!== "0"`, so empty is "on".
+      TRUST_SYSTEM_ROOTS: ${TRUST_SYSTEM_ROOTS:-}
+      # Several processes sharing one port on one host. Read as `=== "1"`, so empty is "off".
+      DP_REUSE_PORT: ${DP_REUSE_PORT:-}
+
+      # Set by the image and deliberately not repeated here: GATEWAY_CONFIG_CACHE and
+      # GATEWAY_ARTIFACT_CACHE. Both name paths inside the volume mounted below, so a copy in this
+      # file could only ever disagree with it.
+      #
+      # Set on the portal's gateway settings screen and deliberately not here: the request-body
+      # cap, the four concurrency and buffer ceilings, the two cache sizes, the artifact cache
+      # size, the JWKS refetch floor, the two telemetry bounds and the three access-log switches.
+      # Setting any of them here is a startup failure that names it.
+    volumes:
+      # Per instance and it must be: the artifact cache holds compiled validators, and certificate
+      # material beside it is written 0600, so two gateways sharing one directory would race on file
+      # names and on permissions. A second instance needs its own volume and its own token.
+      - gateway-data:/var/lib/apim
+      - ${GATEWAY_TOKEN_PATH:-./.secrets/dev-1}:/run/secrets/gateway-token:ro
+    networks:
+      - apim
+    ulimits:
+      # Four times the fleet's maxConcurrentRequests setting: a held request keeps a client socket
+      # and an upstream socket, and the process needs headroom above the sum of both. Raise this
+      # too when you raise that setting — it is the third number in the same decision, along with
+      # BUN_CONFIG_MAX_HTTP_REQUESTS above, and the only one of the three a container still owns
+      # outright.
+      nofile:
+        soft: 32768
+        hard: 32768
+
+  # A second gateway is a copy of the block above with its own DP_NAME, its own published port, its
+  # own volume and its own minted token — not `deploy.replicas`, which would give every replica the
+  # same name and the same cache directory. Rate limits are counted per instance, so two instances
+  # mean twice the configured number in total; the portal states that arithmetic on every limit.
+
+volumes:
+  gateway-data:
+
+networks:
+  # Same name as the control plane's file, so passing both to one `docker compose` merges them onto
+  # one network. Run apart and this side gets its own, and reaches the portal over a URL.
+  apim:
+
+# There is deliberately no sample backend service here. `tools/` is excluded from the images by
+# `.dockerignore` — a published image should not carry a toy HTTP server — so a service pointing at
+# one would be a service that cannot start. To exercise the whole product against something, run the
+# local stack from source: `pwsh -File scripts/stack.ps1 -Up`, which brings up four upstreams, the
+# control plane and four gateways. `pwsh -File scripts/demo.ps1` walks the journeys through it.

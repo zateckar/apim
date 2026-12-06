@@ -388,13 +388,15 @@ async function world(policy: Record<string, unknown> = {}): Promise<McpWorld> {
 async function rpc(
   w: McpWorld,
   body: unknown,
-  init: { key?: string | null; headers?: Record<string, string> } = {},
+  init: { key?: string | null; headers?: Record<string, string>; raw?: boolean } = {},
 ): Promise<{ response: Response; payload: Record<string, unknown> }> {
   const headers: Record<string, string> = { "content-type": "application/json", ...init.headers };
   const key = init.key === undefined ? w.key : init.key;
   if (key) headers["x-api-key"] = key;
+  // `raw` sends `body` as the text it is, for the bodies that are not JSON at all.
+  const sent = init.raw ? String(body) : JSON.stringify(body);
   const response = await w.dp.fetchHttp(
-    new Request(`http://gw${w.basePath}`, { method: "POST", headers, body: JSON.stringify(body) }),
+    new Request(`http://gw${w.basePath}`, { method: "POST", headers, body: sent }),
     "127.0.0.1",
   );
   const text = await response.text();
@@ -547,6 +549,30 @@ describe("serving", () => {
       ]);
       expect(response.status).toBe(400);
       expect((payload.error as { message: string }).message).toContain("batched JSON-RPC");
+      expect((payload.error as { code: number }).code).toBe(-32600);
+    } finally {
+      w.stop();
+    }
+  });
+
+  /**
+   * Three 400s, three different JSON-RPC errors. The code used to be derived from the status alone,
+   * so text that was not JSON was answered -32602 "invalid params", which sends a client looking
+   * at arguments it may never have got as far as sending.
+   */
+  test("a body that is not JSON is -32700, and JSON that is not a request is -32600", async () => {
+    const w = await world();
+    try {
+      const garbled = await rpc(w, '{"jsonrpc": "2.0", "id": 1, "method": ', { raw: true });
+      expect(garbled.response.status).toBe(400);
+      expect((garbled.payload.error as { code: number }).code).toBe(-32700);
+      // Nothing was parsed, so there is no id to answer with.
+      expect(garbled.payload.id).toBeNull();
+
+      const notARequest = await rpc(w, { id: 2, method: "tools/list" });
+      expect(notARequest.response.status).toBe(400);
+      expect((notARequest.payload.error as { code: number }).code).toBe(-32600);
+      expect((notARequest.payload.error as { message: string }).message).toContain('"jsonrpc": "2.0"');
     } finally {
       w.stop();
     }

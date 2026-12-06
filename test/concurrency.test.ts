@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { DEFAULT_TIMEOUT_MS, lintDocument, validateUnit } from "../shared/policy.ts";
 import { ConcurrencyGate } from "../data-plane/src/concurrency.ts";
-import { assertOutboundCeiling, type DataPlane } from "../data-plane/src/server.ts";
+import { assertOutboundCeiling, startDataPlane, type DataPlane } from "../data-plane/src/server.ts";
 import {
   makeCp,
   makeDp,
@@ -171,9 +171,12 @@ describe("a slow backend cannot take the gateway with it", () => {
       expect(fast.status).toBe(200);
       expect(await fast.json()).toEqual({ fast: true });
 
-      // And once the backend answers, the slots come back.
+      // The slots come back when the response bodies have finished.
       backend.releaseAll();
-      for (const response of await Promise.all(parked)) expect(response.status).toBe(200);
+      for (const response of await Promise.all(parked)) {
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({ slow: true });
+      }
       expect(dp.gate.inFlight).toBe(0);
 
       // Issued, then released, in that order: awaiting a request the backend is still holding
@@ -214,6 +217,52 @@ describe("a slow backend cannot take the gateway with it", () => {
       expect((await parked).status).toBe(200);
     } finally {
       backend.releaseAll();
+      backend.stop();
+    }
+  });
+
+  test("an ordinary streaming body holds its route's slot until downstream cancellation", async () => {
+    const backend = startBackend((req) => {
+      if (new URL(req.url).pathname.includes("/fast")) return new Response("fast");
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("first chunk"));
+        },
+      }));
+    });
+    const dp = makePlane();
+    const gateway = startDataPlane(dp);
+    try {
+      const slow = await publishApi(cp, {
+        backendUrl: backend.url,
+        basePath: "/slow",
+        policy: {
+          rewrite: { stripBasePath: false },
+          concurrency: { maxInFlight: 1, per: "instance" },
+        },
+      });
+      const fast = await publishApi(cp, {
+        backendUrl: backend.url,
+        basePath: "/fast",
+        policy: { rewrite: { stripBasePath: false } },
+      });
+      await dp.start();
+      const call = (path: string) => fetch(`http://127.0.0.1:${gateway.port}${path}/pet`);
+      const response = await call(slow.basePath);
+      const reader = response.body!.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe("first chunk");
+      expect(dp.gate.inFlight).toBe(1);
+      expect((await call(slow.basePath)).status).toBe(503);
+      expect(await (await call(fast.basePath)).text()).toBe("fast");
+      await reader.cancel();
+      const expiresAt = performance.now() + 2000;
+      while (dp.gate.inFlight > 0 && performance.now() < expiresAt) await Bun.sleep(5);
+      expect(dp.gate.inFlight).toBe(0);
+      const next = await call(slow.basePath);
+      expect(next.status).toBe(200);
+      await next.body!.cancel();
+    } finally {
+      gateway.stop(true);
       backend.stop();
     }
   });

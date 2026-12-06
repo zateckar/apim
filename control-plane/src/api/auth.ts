@@ -3,6 +3,7 @@ import {
   clearedCookie,
   createSession,
   devUser,
+  parseCookies,
   policyOf,
   revokeSession,
   revokeSessionsOf,
@@ -11,6 +12,7 @@ import {
   type User,
 } from "../auth.ts";
 import {
+  acceptLocalLogin,
   assertPasswordAcceptable,
   resetLoginRate,
   setPassword,
@@ -45,7 +47,7 @@ import {
   userOf,
   type PrincipalRow,
 } from "../principals.ts";
-import { json, readJson, requireUser, type Ctx, type Router } from "../router.ts";
+import { json, PUBLIC, readJson, SELF, type Ctx, type Router } from "../router.ts";
 
 /**
  * The sign-in surface (v5 plan §5). One shape whichever provider answered, so nothing downstream
@@ -165,7 +167,7 @@ export function registerAuthRoutes(router: Router): void {
    * and it carries every gateway URL the playground may use, to any anonymous caller. That is a
    * leak with no compensating feature, so the two are now separate and `/api/meta` needs a session.
    */
-  router.add("GET", "/api/auth/providers", "public", (ctx) => {
+  router.add("GET", "/api/auth/providers", PUBLIC, (ctx) => {
     const { config } = ctx.app;
     return json({
       providers: config.authProviders,
@@ -179,20 +181,22 @@ export function registerAuthRoutes(router: Router): void {
     });
   });
 
-  router.add("GET", "/api/me", "public", (ctx) => json(meFor(ctx, ctx.user)));
+  router.add("GET", "/api/me", PUBLIC, (ctx) => json(meFor(ctx, ctx.user)));
 
   // ---------------------------------------------------------------- local
 
-  router.add("POST", "/api/auth/login", "public", async (ctx) => {
+  router.add("POST", "/api/auth/login", PUBLIC, async (ctx) => {
     assertProvider(ctx, "local");
     checkLoginOrigin(ctx);
     const body = await readJson<{ username?: string; password?: string }>(ctx);
-    const { principal } = await verifyLocalLogin(ctx.app, body.username ?? "", body.password ?? "");
-    return signedIn(ctx, principal, "local", null);
+    const verified = await verifyLocalLogin(ctx.app, body.username ?? "", body.password ?? "");
+    // No `await` between these two: the re-check and the session are one tick, or a reset, a
+    // disable or a lock that lands between them is survived (`acceptLocalLogin`).
+    return signedIn(ctx, acceptLocalLogin(ctx.app, verified), "local", null);
   });
 
-  router.add("POST", "/api/auth/password", "session", async (ctx) => {
-    const user = requireUser(ctx);
+  router.add("POST", "/api/auth/password", SELF, async (ctx) => {
+    const user = ctx.user;
     const row = principalById(ctx.app.db, user.id);
     if (!row) throw unauthorized("sign in first", { code: "no_session" });
     const body = await readJson<{ currentPassword?: string; newPassword?: string }>(ctx);
@@ -206,7 +210,7 @@ export function registerAuthRoutes(router: Router): void {
     }
     const next = body.newPassword ?? "";
     assertPasswordAcceptable(ctx.app.config, next, { username: row.username, email: row.email });
-    await setPassword(ctx.app, row, next, { mustChange: false });
+    await setPassword(ctx.app, row, next, { mustChange: false, replacing: row.password_hash });
 
     // Every *other* session goes. The one making the change survives, so a user is not signed out
     // by their own success — which is the difference between a security control and an annoyance.
@@ -223,7 +227,7 @@ export function registerAuthRoutes(router: Router): void {
 
   // ---------------------------------------------------------------- the development bypass
 
-  router.add("POST", "/api/auth/dev-login", "public", async (ctx) => {
+  router.add("POST", "/api/auth/dev-login", PUBLIC, async (ctx) => {
     assertProvider(ctx, "dev");
     checkLoginOrigin(ctx);
     const body = await readJson<{ userId?: string }>(ctx);
@@ -238,7 +242,7 @@ export function registerAuthRoutes(router: Router): void {
 
   // ---------------------------------------------------------------- OIDC
 
-  router.add("GET", "/auth/login", "public", async (ctx) => {
+  router.add("GET", "/auth/login", PUBLIC, async (ctx) => {
     assertProvider(ctx, "oidc");
     const oidc = requireOidc(ctx.app);
     const discovery = await discover(ctx.app, oidc);
@@ -269,7 +273,7 @@ export function registerAuthRoutes(router: Router): void {
     ]);
   });
 
-  router.add("GET", "/auth/callback", "public", async (ctx) => {
+  router.add("GET", "/auth/callback", PUBLIC, async (ctx) => {
     assertProvider(ctx, "oidc");
     const oidc = requireOidc(ctx.app);
 
@@ -290,7 +294,8 @@ export function registerAuthRoutes(router: Router): void {
 
     // The cookie binding is what stops login CSRF: an attacker who starts their own flow and
     // feeds a victim the resulting `code` has no way to put their `state` in the victim's browser.
-    const cookieState = parseCookieHeader(ctx.req.headers.get("cookie"))[FLOW_COOKIE] ?? null;
+    // The router parsed cookies for the session only; the flow cookie needs its own read.
+    const cookieState = parseCookies(ctx.req.headers.get("cookie"))[FLOW_COOKIE] ?? null;
     if (!cookieState || cookieState !== state) {
       throw badRequest(
         "this sign-in did not start in this browser. Start again from the portal's sign-in page.",
@@ -345,8 +350,8 @@ export function registerAuthRoutes(router: Router): void {
 
   // ---------------------------------------------------------------- signing out
 
-  router.add("POST", "/api/auth/logout", "session", async (ctx) => {
-    const user = requireUser(ctx);
+  router.add("POST", "/api/auth/logout", SELF, async (ctx) => {
+    const user = ctx.user;
     let endSession: string | null = null;
     const row = ctx.sessionId
       ? ctx.app.db
@@ -388,13 +393,13 @@ export function registerAuthRoutes(router: Router): void {
 
   // ---------------------------------------------------------------- the caller's own sessions
 
-  router.add("GET", "/api/my/sessions", "session", (ctx) => {
-    const user = requireUser(ctx);
+  router.add("GET", "/api/my/sessions", SELF, (ctx) => {
+    const user = ctx.user;
     return json({ items: sessionsOf(ctx.app.db, user.id, ctx.sessionId) });
   });
 
-  router.add("DELETE", "/api/my/sessions/:id", "session", (ctx) => {
-    const user = requireUser(ctx);
+  router.add("DELETE", "/api/my/sessions/:id", SELF, (ctx) => {
+    const user = ctx.user;
     const id = ctx.params.id!;
     const mine = ctx.app.db
       .query<{ id: string }, [string, string]>("SELECT id FROM session WHERE id = ? AND user_id = ?")
@@ -406,8 +411,8 @@ export function registerAuthRoutes(router: Router): void {
     return json({ id, revoked: true, current: id === ctx.sessionId });
   });
 
-  router.add("POST", "/api/my/sessions/revoke-all", "session", (ctx) => {
-    const user = requireUser(ctx);
+  router.add("POST", "/api/my/sessions/revoke-all", SELF, (ctx) => {
+    const user = ctx.user;
     const revoked = revokeSessionsOf(ctx.app.db, user.id, ctx.sessionId);
     writeAudit(ctx.app.db, {
       actor: user.id,
@@ -450,18 +455,6 @@ function signedIn(
     { user, mustChangePassword: row.must_change === 1 },
     { headers: { "set-cookie": cookie, "cache-control": "no-store" } },
   );
-}
-
-/** The router has already parsed cookies for the session; the flow cookie needs its own read. */
-function parseCookieHeader(header: string | null): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!header) return out;
-  for (const part of header.split(";")) {
-    const eq = part.indexOf("=");
-    if (eq === -1) continue;
-    out[part.slice(0, eq).trim()] = decodeURIComponent(part.slice(eq + 1).trim());
-  }
-  return out;
 }
 
 /** Tests reset the shared login-rate window between cases; nothing in the product calls this. */

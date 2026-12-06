@@ -141,6 +141,16 @@ password and a certificate for the same backend does not have to learn two words
 - AND GIVEN a renewal whose `notAfter` is at or before the current one's
 - THEN it SHALL be refused with `409`, saying the point is to extend the runway
 
+#### Scenario: Two renewals overlap
+
+- GIVEN two renewals of one certificate in flight together
+- WHEN the second is written after the first has replaced the material
+- THEN the second SHALL be refused with `409` saying the certificate was renewed or removed meanwhile
+- AND the replacement SHALL apply only over the thumbprint and `notAfter` its checks were made
+  against
+- AND the reason SHALL be that both passed "extend the runway" against the same old certificate, and
+  the slower one replaced newer material with a shorter-lived one (`formal/Formal/StaleWrite.lean`)
+
 #### Scenario: A renewal is audited
 
 - GIVEN a completed renewal
@@ -173,6 +183,12 @@ password and a certificate for the same backend does not have to learn two words
 - THEN the certificate SHALL exist, be in the same environment, be unexpired, belong to the API's
   own application, and be one the caller may use
 - AND each of those failures SHALL be named separately
+- AND the rule SHALL be one check applied wherever a `clientCertRef` is set: publish, configure,
+  and `PUT /api/resources/:id/binding`. The binding endpoint once asked only whether the caller
+  could use the certificate, so it accepted an expired one, or another application's, that
+  publishing refused
+- AND "the API's own application" SHALL bind an administrator too: an upstream that trusts the
+  certificate trusts the application it was issued to
 
 ### Requirement: Delete a certificate only when nothing depends on it
 

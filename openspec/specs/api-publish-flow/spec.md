@@ -266,6 +266,34 @@ dialects: an OpenAPI `$ref` and a WSDL's `message` and body `element` are the sa
   final action
 - AND reaching any later environment SHALL be a promotion, never a second publish
 
+### Requirement: Carry the source's policy on promotion, unless the destination has its own
+
+#### Scenario: The destination has no policy of its own
+
+- GIVEN a promotion into a stage where every policy unit the API has there was carried by a
+  promotion, or where it has none
+- WHEN the promotion is composed
+- THEN its policy SHALL be the source stage's, and the units written SHALL be `origin = 'seeded'`
+  with the source named in `seeded_from_env`
+
+#### Scenario: The destination has policy of its own
+
+- GIVEN a promotion into a stage where at least one unit was set on that stage — by configuring it,
+  by editing a unit, or by copying from another stage — so its `origin` is `'local'`
+- WHEN the promotion is composed
+- THEN its policy SHALL be the destination's own effective document **as it is at that moment**,
+  and the units written SHALL stay `'local'`
+- AND the reason SHALL be that it used to be a copy taken when the stage was last configured, which
+  no other policy write updated, so a unit edited on the stage since was silently put back by the
+  next promotion
+
+#### Scenario: The promotion sends a document
+
+- GIVEN a promotion whose request carries a `policy`
+- WHEN the promotion is composed
+- THEN that document SHALL be used, and its units SHALL be `'local'`, because it was decided for the
+  destination
+
 ### Requirement: Refuse a duplicate API within an application
 
 #### Scenario: The same name and version already exist

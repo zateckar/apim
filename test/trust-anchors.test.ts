@@ -402,9 +402,10 @@ describe("the gateway verifies through the anchor (G4)", () => {
    * plumbing, not that the gateway presents anything. Here the backend refuses the connection
    * outright without one, so the 502 and the 200 are the two halves of the same assertion.
    */
-  test("a backend that demands a client certificate is refused until one is named", async () => {
+  test("an mTLS backend receives client intermediates without trusting them as server authorities", async () => {
     const clientCa = generateCertificate({ cn: "client-root", ca: true });
-    const client = generateCertificate({ cn: "gateway-client", issuer: clientCa });
+    const intermediate = generateCertificate({ cn: "client-intermediate", issuer: clientCa, ca: true });
+    const client = generateCertificate({ cn: "gateway-client", issuer: intermediate });
     const leaf = generateCertificate({
       cn: "petstore.internal",
       issuer: ca,
@@ -423,6 +424,16 @@ describe("the gateway verifies through the anchor (G4)", () => {
       fetch: () => Response.json({ available: 1 }),
     });
     const backendUrl = `https://127.0.0.1:${server.port}`;
+    const wrongLeaf = generateCertificate({
+      cn: "other-backend",
+      issuer: intermediate,
+      ipAddresses: ["127.0.0.1"],
+    });
+    const wrongServer = Bun.serve({
+      port: 0,
+      tls: { cert: wrongLeaf.certPem, key: wrongLeaf.keyPem },
+      fetch: () => Response.json({ available: 2 }),
+    });
     const served = serveCp(cp);
     const alice = await cp.login("alice");
     const api = await publishApi(cp, { backendUrl });
@@ -449,7 +460,7 @@ describe("the gateway verifies through the anchor (G4)", () => {
             applicationId: "application_platform",
             name: "gateway-client",
             certPem: client.certPem,
-            chainPem: null,
+            chainPem: intermediate.certPem,
             keyPem: client.keyPem,
           },
         })
@@ -467,10 +478,17 @@ describe("the gateway verifies through the anchor (G4)", () => {
         await cp.call("GET", "/api/trust/exceptions", { cookie: alice })
       ).json();
       expect(exceptions.items).toEqual([]);
+      expect((await cp.call("PUT", `/api/resources/${api.resourceId}/binding`, {
+        cookie: alice,
+        body: { environment: "dev", urls: [`https://127.0.0.1:${wrongServer.port}`], clientCertRef: created.id },
+      })).status).toBe(200);
+      expect(await dp.client.pollOnce()).toBe("updated");
+      expect((await call()).status).toBe(502);
     } finally {
       dp.stop();
       served.stop();
       server.stop(true);
+      wrongServer.stop(true);
     }
   });
 
@@ -545,7 +563,7 @@ describe("the gateway verifies through the anchor (G4)", () => {
     }
   });
 
-  test("a pinned route keeps working when an anchor is registered", async () => {
+  test("pinning requires a trusted chain and the configured leaf", async () => {
     const leaf = generateCertificate({
       cn: "pinned.internal",
       issuer: ca,
@@ -555,6 +573,16 @@ describe("the gateway verifies through the anchor (G4)", () => {
       port: 0,
       tls: { cert: leaf.certPem, key: leaf.keyPem },
       fetch: () => Response.json({ available: 1 }),
+    });
+    const differentLeaf = generateCertificate({
+      cn: "different.internal",
+      issuer: ca,
+      ipAddresses: ["127.0.0.1"],
+    });
+    const differentServer = Bun.serve({
+      port: 0,
+      tls: { cert: differentLeaf.certPem, key: differentLeaf.keyPem },
+      fetch: () => Response.json({ available: 2 }),
     });
     const served = serveCp(cp);
     const alice = await cp.login("alice");
@@ -570,24 +598,31 @@ describe("the gateway verifies through the anchor (G4)", () => {
         days: 7,
       },
     });
-    await register(alice);
-
     const dp = makeDp(served.url, cp.token, cp.dir);
+    const call = () => dp.fetchHttp(
+      new Request(`http://gw${api.basePath}/store/inventory`, { headers: { "x-api-key": api.key! } }),
+      "127.0.0.1",
+    );
     try {
       await dp.start();
+      expect((await call()).status).toBe(502);
+      expect((await register(alice)).status).toBe(201);
+      expect(await dp.client.pollOnce()).toBe("updated");
       expect(dp.client.table!.trust.liveCount()).toBe(1);
-      const response = await dp.fetchHttp(
-        new Request(`http://gw${api.basePath}/store/inventory`, { headers: { "x-api-key": api.key! } }),
-        "127.0.0.1",
-      );
-      // A pin compares one certificate and does not consult the chain, so the anchor neither helps
-      // nor hurts here. What matters is that attaching the set did not break the pinned path — and
-      // that the pin is now retirable, which costs a TLS handshake per request to keep.
-      expect(response.status).toBe(200);
+      expect((await call()).status).toBe(200);
+      expect((await cp.call("PUT", `/api/resources/${api.resourceId}/binding`, {
+        cookie: alice,
+        body: { environment: "dev", urls: [`https://127.0.0.1:${differentServer.port}`] },
+      })).status).toBe(200);
+      expect(await dp.client.pollOnce()).toBe("updated");
+      const wrongPin = await call();
+      expect(wrongPin.status).toBe(502);
+      expect(await wrongPin.text()).toContain("does not match the pinned thumbprint");
     } finally {
       dp.stop();
       served.stop();
       server.stop(true);
+      differentServer.stop(true);
     }
   });
 });

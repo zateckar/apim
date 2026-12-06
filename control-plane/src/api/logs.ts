@@ -6,10 +6,14 @@ import {
   conflict,
   json,
   notFound,
+  owner,
+  ownerInBody,
+  READ,
   readJson,
   requireUser,
   Router,
   type Ctx,
+  type SessionCtx,
 } from "../router.ts";
 import {
   createLogSearch,
@@ -19,7 +23,7 @@ import {
   type LogSearchProvider,
   type StatusClass,
 } from "../logs.ts";
-import { assertCan, environmentOf, getResource, pageOf, touch } from "./common.ts";
+import { assertEnvironment, environmentOf, getResource, pageOf, touch } from "./common.ts";
 
 /**
  * The two reads the Logs tab makes, and the one write that changes what a log line contains.
@@ -111,7 +115,7 @@ function queryOf(ctx: Ctx): LogQuery {
 }
 
 export function registerLogRoutes(router: Router): void {
-  router.add("GET", "/api/logs", "session", async (ctx) => {
+  router.add("GET", "/api/logs", READ, async (ctx) => {
     const query = queryOf(ctx);
     const provider = providerFor(ctx);
     const page = await provider.search(query);
@@ -129,7 +133,7 @@ export function registerLogRoutes(router: Router): void {
     });
   });
 
-  router.add("GET", "/api/logs/histogram", "session", async (ctx) => {
+  router.add("GET", "/api/logs/histogram", READ, async (ctx) => {
     const query = queryOf(ctx);
     const bucketsRaw = ctx.url.searchParams.get("buckets");
     const buckets = bucketsRaw ? Number(bucketsRaw) : 48;
@@ -155,8 +159,7 @@ export function registerLogRoutes(router: Router): void {
    * else ask. Filtering it to the owner would make the record private to the person it is a record
    * of.
    */
-  router.add("GET", "/api/logs/body-capture", "session", (ctx) => {
-    requireUser(ctx);
+  router.add("GET", "/api/logs/body-capture", READ, (ctx) => {
     const environment = ctx.url.searchParams.get("environment");
     const resourceId = ctx.url.searchParams.get("resourceId");
     const includeSpent = ctx.url.searchParams.get("includeSpent") === "1";
@@ -195,8 +198,16 @@ export function registerLogRoutes(router: Router): void {
    * admin-only for the opposite reason — it changes what this estate is willing to trust, which is
    * nobody's own decision.
    */
-  router.add("POST", "/api/logs/body-capture", "session", async (ctx) => {
-    const user = requireUser(ctx);
+  router.add(
+    "POST",
+    "/api/logs/body-capture",
+    ownerInBody<{ resourceId?: string; environment?: string; minutes?: number; reason?: string }>(
+      "capture bodies for this API",
+      // The same 404 the handler would throw on a missing resource — `getResource` already raises it.
+      (body, ctx) => getResource(ctx, body.resourceId ?? "").application_id,
+    ),
+    async (ctx) => {
+    const user = ctx.user;
     const body = await readJson<{
       resourceId?: string;
       environment?: string;
@@ -205,11 +216,7 @@ export function registerLogRoutes(router: Router): void {
     }>(ctx);
 
     const resource = getResource(ctx, body.resourceId ?? "");
-    assertCan(user, resource.application_id, "capture bodies for this API");
-    const environment = body.environment ?? environmentOf(ctx);
-    if (!ctx.app.config.promotionChain.includes(environment)) {
-      throw badRequest(`unknown environment "${environment}"`);
-    }
+    const environment = assertEnvironment(ctx.app.config, body.environment ?? environmentOf(ctx));
 
     // The same bar `tls_exception` sets, for the same reader. "debug" six weeks later is a row
     // nobody can act on; the ticket and the symptom are what makes it a record.
@@ -273,11 +280,10 @@ export function registerLogRoutes(router: Router): void {
       },
       { status: 201 },
     );
-  });
+    },
+  );
 
-  /** Close a window early. Dated, not deleted — see the migration. */
-  router.add("DELETE", "/api/logs/body-capture/:id", "session", (ctx) => {
-    const user = requireUser(ctx);
+  function captureOr404(ctx: Ctx, id: string) {
     const row = ctx.app.db
       .query<
         { id: string; resource_id: string; environment: string; application_id: string; revoked_at: string | null },
@@ -287,9 +293,19 @@ export function registerLogRoutes(router: Router): void {
            FROM body_capture c JOIN resource r ON r.id = c.resource_id
           WHERE c.id = ?`,
       )
-      .get(ctx.params.id!);
-    if (!row) throw notFound(`no body capture window ${ctx.params.id}`);
-    assertCan(user, row.application_id, "close this capture window");
+      .get(id);
+    if (!row) throw notFound(`no body capture window ${id}`);
+    return row;
+  }
+
+  /** Close a window early. Dated, not deleted — see the migration. */
+  router.add(
+    "DELETE",
+    "/api/logs/body-capture/:id",
+    owner("close this capture window", (ctx: SessionCtx) => captureOr404(ctx, ctx.params.id!).application_id),
+    (ctx) => {
+    const user = ctx.user;
+    const row = captureOr404(ctx, ctx.params.id!);
 
     if (!row.revoked_at) {
       ctx.app.db.run("UPDATE body_capture SET revoked_at = ? WHERE id = ?", [nowIso(), row.id]);
@@ -303,7 +319,8 @@ export function registerLogRoutes(router: Router): void {
       detail: { captureId: row.id, environment: row.environment },
     });
     return new Response(null, { status: 204 });
-  });
+    },
+  );
 }
 
 interface CaptureRow {

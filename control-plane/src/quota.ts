@@ -173,31 +173,21 @@ export class QuotaService {
   /**
    * A window that has closed can never be counted against again, so keeping it would only grow the
    * table. One hour of grace covers an instance whose clock is behind and is still reporting into
-   * a window this one considers finished.
+   * a window this one considers finished. A `window_start` that is not a date is never live
+   * (`isLive`), so it goes too.
+   *
+   * Run by the retention job (`pruneOldRows`). It was once run by nothing but its own test, so the
+   * table grew for as long as there was traffic — and `aggregatesFor` reads it on every poll.
    */
   sweep(): number {
-    const cutoff = new Date(this.now() - 3_600_000).toISOString();
-    const rows = this.db
-      .query<{ subscription_id: string; environment: string; scope_kind: string; scope_id: string; period_sec: number; window_start: string }, [string]>(
-        `SELECT subscription_id, environment, scope_kind, scope_id, period_sec, window_start
-           FROM usage_counter WHERE updated_at < ?`,
-      )
-      .all(cutoff);
-
     const at = this.now();
-    let removed = 0;
-    for (const row of rows) {
-      const end = Date.parse(row.window_start) + row.period_sec * 1000;
-      if (end + 3_600_000 > at) continue;
-      this.db.run(
-        `DELETE FROM usage_counter
-          WHERE subscription_id = ? AND environment = ? AND scope_kind = ? AND scope_id = ?
-            AND period_sec = ? AND window_start = ?`,
-        [row.subscription_id, row.environment, row.scope_kind, row.scope_id, row.period_sec, row.window_start],
-      );
-      removed++;
-    }
-    return removed;
+    return this.db.run(
+      `DELETE FROM usage_counter
+        WHERE updated_at < ?
+          AND (unixepoch(window_start) IS NULL
+               OR (unixepoch(window_start) + period_sec + 3600) * 1000 <= ?)`,
+      [new Date(at - 3_600_000).toISOString(), at],
+    ).changes;
   }
 
   start(intervalMs: number): void {
@@ -226,8 +216,55 @@ function isScope(value: unknown): value is QuotaScope {
   return value === "route" || value === "product" || value === "operation";
 }
 
+/** When a window closes, in ms; `NaN` for a `window_start` that is not a date. */
+function endsAt(key: { windowStart: string; periodSec: number }): number {
+  return Date.parse(key.windowStart) + key.periodSec * 1000;
+}
+
+/** Open at `atMs`. `NaN > atMs` is false, so a window that is not a date is never live. */
 function isLive(key: { windowStart: string; periodSec: number }, atMs: number): boolean {
-  const start = Date.parse(key.windowStart);
-  if (Number.isNaN(start)) return false;
-  return start + key.periodSec * 1000 > atMs;
+  return endsAt(key) > atMs;
+}
+
+export interface OpenWindow {
+  scopeKind: string;
+  scopeId: string;
+  periodSec: number;
+  windowStart: string;
+  count: number;
+  endsAt: number;
+}
+
+/**
+ * One subscription's windows that are still open at `atMs`, newest first — what it has spent and
+ * against what. The consumer dashboard's quota rule and `GET /api/subscriptions/:id/usage` both
+ * read this, and used to each write the query and the "still open" test out for themselves. A
+ * floor rather than a ledger, like every number here: pending deltas are not in it (D15).
+ */
+export function openWindowsOf(
+  db: DB,
+  subscriptionId: string,
+  environment: string,
+  atMs: number,
+): OpenWindow[] {
+  return db
+    .query<
+      { scope_kind: string; scope_id: string; period_sec: number; window_start: string; count: number },
+      [string, string]
+    >(
+      `SELECT scope_kind, scope_id, period_sec, window_start, count
+         FROM usage_counter
+        WHERE subscription_id = ? AND environment = ?
+        ORDER BY window_start DESC LIMIT 100`,
+    )
+    .all(subscriptionId, environment)
+    .map((row) => ({
+      scopeKind: row.scope_kind,
+      scopeId: row.scope_id,
+      periodSec: row.period_sec,
+      windowStart: row.window_start,
+      count: row.count,
+      endsAt: endsAt({ windowStart: row.window_start, periodSec: row.period_sec }),
+    }))
+    .filter((window) => window.endsAt > atMs);
 }

@@ -82,18 +82,18 @@ describe("the reconcile job", () => {
     const held = await release(api.resourceId, api.pavel, 2);
     expect(held.state).toBe("pending");
     expect(jobFor(held.releaseId).result).toContain("dev/onprem is paused");
-    const onOnprem = () =>
+    const releaseState = () =>
       cp.app.db
-        .query<{ rev: number }, [string, string]>(
-          "SELECT v.rev FROM applied a JOIN revision v ON v.id = a.revision_id WHERE a.target_id = ? AND a.resource_id = ?",
-        )
-        .get(onprem, api.resourceId);
-    expect(onOnprem()).toBeNull();
+        .query<{ state: string }, [string]>("SELECT state FROM release WHERE id = ?")
+        .get(held.releaseId)!.state;
+    // Held means nothing written anywhere: the unpaused gateway still serves revision 1.
+    expect(releaseState()).toBe("pending");
+    expect((await poll(cp)).config!.routes[0]!.rev).toBe(1);
 
     cp.app.db.run("UPDATE target SET paused = 0 WHERE id = ?", [onprem]);
     dueNow();
     expect(jobFor(held.releaseId).state).toBe("done");
-    expect(onOnprem()!.rev).toBe(2);
+    expect(releaseState()).toBe("converged");
     expect((await poll(cp)).config!.routes[0]!.rev).toBe(2);
   });
 

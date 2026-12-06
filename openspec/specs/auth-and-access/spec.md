@@ -76,6 +76,37 @@ The `local` provider SHALL hash passwords with argon2id and SHALL NOT let its co
   as a lockout
 - AND a successful sign-in SHALL clear both the counter and the lock and record `last_login_at`
 
+#### Scenario: Failures arrive together
+
+- GIVEN several wrong passwords for one principal in verify at the same time
+- WHEN each is refused
+- THEN each SHALL be counted, incrementing the stored count in the same statement that decides the
+  lock, so `LOCAL_LOCKOUT_THRESHOLD` of them lock the account however many overlap
+- AND a failure SHALL NOT clear a lock another attempt has set
+- AND the reason SHALL be that each attempt reads the row 18 ms before it writes, and counting "what
+  I read, plus one" made a burst one failure and let a straggler unlock the account
+  (`formal/Formal/LocalLogin.lean`)
+
+#### Scenario: The account changes while a password is being verified
+
+- GIVEN a sign-in whose password has verified against the row it read
+- WHEN, before its session is created, the password was reset or changed, the account disabled, or
+  the account locked
+- THEN the sign-in SHALL be refused with the same `401` as any other failure, and audited with the
+  reason
+- AND the row SHALL be read again and the session created with no `await` between them
+- AND the reason SHALL be that a session created on the stale row survives the revocation that came
+  with the reset, on an account whose `must_change` then waives the current password — a takeover by
+  whoever held the old one
+
+#### Scenario: A user's own change meets an administrator's reset
+
+- GIVEN a user changing their own password
+- WHEN an administrator resets it while the change is being verified and hashed
+- THEN the user's change SHALL be refused with `409`, and the administrator's password SHALL stand
+- AND the reason SHALL be that the reset is an incident response, and the change was made against a
+  password that is no longer set
+
 #### Scenario: A credential-spray attack is attempted
 
 - GIVEN one password is tried against many usernames
@@ -186,9 +217,9 @@ Authorization SHALL be resolved from the directory on every request.
 - GIVEN a signed-in user
 - WHEN an administrator changes their role or their applications
 - THEN the change SHALL take effect on that person's **next request**, not at their next sign-in
-- AND `roles_json` and `applications_json` on the session SHALL remain as the login-time snapshot,
-  kept because "what was this person allowed to do when they signed in" is an audit question, not
-  an authorization one
+- AND the session row SHALL hold no copy of their roles or applications, not even as a login-time
+  snapshot: a dead session is deleted because it is not evidence, so a copy on it answers no audit
+  question, and who signed in and when is the audit log's to record
 
 #### Scenario: A principal is disabled
 
@@ -197,6 +228,28 @@ Authorization SHALL be resolved from the directory on every request.
 - THEN their session SHALL stop working on its next request
 - AND this SHALL be the local kill switch a deployment needs when the identity provider's own
   offboarding is slower than the incident
+
+#### Scenario: A request's body arrives after its caller was revoked
+
+- GIVEN a request authenticated at dispatch whose body is still arriving
+- WHEN its session is revoked, or its principal disabled or demoted, before the body is in
+- THEN the caller SHALL be resolved from the directory again once the body is in, and the request
+  refused with `401` if the session is gone
+- AND the route's declared rule (see "A route is registered") SHALL be evaluated again against the
+  re-resolved caller, and the request refused with `403` and `code: "authority_changed"` if it no
+  longer holds — no longer an administrator on an administrator's route, or no longer a member of
+  any application the owner rule names, read from the owning row as it is *now*
+- AND a change the route's rule does not rest on — a membership of some other application — SHALL
+  NOT refuse it, because the rule is declared and so which authority a request rested on is known
+- AND the reason SHALL be that the check made before the body is the check a slow body outlives:
+  re-evaluating it is the only way the write rests on the authority that holds when it happens
+- AND every reference the handler holds to the caller SHALL see the re-resolved caller, not the one
+  from before the body
+- AND a handler whose write depends on who the caller is SHALL resolve them again after its last
+  `await`, so the check and the write happen together
+- AND the reason SHALL be that nothing bounds how long a body takes to arrive, and an administrator
+  disabled while their own `PATCH` trickled in re-enabled themselves on the authority they had
+  when it started (`formal/Formal/Revocation.lean`)
 
 ### Requirement: Bound sessions by idle time and by absolute lifetime
 
@@ -312,6 +365,27 @@ refusal on whichever screen happened to be polling.
 
 `can(user, applicationId) = user.isAdmin || applicationId ∈ user.applications`.
 
+#### Scenario: A route is registered
+
+- GIVEN any control-plane route
+- WHEN it is registered
+- THEN it SHALL declare who may call it, as one of: anybody (`public`), a gateway instance
+  (`instance`), anybody signed in (`read`), the caller acting on their own account, sessions or
+  history (`self`), an administrator (`admin`), or a member of the owning application or an
+  administrator (`owner`), with how that application is found — from the path, or from the body
+- AND the router SHALL enforce the declaration before the handler runs, reading the body first
+  when the owning application is named in it, and SHALL evaluate it again once the body is in
+- AND no write SHALL be declared open to anybody signed in, except `POST /api/playground`, where
+  the called route's own authentication decides — a key it requires names a subscription, which is
+  checked against the caller
+- AND the routes declared `self` SHALL be an enumerated list, so a new one is a decision somebody
+  sees
+- AND a handler MAY add a narrower rule after its body — the carve-outs below, or a second object
+  the body names, such as the certificate a binding uses — but SHALL NOT decide the route's own
+  rule itself
+- AND the reason SHALL be that the rule was written out by hand in five different forms across 155
+  handlers, and a rule nobody can list per route is one nobody can review
+
 #### Scenario: A member acts on another application's object
 
 - GIVEN a signed-in member of application A
@@ -326,6 +400,10 @@ refusal on whichever screen happened to be polling.
 - WHEN they read the catalogue, an API listing, the health of the estate or an application's page
 - THEN it SHALL be served
 - AND the read SHALL carry `capabilities: ["read"]` when they cannot change it
+- AND the one exception SHALL be how an API is wired: its backend pool and the policy units that are
+  not the consumer's side of the contract are the owning application's to read. See
+  api-edit-properties, "A non-owner reads the backend or the policy some other way". The key
+  material a gateway fetches is the instance channel's alone
 
 #### Scenario: The caller can change the object
 
@@ -414,6 +492,14 @@ The portal SHALL disable an action the caller cannot perform and state why.
 - GIVEN an administrator revokes an instance
 - WHEN that instance next polls
 - THEN it SHALL be refused, and it SHALL stop serving at that poll
+
+#### Scenario: An instance is revoked while its poll is in flight
+
+- GIVEN an instance whose poll was authenticated and whose report is still arriving
+- WHEN the instance is revoked before the report is in
+- THEN the poll SHALL be refused with `401`, and no document SHALL be built for it
+- AND the reason SHALL be that the document carries backend secrets in plaintext, and a revocation
+  is usually followed by rotating the ones the instance could see
 
 ### Requirement: Audit every mutation
 

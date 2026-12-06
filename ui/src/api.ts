@@ -1,8 +1,34 @@
 import type { AttentionRow } from "../../shared/attention.ts";
+import type { BlockedRoute } from "../../shared/deny-rules.ts";
 import type { ModelDiff } from "../../shared/diff.ts";
+import type { SettingDef, SettingScope, SettingSource, SettingValue } from "../../shared/gateway-settings.ts";
+import type { HistogramBucket, LogEntry } from "../../shared/logs.ts";
+import type { FormOperation, FormSubscription, PlaygroundGateway } from "../../shared/playground.ts";
 import type { SubscriptionState } from "../../shared/types.ts";
 
-export type { AttentionRow, ModelDiff };
+/*
+ * The server's own declarations, re-exported under the names the screens already import from here.
+ * A shape the control plane declares as a named type is imported rather than copied: a copy is a
+ * second place for a field to go missing, and `ReleasePlan` had already drifted when this was done.
+ * What is still declared below is what the control plane builds as an anonymous object literal.
+ */
+export type { AttentionRow, BlockedRoute, ModelDiff };
+export type { SettingDef, SettingScope, SettingSource, SettingValue };
+export type { ValidationCounters } from "../../shared/telemetry.ts";
+export type { PolicyPlanEntry as PlanEntry, ReleaseDryRun, ReleasePlan } from "../../shared/promotion.ts";
+export type { FormOperation, FormParameter, FormSubscription, PlaygroundGateway } from "../../shared/playground.ts";
+export type { LogEntry };
+export type { HistogramBucket as LogBucket };
+export type {
+  ComponentStatus,
+  EnvironmentRollup,
+  EnvironmentVerdict,
+  HealthItem,
+  HealthSnapshot,
+  SyntheticsBucket,
+  SyntheticsMonitor,
+  SyntheticsSnapshot,
+} from "../../shared/health.ts";
 
 /**
  * One place that talks to the control plane. The session cookie is httpOnly, so there is no
@@ -322,78 +348,9 @@ export interface Release {
   released_at: string;
 }
 
-export interface ResourceDetail extends Resource {
-  versions: Array<{
-    id: string;
-    apiVersion: string;
-    lifecycle: string;
-    sunsetAt: string | null;
-    current: boolean;
-  }>;
-  revisions: Revision[];
-  routes: Array<{ environment: string; host: string; basePath: string }>;
-  bindings: Array<{ environment: string; backend: { urls: string[] } }>;
-  releases: Release[];
-  products: Array<{ id: string; name: string }>;
-  /**
-   * The same rows the dashboard shows, from the one evaluator — so the banner on this page and the
-   * list on Home cannot say different things about the same API (plan §6.3, `[P1-04]`).
-   */
-  attention: AttentionRow[];
-}
-
-// ------------------------------------------------------------------ promotion (design section 6)
-
-export interface PromotionView {
-  chain: string[];
-  latestRev: number | null;
-  furthest: string | null;
-  items: Array<{
-    environment: string;
-    predecessor: string | null;
-    liveRev: number | null;
-    releasedAt: string | null;
-    hasRoute: boolean;
-    hasBinding: boolean;
-    eligible: boolean;
-  }>;
-}
-
-export interface PlanEntry {
-  unit: string;
-  value?: unknown;
-  from?: string;
-  reason?: string;
-}
-
-export interface ReleasePlan {
-  resourceName: string;
-  apiVersion: string;
-  rev: number;
-  from: string | null;
-  to: string;
-  isRollback: boolean;
-  blockers: Array<{ code: string; detail: string }>;
-  policy: { create: PlanEntry[]; keep: PlanEntry[]; localOnly: PlanEntry[] };
-  warnings: string[];
-}
-
-export interface DivergenceReport {
-  environments: Array<{
-    environment: string;
-    predecessor: string | null;
-    units: Array<{
-      unit: string;
-      category: "pending" | "local-addition" | "value-drift" | "aligned";
-      here?: unknown;
-      there?: unknown;
-      origin?: string;
-      updatedBy?: string;
-      updatedAt?: string;
-      warning?: string;
-    }>;
-  }>;
-}
+// PlanEntry (as PolicyPlanEntry) and ReleasePlan are the server's own declarations, imported at the
+// top of this file from `shared/promotion.ts` — the UI's copy had drifted (no `resourceId`,
+// `revisionId`, `skipChain`), which is exactly the defect a shared type prevents.
 
 // ------------------------------------------------------------------ telemetry (plan G4)
 
@@ -524,33 +481,9 @@ export interface GatewayRow {
 
 // ------------------------------------------------------------------ gateway settings
 
-/** Most specific last, which is also the order they are resolved in. */
-export type SettingScope = "fleet" | "environment" | "gateway";
-
-export type SettingValue = number | boolean;
-
-/**
- * One setting, as the control plane declares it. The label and the one-line purpose come from
- * `shared/gateway-settings.ts` rather than from this screen, for the reason a route's title comes
- * from `lib/routes.ts`: a screen that named its own settings would be a second list of them.
- */
-export interface SettingDef {
-  env: string;
-  kind: "count" | "bytes" | "seconds" | "flag";
-  default: SettingValue;
-  min?: number;
-  max?: number;
-  label: string;
-  purpose: string;
-  /** Changing it is audited and asks for a typed confirmation. */
-  sensitive?: boolean;
-}
-
-/** A resolved value and the layer it came from — `null` for "nobody has set this". */
-export interface SettingSource {
-  value: SettingValue;
-  scope: SettingScope | null;
-}
+// `SettingScope`, `SettingValue`, `SettingDef` and `SettingSource` are `shared/gateway-settings.ts`'s
+// own declarations, imported at the top of this file — the label and one-line purpose on a
+// `SettingDef` are already that module's, for the reason a route's title comes from `lib/routes.ts`.
 
 export interface GatewaySettingsModel {
   defs: Record<string, SettingDef>;
@@ -576,14 +509,6 @@ export interface GatewaySettingsModel {
     environments: Record<string, Record<string, SettingSource>>;
     gateways: Record<string, Record<string, SettingSource>>;
   };
-}
-
-export interface PolicyUnitRow {
-  unitKey: string;
-  value: unknown;
-  origin: string;
-  updatedBy: string;
-  updatedAt: string;
 }
 
 export interface Product {
@@ -773,6 +698,11 @@ export interface EffectivePolicyView {
   units: Array<{ unitKey: string; value: unknown; origin: "resource" | "global" }>;
   warnings: string[];
   globalUnits: string[];
+  /**
+   * The caller does not own the API, so only the units a consumer acts on are here — how to
+   * authenticate and how much may be called — and `warnings` is empty.
+   */
+  redacted?: true;
 }
 
 // ------------------------------------------------------------------ trust (design section 5.4)
@@ -813,14 +743,7 @@ export interface TlsExceptionRow {
   expiresInDays: number;
 }
 
-/** One released route a deny rule is currently taking out of service. */
-export interface BlockedRoute {
-  resourceId: string;
-  resourceName: string;
-  applicationId: string;
-  environment: string;
-  backendUrl: string;
-}
+// `BlockedRoute` is `shared/deny-rules.ts`'s own declaration, imported at the top of this file.
 
 export interface DenyRuleRow {
   id: string;
@@ -924,14 +847,7 @@ export interface FleetHealth {
   }>;
 }
 
-/** Per-instance validation counters, reported on the poll and held on the instance row. */
-export interface ValidationCounters {
-  rejected: number;
-  observed: number;
-  sampleDropped: number;
-  unavailable: number;
-  budgetShed: number;
-}
+// `ValidationCounters` is `shared/telemetry.ts`'s own declaration, imported at the top of this file.
 
 export interface DowngradeReport {
   items: Array<{
@@ -1080,20 +996,6 @@ export interface PlaygroundEntry {
   enabled?: boolean;
 }
 
-export interface PlaygroundSend {
-  resourceId: string;
-  environment: string;
-  subscriptionId?: string | null;
-  keyKind?: "primary" | "secondary";
-  gatewayLabel?: string;
-  operationId?: string;
-  agentCard?: boolean;
-  pathParams?: Record<string, string>;
-  query?: PlaygroundEntry[];
-  headers?: PlaygroundEntry[];
-  body?: string | null;
-}
-
 export interface PlaygroundResponse {
   request: {
     method: string;
@@ -1155,44 +1057,15 @@ export interface PlaygroundHistory {
   cap: number;
 }
 
-export interface FormParameter {
-  name: string;
-  required: boolean;
-  value: string;
-  description?: string;
-}
-
-export interface FormOperation {
-  id: string;
-  name: string;
-  method: string;
-  template: string;
-  summary: string | null;
-  pathParams: FormParameter[];
-  query: FormParameter[];
-  headers: FormParameter[];
-  body: string | null;
-  bodyKind: "json" | "xml" | null;
-  schemaState: "ok" | "no-schema" | "unsupported-schema";
-  selector?: string;
-}
+// `FormParameter`, `FormOperation` and `PlaygroundGateway` are `shared/playground.ts`'s own
+// declarations, imported at the top of this file — that module also has `FormSubscription`, which
+// `PlaygroundForm.subscriptions` below uses in place of its former hand-copied inline shape.
 
 /**
  * `GET /api/playground/form`. Everything the console needs to draw the form, resolved from the
  * revision this environment is actually serving — so an operation it offers is one the send will
  * accept, and a refusal here is the refusal the send would have given.
  */
-/** One place the console may send to: a gateway's published hostname, or one replica behind it. */
-export interface PlaygroundGateway {
-  /** Unique in the environment, and what the send carries back as `gatewayLabel`. */
-  label: string;
-  /** The origin the request goes to; the base path and the operation's template follow it. */
-  url: string;
-  /** The gateway this address belongs to, or `null` for a replica that names no gateway. */
-  gateway: string | null;
-  kind: "internet" | "intranet" | "replica";
-}
-
 export interface PlaygroundForm {
   resourceId: string;
   resourceName: string;
@@ -1210,13 +1083,7 @@ export interface PlaygroundForm {
   gateways: PlaygroundGateway[];
   /** Null when this route accepts anonymous traffic — a fact worth seeing, not an omission. */
   key: { in: string; name: string } | null;
-  subscriptions: Array<{
-    id: string;
-    name: string;
-    application: string;
-    product: string;
-    hasSecondary: boolean;
-  }>;
+  subscriptions: FormSubscription[];
   /** A key is required and the caller's applications hold none: the one control is "subscribe". */
   needsSubscription: boolean;
   operations: FormOperation[];
@@ -1323,31 +1190,10 @@ export interface TrustAnchorPreview {
 
 // --------------------------------------------------------------------------- request logs (ELK)
 
-/**
- * One access-log line. The control plane does not store these — it reads them from the log index,
- * and `provider`/`simulated` on the envelope say which index answered. Every screen that shows
- * them has to show that too: simulated traffic that looks like observation is worse than none.
- */
-export interface LogEntry {
-  id: string;
-  at: string;
-  environment: string;
-  gateway: string;
-  instance: string | null;
-  resourceId: string;
-  resourceName: string;
-  operationId: string | null;
-  method: string;
-  path: string;
-  status: number;
-  durationMs: number;
-  backendMs: number | null;
-  subscriptionId: string | null;
-  consumerApplicationId: string | null;
-  clientIp: string | null;
-  requestId: string;
-  error: string | null;
-}
+// `LogEntry` is `shared/logs.ts`'s own declaration, imported at the top of this file. The control
+// plane does not store these — it reads them from the log index, and `provider`/`simulated` on the
+// envelope below say which index answered. Every screen that shows them has to show that too:
+// simulated traffic that looks like observation is worse than none.
 
 export interface LogWindow {
   from: string;
@@ -1396,18 +1242,11 @@ export interface LogPage {
   nextCursor: string | null;
 }
 
-export interface LogBucket {
-  at: string;
-  total: number;
-  ok: number;
-  clientError: number;
-  serverError: number;
-  p50Ms: number | null;
-  p95Ms: number | null;
-}
+// `LogBucket` (`HistogramBucket` in `shared/logs.ts`) is re-exported above under the name this
+// screen already imports.
 
 export interface LogHistogram {
-  buckets: LogBucket[];
+  buckets: HistogramBucket[];
   intervalSec: number;
   simulated: boolean;
   provider: "elk" | "mock";
@@ -1416,66 +1255,6 @@ export interface LogHistogram {
 
 // ------------------------------------------------------------------ the health screen
 
-export type ComponentStatus = "up" | "down" | "disabled";
-
-export interface HealthItem {
-  id: string;
-  label: string;
-  kind: "control-plane" | "database" | "fleet" | "gateway" | "log-index" | "integration";
-  environment: string | null;
-  status: ComponentStatus;
-  latencyMs: number | null;
-  checkedAt: string;
-  message: string | null;
-  tag: string | null;
-  /** True when nothing was really contacted. The screen says so rather than counting it as evidence. */
-  simulated: boolean;
-}
-
-export type EnvironmentVerdict = "healthy" | "degraded" | "down" | "unknown";
-
-export interface EnvironmentRollup {
-  environment: string;
-  status: EnvironmentVerdict;
-  up: number;
-  down: number;
-  disabled: number;
-  total: number;
-  impact: string[];
-}
-
-export interface HealthSnapshot {
-  generatedAt: string;
-  /** The cadence the server wants to be polled at. The browser does not choose it. */
-  intervalMs: number;
-  summary: { up: number; down: number; disabled: number; total: number };
-  environments: EnvironmentRollup[];
-  items: HealthItem[];
-  warming: boolean;
-}
-
-export interface SyntheticsBucket {
-  at: string;
-  status: "up" | "down" | "empty";
-  total: number;
-  down: number;
-  avgDurationMs: number | null;
-}
-
-export interface SyntheticsMonitor {
-  id: string;
-  name: string;
-  host: string | null;
-  buckets: SyntheticsBucket[];
-  /** Share of the buckets that ran which were up, 0-1. `null` when nothing ran. */
-  availability: number | null;
-  lastError: string | null;
-}
-
-export interface SyntheticsSnapshot {
-  range: string;
-  intervalMs: number;
-  generatedAt: string;
-  environments: Array<{ environment: string; monitors: SyntheticsMonitor[] }>;
-  simulated: boolean;
-}
+// `ComponentStatus`, `HealthItem`, `EnvironmentVerdict`, `EnvironmentRollup`, `HealthSnapshot`,
+// `SyntheticsBucket`, `SyntheticsMonitor` and `SyntheticsSnapshot` are `shared/health.ts`'s own
+// declarations, re-exported above under the names these screens already import.

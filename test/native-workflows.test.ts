@@ -298,6 +298,84 @@ describe("native application workflows", () => {
     ).json();
     expect(editor.settings.backend.pool[0].url).toBe("http://127.0.0.1:9998");
   });
+  test("a promotion carries the source's policy, but keeps a stage's own — including a unit edited there since", async () => {
+    setup();
+    const op = await publish();
+    runDueJobs(cp.app);
+    await ack("dev");
+    const promote = async (key: string, body: Record<string, unknown> = {}) => {
+      const response = await call(
+        "POST",
+        `/api/resources/${op.resourceId}/promote`,
+        "pavel",
+        { environment: "test", ...body },
+        { "idempotency-key": key },
+      );
+      expect(response.status).toBe(202);
+      runDueJobs(cp.app);
+      await ack("test");
+    };
+    const unitsIn = (environment: string) =>
+      cp.app.db
+        .query<{ unit_key: string; value_json: string; origin: string; seeded_from_env: string | null }, string[]>(
+          "SELECT unit_key,value_json,origin,seeded_from_env FROM policy_entry WHERE resource_id=? AND environment=? ORDER BY unit_key",
+        )
+        .all(op.resourceId, environment);
+    const putUnit = async (environment: string, unit: string, value: unknown) => {
+      const response = await call(
+        "PUT",
+        `/api/resources/${op.resourceId}/policy/units/${unit}?environment=${environment}`,
+        "pavel",
+        { value },
+      );
+      expect(response.status).toBe(200);
+    };
+    const corsIn = (environment: string) =>
+      JSON.parse(unitsIn(environment).find((u) => u.unit_key === "cors")?.value_json ?? "null");
+    /** The policy tab's save: the whole effective document, with `cors` changed. */
+    const configureCors = async (environment: string, origin: string) => {
+      const editor = await (
+        await call("GET", `/api/resources/${op.resourceId}/editor?environment=${environment}`, "pavel")
+      ).json();
+      const etag = (await call("GET", `/api/resources/${op.resourceId}`, "pavel")).headers.get("etag")!;
+      const response = await call(
+        "POST",
+        `/api/resources/${op.resourceId}/configure`,
+        "pavel",
+        {
+          environment,
+          domain: "IT",
+          subdomain: "Solution",
+          policy: { ...editor.settings.policy, cors: { origins: [origin] } },
+        },
+        { "idempotency-key": `configure-${environment}-${origin}`, "if-match": etag },
+      );
+      expect(response.status).toBe(202);
+      runDueJobs(cp.app);
+      await ack(environment);
+    };
+
+    // Nothing of its own there yet: what arrives is the source's, and says so.
+    await promote("first", { backendUrl: "http://127.0.0.1:9998" });
+    expect(unitsIn("test").length).toBeGreaterThan(0);
+    for (const unit of unitsIn("test")) expect([unit.origin, unit.seeded_from_env]).toEqual(["seeded", "dev"]);
+
+    // Still nothing of its own: a change in DEV is carried on.
+    await configureCors("dev", "https://from-dev.example");
+    await promote("second");
+    expect(corsIn("test")).toEqual({ origins: ["https://from-dev.example"] });
+
+    // TEST is configured with a policy of its own, and one unit of it is then edited on TEST alone.
+    await configureCors("test", "https://configured-on-test.example");
+    await putUnit("test", "cors", { origins: ["https://edited-on-test.example"] });
+
+    // The next promotion keeps TEST's document as it is now — not as it was when it was configured,
+    // which is what `environment_override` used to hand back — and a DEV change does not reach it.
+    await configureCors("dev", "https://later-in-dev.example");
+    await promote("third");
+    expect(corsIn("test")).toEqual({ origins: ["https://edited-on-test.example"] });
+    for (const unit of unitsIn("test")) expect(unit.origin).toBe("local");
+  });
   test("cross-application approvals gate credentials; duplicates are idempotent; revocation converges", async () => {
     setup();
     const op = await publish();

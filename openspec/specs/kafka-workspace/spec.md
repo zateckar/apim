@@ -110,6 +110,18 @@ is `kafka-rest-proxy`'s.
 - AND retention and min.insync.replicas MAY change within their limits, or return to the broker's
   default
 
+#### Scenario: Two edits of one topic overlap
+
+- GIVEN a topic being configured
+- WHEN a second configuration of the same topic arrives before the first is written
+- THEN the second SHALL wait for the first, and SHALL be checked and written against the topic as the
+  first left it — so partitions checked against 3 cannot write 4 over a 6, and two schema edits
+  SHALL be two versions rather than one number published twice
+- AND the reason SHALL be that a configuration writes every column back, and between reading the
+  topic and writing it there is the configure of its API, which cannot be dropped: refusing the
+  second edit at the write would leave its API configure queued with the topic unchanged
+  (`formal/Formal/StaleWrite.lean`)
+
 ### Requirement: A topic carries a schema of its type
 
 #### Scenario: A schema is set
@@ -314,6 +326,16 @@ is `kafka-rest-proxy`'s.
 - GIVEN a topic with any grant in `pending`, `activating`, `active` or `revoking`
 - WHEN deletion is attempted
 - THEN it SHALL be refused with `409` saying to revoke or cancel the topic's subscriptions first
+
+#### Scenario: A topic is deleted while access to it is being requested
+
+- GIVEN a request for access to a topic whose body is still arriving
+- WHEN the topic is deleted before it is in — finding no grant to refuse on, because this one does
+  not exist yet
+- THEN the request SHALL be refused with `409` saying the topic is not ready, and no grant SHALL be
+  written
+- AND the topic SHALL be read after the body, with nothing awaited between that read and the insert
+  (`formal/Formal/Revocation.lean`)
 
 #### Scenario: A topic with an HTTP API is deleted
 

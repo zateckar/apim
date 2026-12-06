@@ -1,15 +1,17 @@
 import {
+  admin,
+  owner,
   Router,
   readJson,
-  requireAdmin,
-  requireUser,
   json,
   badRequest,
   conflict,
   notFound,
+  READ,
   type Ctx,
+  type SessionCtx,
 } from "../router.ts";
-import { assertCan, getResource } from "./common.ts";
+import { getResource } from "./common.ts";
 import { can } from "../auth.ts";
 import {
   configureResource,
@@ -76,8 +78,8 @@ export function registerKafkaProxyRoutes(router: Router) {
    * authorization rule — with the shared proxy's far end redacted for anybody but an administrator,
    * as a backend address is on any API's workspace.
    */
-  router.add("GET", "/api/kafka/proxy", "session", (ctx) => {
-    const user = requireUser(ctx);
+  router.add("GET", "/api/kafka/proxy", READ, (ctx) => {
+    const user = ctx.user;
     const db = ctx.app.db;
     const shared = sharedProxy(db);
     const environments = ctx.app.config.kafka.environments.map((environment) => {
@@ -140,8 +142,7 @@ export function registerKafkaProxyRoutes(router: Router) {
    * already in it reconfigures it. One address for one decision — "the shared proxy in TEST talks to
    * this cluster" — rather than three the administrator has to choose between.
    */
-  router.add("POST", "/api/kafka/proxy/shared", "session", async (ctx) => {
-    requireAdmin(ctx, "set up the shared Kafka proxy");
+  router.add("POST", "/api/kafka/proxy/shared", admin("set up the shared Kafka proxy"), async (ctx) => {
     const body = await readJson<SharedInput>(ctx);
     const index = chainIndex(ctx, body.environment);
     const environment = body.environment!;
@@ -202,12 +203,20 @@ export function registerKafkaProxyRoutes(router: Router) {
    * promotes that API, bound to this stage's shared proxy and this topic's certificate. Refused, with
    * the first reason, while the topic cannot have one (`topicApiBlockers`).
    */
-  router.add("POST", "/api/kafka/topics/:id/proxy", "session", async (ctx) => {
+  function proxyTopicOr404(ctx: Ctx, id: string): TopicRow {
     const topic = ctx.app.db
       .query<TopicRow, [string]>("SELECT * FROM kafka_topic WHERE id = ? AND state <> 'deleted'")
-      .get(ctx.params.id!);
+      .get(id);
     if (!topic) throw notFound("topic not found");
-    assertCan(ctx.user, topic.application_id, "create this topic's API");
+    return topic;
+  }
+
+  router.add(
+    "POST",
+    "/api/kafka/topics/:id/proxy",
+    owner("create this topic's API", (ctx: SessionCtx) => proxyTopicOr404(ctx, ctx.params.id!).application_id),
+    async (ctx) => {
+    const topic = proxyTopicOr404(ctx, ctx.params.id!);
     const blockers = topicApiBlockers(topicFacts(ctx.app.db, topic));
     if (blockers.length > 0) throw conflict(blockers[0]!);
 
@@ -241,5 +250,6 @@ export function registerKafkaProxyRoutes(router: Router) {
       },
       { managed: managedUnitsFor(row), columns: { kafka_topic: topic.name }, environment: topic.environment },
     );
-  });
+    },
+  );
 }

@@ -2,6 +2,7 @@ import { runIntegrationEvents } from '../control-plane/src/integrations.ts';
 import { runOperations } from '../control-plane/src/operations.ts';
 import { buildConfig } from '../control-plane/src/config-build.ts';
 import { mkdtempSync, rmSync } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DataPlane, loadDpConfig, type DpConfigOverrides } from "../data-plane/src/server.ts";
@@ -115,6 +116,16 @@ export function makeCp(overrides: Record<string, unknown> = {}): TestCp {
 export function serveCp(cp: TestCp) {
   const server = startServer(cp.app, cp.router);
   return { server, url: `http://localhost:${server.port}`, stop: () => server.stop(true) };
+}
+
+/** Use the actual listener because fetch always supplies Host. */
+export async function getWithoutHost(port: number, path: string): Promise<number> {
+  const socket = createConnection({ host: "127.0.0.1", port });
+  socket.setTimeout(2_000, () => socket.destroy(new Error("HTTP/1.0 request timed out")));
+  socket.once("connect", () => socket.write(`GET ${path} HTTP/1.0\r\nConnection: close\r\n\r\n`));
+  let response = "";
+  for await (const chunk of socket) response += chunk.toString();
+  return Number(response.split(" ", 3)[1]);
 }
 
 export interface RecordedRequest {

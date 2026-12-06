@@ -12,8 +12,9 @@ stands for it — a correction always writes a new one, and one digest is never 
   long as a `specUrl` takes to answer. Fixed, the `UPDATE` re-states all three checks as its own
   `WHERE`; unguarded, it wrote whatever the revision had become.
 * `refuse i` — that `UPDATE` changed nothing, and the handler answers 409.
-* `release` — `api/promotion.ts`: `frozen_at = COALESCE(frozen_at, ?)`. It refuses a pruned
-  revision, and has no `await` between that check and the write.
+* `release` — `api/promotion.ts`: `frozen_at = COALESCE(frozen_at, ?)`, in the transaction that
+  inserts the release. It refuses a pruned revision, and has no `await` between that check and the
+  write.
 * `queue` — `operations.ts` `queue`: an operation that will publish the revision when its turn
   comes, confirmed against the digest it has now. Fixed, the revision freezes here; before, only
   when the operation was applied.

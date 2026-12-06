@@ -15,11 +15,14 @@ import {
   conflict,
   json,
   notFound,
+  owner,
+  ownerInBody,
+  READ,
   readJson,
-  requireUser,
   Router,
+  type SessionCtx,
 } from "../router.ts";
-import { assertCan, environmentOf } from "./common.ts";
+import { assertEnvironment, environmentOf } from "./common.ts";
 
 /**
  * The credentials an application keeps for itself, per environment (migration v15).
@@ -61,7 +64,7 @@ function orRefuse<T>(run: () => T): T {
 }
 
 export function registerCredentialRoutes(router: Router): void {
-  router.add("GET", "/api/credentials", "session", (ctx) => {
+  router.add("GET", "/api/credentials", READ, (ctx) => {
     const environment = environmentOf(ctx);
     const rows = ctx.app.db
       .query<CredentialRow, [string]>(
@@ -101,8 +104,15 @@ export function registerCredentialRoutes(router: Router): void {
     });
   });
 
-  router.add("POST", "/api/credentials", "session", async (ctx) => {
-    const user = requireUser(ctx);
+  const credentialOwner = (ctx: SessionCtx) => credentialById(ctx, ctx.params.id!).application_id;
+  const newCredentialOwner = ownerInBody<{ applicationId?: string }>(
+    "add a credential for this application",
+    (body) => body.applicationId,
+    { maxBytes: () => 64 * 1024 },
+  );
+
+  router.add("POST", "/api/credentials", newCredentialOwner, async (ctx) => {
+    const user = ctx.user;
     const body = await readJson<{
       environment?: string;
       applicationId?: string;
@@ -113,12 +123,8 @@ export function registerCredentialRoutes(router: Router): void {
       note?: string | null;
     }>(ctx, 64 * 1024);
 
-    const environment = body.environment ?? environmentOf(ctx);
-    if (!ctx.app.config.promotionChain.includes(environment)) {
-      throw badRequest(`unknown environment "${environment}"`);
-    }
+    const environment = assertEnvironment(ctx.app.config, body.environment ?? environmentOf(ctx));
     const applicationId = body.applicationId ?? "";
-    assertCan(user, applicationId, "add a credential for this application");
     const name = body.name ?? "";
     orRefuse(() => assertCredentialName(name));
     const draft = orRefuse(() => parseCredentialDraft(body));
@@ -171,15 +177,15 @@ export function registerCredentialRoutes(router: Router): void {
    * would silently change what every route naming it presents to its backend, which is a decision
    * to be made one route at a time, by deleting this and adding the other.
    */
-  router.add("POST", "/api/credentials/:id/rotate", "session", async (ctx) => {
-    const user = requireUser(ctx);
-    const row = credentialById(ctx, ctx.params.id!);
-    assertCan(user, row.application_id, "rotate this credential");
-
+  router.add("POST", "/api/credentials/:id/rotate", owner("rotate this credential", credentialOwner), async (ctx) => {
+    const user = ctx.user;
     const body = await readJson<{ principal?: string | null; secret?: string; note?: string | null }>(
       ctx,
       64 * 1024,
     );
+    // After the body, so the row rotated is the row as it is now rather than when the request began.
+    const row = credentialById(ctx, ctx.params.id!);
+
     const draft = orRefuse(() =>
       parseCredentialDraft({
         kind: row.kind,
@@ -217,10 +223,9 @@ export function registerCredentialRoutes(router: Router): void {
     });
   });
 
-  router.add("DELETE", "/api/credentials/:id", "session", (ctx) => {
-    const user = requireUser(ctx);
+  router.add("DELETE", "/api/credentials/:id", owner("delete this credential", credentialOwner), (ctx) => {
+    const user = ctx.user;
     const row = credentialById(ctx, ctx.params.id!);
-    assertCan(user, row.application_id, "delete this credential");
 
     const ref = describeCredential(row).ref;
     const used = credentialsUsing(ctx.app.db, row.environment, ref);

@@ -1,4 +1,5 @@
 import type { ConfigOperation, ConfigRoute } from "../../shared/config-doc.ts";
+import type { FormOperation, FormParameter, FormSubscription } from "../../shared/playground.ts";
 import type { ApiModel, ApiOperation, ApiParameter } from "../../shared/types.ts";
 import type { User } from "./auth.ts";
 import { publicGatewayUrl } from "./api/fleet.ts";
@@ -23,40 +24,8 @@ import { notFound, type App } from "./router.ts";
 const MAX_DEPTH = 8;
 const MAX_NODES = 64;
 
-export interface FormParameter {
-  name: string;
-  required: boolean;
-  /** A value that satisfies the declared schema, so the form starts in a sendable state. */
-  value: string;
-  description?: string;
-}
-
-export interface FormOperation {
-  id: string;
-  name: string;
-  method: string;
-  /** Relative to the base path, as declared: `/pet/{petId}`. */
-  template: string;
-  summary: string | null;
-  pathParams: FormParameter[];
-  query: FormParameter[];
-  headers: FormParameter[];
-  /** Prefilled request body, or null when this operation carries none. */
-  body: string | null;
-  bodyKind: "json" | "xml" | null;
-  /** Why this operation is or is not validated by the gateway. */
-  schemaState: ConfigOperation["schemaState"];
-  /** MCP/A2A: the JSON-RPC method this operation is, carried in the body rather than the path. */
-  selector?: string;
-}
-
-export interface FormSubscription {
-  id: string;
-  name: string;
-  application: string;
-  product: string;
-  hasSecondary: boolean;
-}
+// `FormParameter`, `FormOperation` and `FormSubscription` are the console's wire contract, so they
+// are declared in `shared/playground.ts` and the UI imports the same ones.
 
 export function buildPlaygroundForm(app: App, user: User, resourceId: string, environment: string) {
   const resource = app.db

@@ -8,38 +8,12 @@ import type {
   GatewayConfig,
 } from "../../shared/config-doc.ts";
 import { compileOperations, type CompiledOperations } from "../../shared/opmatch.ts";
-import { hostKey, pathMatchesBase } from "../../shared/routing.ts";
+import { hostKey } from "../../shared/routing.ts";
 import type { ArtifactCache, CertificateMaterial } from "./artifacts.ts";
 import { TrustSet } from "./trust.ts";
 
-/** An environment with nothing registered still needs every lookup to answer "no". */
-const NO_REFERENCES: ConfigReferences = {
-  issuers: {},
-  tokenProviders: {},
-  hmacSchemes: {},
-  secretHashes: {},
-  secrets: {},
-};
-
 /** A route declaring no operations matches none; it never needs its own empty index. */
 const NO_OPERATIONS: CompiledOperations<ConfigOperation> = compileOperations<ConfigOperation>([]);
-
-/** Used only when an older cache file is read; a live config always carries its own. */
-const FALLBACK_LIMITS: ConfigLimits = {
-  xml: {
-    maxPrefixBytes: 8192,
-    maxDepth: 32,
-    maxElements: 100_000,
-    maxBytes: 8 * 1024 * 1024,
-    contentTypes: ["text/xml", "application/soap+xml"],
-  },
-  validation: {
-    maxBodyBytes: 8 * 1024 * 1024,
-    minSampleRate: 0.01,
-    maxConcurrent: 8,
-    maxIncludeBodyExcerptBytes: 0,
-  },
-};
 
 /**
  * An immutable projection of one config document. A new config builds a new table and the server
@@ -60,6 +34,8 @@ export class RouteTable {
   readonly trust: TrustSet;
   private readonly byKeyHash = new Map<string, ConfigSubscription>();
   private readonly certificatesById = new Map<string, ConfigCertificate>();
+  private readonly routesByHost = new Map<string, Map<string, ConfigRoute>>();
+  private readonly longestBasePath: number;
   /**
    * Operation templates, split into segments once here — which is once per activation, for the
    * same reason `trust` above is composed once. A template cannot change between two requests, so
@@ -74,22 +50,29 @@ export class RouteTable {
   private readonly cursors = new Map<string, number>();
 
   constructor(config: GatewayConfig, options: { trustSystemRoots?: boolean } = {}) {
-    this.limits = config.limits ?? FALLBACK_LIMITS;
-    this.references = config.references ?? NO_REFERENCES;
-    // `?? []` for the same reason as the two lines above: a cache file written by an older build
-    // has no anchors, and reading it must mean "none" rather than a crash on activation.
-    this.trust = new TrustSet(config.trustAnchors ?? [], { systemRoots: options.trustSystemRoots });
-    // Longest base path first, so /petstore/admin wins over /petstore.
+    // No fallbacks for `limits`, `references`, `trustAnchors` or `certificates`: the current wire
+    // version requires every one, and `ConfigClient` activates — from a poll or from the cache file —
+    // only a document at this build's own wire version, so an older shape never gets here.
+    this.limits = config.limits;
+    this.references = config.references;
+    this.trust = new TrustSet(config.trustAnchors, { systemRoots: options.trustSystemRoots });
     this.routes = [...config.routes].sort((a, b) => b.basePath.length - a.basePath.length);
+    this.longestBasePath = this.routes[0]?.basePath.length ?? 0;
     this.digest = config.digest;
     this.environment = config.environment;
     for (const subscription of config.subscriptions) {
       for (const hash of subscription.keyHashes) this.byKeyHash.set(hash, subscription);
     }
-    for (const certificate of config.certificates ?? []) {
+    for (const certificate of config.certificates) {
       this.certificatesById.set(certificate.id, certificate);
     }
     for (const route of this.routes) {
+      let paths = this.routesByHost.get(route.host);
+      if (!paths) {
+        paths = new Map();
+        this.routesByHost.set(route.host, paths);
+      }
+      if (!paths.has(route.basePath)) paths.set(route.basePath, route);
       if (route.operations.length > 0) {
         this.operationIndexes.set(route, compileOperations(route.operations));
       }
@@ -130,14 +113,23 @@ export class RouteTable {
 
   /** Exact host wins over the `*` wildcard; among equal hosts, the longest base path wins. */
   match(hostHeader: string | null, path: string): ConfigRoute | null {
-    const host = hostKey(hostHeader);
-    let wildcard: ConfigRoute | null = null;
-    for (const route of this.routes) {
-      if (!pathMatchesBase(path, route.basePath)) continue;
-      if (route.host === host) return route;
-      if (route.host === "*" && !wildcard) wildcard = route;
+    const exact = this.routesByHost.get(hostKey(hostHeader));
+    const fallback = this.routesByHost.get("*");
+    if (!exact && !fallback) return null;
+
+    // Visit segment boundaries from longest to shortest. An exact host still wins even when
+    // its matched path is shorter than a wildcard match. Bound the work on a long request path
+    // by the longest path in the activated configuration.
+    let wildcard: ConfigRoute | undefined;
+    const end = path.length <= this.longestBasePath ? path.length : path.lastIndexOf("/", this.longestBasePath);
+    for (let boundary = end; boundary > 1; boundary = path.lastIndexOf("/", boundary - 1)) {
+      const prefix = boundary === path.length ? path : path.slice(0, boundary);
+      const route = exact?.get(prefix);
+      if (route) return route;
+      wildcard ??= fallback?.get(prefix);
+      if (wildcard && !exact) return wildcard;
     }
-    return wildcard;
+    return exact?.get("/") ?? wildcard ?? fallback?.get("/") ?? null;
   }
 
   /**

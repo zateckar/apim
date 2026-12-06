@@ -1,4 +1,4 @@
-import { API_VERSION_PATTERN } from "../../shared/types.ts";
+import { API_VERSION_PATTERN, RESOURCE_KINDS } from "../../shared/types.ts";
 import type { ConfigOperation } from "../../shared/config-doc.ts";
 import type { App, Ctx } from "./router.ts";
 import {
@@ -10,13 +10,27 @@ import {
   conflict,
   forbidden,
   notFound,
+  owner,
+  ownerInBody,
+  READ,
 } from "./router.ts";
 import { can } from "./auth.ts";
-import { assertCan, getResource, etagOf, assertIfMatch, readDocsUrl, type ResourceRow } from "./api/common.ts";
+import {
+  assertCan,
+  assertClientCertificate,
+  assertEnvironment,
+  assertName,
+  getResource,
+  etagOf,
+  assertIfMatch,
+  readDocsUrl,
+  resourceOwner,
+  type ResourceRow,
+} from "./api/common.ts";
 import { revisionSource, writeRevision } from "./api/resources.ts";
-import { newId, nowIso, type DB } from "./db.ts";
+import { newId, nowIso, retryAt, type DB } from "./db.ts";
 import { validateDocument, type PolicyDocument } from "../../shared/policy.ts";
-import { globalOverrideRefusal, globalUnitChanges, inheritedUnits } from "./globals.ts";
+import { effectiveDocument, globalOverrideRefusal, globalUnitChanges, inheritedUnits } from "./globals.ts";
 import { domainError, domainPrefix, publishedPath } from "../../shared/domains.ts";
 import { normalizeBasePath, normalizeHost } from "../../shared/routing.ts";
 import { checkEgress } from "./egress.ts";
@@ -25,8 +39,6 @@ import { readPool, type PoolInput } from "./backend-pool.ts";
 import {
   buildConfig,
   buildRoutes,
-  appliedDigest,
-  COMPILER_VERSION,
   limitsFor,
   policyFor,
 } from "./config-build.ts";
@@ -58,6 +70,12 @@ interface Snapshot {
   gateways?: string[];
   sourceOperationId?: string;
   sourceEnvironment?: string;
+  /**
+   * The stage `policy` was carried from, when it is not this stage's own — its units are written
+   * `origin = 'seeded'`, so the next promotion replaces them rather than keeping them. Absent on a
+   * publish, a configure, and a promotion into a stage with policy of its own.
+   */
+  seededFrom?: string;
   requestDigest?: string;
 }
 interface OperationRow {
@@ -143,10 +161,7 @@ function readTaxonomy(body: PublishInput, current: Taxonomy, required: boolean):
   return { domain: domain!, subdomain: subdomain || null };
 }
 function env(ctx: Ctx, value?: string): string {
-  const e = value ?? ctx.app.config.promotionChain[0]!;
-  if (!ctx.app.config.promotionChain.includes(e))
-    throw badRequest("unknown environment");
-  return e;
+  return assertEnvironment(ctx.app.config, value ?? ctx.app.config.promotionChain[0]!);
 }
 /**
  * How a caller other than the three routes below drives the spine (kafka-rest-proxy). The Kafka
@@ -330,27 +345,7 @@ async function settings(
     else delete backend.clientCertRef;
   }
   if (backend.clientCertRef) {
-    const cert = ctx.app.db
-      .query<
-        { application_id: string; environment: string; not_after: string },
-        [string]
-      >(
-        "SELECT application_id,environment,not_after FROM certificate WHERE id=?",
-      )
-      .get(String(backend.clientCertRef));
-    if (
-      !cert ||
-      cert.environment !== environment ||
-      Date.parse(cert.not_after) <= Date.now()
-    )
-      throw badRequest(
-        `a valid client certificate in ${environment} is required`,
-      );
-    assertCan(ctx.user, cert.application_id, "use this certificate");
-    if (cert.application_id !== body.applicationId)
-      throw badRequest(
-        "the client certificate must belong to the API application",
-      );
+    assertClientCertificate(ctx, String(backend.clientCertRef), environment, body.applicationId ?? "");
   }
   const policy = { ...(body.policy ?? defaults?.policy ?? DEFAULT_POLICY) };
   // "Requires a subscription key" is the default, and whether an API may stop requiring one is an
@@ -649,19 +644,17 @@ export async function publishResource(
   const kind = body.kind ?? "rest",
     version = body.apiVersion ?? "v1",
     environment = options?.environment ?? ctx.app.config.promotionChain[0]!;
-  if (!ctx.app.config.promotionChain.includes(environment)) throw badRequest("valid environment required");
-  if (!["rest", "soap", "mcp", "a2a"].includes(kind))
-    throw badRequest("kind: rest, soap, mcp or a2a");
-  if (!body.name || !/^[a-z0-9][a-z0-9-]{1,60}$/.test(body.name))
-    throw badRequest("name: 2–61 lowercase letters, digits or hyphens");
+  assertEnvironment(ctx.app.config, environment);
+  if (!(RESOURCE_KINDS as readonly string[]).includes(kind))
+    throw badRequest(`kind: ${RESOURCE_KINDS.join(", ")}`);
+  assertName(body.name);
   if (!API_VERSION_PATTERN.test(version))
     throw badRequest("apiVersion: use v followed by a positive integer, for example v1 or v2 (maximum 32 characters)");
   // A product is no longer something the publisher has to have decided. Naming one is still
   // accepted, and choosing an existing one still is, but the common case — one API, sold on its
   // own — makes its own. Requiring it meant every first publish stopped to invent a bundle for a
   // bundle of one, and the answer people gave was the API's name anyway.
-  if (body.productName && !/^[a-z0-9][a-z0-9-]{1,60}$/.test(body.productName))
-    throw badRequest("productName: 2–61 lowercase letters, digits or hyphens");
+  if (body.productName) assertName(body.productName, "productName");
   // Required on a new API, with no "unclassified" escape: a catalog you cannot browse by domain
   // is a list, and one API without a domain is enough to make the grouping incomplete.
   const taxonomy = readTaxonomy(body, { domain: null, subdomain: null }, true);
@@ -834,11 +827,6 @@ export async function configureResource(
         row.id,
       ],
     );
-    if (body.policy && environment !== ctx.app.config.promotionChain[0])
-      ctx.app.db.run(
-        "INSERT INTO environment_override(resource_id,environment,policy_json) VALUES (?,?,?) ON CONFLICT(resource_id,environment) DO UPDATE SET policy_json=excluded.policy_json",
-        [row.id, environment, JSON.stringify(body.policy)],
-      );
     reindexResource(ctx.app.db, row.id);
     return queue(ctx, row.application_id, row.id, environment, "configure", {
       ...config,
@@ -882,9 +870,17 @@ export async function promoteResource(
     )
     .get(row.id, sourceEnvironment);
   const target = currentSnapshot(ctx, row.id, environment);
-  const override = ctx.app.db
-    .query<{ policy_json: string }, string[]>(
-      "SELECT policy_json FROM environment_override WHERE resource_id=? AND environment=?",
+  /**
+   * The source's policy, unless this stage has policy of its own: a unit somebody set *here* —
+   * by configuring this stage, editing a unit, or copying — is `origin = 'local'`, and one a
+   * promotion carried is `'seeded'`. A stage with any of its own keeps its whole document, read
+   * as it is now. It used to be a copy (`environment_override`) taken when the stage was last
+   * configured, which no other policy write updated, so the next promotion put back whatever the
+   * stage had before a unit edit made since.
+   */
+  const ownPolicy = ctx.app.db
+    .query<{ n: number }, string[]>(
+      "SELECT 1 AS n FROM policy_entry WHERE resource_id=? AND environment=? AND origin='local' LIMIT 1",
     )
     .get(row.id, environment);
   const defaults = {
@@ -892,7 +888,9 @@ export async function promoteResource(
     backend: target?.backend ?? {},
     host: target?.host ?? source.host,
     basePath: target?.basePath ?? source.basePath,
-    policy: override ? JSON.parse(override.policy_json) : source.policy,
+    policy: ownPolicy
+      ? (effectiveDocument(ctx.app.db, row.id, environment) as Record<string, unknown>)
+      : source.policy,
     // Where it is already answering here, if anywhere. Not carried over from the source: the
     // gateway names may not line up across environments, and a promotion into a locality this
     // environment does not have is a decision, not a default.
@@ -922,6 +920,8 @@ export async function promoteResource(
     return queue(ctx, row.application_id, row.id, environment, "promote", {
       ...config,
       revisionId: source.revisionId,
+      // Unless the caller sent a document, which is then this stage's own.
+      seededFrom: ownPolicy || body.policy !== undefined ? undefined : sourceEnvironment,
       sourceEnvironment,
       sourceOperationId: sourceOp?.id,
       requestDigest,
@@ -939,10 +939,32 @@ function arrived(app: App, row: ResourceRow, environment: string): void {
   if (row.platform_role === KAFKA_PROXY_ROLE) ensurePlatformSubscription(app, row.id, environment);
 }
 
+/** The owner resolver for `GET /api/operations/:id` — an operation names its application directly. */
+function operationOwner(ctx: Ctx): string {
+  const row = ctx.app.db
+    .query<{ application_id: string }, [string]>("SELECT application_id FROM operation WHERE id=?")
+    .get(ctx.params.id!);
+  if (!row) throw notFound("operation not found");
+  return row.application_id;
+}
+
+/**
+ * `POST /api/publish`'s own rule: the application it publishes for, named in the body. `publishResource`
+ * itself still asserts the same thing (it is also the spine `kafka-rest-proxy` publishes through, which
+ * has no route of its own to declare a rule on) — the redundancy is accepted rather than trusted away.
+ */
+const publishOwner = ownerInBody<PublishInput>(
+  "publish for this application",
+  (body) => body.applicationId,
+  { maxBytes: (config) => config.maxSpecBytes + 32768 },
+);
+
 export function registerOperationRoutes(router: Router) {
-  router.add("GET", "/api/operations", "session", (ctx) => {
-    const user = requireUser(ctx),
+  router.add("GET", "/api/operations", READ, (ctx) => {
+    const user = ctx.user,
       applicationId = ctx.url.searchParams.get("applicationId");
+    // Narrower than the route's own `READ`: filtering to one application is itself something only
+    // that application's members (or an admin) may ask for, so it stays a check in the handler.
     if (applicationId)
       assertCan(user, applicationId, "read this application activity");
     const scope = applicationId
@@ -961,15 +983,14 @@ export function registerOperationRoutes(router: Router) {
       .all(...(scope ?? []));
     return json({ items: rows.map(operationView) });
   });
-  router.add("GET", "/api/operations/:id", "session", (ctx) => {
+  router.add("GET", "/api/operations/:id", owner("read this operation", operationOwner), (ctx) => {
     const row = ctx.app.db
       .query<OperationRow, [string]>("SELECT * FROM operation WHERE id=?")
       .get(ctx.params.id!);
     if (!row) throw notFound("operation not found");
-    assertCan(ctx.user, row.application_id, "read this operation");
     return json(operationView(row));
   });
-  router.add("POST", "/api/publish", "session", async (ctx) =>
+  router.add("POST", "/api/publish", publishOwner, async (ctx) =>
     publishResource(ctx, await readJson<PublishInput>(ctx, ctx.app.config.maxSpecBytes + 32768)),
   );
   /**
@@ -979,11 +1000,11 @@ export function registerOperationRoutes(router: Router) {
    * switcher, and the switcher must not change shape when the environment changes — so the one
    * question it asks is keyed by the resource alone and is not re-asked on every switch.
    */
-  router.add("GET", "/api/resources/:id/environments", "session", (ctx) => {
+  router.add("GET", "/api/resources/:id/environments", READ, (ctx) => {
     const row = getResource(ctx, ctx.params.id!);
     return json({ environments: environmentsOf(ctx, row.id) });
   });
-  router.add("GET", "/api/resources/:id/editor", "session", (ctx) => {
+  router.add("GET", "/api/resources/:id/editor", READ, (ctx) => {
     const row = getResource(ctx, ctx.params.id!),
       environment = env(
         ctx,
@@ -1098,15 +1119,22 @@ export function registerOperationRoutes(router: Router) {
         .all(row.application_id, row.name),
     });
   });
-  router.add("POST", "/api/resources/:id/configure", "session", async (ctx) =>
-    configureResource(
-      ctx,
-      getResource(ctx, ctx.params.id!),
-      await readJson<PublishInput>(ctx, ctx.app.config.maxSpecBytes + 32768),
-    ),
+  router.add(
+    "POST",
+    "/api/resources/:id/configure",
+    owner("configure this API", resourceOwner),
+    async (ctx) =>
+      configureResource(
+        ctx,
+        getResource(ctx, ctx.params.id!),
+        await readJson<PublishInput>(ctx, ctx.app.config.maxSpecBytes + 32768),
+      ),
   );
-  router.add("POST", "/api/resources/:id/promote", "session", async (ctx) =>
-    promoteResource(ctx, getResource(ctx, ctx.params.id!), await readJson<PublishInput>(ctx)),
+  router.add(
+    "POST",
+    "/api/resources/:id/promote",
+    owner("promote this API", resourceOwner),
+    async (ctx) => promoteResource(ctx, getResource(ctx, ctx.params.id!), await readJson<PublishInput>(ctx)),
   );
 }
 
@@ -1296,12 +1324,14 @@ export function runOperations(app: App): void {
           )
             continue;
           db.run(
-            "INSERT INTO policy_entry(resource_id,environment,unit_key,value_json,origin,updated_by,updated_at) VALUES (?,?,?,?,'local',?,?)",
+            "INSERT INTO policy_entry(resource_id,environment,unit_key,value_json,origin,seeded_from_env,updated_by,updated_at) VALUES (?,?,?,?,?,?,?,?)",
             [
               operation.resource_id,
               operation.environment,
               unit,
               JSON.stringify(value),
+              snapshot.seededFrom ? "seeded" : "local",
+              snapshot.seededFrom ?? null,
               operation.actor,
               nowIso(),
             ],
@@ -1354,28 +1384,6 @@ export function runOperations(app: App): void {
           operation.environment,
           app.config,
         );
-        // One row per gateway it was put on: `applied` answers "what does this gateway have", and
-        // with several in an environment that is a different answer per gateway.
-        for (const id of chosen.ids)
-          db.run(
-            `INSERT INTO applied(target_id,resource_id,revision_id,applied_digest,compiler_version,applied_at) VALUES (?,?,?,?,?,?) ON CONFLICT(target_id,resource_id) DO UPDATE SET revision_id=excluded.revision_id,applied_digest=excluded.applied_digest,compiler_version=excluded.compiler_version,applied_at=excluded.applied_at`,
-            [
-              id,
-              operation.resource_id,
-              snapshot.revisionId,
-              appliedDigest(route),
-              COMPILER_VERSION,
-              nowIso(),
-            ],
-          );
-        // And none for a gateway it has just been taken off.
-        db.run(
-          `DELETE FROM applied WHERE resource_id=? AND target_id IN (
-             SELECT id FROM target WHERE environment=? AND id NOT IN (${chosen.ids
-               .map(() => "?")
-               .join(",")}))`,
-          [operation.resource_id, operation.environment, ...chosen.ids],
-        );
         db.run(
           "UPDATE operation SET state='waiting-for-gateways',error=NULL,result_json=?,updated_at=? WHERE id=?",
           [
@@ -1393,9 +1401,7 @@ export function runOperations(app: App): void {
           attempts >= 5 ? "blocked" : "retrying",
           attempts,
           (error as Error).message,
-          new Date(
-            Date.now() + Math.min(300000, 1000 * 2 ** Math.min(attempts, 8)),
-          ).toISOString(),
+          retryAt(attempts),
           nowIso(),
           operation.id,
         ],

@@ -45,6 +45,16 @@ where that line is drawn and why. Its own bounds arrive in the document like eve
 - AND the response SHALL carry either `unchanged: true` or a configuration document, plus the
   telemetry windows the control plane accepted and the fleet's quota aggregates
 
+#### Scenario: An instance polls without a configuration change
+
+- GIVEN the control plane has already built the target's configuration
+- WHEN another poll arrives and the configuration inputs are still current
+- THEN the control plane SHALL reuse that document
+- AND SHALL authenticate the instance, record its liveness and process telemetry and quota on that
+  poll
+- AND SHALL rebuild after a committed configuration write, a referenced secret file change or an
+  expiry that changes what the target serves
+
 #### Scenario: A poll outlasts the interval
 
 - GIVEN a poll still waiting on its answer, or still fetching the artifacts its answer named
@@ -68,7 +78,21 @@ where that line is drawn and why. Its own bounds arrive in the document like eve
 
 - GIVEN a poll that reported closed telemetry windows
 - WHEN the response names `acceptedWindows`
-- THEN the instance SHALL clear exactly those windows and no others
+- THEN the instance SHALL clear those windows and no others — and of those, only the ones that had
+  already closed on its **own** clock when the report was read
+- AND a window still open then SHALL be kept and sent again, whole, until it is cleared
+- AND the reason SHALL be that the control plane accepts a window by its clock while the instance
+  files requests by its own: a window still open here went on counting through the round trip, and
+  clearing it lost that tail — or, on a clock running behind, let the next request re-create it from
+  zero, a report that *replaces* the full count (`formal/Formal/Counters.lean`)
+
+#### Scenario: Validation counters are acknowledged
+
+- GIVEN a poll that reported the instance's validation counters
+- WHEN its response arrives
+- THEN the instance SHALL subtract the counts that report carried, not reset the counters
+- AND the reason SHALL be that the report was read before the round trip, and a count made during it
+  was in no report at all
 
 ### Requirement: Fail static on a control-plane outage
 
@@ -123,6 +147,19 @@ A configuration SHALL NOT be activated unless everything it needs is already hel
 - WHEN the certificate material is not held
 - THEN it SHALL be fetched from `GET /api/gateway/certificates/:id`, keyed `<id>-<thumbprint>`
 - AND a new thumbprint under the same id SHALL be the designed rotation path, fetched as a new key
+- AND the control plane SHALL serve a certificate only to an instance whose own gateway's document
+  names it — the configuration's `certificates` list, narrowed to the routes rendered for that
+  gateway — and SHALL answer `404` otherwise, as the artifact channel does
+- AND the reason SHALL be that the response carries the decrypted private key: scoped by
+  environment alone, any instance token there could fetch every client identity uploaded to it
+
+#### Scenario: Initialize the client-certificate cache on a POSIX filesystem
+
+- GIVEN a gateway initializing its certificate cache
+- WHEN the directory does not yet exist
+- THEN it SHALL create the directory with owner-only permissions
+- AND if an existing directory grants access to the group or other users, the gateway SHALL
+  report it in the startup log and preserve the operator's permissions
 
 #### Scenario: A client-certificate policy has no trust boundary
 
@@ -168,7 +205,15 @@ A configuration SHALL NOT be activated unless everything it needs is already hel
 - THEN it SHALL always answer `200` with the health body
 - AND `GET /readyz` SHALL answer `200` only when a configuration has been activated, and `503`
   otherwise
-- AND neither SHALL be counted as traffic, so a monitoring probe never appears in telemetry
+- AND `HEAD /readyz` SHALL return the same readiness status without collecting diagnostics or sending a body
+- AND none of these probes SHALL be counted as traffic or appear in telemetry
+
+#### Scenario: An HTTP/1.0 probe omits Host
+
+- GIVEN a request whose origin-form target lacks an HTTP authority
+- WHEN it addresses `/healthz` or `/readyz`
+- THEN the gateway SHALL return the normal health or readiness result
+- AND a request without an authority to any other path SHALL return `400` before route matching
 
 #### Scenario: A published route would shadow a reserved path
 
@@ -263,6 +308,13 @@ that sent it is trusted.
 - THEN the comparison SHALL be case-insensitive with any port stripped, and `*` SHALL match any
   host
 - AND paths SHALL be compared case-sensitively, because HTTP paths are
+
+#### Scenario: Several routes match the request
+
+- GIVEN a request matching both an exact host and the wildcard host
+- WHEN the gateway selects its route
+- THEN an exact-host match SHALL take precedence over a wildcard-host match
+- AND within each host the gateway SHALL use the longest matching base path
 
 #### Scenario: Nothing matches
 
@@ -448,9 +500,18 @@ the backend reads is the gateway's.
 - GIVEN a cacheable request
 - WHEN the key is composed
 - THEN it SHALL contain the configuration digest, the route id, the method and the inbound path and
-  query **before** any rewrite
+  query **before** any rewrite, and the request authority
+- AND a query subscription credential that the gateway strips SHALL be excluded from the key
 - AND the subscription SHALL be included only when `varyBySubscription` is on, plus each declared
   `vary` header
+- AND a cache hit SHALL apply response-header policies using the current exchange
+
+#### Scenario: An exchange requires private handling or end-to-end HTTP cache semantics
+
+- GIVEN a request carrying raw authorization or cookies, a verified client certificate or client-certificate authentication policy, a subscription credential configured for forwarding, a range, a conditional, or a request cache directive
+- WHEN the gateway evaluates a local cache policy
+- THEN the exchange SHALL bypass the local cache
+- AND a partial response, a response carrying Set-Cookie, no-store, no-cache or private, or one varying on an uncovered header SHALL NOT be stored
 
 #### Scenario: The cache exceeds its bounds
 
@@ -468,6 +529,13 @@ the backend reads is the gateway's.
 - GIVEN a route with no TLS exception
 - WHEN it connects to its backend
 - THEN the certificate chain SHALL be verified, and the hostname checked
+
+#### Scenario: An HTTPS backend requires a client identity
+
+- GIVEN a route bound to an HTTPS backend with a client certificate reference
+- WHEN the gateway connects for an HTTP request, an SSE stream, or a WebSocket upgrade
+- THEN the client leaf and its supplied intermediates SHALL be presented as the gateway's identity
+- AND the client's intermediate certificates SHALL NOT extend the environment's trust in server certificates
 
 #### Scenario: An exception relaxes verification
 
@@ -574,7 +642,51 @@ whoever sent the request — and it is the default unless the process says other
 - WHEN it is read
 - THEN the request SHALL be refused with `413`, and the body SHALL be cancelled rather than buffered
 - AND on the **response** side an over-cap body SHALL still be delivered by replaying the prefix
-  followed by the remainder, because the client has already been promised a body
+  followed by the remainder when inspection is optional
+- AND a body required for blocking response validation SHALL be refused with `502` if it exceeds
+  the inspection cap
+
+#### Scenario: An operation needs a buffered request body
+
+- GIVEN a route that reads its request body for structure checks, validation or operation selection
+- WHEN the request body cannot fit in the shared body-buffer budget
+- THEN the gateway SHALL refuse it with `503` before forwarding
+- AND a request that fits SHALL keep its retained bytes charged through retries
+- AND a queued warning sample SHALL remain charged until validated or dropped
+- AND a body interrupted while being read SHALL be distinguished from a body that exceeds its cap
+
+#### Scenario: An inspected body fits the available buffer budget
+
+- GIVEN a request or backend response that must be buffered for inspection
+- WHEN chunks are retained before the body is complete
+- THEN the gateway SHALL charge the bytes retained against the shared budget
+- AND SHALL enforce the body-size limit independently of the shared budget
+- AND SHALL admit the body if its bytes fit even when the remaining budget is below the route's
+  per-body size limit
+- AND if a response exceeds the budget during optional inspection, the gateway SHALL replay the
+  prefix and stream the rest without losing bytes
+
+#### Scenario: A JSON body carries a property with a JavaScript accessor name
+
+- GIVEN a route inspecting a JSON body for structural bounds or validating it against its contract
+- WHEN an object carries a property named `__proto__`
+- THEN the gateway SHALL read and validate it as an ordinary JSON property
+- AND equivalent spellings of that name using JSON escapes SHALL follow the route's duplicate-key rule
+
+#### Scenario: Only the structural limits apply to a JSON request
+
+- GIVEN a REST JSON request on which no inline schema check needs a parsed value
+- WHEN the gateway enforces the route's structural bounds before forwarding
+- THEN it SHALL check the same syntax, duplicate-key policy, nesting depth and collection limits
+  as the materializing reader
+- AND SHALL forward accepted bytes without materializing the JSON value for this check
+
+#### Scenario: An operation inspects a SOAP envelope
+
+- GIVEN a SOAP operation using blocking body validation in the request or response direction
+- WHEN the envelope is incomplete, exceeds the configured XML bounds, or carries the wrong declared body element
+- THEN a request SHALL receive a `400` SOAP Fault before forwarding and a backend response SHALL receive a `502` SOAP Fault
+- AND schema validation SHALL use the namespaces in scope in the original envelope
 
 #### Scenario: Concurrency ceilings are reached
 
@@ -585,6 +697,53 @@ whoever sent the request — and it is the default unless the process says other
 - AND a validation sample that does not fit SHALL be counted rather than allowed to hold memory
 - AND each of these SHALL be held as a number rather than as preallocated capacity, which is what
   makes a settings change a set of assignments instead of a restart
+
+#### Scenario: An upstream sends headers and continues sending a body
+
+- GIVEN a request admitted to the upstream concurrency gate
+- WHEN the backend sends headers but the ordinary HTTP response is still being delivered
+- THEN its route and instance slots SHALL stay occupied until the body ends, fails, or is cancelled
+- AND a response with no body or a fully read body SHALL release its slots immediately
+- AND an admitted SSE body SHALL use the stream registry for the rest of its lifetime
+
+#### Scenario: An upgraded WebSocket cannot deliver messages fast enough
+
+- GIVEN a client connected to a WebSocket passthrough route
+- WHEN the upstream handshake is pending or either peer is slow to receive
+- THEN the gateway SHALL bound the queued messages and bytes
+- AND if queueing a message would exceed the pending handshake buffer, or either socket can no
+  longer accept writes due to its backlog limit, the client connection SHALL close with `1013`
+- AND the stream registry SHALL reclaim the admission slot and record the reason
+
+#### Scenario: Response inspection would exceed the shared buffer budget
+
+- GIVEN multiple upstream bodies that require buffering at the same time
+- WHEN a response cannot reserve its bounded share of the instance's body-buffer budget
+- THEN blocking response validation SHALL refuse it with `502`
+- AND optional response inspection SHALL be skipped and counted, with the original body streamed
+- AND a cache-only response SHALL reserve no more than its cacheable body ceiling
+
+#### Scenario: A backend body fails during response inspection
+
+- GIVEN a backend that sends headers and then fails while the gateway is reading its body
+- WHEN the gateway has yet to send headers to the caller
+- THEN it SHALL return `504` for the upstream deadline or `502` for a broken transfer
+- AND it SHALL release the body's buffer reservation and upstream concurrency slot
+- AND it SHALL NOT serve or cache an empty success for the incomplete body
+
+#### Scenario: The upstream response has no body
+
+- GIVEN a backend response to HEAD, or a backend `204`, `205`, or `304`
+- WHEN response policies apply
+- THEN downstream framing SHALL preserve the absence of a body, including on a cache hit
+
+#### Scenario: Owner-supplied patterns are compiled
+
+- GIVEN `requireHeader`/`requireQuery` patterns and JSON Schema or XSD `pattern` facets, all of them
+  supplied by owners
+- WHEN the gateway compiles them for matching
+- THEN the compiled expressions SHALL be held in one cache with a fixed entry cap that evicts the
+  least recently used, so a stream of new patterns costs recompilation rather than heap
 
 #### Scenario: A compressed response is measured
 
@@ -618,6 +777,11 @@ whoever sent the request — and it is the default unless the process says other
 - THEN the request SHALL proceed immediately with one copy of the body while another goes to the
   validation pool
 - AND the sample SHALL be bounded by the same cap as everything else
+- AND a body the gateway did not otherwise buffer SHALL be streamed to the backend as it arrives,
+  with the copy read beside it and charged to the body-buffer budget; with no budget left the
+  sample SHALL be dropped and counted, never the request
+- AND a body over the cap SHALL be refused `413` exactly as in enforcing mode, and SHALL NOT reach
+  the backend as an empty body
 
 #### Scenario: An operation has no schema
 

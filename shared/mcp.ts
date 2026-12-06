@@ -99,9 +99,6 @@ export const MCP_METHODS: McpMethodSpec[] = [
   },
 ];
 
-/** Notifications a client may send. They carry no id and expect no response. */
-export const MCP_NOTIFICATIONS = ["notifications/initialized", "notifications/cancelled"];
-
 /**
  * One operation per tool plus one per supported protocol method. A tool's `inputSchema` becomes
  * the schema for `params.arguments`, so design section 5.1's blocking default rejects a malformed

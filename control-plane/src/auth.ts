@@ -12,9 +12,10 @@ import { DEV_USERS, userFor, type Provider } from "./principals.ts";
  * admin's edit to somebody's role or applications takes effect on that person's next request instead of
  * on their next sign-in, and there is no re-issue-on-privilege-change machinery to get wrong.
  *
- * `roles_json` and `applications_json` are still written, and are still what they always were — but they
- * are now the *login-time snapshot*, kept because "what was this person allowed to do when they
- * signed in" is an audit question, not an authorization one.
+ * The row kept a login-time copy of both until schema-019, called an audit snapshot. It was not
+ * one: a dead session is deleted by the prune job because a session is not evidence (`telemetry.ts`
+ * `pruneAuthRows`), so the copy vanished exactly when an audit might have wanted it. Who signed in,
+ * and when, is the audit log's to answer.
  */
 export interface User {
   id: string;
@@ -55,14 +56,12 @@ export function createSession(
   const now = new Date();
   db.run(
     `INSERT INTO session
-       (id, user_id, roles_json, applications_json, created_at, idle_until, expires_at,
+       (id, user_id, created_at, idle_until, expires_at,
         provider, refresh_token_enc, claims_refreshed_at, user_agent, last_seen_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       user.id,
-      JSON.stringify(user.roles),
-      JSON.stringify(user.applications),
       now.toISOString(),
       new Date(now.getTime() + policy.idleMin * 60_000).toISOString(),
       new Date(now.getTime() + policy.lifetimeHours * 3_600_000).toISOString(),

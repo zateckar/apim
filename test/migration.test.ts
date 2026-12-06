@@ -11,9 +11,10 @@ import { makeCp, makeDp, poll, serveCp } from "./helpers.ts";
  * Migration 2 rebuilds `resource`, which is the one migration that can destroy the database:
  * `openDb` sets `PRAGMA foreign_keys = ON`, SQLite ignores that pragma inside a transaction, and
  * with foreign keys on `DROP TABLE resource` deletes its rows first — cascading through every
- * revision, policy, route, binding, release and applied row (review V1-02).
+ * revision, policy, route, binding and release row (review V1-02).
  *
- * The fixture is a real v1 database captured from a running system, not a synthetic one.
+ * The fixture is a real v1 database captured from a running system, not a synthetic one. Its
+ * `applied` rows are not counted: schema-019 drops that table on purpose.
  */
 const FIXTURE = "test/fixtures/v1-seeded.sqlite";
 const CHILD_TABLES = [
@@ -22,7 +23,6 @@ const CHILD_TABLES = [
   "route",
   "binding",
   "release",
-  "applied",
   "product_member",
   "subscription",
   "audit",
@@ -106,6 +106,20 @@ describe("migrations", () => {
       const sql = (db.query("SELECT sql FROM sqlite_master WHERE name = 'resource'").get() as { sql: string })
         .sql;
       expect(sql).toContain("UNIQUE (application_id, name, api_version)");
+
+      // schema-019: what nothing read is gone, and the UNIQUE above is the family's only index.
+      const names = (db.query("SELECT name FROM sqlite_master").all() as Array<{ name: string }>).map(
+        (r) => r.name,
+      );
+      expect(names).not.toContain("applied");
+      expect(names).not.toContain("resource_family");
+      for (const index of ["operation_by_key", "integration_event_pending", "kafka_message_by_partition"]) {
+        expect(names).toContain(index);
+      }
+      const sessionColumns = (db.query("PRAGMA table_info(session)").all() as Array<{ name: string }>)
+        .map((c) => c.name);
+      expect(sessionColumns).not.toContain("roles_json");
+      expect(resourceColumns).not.toContain("derived_from");
 
       // The rebuild must not have taken the audit triggers with it.
       const triggers = db

@@ -22,10 +22,10 @@ import { discoverMcp, looksLikeMcpManifest, normalizeMcp } from "../normalize-mc
 import { compileAndStore } from "../artifacts.ts";
 import { resourceAttention } from "../attention.ts";
 import { writeAudit } from "../audit.ts";
-import { capabilitiesFor } from "../auth.ts";
+import { can, capabilitiesFor } from "../auth.ts";
 import { policyFor } from "../config-build.ts";
 import { newId, nowIso } from "../db.ts";
-import { checkEgress } from "../egress.ts";
+import { boundedFetch, readBounded } from "../egress.ts";
 import { egressScope } from "../deny-rules.ts";
 import { enqueueJob, runDueJobs } from "../jobs.ts";
 import { normalizeSpec, toOpenApi31 } from "../normalize.ts";
@@ -39,6 +39,9 @@ import {
   HttpError,
   json,
   notFound,
+  owner,
+  ownerInBody,
+  READ,
   readJson,
   requireUser,
   Router,
@@ -47,13 +50,17 @@ import {
 import { globalOverrideRefusal, globalUnitChanges, inheritedUnits } from "../globals.ts";
 import {
   assertCan,
+  assertClientCertificate,
+  assertEnvironment,
   assertIfMatch,
+  assertName,
   environmentOf,
   etagOf,
   getResource,
   nextCursor,
   pageOf,
   readDocsUrl,
+  resourceOwner,
   touch,
   type ResourceRow,
 } from "./common.ts";
@@ -142,50 +149,21 @@ function operationIdsOf(ctx: Ctx, resourceId: string): Set<string> | null {
  * statement about that environment's gateways.
  */
 async function fetchSpec(ctx: Ctx, specUrl: string): Promise<string> {
-  const errors = await checkEgress(
-    specUrl,
-    "specUrl",
-    egressScope(ctx.app.db, ctx.app.config, null),
-  );
-  if (errors.length > 0) throw badRequest(errors.join("; "));
-
-  // G4 §8.5: through the estate's trust anchors, so a spec served by an internal host with an
-  // internally-issued certificate is importable without an exception — and without turning
-  // verification off, which the control plane never does.
-  let response: Response;
-  try {
-    response = await trustedFetch(ctx.app.db)(specUrl, {
-      redirect: "manual",
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(20_000),
-    });
-  } catch (err) {
-    throw badGateway(unreachableSpecUrl(specUrl, err as Error));
-  }
-  if (response.status >= 300 && response.status < 400) {
-    throw badRequest(
-      `the spec URL redirected to ${response.headers.get("location") ?? "elsewhere"}; ` +
-        "redirects are never followed (design section 5.3)",
-    );
-  }
+  const response = await boundedFetch(specUrl, {
+    egress: { where: "specUrl", scope: egressScope(ctx.app.db, ctx.app.config, null) },
+    // G4 §8.5: through the estate's trust anchors, so a spec served by an internal host with an
+    // internally-issued certificate is importable without an exception — and without turning
+    // verification off, which the control plane never does.
+    fetchImpl: trustedFetch(ctx.app.db),
+    init: { headers: { accept: "application/json" } },
+    timeoutMs: 20_000,
+    subject: "the spec URL",
+    unreachable: (err) => badGateway(unreachableSpecUrl(specUrl, err)),
+  });
   if (!response.ok) throw badRequest(`fetching the spec returned HTTP ${response.status}`);
 
   const max = ctx.app.config.maxSpecBytes;
-  const reader = response.body?.getReader();
-  if (!reader) throw badRequest("the spec URL returned an empty body");
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > max) {
-      await reader.cancel();
-      throw badRequest(`the spec is larger than MAX_SPEC_BYTES (${max})`);
-    }
-    chunks.push(value);
-  }
-  return new TextDecoder().decode(Buffer.concat(chunks));
+  return readBounded(response, max, "the spec URL", `the spec is larger than MAX_SPEC_BYTES (${max})`);
 }
 
 interface RevisionSource {
@@ -594,11 +572,29 @@ export function writeRevision(
   );
 }
 
+/**
+ * The owner resolver for `PUT /api/revisions/:id/spec` — a revision names no application of its
+ * own, so ownership is its resource's, same as everywhere else a revision is written.
+ */
+function revisionOwner(ctx: Ctx): string {
+  const revision = ctx.app.db
+    .query<{ resource_id: string }, [string]>("SELECT resource_id FROM revision WHERE id = ?")
+    .get(ctx.params.id!);
+  if (!revision) throw notFound(`no revision ${ctx.params.id}`);
+  return getResource(ctx, revision.resource_id).application_id;
+}
+
 export function registerResourceRoutes(router: Router): void {
   // ---------------------------------------------------------------- resources
 
-  router.add("GET", "/api/resources", "session", (ctx) => {
-    const user = requireUser(ctx);
+  /** `body.applicationId`, or the caller's first application when the form left it to default. */
+  const newResourceOwner = ownerInBody<{ applicationId?: string }>(
+    "create a resource for this application",
+    (body, ctx) => body.applicationId ?? ctx.user.applications[0],
+  );
+
+  router.add("GET", "/api/resources", READ, (ctx) => {
+    const user = ctx.user;
     const page = pageOf(ctx);
     const q = ctx.url.searchParams.get("q");
     const kind = ctx.url.searchParams.get("kind");
@@ -660,8 +656,8 @@ export function registerResourceRoutes(router: Router): void {
     });
   });
 
-  router.add("POST", "/api/resources", "session", async (ctx) => {
-    const user = requireUser(ctx);
+  router.add("POST", "/api/resources", newResourceOwner, async (ctx) => {
+    const user = ctx.user;
     const body = await readJson<{
       kind?: string;
       name?: string;
@@ -676,12 +672,11 @@ export function registerResourceRoutes(router: Router): void {
         `kind "${kind}" is not implemented in the MVP (the variant set is closed: ${RESOURCE_KINDS.join(", ")})`,
       );
     }
-    if (!body.name || !/^[a-z0-9][a-z0-9-]{1,60}$/.test(body.name)) {
-      throw badRequest("name: expected 2-61 lowercase letters, digits or hyphens");
-    }
+    const name = assertName(body.name);
     const applicationId = body.applicationId ?? user.applications[0];
+    // An administrator who belongs to no application still has to name one; the declared rule
+    // above only checked that *some* candidate application was owned or that the caller admins.
     if (!applicationId) throw badRequest("applicationId: required, you are not a member of any application");
-    assertCan(user, applicationId, "create a resource for this application");
     const apiVersion = body.apiVersion ?? "v1";
     assertApiVersion(apiVersion);
     // Optional here and required at `PUT routes`: a draft nobody can call yet does not need a place
@@ -701,11 +696,11 @@ export function registerResourceRoutes(router: Router): void {
       ctx.app.db.run(
         `INSERT INTO resource (id, kind, name, application_id, api_version, lifecycle, domain, subdomain, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
-        [id, kind, body.name, applicationId, apiVersion, domain, subdomain, at, at],
+        [id, kind, name, applicationId, apiVersion, domain, subdomain, at, at],
       );
     } catch (err) {
       if (String(err).includes("UNIQUE")) {
-        throw conflict(`this application already has an API named ${body.name} at version ${apiVersion}`);
+        throw conflict(`this application already has an API named ${name} at version ${apiVersion}`);
       }
       throw err;
     }
@@ -714,7 +709,7 @@ export function registerResourceRoutes(router: Router): void {
       action: "resource.create",
       subject: `resource:${id}`,
       outcome: "ok",
-      detail: { name: body.name, kind, applicationId, domain, subdomain },
+      detail: { name, kind, applicationId, domain, subdomain },
     });
     // Searchable from the moment it exists — a publisher who cannot find their own draft in the
     // catalog assumes the create failed.
@@ -722,7 +717,7 @@ export function registerResourceRoutes(router: Router): void {
     return json(resourceView(ctx, getResource(ctx, id)), { status: 201 });
   });
 
-  router.add("GET", "/api/resources/:id", "session", (ctx) => {
+  router.add("GET", "/api/resources/:id", READ, (ctx) => {
     const row = getResource(ctx, ctx.params.id!);
     const db = ctx.app.db;
     // Revision metadata only: `model` is tens of kilobytes and has its own endpoint.
@@ -761,22 +756,26 @@ export function registerResourceRoutes(router: Router): void {
         versions: versionsOf(ctx, row),
         revisions,
         routes,
-        bindings: bindings.map((b) => ({ environment: b.environment, backend: JSON.parse(b.backend_json) })),
+        // Which environments have a backend is what the API is; the pool itself is how it is wired,
+        // and that is the owner's (api-edit-properties, the same redaction `/editor` makes).
+        bindings: bindings.map((b) =>
+          can(ctx.user, row.application_id)
+            ? { environment: b.environment, backend: JSON.parse(b.backend_json) }
+            : { environment: b.environment, redacted: true },
+        ),
         releases,
         products,
         // The same rows the dashboard shows, from the one evaluator (plan §6.3, `[P1-04]`): the
         // banner on this page and the list on the home page cannot say different things.
-        attention: resourceAttention(ctx.app, requireUser(ctx), row.id),
+        attention: resourceAttention(ctx.app, ctx.user, row.id),
       },
       { headers: { etag: etagOf(row) } },
     );
   });
 
-  router.add("PATCH", "/api/resources/:id", "session", async (ctx) => {
-    const user = requireUser(ctx);
-    const row = getResource(ctx, ctx.params.id!);
-    assertCan(user, row.application_id, "update this resource");
-    assertIfMatch(ctx, row);
+  router.add("PATCH", "/api/resources/:id", owner("update this resource", resourceOwner), async (ctx) => {
+    const early = getResource(ctx, ctx.params.id!);
+    assertIfMatch(ctx, early);
 
     const body = await readJson<{
       name?: string;
@@ -792,10 +791,15 @@ export function registerResourceRoutes(router: Router): void {
       domain?: string | null;
       subdomain?: string | null;
     }>(ctx);
-    const name = body.name ?? row.name;
-    if (!/^[a-z0-9][a-z0-9-]{1,60}$/.test(name)) {
-      throw badRequest("name: expected 2-61 lowercase letters, digits or hyphens");
-    }
+    // Again, now that the body is in: nothing below awaits, so the ETag compared here is the row
+    // the UPDATE writes over. Compared only before the body, two owners holding the same ETag both
+    // passed, and the second wrote every column it had not named back from its copy — reverting
+    // the first without a conflict (design §9; `formal/Formal/StaleWrite.lean`). Ownership is
+    // rechecked the same way, against the same fresh row, by the router's `reauthorize`.
+    const user = ctx.user;
+    const row = getResource(ctx, ctx.params.id!);
+    assertIfMatch(ctx, row);
+    const name = assertName(body.name ?? row.name);
     const apiVersion = body.apiVersion ?? row.api_version;
     assertApiVersion(apiVersion);
     const lifecycle = body.lifecycle ?? row.lifecycle;
@@ -911,10 +915,9 @@ export function registerResourceRoutes(router: Router): void {
     return json(resourceView(ctx, updated), { headers: { etag: etagOf(updated) } });
   });
 
-  router.add("DELETE", "/api/resources/:id", "session", (ctx) => {
-    const user = requireUser(ctx);
+  router.add("DELETE", "/api/resources/:id", owner("delete this resource", resourceOwner), (ctx) => {
+    const user = ctx.user;
     const row = getResource(ctx, ctx.params.id!);
-    assertCan(user, row.application_id, "delete this resource");
 
     // Withdraw from every target first, through the same job the withdraw endpoint uses, so the
     // projection has one writer; then the row goes and the rest cascades.
@@ -972,8 +975,8 @@ export function registerResourceRoutes(router: Router): void {
    *    leaving it would break the invariant. There is no answer here that is not somebody's
    *    surprise, so the two teams make it deliberately.
    */
-  router.add("POST", "/api/resources/:id/owner", "session", async (ctx) => {
-    const user = requireUser(ctx);
+  router.add("POST", "/api/resources/:id/owner", owner("give this API away", resourceOwner), async (ctx) => {
+    const user = ctx.user;
     const row = getResource(ctx, ctx.params.id!);
     const body = await readJson<{ applicationId?: string; reason?: string }>(ctx);
     const target = (body.applicationId ?? "").trim();
@@ -986,7 +989,9 @@ export function registerResourceRoutes(router: Router): void {
       .get(target);
     if (!receiver) throw badRequest(`applicationId: no application ${target}`);
 
-    assertCan(user, row.application_id, "give this API away");
+    // Giving it away is the route's own declared rule (`owner(resourceOwner, ...)` above); taking
+    // it is a second object this body names, so it is asserted here, after the body, like any
+    // other second application a write touches.
     assertCan(user, target, `hand this API to ${receiver.name}`);
     assertIfMatch(ctx, row);
 
@@ -1117,10 +1122,9 @@ export function registerResourceRoutes(router: Router): void {
         })
       : `/${row.name}/${apiVersion}`;
 
-  router.add("POST", "/api/resources/:id/versions", "session", async (ctx) => {
-    const user = requireUser(ctx);
+  router.add("POST", "/api/resources/:id/versions", owner("create a version of this resource", resourceOwner), async (ctx) => {
+    const user = ctx.user;
     const row = getResource(ctx, ctx.params.id!);
-    assertCan(user, row.application_id, "create a version of this resource");
 
     const body = await readJson<{
       apiVersion?: string;
@@ -1207,9 +1211,7 @@ export function registerResourceRoutes(router: Router): void {
       );
 
       if (body.copyPolicyFrom) {
-        if (!ctx.app.config.promotionChain.includes(body.copyPolicyFrom)) {
-          throw badRequest(`unknown environment "${body.copyPolicyFrom}"`);
-        }
+        assertEnvironment(ctx.app.config, body.copyPolicyFrom);
         db.run(
           `INSERT INTO policy_entry (resource_id, environment, unit_key, value_json, origin,
                                      updated_by, updated_at)
@@ -1273,10 +1275,8 @@ export function registerResourceRoutes(router: Router): void {
 
   // ---------------------------------------------------------------- revisions
 
-  router.add("POST", "/api/resources/:id/revisions", "session", async (ctx) => {
-    const user = requireUser(ctx);
+  router.add("POST", "/api/resources/:id/revisions", owner("add a revision to this resource", resourceOwner), async (ctx) => {
     const row = getResource(ctx, ctx.params.id!);
-    assertCan(user, row.application_id, "add a revision to this resource");
 
     const body = await readJson<{ specUrl?: string; spec?: unknown; discoverUrl?: string }>(
       ctx,
@@ -1294,10 +1294,8 @@ export function registerResourceRoutes(router: Router): void {
    * has changed its contract, and a platform that quietly followed it would break the consumers
    * that subscribed to the old one without anybody deciding to.
    */
-  router.add("POST", "/api/resources/:id/regenerate", "session", async (ctx) => {
-    const user = requireUser(ctx);
+  router.add("POST", "/api/resources/:id/regenerate", owner("regenerate this resource's contract", resourceOwner), async (ctx) => {
     const row = getResource(ctx, ctx.params.id!);
-    assertCan(user, row.application_id, "regenerate this resource's contract");
     if (!row.discovery_url) {
       throw badRequest(
         `${row.name} was not published from a live endpoint, so there is nothing to re-discover. ` +
@@ -1314,7 +1312,7 @@ export function registerResourceRoutes(router: Router): void {
    * released, how it came to exist, what of it can be validated, and whether its content is still
    * here at all.
    */
-  router.add("GET", "/api/resources/:id/revisions", "session", (ctx) => {
+  router.add("GET", "/api/resources/:id/revisions", READ, (ctx) => {
     const row = getResource(ctx, ctx.params.id!);
     const page = pageOf(ctx);
     const rows = ctx.app.db
@@ -1344,7 +1342,7 @@ export function registerResourceRoutes(router: Router): void {
    * computed from two normalized models, so it needs no storage and a reformatted upload diffs as
    * no change.
    */
-  router.add("GET", "/api/revisions/:id/diff", "session", (ctx) => {
+  router.add("GET", "/api/revisions/:id/diff", READ, (ctx) => {
     const to = revisionForDiff(ctx, ctx.params.id!);
     const fromParam = ctx.url.searchParams.get("from");
     const from = fromParam
@@ -1387,8 +1385,8 @@ export function registerResourceRoutes(router: Router): void {
    * it has been released, the contract somebody else is running is not something to edit under
    * them, and the alternative — a new revision — is offered in the refusal.
    */
-  router.add("PUT", "/api/revisions/:id/spec", "session", async (ctx) => {
-    const user = requireUser(ctx);
+  router.add("PUT", "/api/revisions/:id/spec", owner("correct this revision", revisionOwner), async (ctx) => {
+    const user = ctx.user;
     const read = () =>
       ctx.app.db
         .query<
@@ -1409,9 +1407,9 @@ export function registerResourceRoutes(router: Router): void {
         .get(ctx.params.id!);
     const revision = read();
     if (!revision) throw notFound(`no revision ${ctx.params.id}`);
+    // The owning application or an admin, like every other write on a resource (review `[P2-08]`) —
+    // declared above as `owner(revisionOwner)`, which reads the same resource this row names.
     const row = getResource(ctx, revision.resource_id);
-    // The owning application or an admin, like every other write on a resource (review `[P2-08]`).
-    assertCan(user, row.application_id, "correct this revision");
 
     /** Why this revision can no longer be corrected, if it cannot. Asked twice; see the write. */
     const refuseIfFixed = (current: NonNullable<ReturnType<typeof read>>) => {
@@ -1539,7 +1537,7 @@ export function registerResourceRoutes(router: Router): void {
     });
   });
 
-  router.add("GET", "/api/revisions/:id/spec", "session", (ctx) => {
+  router.add("GET", "/api/revisions/:id/spec", READ, (ctx) => {
     const rev = ctx.app.db
       .query<{ id: string; model: string; original: string; original_format: string }, [string]>(
         "SELECT id, model, original, original_format FROM revision WHERE id = ?",
@@ -1572,7 +1570,7 @@ export function registerResourceRoutes(router: Router): void {
 
   // ---------------------------------------------------------------- routes and bindings
 
-  router.add("GET", "/api/resources/:id/routes", "session", (ctx) => {
+  router.add("GET", "/api/resources/:id/routes", READ, (ctx) => {
     const row = getResource(ctx, ctx.params.id!);
     return json({
       items: ctx.app.db
@@ -1581,15 +1579,14 @@ export function registerResourceRoutes(router: Router): void {
     });
   });
 
-  router.add("PUT", "/api/resources/:id/routes", "session", async (ctx) => {
-    const user = requireUser(ctx);
-    const row = getResource(ctx, ctx.params.id!);
-    assertCan(user, row.application_id, "set the route for this resource");
+  router.add("PUT", "/api/resources/:id/routes", owner("set the route for this resource", resourceOwner), async (ctx) => {
     const body = await readJson<{ environment?: string; host?: string; basePath?: string }>(ctx);
-    const environment = body.environment ?? environmentOf(ctx);
-    if (!ctx.app.config.promotionChain.includes(environment)) {
-      throw badRequest(`unknown environment "${environment}"`);
-    }
+    // Read after the body: the domain the path is checked against is the one the row has when the
+    // route is written, not one a PATCH has since moved (`formal/Formal/StaleWrite.lean`). Ownership
+    // is rechecked against this same fresh row by the router's `reauthorize`.
+    const user = ctx.user;
+    const row = getResource(ctx, ctx.params.id!);
+    const environment = assertEnvironment(ctx.app.config, body.environment ?? environmentOf(ctx));
 
     const host = normalizeHost(body.host);
     const basePath = normalizeBasePath(body.basePath);
@@ -1641,7 +1638,10 @@ export function registerResourceRoutes(router: Router): void {
     return json({ environment, host: host.host, basePath: basePath.basePath });
   });
 
-  router.add("GET", "/api/resources/:id/binding", "session", (ctx) => {
+  // An owner's read, not everybody's: backend addresses are internal topology, and a pool names the
+  // client certificate it presents (api-edit-properties, "A per-environment detail is hidden from a
+  // non-owner"). What anybody may know — that the API is published, and where — is on the resource.
+  router.add("GET", "/api/resources/:id/binding", owner("read this API's backend", resourceOwner), (ctx) => {
     const row = getResource(ctx, ctx.params.id!);
     const environment = environmentOf(ctx);
     const binding = ctx.app.db
@@ -1662,10 +1662,9 @@ export function registerResourceRoutes(router: Router): void {
    * Every URL passes the egress allowlist at write time (design section 5.3), because a pool is
    * exactly as safe as its least-checked member.
    */
-  router.add("PUT", "/api/resources/:id/binding", "session", async (ctx) => {
-    const user = requireUser(ctx);
+  router.add("PUT", "/api/resources/:id/binding", owner("set the backend for this resource", resourceOwner), async (ctx) => {
+    const user = ctx.user;
     const row = getResource(ctx, ctx.params.id!);
-    assertCan(user, row.application_id, "set the backend for this resource");
     const body = await readJson<{
       environment?: string;
       urls?: unknown;
@@ -1673,10 +1672,7 @@ export function registerResourceRoutes(router: Router): void {
       rule?: unknown;
       clientCertRef?: unknown;
     }>(ctx);
-    const environment = body.environment ?? environmentOf(ctx);
-    if (!ctx.app.config.promotionChain.includes(environment)) {
-      throw badRequest(`unknown environment "${environment}"`);
-    }
+    const environment = assertEnvironment(ctx.app.config, body.environment ?? environmentOf(ctx));
 
     const read = await readPool(body, egressScope(ctx.app.db, ctx.app.config, environment));
     if (!read) throw badRequest("expected a non-empty `pool` or `urls` array");
@@ -1685,16 +1681,7 @@ export function registerResourceRoutes(router: Router): void {
     let clientCertRef: string | undefined;
     if (body.clientCertRef !== undefined && body.clientCertRef !== null) {
       clientCertRef = String(body.clientCertRef);
-      const certificate = ctx.app.db
-        .query<{ id: string; application_id: string }, [string, string]>(
-          "SELECT id, application_id FROM certificate WHERE id = ? AND environment = ?",
-        )
-        .get(clientCertRef, environment);
-      if (!certificate) {
-        throw badRequest(`clientCertRef: no certificate "${clientCertRef}" in ${environment}`);
-      }
-      // A client identity is key material: an owner may present their own application's, not another's.
-      assertCan(user, certificate.application_id, "use that certificate as this backend's client identity");
+      assertClientCertificate(ctx, clientCertRef, environment, row.application_id);
     }
 
     const backend: BackendPool = {
@@ -1720,7 +1707,10 @@ export function registerResourceRoutes(router: Router): void {
 
   // ---------------------------------------------------------------- policy
 
-  router.add("GET", "/api/resources/:id/policy", "session", (ctx) => {
+  // The stored document, whole: it names the owner's credentials, certificates and header rules, so
+  // it is the owner's read. A consumer's question — how do I authenticate, how much may I call — is
+  // `/policy/effective`, which answers it for anybody.
+  router.add("GET", "/api/resources/:id/policy", owner("read this API's policy", resourceOwner), (ctx) => {
     const row = getResource(ctx, ctx.params.id!);
     const environment = environmentOf(ctx);
     const units = ctx.app.db
@@ -1757,10 +1747,9 @@ export function registerResourceRoutes(router: Router): void {
     });
   });
 
-  router.add("PUT", "/api/resources/:id/policy/units/:unitKey", "session", async (ctx) => {
-    const user = requireUser(ctx);
+  router.add("PUT", "/api/resources/:id/policy/units/:unitKey", owner("edit policy for this resource", resourceOwner), async (ctx) => {
+    const user = ctx.user;
     const row = getResource(ctx, ctx.params.id!);
-    assertCan(user, row.application_id, "edit policy for this resource");
     const environment = environmentOf(ctx);
     const unitKey = ctx.params.unitKey!;
     const scoped = parseOperationUnitKey(unitKey);
@@ -1840,10 +1829,9 @@ export function registerResourceRoutes(router: Router): void {
     });
   });
 
-  router.add("DELETE", "/api/resources/:id/policy/units/:unitKey", "session", (ctx) => {
-    const user = requireUser(ctx);
+  router.add("DELETE", "/api/resources/:id/policy/units/:unitKey", owner("edit policy for this resource", resourceOwner), (ctx) => {
+    const user = ctx.user;
     const row = getResource(ctx, ctx.params.id!);
-    assertCan(user, row.application_id, "edit policy for this resource");
     const environment = environmentOf(ctx);
     const unitKey = ctx.params.unitKey!;
 
@@ -1883,7 +1871,7 @@ export function registerResourceRoutes(router: Router): void {
 
   // ---------------------------------------------------------------- releases
 
-  router.add("GET", "/api/resources/:id/releases", "session", (ctx) => {
+  router.add("GET", "/api/resources/:id/releases", READ, (ctx) => {
     const row = getResource(ctx, ctx.params.id!);
     return json({
       items: ctx.app.db
@@ -1900,10 +1888,9 @@ export function registerResourceRoutes(router: Router): void {
   // POST /api/resources/:id/releases lives in api/promotion.ts: the gate, the plan and the
   // per-unit merge are one decision, and splitting them across files is how they drift.
 
-  router.add("DELETE", "/api/resources/:id/releases", "session", (ctx) => {
-    const user = requireUser(ctx);
+  router.add("DELETE", "/api/resources/:id/releases", owner("withdraw this resource", resourceOwner), (ctx) => {
+    const user = ctx.user;
     const row = getResource(ctx, ctx.params.id!);
-    assertCan(user, row.application_id, "withdraw this resource");
     const environment = environmentOf(ctx);
     // Any of the environment's gateways will do as the job's handle: withdrawing takes the API off
     // every gateway in the environment, because "withdrawn from TEST" cannot mean "withdrawn from

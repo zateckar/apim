@@ -1,4 +1,5 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { constantTimeEquals } from "../../shared/timing.ts";
 import {
   audiencesOf,
   claimAt,
@@ -377,9 +378,7 @@ export async function verifyIdToken(
   if (typeof claims.exp !== "number") return refuse("it has no exp");
 
   const presented = typeof claims.nonce === "string" ? claims.nonce : "";
-  const expected = Buffer.from(expectedNonce, "utf8");
-  const actual = Buffer.from(presented, "utf8");
-  if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
+  if (!constantTimeEquals(expectedNonce, presented)) {
     return refuse("nonce does not match the one this sign-in sent");
   }
 

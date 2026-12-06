@@ -1,5 +1,11 @@
+import type {
+  SyntheticsBucket,
+  SyntheticsMonitor,
+  SyntheticsRange,
+  SyntheticsSnapshot,
+} from "../../shared/health.ts";
 import { gatewayAddresses, gatewaysIn } from "./api/fleet.ts";
-import type { LogsConfig } from "./logs.ts";
+import { elkPost, type LogsConfig } from "./logs.ts";
 import type { App } from "./router.ts";
 
 /**
@@ -24,48 +30,19 @@ import type { App } from "./router.ts";
  * nobody looked, and a strip that paints that red invents an outage.
  */
 
+/**
+ * The wire shapes (`SyntheticsBucket`, `SyntheticsMonitor`, `SyntheticsSnapshot`) and the range
+ * vocabulary live in `shared/health.ts`, which the Health screen imports too. `satisfies` is what
+ * keeps this table and that union the same set: a range added to one and not the other fails here.
+ */
 export const SYNTHETICS_RANGES = {
   "1h": { durationMs: 3_600_000, intervalMs: 120_000, esInterval: "2m" },
   "6h": { durationMs: 21_600_000, intervalMs: 600_000, esInterval: "10m" },
   "24h": { durationMs: 86_400_000, intervalMs: 1_800_000, esInterval: "30m" },
   "48h": { durationMs: 172_800_000, intervalMs: 3_600_000, esInterval: "1h" },
-} as const;
+} as const satisfies Record<SyntheticsRange, { durationMs: number; intervalMs: number; esInterval: string }>;
 
-export type SyntheticsRange = keyof typeof SYNTHETICS_RANGES;
 export const SYNTHETICS_RANGE_KEYS = Object.keys(SYNTHETICS_RANGES) as SyntheticsRange[];
-
-export interface SyntheticsBucket {
-  /** Bucket start, ISO-8601 UTC. */
-  at: string;
-  status: "up" | "down" | "empty";
-  /** Checks that ran in this bucket. Zero is what makes the bucket `empty`. */
-  total: number;
-  down: number;
-  /** Mean check duration over the bucket, rounded to milliseconds. `null` when empty. */
-  avgDurationMs: number | null;
-}
-
-export interface SyntheticsMonitor {
-  id: string;
-  /** The gateway's name within its environment — the same word the rest of the portal uses. */
-  name: string;
-  /** The hostname being checked. Public metadata: a host, never a path or a query. */
-  host: string | null;
-  buckets: SyntheticsBucket[];
-  /** Share of non-empty buckets that were up, 0–1. `null` when nothing was checked at all. */
-  availability: number | null;
-  /** The last failure's message. Administrators only — the text can name internal hosts. */
-  lastError: string | null;
-}
-
-export interface SyntheticsSnapshot {
-  range: SyntheticsRange;
-  intervalMs: number;
-  generatedAt: string;
-  /** Keyed by environment, in promotion-chain order. An environment with no gateway has none. */
-  environments: Array<{ environment: string; monitors: SyntheticsMonitor[] }>;
-  simulated: boolean;
-}
 
 export interface SyntheticsProvider {
   readonly kind: "elk" | "mock";
@@ -138,7 +115,7 @@ export function hostOf(url: string | null): string | null {
  * Aligned for the same reason the log histogram is: two readers looking at the same range must see
  * a spike in the same place, and an unaligned strip shifts every time the page is opened.
  */
-export function emptyBuckets(range: SyntheticsRange, now: number): SyntheticsBucket[] {
+export function emptySyntheticsBuckets(range: SyntheticsRange, now: number): SyntheticsBucket[] {
   const { durationMs, intervalMs } = SYNTHETICS_RANGES[range];
   const start = Math.floor((now - durationMs) / intervalMs) * intervalMs;
   const out: SyntheticsBucket[] = [];
@@ -193,13 +170,16 @@ export class ElkSynthetics implements SyntheticsProvider {
     const { intervalMs } = SYNTHETICS_RANGES[range];
     const byMonitor = new Map<string, any>();
     if (monitors.length > 0) {
-      const body = await this.post(`/${encodeURIComponent(this.index)}/_search`, {
-        ...buildSyntheticsQuery(
+      const body = await elkPost(
+        this.config,
+        `/${encodeURIComponent(this.index)}/_search`,
+        buildSyntheticsQuery(
           range,
           monitors.map((monitor) => monitor.monitorId),
           options.now,
         ),
-      });
+        "the uptime index",
+      );
       for (const bucket of body?.aggregations?.monitors?.buckets ?? []) {
         byMonitor.set(String(bucket.key), bucket);
       }
@@ -219,41 +199,6 @@ export class ElkSynthetics implements SyntheticsProvider {
     };
   }
 
-  private async post(path: string, body: unknown): Promise<any> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.config.timeoutMs);
-    try {
-      const headers: Record<string, string> = { "content-type": "application/json" };
-      if (this.config.apiKey) headers.authorization = `ApiKey ${this.config.apiKey}`;
-      else if (this.config.username !== null) {
-        const basic = Buffer.from(
-          `${this.config.username}:${this.config.password ?? ""}`,
-        ).toString("base64");
-        headers.authorization = `Basic ${basic}`;
-      }
-      const response = await fetch(`${this.config.url}${path}`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: controller.signal,
-        redirect: "manual",
-      });
-      const text = await response.text();
-      if (!response.ok) {
-        throw new Error(
-          `the uptime index answered ${response.status}: ${text.slice(0, 400) || response.statusText}`,
-        );
-      }
-      return JSON.parse(text);
-    } catch (err) {
-      if ((err as Error).name === "AbortError") {
-        throw new Error(`the uptime index did not answer within ${this.config.timeoutMs} ms`);
-      }
-      throw err;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
 }
 
 /**
@@ -322,7 +267,7 @@ export function reshapeMonitor(
 ): { buckets: SyntheticsBucket[]; lastError: string | null; host: string | null } {
   const { intervalMs } = SYNTHETICS_RANGES[range];
   if (!raw) {
-    return { buckets: trimUnelapsed(emptyBuckets(range, options.now), intervalMs, options.now), lastError: null, host: null };
+    return { buckets: trimUnelapsed(emptySyntheticsBuckets(range, options.now), intervalMs, options.now), lastError: null, host: null };
   }
   const buckets: SyntheticsBucket[] = (raw.timeline?.buckets ?? []).map((bucket: any) => {
     const total = bucket.doc_count ?? 0;
@@ -375,7 +320,7 @@ export class MockSynthetics implements SyntheticsProvider {
       environments: groupByEnvironment(
         this.app,
         monitors.map((monitor) => {
-          const shells = trimUnelapsed(emptyBuckets(range, options.now), intervalMs, options.now);
+          const shells = trimUnelapsed(emptySyntheticsBuckets(range, options.now), intervalMs, options.now);
           let lastError: string | null = null;
           for (const bucket of shells) {
             const rng = mulberry32(hash(`${monitor.monitorId}|${bucket.at}`));

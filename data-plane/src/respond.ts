@@ -36,13 +36,18 @@ export function gatewayError(
   requestId: string,
   extra: Record<string, unknown> = {},
   headers: Record<string, string> = {},
-  /** The JSON-RPC id to answer with, when the body had already been parsed (plan `[R2-07]`). */
-  rpcId: string | number | null = null,
+  /**
+   * The JSON-RPC id to answer with, when the body had already been parsed (plan `[R2-07]`), and the
+   * error code when the status alone does not say it. A 400 is three different JSON-RPC errors (text
+   * that is not JSON, JSON that is not a request, a request whose params are wrong), and a client
+   * reads the code to know which of its own mistakes to fix.
+   */
+  rpc: { id: string | number | null; code?: number } = { id: null },
 ): Response {
   if (format.shape === "jsonrpc") {
     // The real HTTP status *and* a JSON-RPC error body: an MCP or A2A client reads the status, and
     // the edge proxy reads nothing else. The specification allows a non-200 carrying an error.
-    const body = rpcErrorBody(rpcId, codeForStatus(status), detail, {
+    const body = rpcErrorBody(rpc.id, rpc.code ?? codeForStatus(status), detail, {
       status,
       requestId,
       title,

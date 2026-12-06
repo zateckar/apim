@@ -1,0 +1,453 @@
+use crate::config::ActiveSubscription;
+use hyper::{HeaderMap, StatusCode, header::HeaderValue};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{collections::HashMap, sync::Mutex};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+const QUOTA_CAP: usize = 2_000;
+
+#[derive(Clone, Copy, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Scope {
+    Route,
+    Product,
+    Operation,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Limit {
+    calls: u64,
+    period_sec: u64,
+    per: String,
+    by: String,
+    scope: Scope,
+    #[serde(default)]
+    emit_headers: bool,
+}
+
+impl Limit {
+    pub fn compile(value: &Value, quota: bool) -> Result<Self, &'static str> {
+        let rule: Self =
+            serde_json::from_value(value.clone()).map_err(|_| "invalid subscriber limit")?;
+        let (per, min, max) = if quota {
+            ("fleet", 60, 366 * 86_400)
+        } else {
+            ("instance", 1, 86_400)
+        };
+        if rule.calls == 0
+            || rule.per != per
+            || rule.by != "subscription"
+            || rule.scope == Scope::Operation
+            || !(min..=max).contains(&rule.period_sec)
+        {
+            return Err("unsupported subscriber limit");
+        }
+        Ok(rule)
+    }
+}
+
+#[derive(Default)]
+pub struct Limits {
+    pub rate: Option<Limit>,
+    pub quota: Option<Limit>,
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct Key {
+    subscription: String,
+    scope: Scope,
+    id: String,
+}
+
+struct RateWindow {
+    start: i64,
+    period: i64,
+    used: u64,
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct QuotaKey {
+    key: Key,
+    start: i64,
+    period: i64,
+}
+
+#[derive(Default)]
+struct QuotaWindow {
+    visited: i64,
+    local: u64,
+    fleet: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireQuota {
+    subscription_id: String,
+    scope_kind: Scope,
+    scope_id: String,
+    period_sec: i64,
+    window_start: String,
+    count: u64,
+}
+
+#[derive(Default)]
+pub struct Counters {
+    rate: Mutex<HashMap<Key, RateWindow>>,
+    quota: Mutex<HashMap<QuotaKey, QuotaWindow>>,
+}
+
+impl Counters {
+    pub fn check(
+        &self,
+        limits: &Limits,
+        subscription: &ActiveSubscription,
+        route: &str,
+        operation: Option<&str>,
+        headers: &mut HeaderMap,
+    ) -> Result<(), (StatusCode, &'static str)> {
+        if limits.rate.is_none() && limits.quota.is_none() {
+            return Ok(());
+        }
+        if subscription.id.is_empty() || route.is_empty() {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Subscriber limit identity is unavailable",
+            ));
+        }
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let key = |limit: &Limit| {
+            let (scope, id) = match operation {
+                Some(operation) => (Scope::Operation, format!("{route}:{operation}")),
+                None if limit.scope == Scope::Product => {
+                    (Scope::Product, subscription.product_id.clone())
+                }
+                None => (Scope::Route, route.to_owned()),
+            };
+            Key {
+                subscription: subscription.id.clone(),
+                scope,
+                id,
+            }
+        };
+        if let Some(rate) = &limits.rate {
+            let period = rate.period_sec as i64;
+            let start = now.div_euclid(period) * period;
+            let used = {
+                let mut rates = self.rate.lock().unwrap();
+                let counter = rates.entry(key(rate)).or_insert(RateWindow {
+                    start,
+                    period,
+                    used: 0,
+                });
+                if counter.start != start {
+                    *counter = RateWindow {
+                        start,
+                        period,
+                        used: 0,
+                    };
+                }
+                counter.used = counter.used.saturating_add(1);
+                counter.used
+            };
+            if rate.emit_headers && operation.is_none() {
+                headers.insert("x-ratelimit-limit", HeaderValue::from(rate.calls));
+                headers.insert(
+                    "x-ratelimit-remaining",
+                    HeaderValue::from(rate.calls.saturating_sub(used)),
+                );
+                headers.insert("x-ratelimit-reset", HeaderValue::from(start + period));
+            }
+            if used > rate.calls {
+                headers.insert("retry-after", HeaderValue::from(start + period - now));
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Subscriber rate limit exceeded",
+                ));
+            }
+        }
+        if let Some(quota) = &limits.quota {
+            let period = quota.period_sec as i64;
+            let start = now.div_euclid(period) * period;
+            let mut windows = self.quota.lock().unwrap();
+            let Some(counter) = quota_window(
+                &mut windows,
+                QuotaKey {
+                    key: key(quota),
+                    start,
+                    period,
+                },
+                now,
+            ) else {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Subscriber quota state is at capacity",
+                ));
+            };
+            counter.visited = now;
+            let allowed = counter.fleet.saturating_add(counter.local) < quota.calls;
+            counter.local += u64::from(allowed);
+            let remaining = quota
+                .calls
+                .saturating_sub(counter.fleet.saturating_add(counter.local));
+            drop(windows);
+            if quota.emit_headers && operation.is_none() {
+                headers.insert("x-quota-limit", HeaderValue::from(quota.calls));
+                headers.insert("x-quota-remaining", HeaderValue::from(remaining));
+                headers.insert("x-quota-reset", HeaderValue::from(start + period - now));
+            }
+            if !allowed {
+                return Err((StatusCode::FORBIDDEN, "Subscriber fleet quota exhausted"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn take_deltas(&self) -> Vec<WireQuota> {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        self.rate
+            .lock()
+            .unwrap()
+            .retain(|_, value| value.start + value.period + 3_600 >= now);
+        let mut windows = self.quota.lock().unwrap();
+        // A window with unreported admissions is kept even after it expires, so a poll that
+        // could not be sent for a while still carries its count.
+        windows.retain(|key, value| value.local > 0 || key.start + key.period + 60 >= now);
+        windows
+            .iter_mut()
+            .filter(|(_, counter)| counter.local > 0)
+            .filter_map(|(key, counter)| {
+                let iso = OffsetDateTime::from_unix_timestamp(key.start)
+                    .ok()?
+                    .format(&Rfc3339)
+                    .ok()?;
+                Some(WireQuota {
+                    subscription_id: key.key.subscription.clone(),
+                    scope_kind: key.key.scope,
+                    scope_id: key.key.id.clone(),
+                    period_sec: key.period,
+                    window_start: format!("{}.000Z", iso.strip_suffix('Z')?),
+                    count: std::mem::take(&mut counter.local),
+                })
+            })
+            .collect()
+    }
+
+    pub fn apply_aggregates(&self, reported: Vec<WireQuota>) {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let mut windows = self.quota.lock().unwrap();
+        for wire in reported.into_iter().take(QUOTA_CAP) {
+            if !(60..=366 * 86_400).contains(&wire.period_sec) {
+                continue;
+            }
+            let Ok(start) = OffsetDateTime::parse(&wire.window_start, &Rfc3339) else {
+                continue;
+            };
+            let start = start.unix_timestamp();
+            if start.rem_euclid(wire.period_sec) != 0
+                || start > now
+                || start + wire.period_sec + 60 < now
+            {
+                continue;
+            }
+            let key = Key {
+                subscription: wire.subscription_id,
+                scope: wire.scope_kind,
+                id: wire.scope_id,
+            };
+            let Some(counter) = quota_window(
+                &mut windows,
+                QuotaKey {
+                    key,
+                    start,
+                    period: wire.period_sec,
+                },
+                now,
+            ) else {
+                continue;
+            };
+            if counter.visited == 0 {
+                counter.visited = now;
+            }
+            counter.fleet = wire.count;
+        }
+    }
+
+    // Puts back the counts of a poll the control plane refused before applying it, so they are
+    // sent again. Callers must not use this for an unknown outcome: the spec sends each delta once.
+    pub fn restore_deltas(&self, deltas: &[WireQuota]) {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let mut windows = self.quota.lock().unwrap();
+        for wire in deltas {
+            let Ok(start) = OffsetDateTime::parse(&wire.window_start, &Rfc3339) else {
+                continue;
+            };
+            let key = Key {
+                subscription: wire.subscription_id.clone(),
+                scope: wire.scope_kind,
+                id: wire.scope_id.clone(),
+            };
+            let Some(counter) = quota_window(
+                &mut windows,
+                QuotaKey {
+                    key,
+                    start: start.unix_timestamp(),
+                    period: wire.period_sec,
+                },
+                now,
+            ) else {
+                continue;
+            };
+            counter.visited = now;
+            counter.local = counter.local.saturating_add(wire.count);
+        }
+    }
+}
+
+// Returns None when the store is full of windows that must not be reset, and the caller denies
+// the new key. A window is evictable only when it holds no unreported admissions and either has no
+// fleet count or has expired, so eviction never resets a live quota. Expired windows go first.
+fn quota_window(
+    windows: &mut HashMap<QuotaKey, QuotaWindow>,
+    key: QuotaKey,
+    now: i64,
+) -> Option<&mut QuotaWindow> {
+    if windows.len() >= QUOTA_CAP && !windows.contains_key(&key) {
+        let oldest = windows
+            .iter()
+            .filter(|(key, value)| {
+                value.local == 0 && (value.fleet == 0 || key.start + key.period + 60 < now)
+            })
+            .min_by_key(|(key, value)| (key.start + key.period + 60 >= now, value.visited))
+            .map(|(key, _)| key.clone())?;
+        windows.remove(&oldest);
+    }
+    Some(windows.entry(key).or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_reports_once_and_retains_concurrent_admissions() {
+        let rule = Limits {
+            quota: Some(
+                Limit::compile(
+                    &serde_json::json!({
+                        "calls": 3, "periodSec": 31_622_400, "per": "fleet",
+                        "by": "subscription", "scope": "route", "emitHeaders": true
+                    }),
+                    true,
+                )
+                .unwrap(),
+            ),
+            rate: None,
+        };
+        let subscriber = ActiveSubscription {
+            application_id: None,
+            id: "subscriber".into(),
+            product_id: "product".into(),
+            subscription_name: None,
+            application_name: None,
+            product_name: None,
+        };
+        let a = Counters::default();
+        let b = Counters::default();
+        let mut headers = HeaderMap::new();
+        a.check(&rule, &subscriber, "route", None, &mut headers)
+            .unwrap();
+        let mut deltas = a.take_deltas();
+        assert_eq!(deltas[0].count, 1);
+        assert!(deltas[0].window_start.ends_with(".000Z"));
+        assert!(a.take_deltas().is_empty());
+        a.check(&rule, &subscriber, "route", None, &mut headers)
+            .unwrap();
+        b.check(&rule, &subscriber, "route", None, &mut headers)
+            .unwrap();
+        deltas[0].count += b.take_deltas()[0].count;
+        a.apply_aggregates(deltas);
+        assert_eq!(
+            a.check(&rule, &subscriber, "route", None, &mut headers)
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(headers["x-quota-remaining"], "0");
+        assert_eq!(a.take_deltas()[0].count, 1);
+    }
+
+    #[test]
+    fn refused_poll_restores_its_deltas_for_the_next_poll() {
+        let rule = Limits {
+            quota: Some(
+                Limit::compile(
+                    &serde_json::json!({
+                        "calls": 3, "periodSec": 31_622_400, "per": "fleet",
+                        "by": "subscription", "scope": "route"
+                    }),
+                    true,
+                )
+                .unwrap(),
+            ),
+            rate: None,
+        };
+        let subscriber = ActiveSubscription {
+            application_id: None,
+            id: "subscriber".into(),
+            product_id: "product".into(),
+            subscription_name: None,
+            application_name: None,
+            product_name: None,
+        };
+        let counters = Counters::default();
+        let mut headers = HeaderMap::new();
+        counters
+            .check(&rule, &subscriber, "route", None, &mut headers)
+            .unwrap();
+        let deltas = counters.take_deltas();
+        assert_eq!(deltas[0].count, 1);
+        counters.restore_deltas(&deltas);
+        assert_eq!(counters.take_deltas()[0].count, 1);
+    }
+
+    #[test]
+    fn full_store_denies_a_new_key_rather_than_resetting_a_live_window() {
+        let now = 1_000_000;
+        let window = |id: usize, local: u64, fleet: u64| {
+            (
+                QuotaKey {
+                    key: Key {
+                        subscription: id.to_string(),
+                        scope: Scope::Route,
+                        id: "route".into(),
+                    },
+                    start: now,
+                    period: 86_400,
+                },
+                QuotaWindow {
+                    visited: 1,
+                    local,
+                    fleet,
+                },
+            )
+        };
+        let mut windows: HashMap<QuotaKey, QuotaWindow> =
+            (0..QUOTA_CAP).map(|id| window(id, 1, 0)).collect();
+        let newcomer = window(QUOTA_CAP, 0, 0).0;
+        assert!(quota_window(&mut windows, newcomer.clone(), now).is_none());
+
+        // A live fleet count is not evictable even with nothing unreported.
+        windows.get_mut(&window(0, 0, 0).0).unwrap().local = 0;
+        windows.get_mut(&window(0, 0, 0).0).unwrap().fleet = 5;
+        assert!(quota_window(&mut windows, newcomer.clone(), now).is_none());
+
+        // An empty window with no fleet count may go, and only it.
+        windows.get_mut(&window(1, 0, 0).0).unwrap().local = 0;
+        assert!(quota_window(&mut windows, newcomer, now).is_some());
+        assert_eq!(windows.len(), QUOTA_CAP);
+        assert!(!windows.contains_key(&window(1, 0, 0).0));
+        assert!(windows.contains_key(&window(0, 0, 0).0));
+    }
+}

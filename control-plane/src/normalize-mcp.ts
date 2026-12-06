@@ -5,7 +5,7 @@ import {
   operationsFromManifest,
 } from "../../shared/mcp.ts";
 import type { ApiModel, McpBinding, McpTool } from "../../shared/types.ts";
-import { checkEgress, type EgressScope } from "./egress.ts";
+import { boundedFetch, checkEgress, readBounded, type EgressScope } from "./egress.ts";
 import { badGateway, badRequest } from "./router.ts";
 import type { NormalizeResult } from "./normalize.ts";
 
@@ -238,26 +238,17 @@ function rpcCaller(url: string, options: DiscoverOptions): RpcCall {
     };
     if (sessionId) headers[MCP_SESSION_HEADER] = sessionId;
 
-    let response: Response;
-    try {
-      response = await doFetch(url, {
-        method: "POST",
-        headers,
-        body,
-        redirect: "manual",
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-    } catch (err) {
+    const response = await boundedFetch(url, {
+      // Checked once, by `discoverMcp`, before the first call: every call goes to this one URL.
+      egress: null,
+      fetchImpl: doFetch,
+      init: { method: "POST", headers, body },
+      timeoutMs,
+      subject: `discovery of ${url}`,
       // The registered endpoint is down or unreachable. That is not the caller's mistake, and
       // answering 400 would send them looking at their own request.
-      throw badGateway(`${method} on ${url} could not be reached: ${(err as Error).message}`);
-    }
-    if (response.status >= 300 && response.status < 400) {
-      throw badRequest(
-        `discovery of ${url} redirected to ${response.headers.get("location") ?? "elsewhere"}; ` +
-          "redirects are never followed (design section 5.3)",
-      );
-    }
+      unreachable: (err) => badGateway(`${method} on ${url} could not be reached: ${err.message}`),
+    });
     const session = response.headers.get(MCP_SESSION_HEADER);
     if (session) sessionId = session;
     if (opts.notification) {
@@ -299,24 +290,6 @@ function lastSseData(text: string): string | null {
   const lines = text.split(/\r?\n/);
   const data = lines.filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim());
   return data.length > 0 ? data.join("\n") : null;
-}
-
-async function readBounded(response: Response, maxBytes: number, what: string): Promise<string> {
-  const reader = response.body?.getReader();
-  if (!reader) throw badRequest(`${what} returned an empty body`);
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw badRequest(`${what} returned more than MAX_SPEC_BYTES (${maxBytes}) bytes`);
-    }
-    chunks.push(value);
-  }
-  return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
 async function page(call: RpcCall, method: string, field: string): Promise<unknown[]> {

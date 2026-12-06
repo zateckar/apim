@@ -1,0 +1,731 @@
+# Rust gateway qualification
+
+## Purpose
+
+Define the Rust data plane's supported behavior and compare candidate runtimes using the same API
+estate, gateway CPU allocation, origin and integrity checks.
+
+## Requirements
+
+### Requirement: Terminate TLS directly when configured on the Rust listener
+
+The Rust gateway SHALL offer direct TLS when supplied local server credentials and retain clear HTTP/1.1 for same-host ingress deployments.
+
+#### Scenario: The gateway owns the public TLS connection
+
+- **GIVEN** the operator supplies a local certificate chain and its private key
+- **WHEN** a client connects to that listener
+- **THEN** the gateway SHALL negotiate TLS 1.3 and serve HTTP/2 or HTTP/1.1
+- **AND** if the operator supplies a client CA bundle the gateway SHALL require a certificate verified against that bundle at the handshake
+- **AND** verified socket provenance SHALL determine the HTTPS scheme and client address without trusting forwarded assertions
+
+#### Scenario: TLS is terminated by NGINX
+
+- **GIVEN** the operator runs Rust on the VM-local loopback behind NGINX
+- **WHEN** NGINX forwards a request on the trusted connection
+- **THEN** the Rust clear listener SHALL retain HTTP/1.1 support and delegate certificate assertions to the configured trusted proxy boundary
+
+#### Scenario: NGINX uses a clear HTTP/2 upstream on the same VM
+
+- **GIVEN** `APIM_RUST_PROXY_HTTP2=1` on a clear loopback TCP listener with a configured trusted proxy
+- **WHEN** a trusted proxy connects using the HTTP/2 connection preface
+- **THEN** the Rust gateway SHALL serve HTTP/2 on that connection and use the same policy and certificate assertion checks as for trusted HTTP/1.1
+- **AND** the listener SHALL retain HTTP/1.1 support for health checks and connections that upgrade to WebSockets
+
+#### Scenario: A TLS-only front proxy sends the PROXY protocol
+
+- **GIVEN** `APIM_RUST_PROXY_PROTOCOL=1` on a clear loopback TCP listener with a configured trusted proxy
+- **WHEN** a trusted peer's connection begins with a PROXY protocol v1 or v2 header
+- **THEN** the gateway SHALL take the client address from it, and the scheme as `https` unless a v2 SSL TLV reports a client that did not use TLS
+- **AND** it SHALL take the client certificate's subject DN, issuer DN, fingerprint and SANs from the v2 TLVs `0xE0`, `0xE1`, `0xE2` and `0xE3`, and count the certificate verified only when the SSL TLV reports one presented on that connection with a verify result of 0
+- **AND** every forwarded and certificate header the client wrote SHALL be removed and replaced with those values, so the same trusted-proxy policy and certificate checks apply as behind an HTTP-mode proxy
+- **AND** a connection without a header SHALL be served as the loopback peer's own, with every forwarded and certificate header removed and none asserted
+- **AND** a v2 LOCAL command SHALL be treated as no header, and a malformed or truncated header, a v2 header longer than 8 KiB plus its 16-byte prefix, or none decided within 10 s SHALL close the connection
+- **AND** `APIM_RUST_PROXY_PROTOCOL=1` SHALL fail at startup for a non-loopback or direct TLS listener, or when no proxy is configured
+
+#### Scenario: An instance sets the HTTP/2 receive windows
+
+- **GIVEN** direct TLS or clear HTTP/2 from a configured loopback proxy is enabled
+- **WHEN** a new HTTP/2 connection is negotiated
+- **THEN** the gateway SHALL advertise the `APIM_RUST_HTTP2_CONN_WINDOW_MIB` connection window, bounded from 1 to 64 MiB and defaulting to 16 MiB
+- **AND** it SHALL advertise the `APIM_RUST_HTTP2_STREAM_WINDOW_KIB` stream window, bounded from 64 to 16384 KiB, defaulting to 512 KiB, and no larger than the connection window
+- **AND** a value outside either bound, or a stream window larger than the connection window, SHALL fail at startup
+- **AND** the policy validation limits, shared byte budget and HTTP/1.1 behavior SHALL still apply
+- **AND** `APIM_RUST_PROXY_HTTP2=1` SHALL fail at startup for a non-loopback, direct TLS or Unix listener, or when no proxy is configured
+
+#### Scenario: Several streams on one connection wait for blocking-validation memory
+
+- **GIVEN** a client multiplexes many large uploads on one HTTP/2 connection and some of them wait for the shared byte budget
+- **WHEN** the waiting streams' bodies keep arriving
+- **THEN** each waiting stream SHALL hold at most its stream window of unread data
+- **AND** with the default windows, an admitted stream on that connection SHALL NOT stall behind waiting streams until more than 31 of them are waiting at once
+
+#### Scenario: A TLS connection is read in blocks
+
+- **GIVEN** the gateway terminates TLS from a client or opens TLS to an origin
+- **WHEN** records arrive on the socket
+- **THEN** the gateway SHALL read the socket in blocks of 64 KiB and serve the TLS layer from that buffer rather than issuing one read per 4 KiB the TLS layer requests
+- **AND** writes SHALL pass to the socket unbuffered, so no response byte waits on a flush
+
+#### Scenario: NGINX connects through a private Unix socket
+
+- **GIVEN** the operator enables the Unix listener in a gateway-owned directory that denies write access to the proxy group and any access to other users
+- **WHEN** NGINX forwards HTTP/1.1 through the socket
+- **THEN** the gateway SHALL trust forwarded address, scheme and certificate assertions on the socket
+- **AND** the socket SHALL be readable and writable only by its owner and group
+- **AND** the gateway's loopback TCP listener SHALL serve health and readiness probes only
+- **AND** startup SHALL reject direct TLS in this mode
+- **AND** a replacement process SHALL recover a stale owned socket path after exclusive locking and SHALL leave a live socket or any non-socket path intact
+
+### Requirement: Charge gzip response inspection for retained bytes
+
+#### Scenario: A blocking response carries gzip
+
+- **GIVEN** the gzip wire body and decoded body both fit the route's inspection limit
+- **WHEN** the Rust gateway reads the response for blocking validation
+- **THEN** it SHALL charge the compressed frame while it is retained, charge the decoder's working memory and grow the decoded output's charge with its allocated capacity
+- **AND** it SHALL verify all gzip members and the response contract before sending the decoded body
+- **AND** it SHALL keep the decoded allocation charged until the last downstream reference is released
+
+#### Scenario: An instance enables direct gzip output
+
+- **GIVEN** `APIM_RUST_GZIP_DIRECT_OUTPUT=1`
+- **WHEN** the gateway decompresses a blocking gzip body in frames
+- **THEN** the gateway MAY decode into the final validation buffer without staging decoded blocks
+- **AND** the wire limit, decoded limit, shared byte budget, gzip member checks and validation behavior SHALL still apply
+
+### Requirement: Observe exchanges through the existing gateway contracts
+
+The Rust gateway SHALL report bounded per-resource telemetry through its normal poll and send unsampled access lines to the configured sink. It SHALL observe dispatched body frames without making streaming wait for a complete body.
+
+#### Scenario: The access-log sink stalls
+
+- **WHEN** the access-log queue stays full for 100 ms because its sink is not draining
+- **THEN** the gateway SHALL serve the exchange without its access line and count the dropped line in `accessLog.errors`
+- **AND** a stalled sink SHALL NOT hold requests outside the instance concurrency limit
+
+#### Scenario: An operator enables temporary body capture
+
+- **GIVEN** an active capture expiry on a route with access logging enabled
+- **WHEN** an exchange arrives before the expiry on the instance clock
+- **THEN** the gateway SHALL record redacted previews of readable bodies up to the shared 8 KiB limit
+- **AND** it SHALL request an identity-coded response and SHALL stop taking new previews when the window expires or is removed
+- **AND** when an origin still sends gzip, deflate, Brotli or Zstandard, the gateway SHALL decode only a bounded prefix for its preview and forward the original encoded body
+
+#### Scenario: An operation uses the last occurrence of a repeated JSON member
+
+- **GIVEN** a JSON policy explicitly selects `last-wins`
+- **WHEN** an inspected body contains a repeated object member
+- **THEN** the gateway SHALL check the syntax and structural limits of all occurrences and apply the schema to the final value
+- **AND** an accepted exchange SHALL retain the original wire body
+
+#### Scenario: An inspected body uses a composed JSON schema
+
+- **WHEN** a schema combines a reference, a literal choice, conjunction, union, exclusive union, negation or conditional with supported schema constraints
+- **THEN** the gateway SHALL apply every assertion and match literal objects and arrays by value
+- **AND** it SHALL accept an exclusive union only when precisely one branch matches
+
+#### Scenario: An operation uses the richer compiled JSON contract
+
+- **GIVEN** a compiled schema uses recursive references, string patterns and formats, property names and patterns, tuple prefixes, unique items or bounded `contains`
+- **WHEN** a gateway validates the representation
+- **THEN** it SHALL apply the constraints from the artifact and retain the JSON structural limits in every validation mode
+- **AND** reference evaluation and assertion evaluation SHALL remain bounded
+- **AND** a property name longer than 4096 bytes SHALL match no pattern property, as an over-long string fails a `pattern`, and a schema without length keywords SHALL NOT measure string length
+
+#### Scenario: An upgraded WebSocket session closes
+
+- **GIVEN** a WebSocket session was opened through a published route
+- **WHEN** the tunnel closes
+- **THEN** the gateway SHALL record one terminal access line with the route, handshake status and closure reason
+- **AND** the route telemetry SHALL count forwarded WebSocket payload bytes in each direction without recording those payloads
+
+#### Scenario: An SSE response ends
+
+- **GIVEN** a published route streams an SSE response
+- **WHEN** the stream ends or a policy closes it
+- **THEN** the gateway SHALL record one terminal access line with the reason and session duration
+- **AND** route telemetry SHALL count forwarded response bytes for the session
+
+#### Scenario: Blocking validation runs out of its shared buffering budget
+
+- **GIVEN** a request or response needs blocking body validation
+- **WHEN** the instance cannot reserve its initial or additional bytes within its shared budget and any applicable admission wait
+- **THEN** the gateway SHALL return HTTP 503 with the `validate-budget` telemetry outcome
+- **AND** the instance validation counters sent on the poll SHALL keep budget shedding distinct from validation rejection and warning observations
+
+#### Scenario: The control plane acknowledges telemetry
+
+- **WHEN** a poll returns accepted telemetry windows
+- **THEN** the gateway SHALL clear only the series it sent for acknowledged windows that had closed before the request was formed
+- **AND** it SHALL retain unacknowledged snapshots within the configured storage and report limits
+
+### Requirement: Control-plane-driven qualification gateway
+
+The Rust qualification gateway SHALL activate a v6 configuration and the corresponding verified schema artifacts as one snapshot. It SHALL retain the active snapshot across transient poll or artifact failures and clear it when credentials are rejected. Unchanged polls SHALL preserve the active snapshot.
+
+#### Scenario: An active policy changes without restarts
+
+- **WHEN** the control plane publishes a supported policy update during traffic
+- **THEN** each gateway applies the updated configuration under the same process identity
+- **AND** requests already admitted keep using their original snapshot
+
+#### Scenario: An instance restarts while the control plane is unreachable
+
+- **GIVEN** this instance has saved a fully supported snapshot in its private cache
+- **WHEN** its first poll cannot reach or obtain a usable configuration from the control plane
+- **THEN** it SHALL authenticate the saved snapshot against its gateway name, control-plane origin and current token
+- **AND** it SHALL verify all required artifacts and backend TLS material before activating it
+- **AND** it SHALL remove the saved snapshot when a poll rejects its gateway credential and serve no routes
+- **AND** it SHALL report when its current configuration was restored from disk
+
+### Requirement: Bounded REST and SOAP body validation
+
+The Rust gateway SHALL bound blocking request and response buffers and validate supported documents before forwarding their bytes. It SHALL bound both wire and decoded sizes when it validates gzip, deflate, Brotli or Zstandard responses.
+
+#### Scenario: Blocking validation in both directions
+
+- **WHEN** the gateway receives valid REST JSON or SOAP matching the configured OpenAPI or WSDL-derived XSD artifact
+- **THEN** the gateway preserves the request ID and each validated representation's bytes
+- **AND** schema errors and read failures return a deliberate HTTP failure
+
+#### Scenario: An operator checks blocking body memory pressure
+
+- **WHEN** instance health is queried
+- **THEN** it SHALL expose the current reserved byte count and cumulative blocking body budget rejections
+- **AND** the counters SHALL distinguish request reservations, initial response wire reservations, gzip decoder scratch, gzip input frames, gzip decoded output and other response decoding reservations
+- **AND** the counters SHALL count a rejected reservation once and exclude temporary pressure resolved by waiting
+
+#### Scenario: An operator enables blocking validation residency diagnostics
+
+- **GIVEN** `APIM_RUST_VALIDATION_RESIDENCY=1`
+- **WHEN** instance health is queried
+- **THEN** it SHALL expose the active validation reservations and bytes and the completed reservation counts and cumulative hold durations, by request inspection, request forwarding, response inspection and response forwarding
+- **AND** request collection and request validation SHALL be measured separately, with known request bodies of at least 8 MiB reported in separate large-body collection and validation phases
+- **AND** the forwarding phase SHALL keep the allocation charged through its final body reference
+- **AND** the diagnostics SHALL leave the shared budget and admission behavior in effect
+
+#### Scenario: An instance reuses blocking body allocations
+
+- **GIVEN** body buffer reuse is enabled, which is the default, and a known-length identity-coded body requires coalescing for blocking validation
+- **WHEN** the allocation fits the reuse range
+- **THEN** the gateway MAY reuse empty capacity without waiting for the pool
+- **AND** it SHALL keep the active body charged against the normal budget and keep its bytes immutable until the last reference is released
+- **AND** the reusable idle capacity SHALL be bounded at 16 MiB per process
+- **AND** the instance health response SHALL expose counts of eligible allocations and reused allocations
+
+#### Scenario: Blocking validation memory is momentarily full
+
+- **GIVEN** `APIM_RUST_VALIDATION_WAIT_MS`, 2000 by default and at most 120000
+- **WHEN** a new blocking request reservation, or the growth of a request body still arriving, does not fit the shared budget but could fit it
+- **THEN** the gateway SHALL wait for bytes to be released, for at most that interval and within the request's existing deadlines, and SHALL refuse with the normal budget outcome when the wait ends unserved
+- **AND** such a refusal SHALL happen before any byte of the request reaches the origin
+- **AND** waiters SHALL be served first in, first out within three priorities: growth of a body that already holds budget bytes, then a response, then a new request
+- **AND** a new reservation SHALL NOT overtake a waiter of the same or a more urgent priority, so a large body cannot be starved by smaller ones
+- **AND** a release SHALL wake only the waiter whose turn it is
+- **AND** at most 4096 requests SHALL wait per instance, and a reservation larger than the budget SHALL be refused at once
+- **AND** optional observations and secondary allocations with a fallback SHALL continue to use immediate admission
+- **AND** instance health SHALL expose the current number waiting and counts of admissions after waiting, timeouts and full-queue rejections
+- **AND** a value of 0 SHALL refuse a request reservation that does not fit at once, and SHALL also refuse one that would overtake a waiting response
+
+#### Scenario: Blocking validation memory is full when the origin answers
+
+- **GIVEN** the origin has answered an exchange whose response body is buffered for blocking validation
+- **WHEN** the response's reservation, its decoder's working memory, its claim on the large-body share or the growth of its wire or decoded bytes does not fit the shared budget
+- **THEN** the gateway SHALL wait for bytes to be released until the exchange deadline, whatever `APIM_RUST_VALIDATION_WAIT_MS` says, rather than refuse the response for momentary fullness after the origin has acted
+- **AND** when the exchange deadline passes first the client SHALL receive the normal timeout outcome
+- **AND** a response larger than the route's inspection limit or the whole budget SHALL still be refused at once
+
+#### Scenario: A large or unknown-length body is buffered for blocking validation
+
+- **GIVEN** a blocking request or identity-coded response body of unknown length, or of a declared length of at least 4 MiB
+- **WHEN** the gateway buffers it for validation
+- **THEN** it SHALL receive the body into memory that is resident only once written and SHALL charge the shared budget for the bytes received, ahead of each write, in steps of at most 2 MiB
+- **AND** a body of known length SHALL first claim its declared length from a share of half the budget, held only while the body is received, so partially received bodies can never hold the whole budget
+- **AND** the charge SHALL be reduced to the bytes retained before validation, and the wire and decoded limits SHALL still apply
+- **AND** a gzip response SHALL keep up to 1 MiB of decoded-output headroom charged ahead of the decoder, SHALL wait for more when a slice inflates beyond it, and SHALL return any spare capacity before forwarding
+- **AND** a body of at least 1 MiB SHALL be validated without holding up the other tasks of the worker thread that runs it
+
+#### Scenario: A blocking response carries deflate, brotli or zstd
+
+- **GIVEN** the wire body fits the route's inspection limit
+- **WHEN** the gateway decodes it for blocking validation
+- **THEN** it SHALL charge the decoder's working memory and charge the decoded bytes as they are produced, ahead of each write in steps of at most 2 MiB, into memory that is resident only once written
+- **AND** the decoded body SHALL be refused as too large as soon as it passes the route's inspection limit
+- **AND** the charge SHALL be reduced to the decoded bytes retained before validation and SHALL remain until the last downstream reference is released
+- **AND** any other decoding of a buffered body SHALL hold no more resident memory than its decoded length
+
+#### Scenario: A client stops reading a response
+
+- **GIVEN** `APIM_RUST_WRITE_STALL_MS`, 30000 by default, from 1000 to 600000
+- **WHEN** an ingress connection accepts no written byte for that long while the gateway has bytes to send on it
+- **THEN** the gateway SHALL close the connection and release every blocking-budget byte its responses held
+- **AND** an idle connection, or one whose peer keeps accepting bytes however slowly, SHALL NOT be closed by this limit
+- **AND** on an HTTP/2 connection a validated response SHALL be handed to the stream in chunks of at most 64 KiB, and a stream that takes no chunk for that long SHALL be reset and its buffer released while the connection's other streams continue
+
+#### Scenario: A buffering proxy fronts the gateway
+
+- **WHEN** the gateway sends a response it did not buffer for blocking validation
+- **THEN** it SHALL mark it `X-Accel-Buffering: no`, so a buffering proxy relays it as it arrives
+- **AND** a complete, validated response SHALL carry no such mark, so the proxy may take all of it at once and the gateway release its budget bytes
+
+#### Scenario: A buffered body carries trailers
+
+- **WHEN** a request or response body buffered for blocking validation ends with a trailer section
+- **THEN** the gateway SHALL validate and forward its data without the trailers, as it does for every forwarded body
+
+#### Scenario: An ingress is still forwarding a body rejected by route policy
+
+- **GIVEN** a streaming HTTP/1 ingress forwards a request within the fleet's body limit
+- **WHEN** a stricter route policy rejects the request before reading the complete body
+- **THEN** the gateway SHALL try to discard the remaining frames within its fleet limits and a bounded deadline
+- **AND** the request SHALL never reach the origin
+
+### Requirement: Limit Rust to supported routes and policies
+
+The gateway SHALL activate supported REST, SOAP 1.1 and 1.2 document/literal, MCP and A2A operations and reject unsupported routes, policies or schema features. It SHALL apply supported header rules, rewriting and operation or route deadlines.
+
+#### Scenario: A REST contract declares operations without schemas
+
+- **GIVEN** a REST route whose signed operation index marks every operation as `no-schema`
+- **WHEN** the control plane supplies no schema artifact for that route
+- **THEN** the gateway SHALL admit the declared operations and apply their configured policies and structural limits
+- **AND** an absent artifact for an operation requiring a schema SHALL remain a coverage failure
+
+#### Scenario: An operation uses a supported contract
+
+- **GIVEN** a REST operation with open or closed JSON objects, typed additional properties, nullable typed values, arrays with item count bounds, or numeric bounds and multiples
+- **OR** a SOAP 1.1 document/literal operation with a supported XSD sequence of required elements and string leaves
+- **WHEN** the control plane assigns the operation to the gateway with supported policies
+- **THEN** the gateway SHALL activate the operation with the assigned validation rules
+
+#### Scenario: An MCP tool or A2A method is assigned to Rust
+
+- **GIVEN** an MCP or A2A route using supported contracts and policies
+- **WHEN** a caller sends a JSON-RPC POST to its endpoint
+- **THEN** the gateway SHALL authenticate and authorize before reading the bounded JSON-RPC body, match a declared method or MCP tool selector and apply the operation's policies before proxying the original bytes
+- **AND** JSON-RPC error format SHALL preserve the HTTP status, describe the protocol failure and include the parsed request ID when known
+- **AND** the built-in contracts SHALL support string literals, string enums and JSON-RPC's scalar ID type union
+
+#### Scenario: A client requests RPC discovery or a supervised stream
+
+- **GIVEN** an assigned A2A route with an agent card or an MCP route with session access
+- **WHEN** the client requests the A2A card or eligible MCP session operation
+- **THEN** the gateway SHALL rewrite the card to its own route with gateway credentials and enforce private access for unlisted cards
+- **AND** the card SHALL honor a single HTTP or HTTPS scheme header from a configured trusted ingress peer
+- **AND** MCP session GET and DELETE and A2A streaming methods SHALL require explicit SSE passthrough before proxying
+
+#### Scenario: An operation requires a feature outside the qualification
+
+- **GIVEN** this candidate is deployed on its HTTP/1.1 qualification transport
+- **WHEN** a route requires an unsupported authentication mechanism, warning sampling configuration, schema feature, TLS verification exception, backend pool or upgrade protocol
+- **THEN** the gateway SHALL reject the route or operation before it reaches the origin
+
+#### Scenario: An operation template competes with a literal path
+
+- **WHEN** more than one declaration matches a REST request
+- **THEN** the gateway SHALL choose the greatest number of literal segments, prefer an exact HEAD declaration over an equally specific GET fallback and preserve declaration order for remaining ties
+- **AND** the chosen declaration's supported validation override and origin deadline SHALL apply
+
+#### Scenario: An operation declares request parameters
+
+- **GIVEN** blocking parameter validation is enabled for a REST operation
+- **WHEN** a required path, query or header parameter is missing or fails a supported schema
+- **THEN** the gateway SHALL return HTTP 400 before proxying
+- **AND** a present header whose value is not visible text SHALL fail its declared schema rather than count as absent
+- **AND** it SHALL accept undeclared parameters
+
+#### Scenario: An OpenAPI number declares bounds or a multiple
+
+- **GIVEN** a blocking JSON body schema or coerced request parameter declares numeric constraints
+- **WHEN** a number falls outside an inclusive or exclusive bound, is not a multiple within Bun's numeric tolerance, or is fractional for an integer type
+- **THEN** the gateway SHALL return HTTP 400 before proxying
+
+#### Scenario: An OpenAPI operation declares several response statuses
+
+- **GIVEN** response validation is enabled for a REST operation with supported JSON body schemas and response header rules
+- **WHEN** an origin returns an HTTP response
+- **THEN** the gateway SHALL select the exact status contract before its status-class contract and its default contract
+- **AND** SHALL validate required and typed headers on HEAD and bodyless statuses as well as ordinary responses
+- **AND** SHALL validate a declared body schema for responses that carry bodies and apply the configured blocking or warning mode
+
+#### Scenario: An operation declares several representations
+
+- **GIVEN** a REST request body or response status declares several media-specific JSON schemas
+- **WHEN** the gateway checks a body with an exact or matching wildcard media type
+- **THEN** it SHALL use the exact media contract first, ignoring media-type parameters and case, then use the first matching declaration in artifact order
+- **AND** it SHALL use a sole media declaration for a missing content type and keep structural validation when there is no matching media schema
+- **AND** status and header validation and the route's allowed media types SHALL still apply independently
+
+### Requirement: Apply supported REST admission and shaping policies
+
+The gateway SHALL apply supported CORS, network allowlists, preconditions, Basic client
+authentication, per-route concurrency and static header API keys for backends.
+
+#### Scenario: An anonymous CORS preflight reaches an authenticated API
+
+- **WHEN** an OPTIONS request names a requested method and the API has CORS configured
+- **THEN** the gateway SHALL answer the preflight without proxying or requiring credentials
+- **AND** ordinary responses and gateway refusals SHALL carry the configured CORS response headers for allowed origins
+
+#### Scenario: A request fails an admission policy
+
+- **WHEN** the effective client network is disallowed, authentication fails or a precondition fails
+- **THEN** the gateway SHALL return the policy's failure response before proxying
+
+#### Scenario: An API declares an empty network allowlist
+
+- **WHEN** a route's `ipAllow` list is empty
+- **THEN** the gateway SHALL refuse to activate the route rather than admit every client
+
+#### Scenario: A client address arrives through trusted proxies
+
+- **GIVEN** the immediate peer is in a configured trusted proxy network and sends `X-Forwarded-For`
+- **WHEN** the gateway determines the client address
+- **THEN** it SHALL take the right-most entry outside the trusted networks, accepting `ip:port` and `[v6]:port` forms
+- **AND** an entry that is not an address SHALL end the walk, and the immediate peer SHALL be the client address
+
+#### Scenario: An API applies request preconditions
+
+- **GIVEN** ordered header, query, method or client-certificate preconditions
+- **WHEN** a request reaches those preconditions
+- **THEN** the gateway SHALL use the first failed rule's denial before any origin exchange
+- **AND** pattern checks SHALL apply the bounded input limit and query checks SHALL use the first decoded value
+- **AND** client-certificate checks SHALL accept verified evidence only from a configured trusted proxy
+
+#### Scenario: An API rewrites its outgoing request and headers
+
+- **GIVEN** a rewrite path referring to matched operation parameters or a policy using published template variables
+- **WHEN** the gateway prepares the origin request, returns the configured precondition denial or shapes the response
+- **THEN** it SHALL render the variables available at that phase and substitute an empty value for absent variables
+- **AND** rewritten path parameters SHALL be encoded as components and query edits SHALL be applied after stripping subscription credentials
+- **AND** validation and templates SHALL use decoded parameter values from matched segments without changing the route boundaries
+- **AND** a template reading a repeated query key SHALL use its first occurrence, the one validation and preconditions read
+
+#### Scenario: A slow backend fills its route budget
+
+- **WHEN** the route's concurrent origin exchanges reach its limit
+- **THEN** the gateway SHALL return HTTP 503 with Retry-After
+- **AND** completed bodies and disconnected clients SHALL release admission
+
+### Requirement: Enforce subscription keys
+
+The Rust gateway SHALL check header and query subscription keys against the current snapshot before sending an
+exchange upstream.
+
+#### Scenario: A subscription key authorizes access to its product
+
+- **WHEN** a route requires a subscription key
+- **THEN** an absent or unknown key SHALL return 401 and a key for another product SHALL return 403
+- **AND** a valid key's header or all occurrences of its query parameter, and the Authorization header,
+  SHALL be removed before proxying unless
+  the policy explicitly allows forwarding credentials
+- **AND** an activated revocation SHALL affect subsequent requests
+
+### Requirement: Enforce subscriber rate limits and fleet quotas
+
+Rust SHALL enforce epoch-aligned subscription rate limits per instance and exchange subscription
+quota counts in the v6 poll. Applicable operation limits SHALL apply in addition to route limits.
+
+#### Scenario: Another gateway consumes a subscription quota
+
+- **WHEN** a poll returns the updated aggregate, including an unchanged-config response
+- **THEN** the gateway SHALL enforce that aggregate plus admissions made since its last report
+- **AND** shall return HTTP 403 at exhaustion without incrementing quota for refused calls
+- **AND** transfers of a local delta SHALL be sent once even when the outcome of a poll is unknown
+- **AND** a poll the control plane refuses before applying it SHALL return its unsent deltas to the local count for the next poll, while a poll whose outcome is unknown SHALL NOT resend them
+
+#### Scenario: A subscriber exhausts its per-instance fixed window
+
+- **WHEN** the number of requests reaching the configured limit exceeds its allowance in the current window
+- **THEN** the gateway SHALL return HTTP 429 with Retry-After
+- **AND** SHALL attach the route rate or quota headers when the corresponding policy enables them
+
+#### Scenario: The quota store is full of live windows
+
+- **WHEN** a new subscriber quota key arrives and every stored window still holds unreported admissions or a live fleet count
+- **THEN** the gateway SHALL refuse the exchange with HTTP 503 rather than reset a live window
+- **AND** it SHALL evict only a window that holds no unreported admissions and either has expired or has no fleet count
+
+### Requirement: Reproducible runtime comparison
+
+The qualification SHALL measure identical fixed-rate workloads for Rust and Go on the same WSL estate. The report SHALL state offered, dispatched and successful load, p99, integrity errors and the CPU allocation. It SHALL distinguish successful qualification from untested runtime features.
+
+#### Scenario: Large structured and large compressed payloads
+
+- **WHEN** the runtime is measured against the shared estate
+- **THEN** the comparison includes large JSON, plain and structured SOAP, a 40 MiB SOAP upload and a gzip response with 20 MiB decoded XML
+
+### Requirement: Verify HTTPS backend identity and isolate client credentials
+
+The candidate SHALL build a dedicated verified backend transport for each client identity.
+
+#### Scenario: TLS or mTLS is configured by the control plane
+
+- **GIVEN** a route requires backend verification and names an HTTPS URL
+- **WHEN** the instance activates the route
+- **THEN** it SHALL validate the server name and chain using system roots and current environment anchors
+- **AND** wait for the configured client certificate material and matching leaf fingerprint before activating a changed snapshot
+- **AND** isolate connections by snapshot trust and client identity
+- **AND** refuse to use pools whose configured anchor or identity has expired
+
+### Requirement: Forward explicitly unvalidated REST streams
+
+The gateway SHALL stream REST operations with explicitly disabled request and response validation.
+
+#### Scenario: Both validation directions are explicitly disabled
+
+- **WHEN** a supported REST operation forwards a request or response body
+- **THEN** the gateway SHALL forward data incrementally while enforcing the configured request byte cap and exchange deadline
+- **AND** reject upgrades outside a configured WebSocket route
+
+### Requirement: Supervise event streams and WebSockets
+
+Rust SHALL apply stream ceilings to configured SSE and WebSocket exchanges. It SHALL retain the
+admitting stream limits through a snapshot change and enforce subscription revocation on existing streams.
+
+#### Scenario: An admitted stream delivers messages
+
+- **WHEN** the backend produces SSE body frames or accepts an HTTP/1.1 WebSocket handshake
+- **THEN** the gateway SHALL forward SSE frames incrementally or relay WebSocket text and binary messages in order
+- **AND** the handshake deadline SHALL give way to the configured stream lifetime, idle and byte limits
+- **AND** new connections above the instance or route limit SHALL receive HTTP 503
+
+#### Scenario: An active stream loses its subscription
+
+- **WHEN** an activated snapshot omits the subscription that admitted the stream
+- **THEN** SSE SHALL end and the gateway SHALL send WebSocket close code 1008
+
+#### Scenario: A schema-disabled REST request has JSON media
+
+- **WHEN** a client sends a JSON body with schema checks disabled
+- **THEN** the gateway SHALL still check JSON syntax, duplicate keys, depth and array size before
+  sending bytes to the backend under the blocking buffer budget
+
+### Requirement: Select SOAP operations before streaming
+
+The gateway SHALL select a SOAP 1.1 or 1.2 operation by the qualified name of the first Body child
+in the configured envelope prefix limit before sending bytes to the backend. The envelope
+namespace SHALL agree with the published binding version.
+
+#### Scenario: An envelope matches an operation with validation disabled
+
+- **WHEN** the declared action agrees with the operation selected from the envelope using the SOAPAction header for 1.1 or the media type action parameter for 1.2
+- **THEN** the gateway SHALL forward the inspected prefix and remaining body in order, enforcing the byte cap
+- **AND** a missing, mismatched or unsupported operation SHALL be rejected before proxying
+
+#### Scenario: An operation is rejected with a SOAP fault
+
+- **WHEN** the gateway rejects an operation on a published route configured for SOAP faults
+- **THEN** it SHALL return the configured fault envelope and media type, with the original error status and gateway request identity
+
+#### Scenario: An XSD sequence declares optional or repeated elements
+
+- **WHEN** a SOAP body is validated against a supported XSD sequence
+- **THEN** the gateway SHALL enforce each direct child's expanded name, order, minimum and maximum occurrence count
+- **AND** unbounded declarations SHALL remain subject to the XML depth and element limits
+
+#### Scenario: A compiled WSDL contract uses a complex content model
+
+- **GIVEN** a WSDL artifact declares choices, unordered groups, wildcard children, complex attributes or simple-type facets
+- **WHEN** the gateway checks a SOAP request or response body
+- **THEN** it SHALL apply the XSD model to the namespace-resolved payload while maintaining the envelope, depth, element and byte limits
+- **AND** it SHALL check mandatory and fixed complex-type attributes and reject an `xsi:nil` payload with content
+- **AND** XML whitespace SHALL be space, tab, carriage return and line feed only, and an `INF` or `-INF` numeric value SHALL compare as an infinity against its bounds while a NaN SHALL fail any present bound
+
+### Requirement: Observe supported warning-mode schemas
+
+The gateway SHALL observe supported request and successful response schemas without using schema
+failures to reject an exchange. Request sampling SHALL honor configured size, cold-start and failure
+escalation policies, use the Bun SHA-256 decision for its configured rate and key, and bound the
+tracked keys per active snapshot.
+
+#### Scenario: An observation fails or exceeds the shared budget
+
+- **WHEN** a warning-mode observation finds a schema mismatch or cannot be scheduled within the worker and byte budgets
+- **THEN** the gateway SHALL count the mismatch or dropped sample
+- **AND** forward the original exchange subject to the normal request safety limits
+- **AND** optional streaming observations SHALL acquire a worker slot before copying and leave one quarter of the byte budget available for mandatory work
+
+### Requirement: Return actionable contract validation failures
+
+The gateway SHALL include the applicable contract diagnostics when it blocks invalid input or output.
+
+#### Scenario: Blocking input or output validation fails
+
+- **WHEN** a gateway rejects an input or upstream output under blocking validation
+- **THEN** the gateway SHALL return HTTP 400 for input and HTTP 502 for output
+- **AND** problem JSON and JSON-RPC SHALL include validation issues with a path, rule and message
+- **AND** SOAP faults SHALL carry the first issue in the fault reason
+
+### Requirement: Apply the SOAP response transform to bounded complete bodies
+
+The gateway SHALL apply SOAP-to-JSON to a configured response independently of content-length framing.
+
+#### Scenario: An origin sends a chunked SOAP envelope
+
+- **WHEN** the complete envelope fits the configured route and available fleet bounds
+- **THEN** the gateway SHALL decode any supported content coding and apply SOAP-to-JSON
+- **AND** if the inspection or transform exceeds the available bounds, the gateway SHALL forward the original response bytes in order
+
+### Requirement: Classify complete JSON-RPC responses within the configured observation budget
+
+The gateway SHALL classify JSON-RPC outcomes independently of access-log body capture.
+
+#### Scenario: An RPC backend returns JSON carrying an error
+
+- **WHEN** a complete non-streaming JSON response below HTTP 400 fits the route and fleet inspection limits
+- **THEN** a top-level error member SHALL record an `rpc-error` outcome even when it follows the access-log excerpt or has a null value
+- **AND** the response SHALL retain its original status, headers and body
+
+#### Scenario: RPC response inspection is incomplete
+
+- **WHEN** an RPC response is incomplete, invalid JSON, or exceeds the available inspection budget
+- **THEN** the gateway SHALL use the normal HTTP and delivery outcome
+- **AND** optional inspection SHALL neither change delivery nor hold more than the fleet byte budget
+
+### Requirement: Cache bounded REST responses within one snapshot
+
+The gateway SHALL cache eligible GET and HEAD responses within the configured body limit under the
+configured entry, byte and TTL limits. Cache keys SHALL distinguish route, host, method, path,
+query and configured request headers. Every activated snapshot SHALL own a separate cache.
+
+#### Scenario: An anonymous client repeats a cacheable request
+
+- **WHEN** a successful response fits the configured limits and its declared variation is covered by the cache key
+- **THEN** a repeat within the TTL SHALL be served from the cache with Age and X-Cache
+- **AND** private credentials, range requests, conditional requests and responses with cookies or no-store SHALL bypass the cache
+
+#### Scenario: An authenticated subscriber uses a response cache
+
+- **GIVEN** a cache policy varies by subscription and the request has an authorized subscription
+- **WHEN** an eligible GET or HEAD response satisfies its configured blocking validation and fits the cache budget
+- **THEN** a cache entry SHALL be scoped by the authorized subscription identity, including after either of its keys rotates
+- **AND** admission, subscriber limits and request parameter validation SHALL run before a cache hit is delivered
+
+#### Scenario: An operation caches a chunked response
+
+- **GIVEN** an operation cache policy overriding the API policy
+- **WHEN** a successful response has no declared length
+- **THEN** the gateway SHALL cache it only if the complete body fits that operation's limits
+- **AND** when optional inspection exceeds the limit, the gateway SHALL forward all original bytes in order without caching them
+
+### Requirement: Transform bounded SOAP responses to JSON
+
+The gateway SHALL support the response-only SOAP-to-JSON policy for eligible SOAP responses
+when the body fits the inspection budget.
+
+#### Scenario: An origin sends an inspectable SOAP response
+
+- **WHEN** the SOAP envelope is valid and any blocking response validation has passed
+- **THEN** the gateway SHALL return the first Body child as JSON, preserving XML text as strings
+- **AND** malformed or ineligible responses SHALL keep their original representation when no blocking check rejects them
+
+### Requirement: Produce validated Kafka REST Proxy records
+
+The gateway SHALL support the JSON produce policy on POST operations with a declared topic path
+parameter and a configured Kafka REST Proxy origin.
+
+#### Scenario: An operation produces one JSON value
+
+- **WHEN** a caller supplies a supported topic name and a JSON body that passes its required checks
+- **THEN** the gateway SHALL wrap the validated value in a typed JSON record and send it to the configured cluster and topic
+- **AND** the request SHALL remain subject to the gateway's buffer budget and SHALL be sent once
+
+### Requirement: Authenticate proxy-verified client certificates
+
+The gateway SHALL activate forwarded client-certificate policies only when a trusted proxy network
+is configured. It SHALL accept the configured certificate headers only from the immediate proxy
+peer, require an explicit successful verification result and enforce each configured issuer, common
+name and SAN constraint before reaching the origin.
+
+#### Scenario: An untrusted client sends certificate headers
+
+- **WHEN** an immediate peer outside the configured proxy networks sends a certificate assertion
+- **THEN** the gateway SHALL reject it before proxying
+
+### Requirement: Fail over eligible idempotent backend requests
+
+The gateway SHALL support ordered failover and weighted round-robin origin pools with per-origin
+circuit breakers and configured retryable connection failures and statuses. The exchange deadline
+SHALL bound all attempts.
+
+#### Scenario: An instance has several eligible origins in a round-robin pool
+
+- **WHEN** a request reaches origin selection
+- **THEN** the gateway SHALL use a replica-local cursor through the configured weighted rotation
+- **AND** an origin SHALL appear at most once in the request's attempt order
+
+#### Scenario: An origin fails before an idempotent response is delivered
+
+- **WHEN** an eligible bodyless request reaches an origin that fails in a configured retryable way
+- **THEN** the gateway SHALL try an eligible peer within the configured attempt count
+- **AND** a write SHALL NOT be replayed
+- **AND** an abandoned half-open probe SHALL release its slot
+
+#### Scenario: A pooled origin accepts the request and never answers
+
+- **GIVEN** an origin in a pool or behind a circuit breaker
+- **WHEN** the exchange deadline passes before the origin returns response headers
+- **THEN** the gateway SHALL count the attempt as a failure of that origin's circuit breaker
+- **AND** it SHALL NOT start another attempt and SHALL answer `504`
+
+### Requirement: Announce a deprecated route on each response
+
+The gateway SHALL attach lifecycle notices to responses after matching a deprecated route.
+
+#### Scenario: A request matches a deprecated route
+
+- **WHEN** the request succeeds or the gateway rejects it after route matching
+- **THEN** the response SHALL include `deprecation: true`
+- **AND** when a valid `sunsetAt` is set the response SHALL include `sunset` as a GMT HTTP date
+
+### Requirement: Apply registered credentials to backend attempts
+
+The gateway SHALL apply outbound authentication using credentials registered in the active configuration.
+
+#### Scenario: An operation names an outbound credential
+
+- **WHEN** inbound credentials and configured request headers have been processed
+- **THEN** the gateway SHALL apply the registered Basic or API key credential, compute a fresh timestamped SaKeyLite HMAC signature, or present the registered mTLS identity as configured
+- **AND** a query API key SHALL replace all caller values for its parameter and the gateway SHALL return `503` before calling the backend when a required credential is missing
+
+#### Scenario: An operation requests a registered OAuth client-credentials token
+
+- **WHEN** a request needs a backend token
+- **THEN** the gateway SHALL fetch it only from the registered provider and share the fetch and cached grant across routes with the same provider and scope in the current snapshot
+- **AND** a failed fetch SHALL return `503` without calling the backend
+- **AND** a configured rejection SHALL invalidate only the grant used on the failed attempt
+
+### Requirement: Enforce registered bearer-token issuers
+
+The gateway SHALL authenticate supported signed JWTs and introspected tokens against the route's
+registered issuer. The gateway SHALL bound identity-provider time, response size, and cache lifetime.
+Routes in one active snapshot SHALL share a JWKS cache by registered issuer.
+
+#### Scenario: An identity provider verifies an eligible token
+
+- **WHEN** a signed token meets its algorithm, issuer, audience and time constraints or the configured introspection endpoint returns an active, unexpired token
+- **THEN** the gateway SHALL enforce required scopes and remove the incoming credential before proxying unless forwarding is enabled
+- **AND** unverifiable, inactive or unauthorized credentials SHALL be refused before reaching the origin
+
+#### Scenario: The identity provider's key set is partly unusable or temporarily unreachable
+
+- **GIVEN** an issuer's signing keys are cached for a signed-token route
+- **WHEN** a refresh returns an entry with unusable key material or a duplicated key identifier, or the refresh fails
+- **THEN** the gateway SHALL skip the unusable or ambiguous entries and verify with the remaining keys
+- **AND** it SHALL fail the refresh only when no usable key remains, and keep answering from the last good set for a bounded grace period after its expiry
+- **AND** a token whose key is already cached SHALL NOT wait for an identity-provider request that another token started
+
+#### Scenario: An issuer allows multiple signing algorithms
+
+- **WHEN** a gateway verifies a signed JWT
+- **THEN** it SHALL accept RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384 and ES512 only when included in the issuer allowlist and consistent with the key type, curve and declared algorithm
+- **AND** RSA-PSS signatures SHALL use MGF1 with the message digest and a salt of the digest's output length
+
+#### Scenario: A signed token omits unconfigured claims
+
+- **WHEN** the effective signed-token policy selects no audiences
+- **THEN** the gateway SHALL allow an absent audience claim
+- **AND** it SHALL reject a malformed or invalid expiration or not-before claim when that claim is present
+

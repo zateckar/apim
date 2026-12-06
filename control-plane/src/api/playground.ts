@@ -10,8 +10,8 @@ import {
   type PlaygroundResult,
 } from "../playground.ts";
 import { buildPlaygroundForm } from "../playground-form.ts";
-import { badRequest, json, notFound, readJson, requireUser, Router, HttpError, type Ctx } from "../router.ts";
-import { getResource } from "./common.ts";
+import { badRequest, json, notFound, READ, readJson, Router, SELF, HttpError, type Ctx } from "../router.ts";
+import { assertEnvironment, getResource } from "./common.ts";
 
 /**
  * `POST /api/playground` and the caller's own history (G1, plan §5).
@@ -47,8 +47,8 @@ interface HistoryRow {
 }
 
 export function registerPlaygroundRoutes(router: Router): void {
-  router.add("POST", "/api/playground", "session", async (ctx) => {
-    const user = requireUser(ctx);
+  router.add("POST", "/api/playground", READ, async (ctx) => {
+    const user = ctx.user;
     const request = await readJson<PlaygroundRequest>(
       ctx,
       ctx.app.config.playgroundMaxBodyBytes + 8192,
@@ -131,16 +131,11 @@ export function registerPlaygroundRoutes(router: Router): void {
    * disagree: both resolve the route through `buildRoutes`, so an operation this endpoint offers
    * is an operation the send will accept, and a refusal here is the refusal the send would give.
    */
-  router.add("GET", "/api/playground/form", "session", (ctx) => {
-    const user = requireUser(ctx);
+  router.add("GET", "/api/playground/form", READ, (ctx) => {
+    const user = ctx.user;
     const resourceId = ctx.url.searchParams.get("resourceId");
     if (!resourceId) throw badRequest("resourceId is required");
-    const environment = ctx.url.searchParams.get("environment") ?? "";
-    if (!ctx.app.config.promotionChain.includes(environment)) {
-      throw badRequest(
-        `unknown environment "${environment}" (PROMOTION_CHAIN is ${ctx.app.config.promotionChain.join(",")})`,
-      );
-    }
+    const environment = assertEnvironment(ctx.app.config, ctx.url.searchParams.get("environment") ?? "");
     return json(buildPlaygroundForm(ctx.app, user, resourceId, environment));
   });
 
@@ -149,8 +144,8 @@ export function registerPlaygroundRoutes(router: Router): void {
    * request against DEV and TEST is the comparison a user wants, so they are mixed and each row
    * carries its environment `[P1-28]`.
    */
-  router.add("GET", "/api/playground/history", "session", (ctx) => {
-    const user = requireUser(ctx);
+  router.add("GET", "/api/playground/history", SELF, (ctx) => {
+    const user = ctx.user;
     const resourceId = ctx.url.searchParams.get("resourceId");
     if (!resourceId) throw badRequest("resourceId is required");
     getResource(ctx, resourceId);
@@ -193,8 +188,8 @@ export function registerPlaygroundRoutes(router: Router): void {
     });
   });
 
-  router.add("DELETE", "/api/playground/history/:id", "session", (ctx) => {
-    const user = requireUser(ctx);
+  router.add("DELETE", "/api/playground/history/:id", SELF, (ctx) => {
+    const user = ctx.user;
     // Scoped to the caller in the statement itself: history is per user, and an id is not a
     // capability (§4).
     const removed = ctx.app.db.run("DELETE FROM playground_call WHERE id = ? AND user_id = ?", [
@@ -205,8 +200,8 @@ export function registerPlaygroundRoutes(router: Router): void {
     return new Response(null, { status: 204 });
   });
 
-  router.add("DELETE", "/api/playground/history", "session", (ctx) => {
-    const user = requireUser(ctx);
+  router.add("DELETE", "/api/playground/history", SELF, (ctx) => {
+    const user = ctx.user;
     const resourceId = ctx.url.searchParams.get("resourceId");
     if (!resourceId) throw badRequest("resourceId is required");
     const removed = ctx.app.db.run(

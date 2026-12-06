@@ -1,16 +1,17 @@
 import type { App, Ctx } from "./router.ts";
 import {
   Router,
-  requireUser,
   readJson,
   json,
   badRequest,
   notFound,
   conflict,
+  owner,
+  READ,
+  type SessionCtx,
 } from "./router.ts";
-import { can } from "./auth.ts";
-import { assertCan } from "./api/common.ts";
-import { newId, nowIso } from "./db.ts";
+import { assertCan, assertEnvironment } from "./api/common.ts";
+import { newId, nowIso, retryAt } from "./db.ts";
 import { writeAudit } from "./audit.ts";
 
 export const MOCK_INTEGRATIONS = [
@@ -87,9 +88,7 @@ export function runIntegrationEvents(app: App): void {
           "UPDATE integration_event SET state='retrying',attempts=?,next_attempt_at=?,updated_at=? WHERE id=?",
           [
             attempts,
-            new Date(
-              Date.now() + Math.min(300000, 1000 * 2 ** Math.min(attempts, 8)),
-            ).toISOString(),
+            retryAt(attempts),
             nowIso(),
             event.id,
           ],
@@ -268,7 +267,7 @@ function kafkaApprovalContext(ctx: Ctx, requestId: string) {
 }
 
 export function registerIntegrationRoutes(router: Router): void {
-  router.add("GET", "/api/integrations", "session", (ctx) =>
+  router.add("GET", "/api/integrations", READ, (ctx) =>
     json({
       // `mock` describes the six business integrations below. Log search is listed with them
       // because it is an external system this portal reads, but it carries its own mode: an estate
@@ -295,8 +294,11 @@ export function registerIntegrationRoutes(router: Router): void {
       ],
     }),
   );
-  router.add("GET", "/api/integration-events", "session", (ctx) => {
-    const user = requireUser(ctx);
+  // The optional `?applicationId` narrows to one application's history and is checked in the
+  // handler, not declared: every other caller (no `applicationId`) gets their own scope instead,
+  // which `owner`/`ownerInBody` have no way to express for a filter that is sometimes absent.
+  router.add("GET", "/api/integration-events", READ, (ctx) => {
+    const user = ctx.user;
     const applicationId = ctx.url.searchParams.get("applicationId");
     if (applicationId)
       assertCan(
@@ -340,11 +342,10 @@ export function registerIntegrationRoutes(router: Router): void {
   router.add(
     "POST",
     "/api/applications/:id/integrations/:integration",
-    "session",
+    owner("use this application integration", (ctx: SessionCtx) => ctx.params.id),
     async (ctx) => {
-      const user = requireUser(ctx);
+      const user = ctx.user;
       const applicationId = ctx.params.id!;
-      assertCan(user, applicationId, "use this application integration");
       const integration = ctx.params.integration as IntegrationName;
       if (!["leanix", "ldapws", "fixme"].includes(integration))
         throw badRequest("expected leanix, ldapws or fixme");
@@ -352,11 +353,7 @@ export function registerIntegrationRoutes(router: Router): void {
         environment?: string;
         simulateFailures?: number;
       }>(ctx);
-      if (
-        body.environment &&
-        !ctx.app.config.promotionChain.includes(body.environment)
-      )
-        throw badRequest("unknown environment");
+      if (body.environment) assertEnvironment(ctx.app.config, body.environment);
       const failures = body.simulateFailures ?? 0;
       if (!Number.isInteger(failures) || failures < 0 || failures > 5)
         throw badRequest("simulateFailures: 0–5");
@@ -378,26 +375,26 @@ export function registerIntegrationRoutes(router: Router): void {
       return json({ id, state: "queued", simulated: true }, { status: 202 });
     },
   );
+  function skonetEventOr404(ctx: Ctx, id: string): IntegrationEvent {
+    const event = ctx.app.db
+      .query<IntegrationEvent, [string]>("SELECT * FROM integration_event WHERE id=?")
+      .get(id);
+    if (!event || event.integration !== "skonet") throw notFound("no SkoNET approval request");
+    return event;
+  }
+
   router.add(
     "POST",
     "/api/integration-events/:id/decision",
-    "session",
+    owner("decide access to this application product", (ctx: SessionCtx) =>
+      skonetEventOr404(ctx, ctx.params.id!).application_id,
+    ),
     async (ctx) => {
-      const user = requireUser(ctx),
+      const user = ctx.user,
         db = ctx.app.db;
-      const event = db
-        .query<IntegrationEvent, [string]>(
-          "SELECT * FROM integration_event WHERE id=?",
-        )
-        .get(ctx.params.id!);
-      if (!event || event.integration !== "skonet")
-        throw notFound("no SkoNET approval request");
-      assertCan(
-        user,
-        event.application_id,
-        "decide access to this application product",
-      );
       const body = await readJson<{ decision?: string; reason?: string }>(ctx);
+      // After the body, so the decision is judged against the event as it is now.
+      const event = skonetEventOr404(ctx, ctx.params.id!);
       if (body.decision !== "approved" && body.decision !== "rejected")
         throw badRequest("decision: approved or rejected");
       const decision = body.decision;
@@ -425,12 +422,12 @@ export function registerIntegrationRoutes(router: Router): void {
           if (owner?.application_id !== event.application_id)
             throw conflict("product ownership changed");
           db.run(
-            "UPDATE subscription SET state=?,decision_by=?,decision_at=?,decision_reason=? WHERE id=?",
+            // The reason is kept once, on this event's result below, beside the decision it explains.
+            "UPDATE subscription SET state=?,decision_by=?,decision_at=? WHERE id=?",
             [
               decision === "approved" ? "activating" : "rejected",
               user.id,
               nowIso(),
-              body.reason ?? "",
               event.subject,
             ],
           );

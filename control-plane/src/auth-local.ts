@@ -1,8 +1,7 @@
-import { timingSafeEqual } from "node:crypto";
 import type { CpConfig } from "./config.ts";
 import { nowIso } from "./db.ts";
 import { badRequest, conflict, tooManyRequests, unauthorized } from "./errors.ts";
-import { createPrincipal, localByUsername, type PrincipalRow } from "./principals.ts";
+import { createPrincipal, localByUsername, principalById, type PrincipalRow } from "./principals.ts";
 import type { App } from "./router.ts";
 import { writeAudit } from "./audit.ts";
 
@@ -123,10 +122,16 @@ export function resetLoginRate(): void {
  */
 const REFUSED = "that username and password were not accepted";
 
+/** A password that verified against `principal.password_hash` — not yet a sign-in. */
 export interface LoginResult {
   principal: PrincipalRow;
 }
 
+/**
+ * Checks the password, and nothing more: the row it read is 18 ms old by the time the verify
+ * returns, and anything may have happened to the principal in between. `acceptLocalLogin` is the
+ * other half, and the caller runs it and creates the session without an `await` between them.
+ */
 export async function verifyLocalLogin(
   app: App,
   username: string,
@@ -162,29 +167,61 @@ export async function verifyLocalLogin(
 
   const ok = await Bun.password.verify(presented, row.password_hash).catch(() => false);
   if (!ok) {
-    recordFailure(app, row);
+    recordFailure(app, row.id);
     audit(app, username, "wrong password");
     throw unauthorized(REFUSED, { code: "bad_credentials" });
   }
+  return { principal: row };
+}
 
+/**
+ * The second half of a sign-in, synchronous so that the caller's `signedIn` lands in the same tick
+ * as this check. Between the row `verifyLocalLogin` read and now, an administrator may have reset
+ * the password — revoking every session and setting `must_change`, which waives the current-password
+ * check on the next change — or disabled the account, or other attempts may have locked it. A
+ * session created on the stale row would survive all three; the reset case is an account takeover
+ * by whoever held the old password (`formal/Formal/LocalLogin.lean`, `sign_in_survives_reset`).
+ */
+export function acceptLocalLogin(app: App, verified: LoginResult): PrincipalRow {
+  const row = principalById(app.db, verified.principal.id);
+  const why = !row
+    ? "account removed during sign-in"
+    : row.disabled_at
+      ? "account disabled during sign-in"
+      : row.password_hash !== verified.principal.password_hash
+        ? "password changed during sign-in"
+        : row.locked_until && Date.parse(row.locked_until) > Date.now()
+          ? "locked out during sign-in"
+          : null;
+  if (!row || why) {
+    audit(app, verified.principal.username, why ?? "account removed during sign-in");
+    throw unauthorized(REFUSED, { code: "bad_credentials" });
+  }
   app.db.run(
     "UPDATE principal SET failed_count = 0, locked_until = NULL, last_login_at = ? WHERE id = ?",
     [nowIso(), row.id],
   );
-  return { principal: { ...row, failed_count: 0, locked_until: null } };
+  return { ...row, failed_count: 0, locked_until: null };
 }
 
-function recordFailure(app: App, row: PrincipalRow): void {
-  const count = row.failed_count + 1;
-  const locked =
-    count >= app.config.localLockoutThreshold
-      ? new Date(Date.now() + app.config.localLockoutMinutes * 60_000).toISOString()
-      : null;
-  app.db.run("UPDATE principal SET failed_count = ?, locked_until = ? WHERE id = ?", [
-    locked ? 0 : count,
-    locked,
-    row.id,
-  ]);
+/**
+ * One statement, deciding from the stored count rather than the one read before the verify: a
+ * burst of wrong guesses is in verify together, and each writing "what I read, plus one" counted
+ * the whole burst as a single failure, while a straggler below the threshold wrote
+ * `locked_until = NULL` over a lock the others had just set. SQLite evaluates every `SET`
+ * expression against the row as it was, so both `CASE`s see the same `failed_count`, and a failure
+ * never clears a lock (`formal/Formal/LocalLogin.lean`, `failures_counted`, `failure_never_unlocks`).
+ */
+function recordFailure(app: App, id: string): void {
+  const threshold = app.config.localLockoutThreshold;
+  const until = new Date(Date.now() + app.config.localLockoutMinutes * 60_000).toISOString();
+  app.db.run(
+    `UPDATE principal
+        SET locked_until = CASE WHEN failed_count + 1 >= ? THEN ? ELSE locked_until END,
+            failed_count = CASE WHEN failed_count + 1 >= ? THEN 0 ELSE failed_count + 1 END
+      WHERE id = ?`,
+    [threshold, until, threshold, id],
+  );
 }
 
 /**
@@ -204,11 +241,18 @@ function audit(app: App, username: string, why: string): void {
 
 // --------------------------------------------------------------------------- changing a password
 
+/**
+ * `replacing` makes it a compare-and-set: the UPDATE applies only while the stored hash is still the
+ * one the caller proved it knew. A user's own change awaits two argon2 runs between reading its row
+ * and writing, and an administrator's reset in that window — an incident response — would
+ * otherwise be overwritten by the password the user was changing away from, with `must_change`
+ * cleared. An administrator's reset passes nothing: it overrides whatever is there.
+ */
 export async function setPassword(
   app: App,
   row: PrincipalRow,
   password: string,
-  options: { mustChange: boolean },
+  options: { mustChange: boolean; replacing?: string | null },
 ): Promise<void> {
   if (row.provider !== "local") {
     throw conflict(
@@ -219,12 +263,22 @@ export async function setPassword(
     );
   }
   assertPasswordAcceptable(app.config, password, { username: row.username, email: row.email });
-  app.db.run(
+  const hash = await hashPassword(password);
+  const guarded = options.replacing !== undefined;
+  const { changes } = app.db.run(
     `UPDATE principal
         SET password_hash = ?, must_change = ?, failed_count = 0, locked_until = NULL
-      WHERE id = ?`,
-    [await hashPassword(password), options.mustChange ? 1 : 0, row.id],
+      WHERE id = ?${guarded ? " AND password_hash IS ?" : ""}`,
+    guarded
+      ? [hash, options.mustChange ? 1 : 0, row.id, options.replacing ?? null]
+      : [hash, options.mustChange ? 1 : 0, row.id],
   );
+  if (guarded && changes === 0) {
+    throw conflict(
+      "your password was changed by somebody else while this change was being made; " +
+        "sign in again with the password you have been given",
+    );
+  }
 }
 
 /** Constant-time, because the current-password check on a change is a credential check too. */
@@ -232,14 +286,6 @@ export async function verifyCurrentPassword(row: PrincipalRow, password: string)
   if (!row.password_hash) return false;
   if (typeof password !== "string" || password.length > MAX_PASSWORD_LENGTH) return false;
   return Bun.password.verify(password, row.password_hash).catch(() => false);
-}
-
-/** Used where two supplied strings are compared rather than a string against a hash. */
-export function sameString(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) return false;
-  return timingSafeEqual(bufA, bufB);
 }
 
 // --------------------------------------------------------------------------- the bootstrap admin

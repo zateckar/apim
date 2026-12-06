@@ -1,5 +1,6 @@
 import { matchingDenyRule, type DenyRule, type EgressScope, type Integrations } from "./egress.ts";
 import { readBackendPool } from "../../shared/backend.ts";
+import type { BlockedRoute } from "../../shared/deny-rules.ts";
 import type { DB } from "./db.ts";
 import { displayNames } from "./principals.ts";
 
@@ -55,9 +56,9 @@ interface RuleRow {
  * because a fetch that belongs to no environment yet — a specification import at publish time —
  * consults the estate-wide ones and has to see them in the same list.
  */
-export function liveDenyRules(db: DB): DenyRule[] {
+export function liveDenyRules(db: DB, fresh = false): DenyRule[] {
   const cached = CACHE.get(db);
-  if (cached) return cached;
+  if (!fresh && cached) return cached;
   const rules = db
     .query<RuleRow, []>(
       `SELECT id, environment, scheme, host_pattern, ports_json, port_range_json, reason
@@ -67,7 +68,7 @@ export function liveDenyRules(db: DB): DenyRule[] {
     )
     .all()
     .map(toRule);
-  CACHE.set(db, rules);
+  if (!fresh) CACHE.set(db, rules);
   return rules;
 }
 
@@ -96,8 +97,8 @@ function toRule(row: RuleRow): DenyRule {
  * The address *gateways* reach the control plane on is `GATEWAY_CP_URL`, set per gateway container
  * and not knowable from here — schema-013 ships a rule for the compose service name instead.
  */
-export function denyRulesFor(db: DB, publicUrl: string): DenyRule[] {
-  const rules = liveDenyRules(db);
+export function denyRulesFor(db: DB, publicUrl: string, fresh = false): DenyRule[] {
+  const rules = liveDenyRules(db, fresh);
   const own = selfRule(publicUrl);
   return own ? [own, ...rules] : rules;
 }
@@ -177,13 +178,7 @@ export function listDenyRules(db: DB): DenyRuleView[] {
   }));
 }
 
-export interface BlockedRoute {
-  resourceId: string;
-  resourceName: string;
-  applicationId: string;
-  environment: string;
-  backendUrl: string;
-}
+// `BlockedRoute` is declared in `shared/deny-rules.ts`, because the screens render it as-is.
 
 /**
  * Which released routes a rule takes out of service — the dry run's answer, and the governance

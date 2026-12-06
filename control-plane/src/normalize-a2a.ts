@@ -5,7 +5,7 @@ import {
   operationsFromCard,
 } from "../../shared/a2a.ts";
 import type { A2aBinding, A2aSkill, ApiModel } from "../../shared/types.ts";
-import { checkEgress, type EgressScope } from "./egress.ts";
+import { boundedFetch, readBounded, type EgressScope } from "./egress.ts";
 import { badGateway, badRequest } from "./router.ts";
 import type { NormalizeResult } from "./normalize.ts";
 
@@ -134,31 +134,26 @@ export async function discoverA2a(
   options: DiscoverA2aOptions,
 ): Promise<{ raw: string; card: A2aBinding }> {
   const candidates = cardUrlsFor(discoverUrl);
-  const doFetch = options.fetchImpl ?? fetch;
   const tried: string[] = [];
   /** Kept apart from `tried`: "answered 404" and "did not answer" are different diagnoses. */
   const unreachable: string[] = [];
 
   for (const candidate of candidates) {
-    const errors = await checkEgress(candidate, "discoverUrl", options.egress);
-    if (errors.length > 0) throw badRequest(errors.join("; "));
-
     let response: Response;
     try {
-      response = await doFetch(candidate, {
-        redirect: "manual",
-        headers: { accept: "application/json" },
-        signal: AbortSignal.timeout(options.timeoutMs ?? 20_000),
+      response = await boundedFetch(candidate, {
+        egress: { where: "discoverUrl", scope: options.egress },
+        fetchImpl: options.fetchImpl ?? fetch,
+        init: { headers: { accept: "application/json" } },
+        timeoutMs: options.timeoutMs ?? 20_000,
+        subject: `the agent card at ${candidate}`,
+        unreachable: (err) => new CandidateUnreachable(`${candidate} → ${err.message}`),
       });
     } catch (err) {
-      unreachable.push(`${candidate} → ${(err as Error).message}`);
+      // Only silence is worth trying the next location for; a refusal is final.
+      if (!(err instanceof CandidateUnreachable)) throw err;
+      unreachable.push(err.message);
       continue;
-    }
-    if (response.status >= 300 && response.status < 400) {
-      throw badRequest(
-        `the agent card at ${candidate} redirected to ${response.headers.get("location") ?? "elsewhere"}; ` +
-          "redirects are never followed (design section 5.3)",
-      );
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
@@ -191,23 +186,7 @@ export function cardUrlsFor(discoverUrl: string): string[] {
   return [`${base}${AGENT_CARD_PATH}`, `${base}${LEGACY_AGENT_CARD_PATH}`];
 }
 
-async function readBounded(response: Response, maxBytes: number, what: string): Promise<string> {
-  const reader = response.body?.getReader();
-  if (!reader) throw badRequest(`${what} returned an empty body`);
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw badRequest(`${what} returned more than MAX_SPEC_BYTES (${maxBytes}) bytes`);
-    }
-    chunks.push(value);
-  }
-  return new TextDecoder().decode(Buffer.concat(chunks));
-}
+class CandidateUnreachable extends Error {}
 
 function stringsOf(value: unknown, fallback: string[]): string[] {
   if (!Array.isArray(value)) return fallback;

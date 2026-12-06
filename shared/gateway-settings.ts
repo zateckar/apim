@@ -131,10 +131,10 @@ export const GATEWAY_SETTING_DEFS: {
     default: 256 * MIB,
     min: MIB,
     max: 8192 * MIB,
-    label: "Blocking validation budget",
+    label: "Body buffer budget",
     purpose:
-      "Bytes held for enforcing validation across every in-flight request. Past it a request is " +
-      "shed rather than validated half-way or let through unvalidated.",
+      "Bytes available for buffered requests, response inspection and queued validation samples. " +
+      "Required checks shed work at this ceiling, while optional inspection is skipped.",
   },
   validatePoolSize: {
     env: "VALIDATE_POOL_SIZE",

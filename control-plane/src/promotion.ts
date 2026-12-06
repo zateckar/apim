@@ -1,5 +1,6 @@
 import { digestOf } from "../../shared/canonical.ts";
 import { validateDocument } from "../../shared/policy.ts";
+import type { Blocker, PolicyPlanEntry, ReleasePlan } from "../../shared/promotion.ts";
 import { REACHED_FLEET_STATES } from "../../shared/types.ts";
 import { nowIso, type DB } from "./db.ts";
 import type { App } from "./router.ts";
@@ -10,37 +11,8 @@ import type { App } from "./router.ts";
  * plane never learns that environments have an order.
  */
 
-export interface PolicyPlanEntry {
-  unit: string;
-  value?: unknown;
-  from?: string;
-  reason?: string;
-}
-
-export interface Blocker {
-  code: "no-route" | "no-binding" | "chain" | "no-target" | "invalid-merge";
-  detail: string;
-}
-
-export interface ReleasePlan {
-  resourceId: string;
-  resourceName: string;
-  apiVersion: string;
-  revisionId: string;
-  rev: number;
-  from: string | null;
-  to: string;
-  isRollback: boolean;
-  /** Recorded so the job recomputes the plan the same way it was first computed. */
-  skipChain: boolean;
-  blockers: Blocker[];
-  policy: {
-    create: PolicyPlanEntry[];
-    keep: PolicyPlanEntry[];
-    localOnly: PolicyPlanEntry[];
-  };
-  warnings: string[];
-}
+// The plan's shape — `ReleasePlan`, `Blocker`, `PolicyPlanEntry` — is declared in
+// `shared/promotion.ts`: the dry run hands it to the UI verbatim, and the UI's own copy had drifted.
 
 export function predecessorOf(chain: string[], environment: string): string | null {
   const index = chain.indexOf(environment);
@@ -217,11 +189,10 @@ export function applySeededUnits(db: DB, plan: ReleasePlan, actor: string): numb
   for (const entry of plan.policy.create) {
     db.run(
       `INSERT INTO policy_entry
-         (resource_id, environment, unit_key, value_json, origin, seeded_from_env, seeded_at,
-          updated_by, updated_at)
-       VALUES (?, ?, ?, ?, 'seeded', ?, ?, ?, ?)
+         (resource_id, environment, unit_key, value_json, origin, seeded_from_env, updated_by, updated_at)
+       VALUES (?, ?, ?, ?, 'seeded', ?, ?, ?)
        ON CONFLICT (resource_id, environment, unit_key) DO NOTHING`,
-      [plan.resourceId, plan.to, entry.unit, JSON.stringify(entry.value), entry.from ?? null, at, actor, at],
+      [plan.resourceId, plan.to, entry.unit, JSON.stringify(entry.value), entry.from ?? null, actor, at],
     );
   }
   return plan.policy.create.length;

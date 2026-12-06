@@ -14,7 +14,6 @@ export const TOPIC_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{1,100}$/;
 
 /** The schema registry's compatibility levels a topic may name. `null` is the registry's default. */
 export const TOPIC_COMPATIBILITIES = ["BACKWARD", "FORWARD", "FULL", "NONE"] as const;
-export type TopicCompatibility = (typeof TOPIC_COMPATIBILITIES)[number];
 
 /**
  * What a grant allows, one per row, because the broker grants them separately: a READ is bound to
@@ -26,7 +25,6 @@ export type TopicOperation = (typeof TOPIC_OPERATIONS)[number];
 
 /** How a principal authenticates to the broker: a client certificate's DN, or an OAuth client id. */
 export const TOPIC_AUTH_TYPES = ["mtls", "oauth"] as const;
-export type TopicAuthType = (typeof TOPIC_AUTH_TYPES)[number];
 
 /**
  * The sizing a topic may have. Partitions only ever grow (a broker cannot take one away), and

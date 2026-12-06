@@ -1,4 +1,5 @@
 import { validateDocument, validateUnit, POLICY_UNITS } from "../../../shared/policy.ts";
+import type { ReleaseDryRun, ReleasePlan } from "../../../shared/promotion.ts";
 import { writeAudit } from "../audit.ts";
 import { policyFor } from "../config-build.ts";
 import { newId, nowIso } from "../db.ts";
@@ -10,7 +11,6 @@ import {
   planDigest,
   predecessorOf,
   reachedFleet,
-  type ReleasePlan,
 } from "../promotion.ts";
 import {
   badRequest,
@@ -18,12 +18,13 @@ import {
   forbidden,
   json,
   notFound,
+  owner,
+  READ,
   readJson,
-  requireUser,
   Router,
   type Ctx,
 } from "../router.ts";
-import { assertCan, getResource } from "./common.ts";
+import { assertEnvironment, getResource, resourceOwner } from "./common.ts";
 import { globalOverrideRefusal, globalUnitChanges, inheritedUnits } from "../globals.ts";
 
 /**
@@ -60,15 +61,6 @@ function revisionFor(ctx: Ctx, resourceId: string, rev?: number) {
   return revision;
 }
 
-function environmentIn(ctx: Ctx, environment: string): string {
-  if (!ctx.app.config.promotionChain.includes(environment)) {
-    throw badRequest(
-      `unknown environment "${environment}" (PROMOTION_CHAIN is ${ctx.app.config.promotionChain.join(",")})`,
-    );
-  }
-  return environment;
-}
-
 function persistPlan(ctx: Ctx, plan: ReleasePlan, actor: string): { id: string; digest: string } {
   const id = newId("plan");
   const digest = planDigest(plan);
@@ -83,7 +75,7 @@ function persistPlan(ctx: Ctx, plan: ReleasePlan, actor: string): { id: string; 
 
 export function registerPromotionRoutes(router: Router): void {
   /** The chain at a glance: what is live where, and how far this revision has travelled. */
-  router.add("GET", "/api/resources/:id/promotion", "session", (ctx) => {
+  router.add("GET", "/api/resources/:id/promotion", READ, (ctx) => {
     const row = getResource(ctx, ctx.params.id!);
     const chain = ctx.app.config.promotionChain;
     const db = ctx.app.db;
@@ -129,15 +121,14 @@ export function registerPromotionRoutes(router: Router): void {
     });
   });
 
-  router.add("GET", "/api/resources/:id/divergence", "session", (ctx) => {
+  router.add("GET", "/api/resources/:id/divergence", READ, (ctx) => {
     const row = getResource(ctx, ctx.params.id!);
     return json({ resourceId: row.id, environments: divergence(ctx.app, row.id) });
   });
 
-  router.add("POST", "/api/resources/:id/releases", "session", async (ctx) => {
-    const user = requireUser(ctx);
+  router.add("POST", "/api/resources/:id/releases", owner("publish this resource", resourceOwner), async (ctx) => {
+    const user = ctx.user;
     const row = getResource(ctx, ctx.params.id!);
-    assertCan(user, row.application_id, "publish this resource");
 
     const body = await readJson<{
       revision?: number;
@@ -146,8 +137,8 @@ export function registerPromotionRoutes(router: Router): void {
       skipChain?: boolean;
       reason?: string;
     }>(ctx);
-    const environment = environmentIn(
-      ctx,
+    const environment = assertEnvironment(
+      ctx.app.config,
       body.environment ?? ctx.url.searchParams.get("environment") ?? ctx.app.config.promotionChain[0]!,
     );
     const revision = revisionFor(ctx, row.id, body.revision);
@@ -170,98 +161,109 @@ export function registerPromotionRoutes(router: Router): void {
 
     if (ctx.url.searchParams.get("dryRun") === "1") {
       const stored = persistPlan(ctx, plan, user.id);
-      return json({ planId: stored.id, planDigest: stored.digest, plan });
+      // Typed, because the console reads this envelope and not the bare plan (`shared/promotion.ts`).
+      const answer: ReleaseDryRun = { planId: stored.id, planDigest: stored.digest, plan };
+      return json(answer);
     }
 
     if (plan.blockers.length > 0) {
       throw conflict(plan.blockers.map((b) => b.detail).join("; "), { blockers: plan.blockers });
     }
 
-    // A promotion must be confirmed against a plan someone saw; the first link has no merge, so
-    // it may release without one and gets a freshly computed plan instead.
-    let planId = body.planId;
-    if (!planId) {
-      if (plan.from !== null && !body.skipChain) {
-        throw badRequest(
-          `releasing into ${environment} promotes from ${plan.from}, so it needs a planId: ` +
-            `POST this endpoint with ?dryRun=1 first and confirm the plan you were shown`,
-        );
+    /**
+     * One transaction, from the plan's single-use check to the queued job — the `request` step of
+     * `formal/Formal/Release.lean`, which has always modelled it as one. It was separate statements:
+     * a crash after the insert left a `pending` release with no job to ever settle it, and two
+     * control planes on one database could both find the same plan unused and both confirm it.
+     */
+    const { releaseId, jobId, planId } = db.transaction(() => {
+      // A promotion must be confirmed against a plan someone saw; the first link has no merge, so
+      // it may release without one and gets a freshly computed plan instead.
+      let planId = body.planId;
+      if (!planId) {
+        if (plan.from !== null && !body.skipChain) {
+          throw badRequest(
+            `releasing into ${environment} promotes from ${plan.from}, so it needs a planId: ` +
+              `POST this endpoint with ?dryRun=1 first and confirm the plan you were shown`,
+          );
+        }
+        planId = persistPlan(ctx, plan, user.id).id;
+      } else {
+        const stored = db
+          .query<
+            { id: string; resource_id: string; revision_id: string; environment: string },
+            [string]
+          >("SELECT id, resource_id, revision_id, environment FROM release_plan WHERE id = ?")
+          .get(planId);
+        if (!stored) throw notFound(`no release plan ${planId}`);
+        if (
+          stored.resource_id !== row.id ||
+          stored.environment !== environment ||
+          stored.revision_id !== revision.id
+        ) {
+          throw badRequest("that plan was computed for a different resource, revision or environment");
+        }
+        // Single-use: a plan already confirmed cannot be replayed (review V2-03).
+        const used = db
+          .query<{ id: string; state: string }, [string]>(
+            "SELECT id, state FROM release WHERE plan_id = ? AND state <> 'stale'",
+          )
+          .get(planId);
+        if (used) throw conflict(`plan ${planId} has already been confirmed by release ${used.id}`);
       }
-      planId = persistPlan(ctx, plan, user.id).id;
-    } else {
-      const stored = db
-        .query<
-          { id: string; resource_id: string; revision_id: string; environment: string },
-          [string]
-        >("SELECT id, resource_id, revision_id, environment FROM release_plan WHERE id = ?")
-        .get(planId);
-      if (!stored) throw notFound(`no release plan ${planId}`);
-      if (
-        stored.resource_id !== row.id ||
-        stored.environment !== environment ||
-        stored.revision_id !== revision.id
-      ) {
-        throw badRequest("that plan was computed for a different resource, revision or environment");
-      }
-      // Single-use: a plan already confirmed cannot be replayed (review V2-03).
-      const used = db
-        .query<{ id: string; state: string }, [string]>(
-          "SELECT id, state FROM release WHERE plan_id = ? AND state <> 'stale'",
-        )
-        .get(planId);
-      if (used) throw conflict(`plan ${planId} has already been confirmed by release ${used.id}`);
-    }
 
-    // Any of the environment's gateways as the job's handle; the reconciler puts the release on
-    // every gateway the resource is bound to, or on all of them when nothing has said otherwise.
-    const target = db
-      .query<{ id: string }, [string]>("SELECT id FROM target WHERE environment = ? ORDER BY name")
-      .get(environment);
-    if (!target) throw conflict(`no gateway is configured for ${environment}`);
+      // Any of the environment's gateways as the job's handle; the reconciler puts the release on
+      // every gateway the resource is bound to, or on all of them when nothing has said otherwise.
+      const target = db
+        .query<{ id: string }, [string]>("SELECT id FROM target WHERE environment = ? ORDER BY name")
+        .get(environment);
+      if (!target) throw conflict(`no gateway is configured for ${environment}`);
 
-    const releaseId = newId("rel");
-    db.run(
-      `INSERT INTO release (id, resource_id, revision_id, environment, state, reason, version_digest,
-                            released_by, released_at, plan_id)
-       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
-      [
-        releaseId,
-        row.id,
-        revision.id,
-        environment,
-        body.skipChain ? `skipChain: ${body.reason}` : null,
-        revision.version_digest,
-        user.id,
+      const releaseId = newId("rel");
+      db.run(
+        `INSERT INTO release (id, resource_id, revision_id, environment, state, reason, version_digest,
+                              released_by, released_at, plan_id)
+         VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+        [
+          releaseId,
+          row.id,
+          revision.id,
+          environment,
+          body.skipChain ? `skipChain: ${body.reason}` : null,
+          revision.version_digest,
+          user.id,
+          nowIso(),
+          planId,
+        ],
+      );
+      // A revision freezes on its first release to any environment (design section 4).
+      db.run("UPDATE revision SET frozen_at = COALESCE(frozen_at, ?) WHERE id = ?", [
         nowIso(),
-        planId,
-      ],
-    );
-    // A revision freezes on its first release to any environment (design section 4).
-    db.run("UPDATE revision SET frozen_at = COALESCE(frozen_at, ?) WHERE id = ?", [
-      nowIso(),
-      revision.id,
-    ]);
+        revision.id,
+      ]);
 
-    const jobId = enqueueJob(
-      db,
-      "reconcile",
-      { targetId: target.id, resourceId: row.id, releaseId, planId, intent: "apply", environment },
-      `reconcile:apply:${target.id}:${releaseId}`,
-    );
-    writeAudit(db, {
-      actor: user.id,
-      action: body.skipChain ? "release.skipChain" : "release.request",
-      subject: `resource:${row.id}`,
-      outcome: "ok",
-      detail: {
-        environment,
-        rev: revision.rev,
-        releaseId,
-        planId,
-        from: plan.from,
-        reason: body.reason ?? null,
-      },
-    });
+      const jobId = enqueueJob(
+        db,
+        "reconcile",
+        { targetId: target.id, resourceId: row.id, releaseId, planId, intent: "apply", environment },
+        `reconcile:apply:${target.id}:${releaseId}`,
+      );
+      writeAudit(db, {
+        actor: user.id,
+        action: body.skipChain ? "release.skipChain" : "release.request",
+        subject: `resource:${row.id}`,
+        outcome: "ok",
+        detail: {
+          environment,
+          rev: revision.rev,
+          releaseId,
+          planId,
+          from: plan.from,
+          reason: body.reason ?? null,
+        },
+      });
+      return { releaseId, jobId, planId };
+    })();
 
     // Event-driven first (design section 7): the runner is in-process, so kick it now.
     runDueJobs(ctx.app);
@@ -294,14 +296,13 @@ export function registerPromotionRoutes(router: Router): void {
    * Design section 6.3: aligning environments is always an explicit act. Without a unit list
    * this would be "copy everything", which is how an environment gets silently flattened.
    */
-  router.add("POST", "/api/resources/:id/policy/copy-from", "session", async (ctx) => {
-    const user = requireUser(ctx);
+  router.add("POST", "/api/resources/:id/policy/copy-from", owner("edit policy for this resource", resourceOwner), async (ctx) => {
+    const user = ctx.user;
     const row = getResource(ctx, ctx.params.id!);
-    assertCan(user, row.application_id, "edit policy for this resource");
 
     const body = await readJson<{ fromEnvironment?: string; environment?: string; units?: string[] }>(ctx);
-    const from = environmentIn(ctx, body.fromEnvironment ?? "");
-    const to = environmentIn(ctx, body.environment ?? "");
+    const from = assertEnvironment(ctx.app.config, body.fromEnvironment ?? "");
+    const to = assertEnvironment(ctx.app.config, body.environment ?? "");
     if (from === to) throw badRequest("fromEnvironment and environment must differ");
     const units = body.units ?? [];
     if (units.length === 0) {

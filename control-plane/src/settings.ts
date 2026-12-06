@@ -15,7 +15,6 @@ import {
   isSettingKey,
   parseSetting,
   resolveGatewaySettings,
-  resolveGatewaySettingSources,
   type SettingKey,
   type SettingOverride,
   type SettingScope,
@@ -62,11 +61,6 @@ export function readSettingOverrides(db: DB): SettingOverride[] {
 /** What one gateway's replicas are to be handed. */
 export function settingsFor(db: DB, subject: SettingSubject): GatewaySettings {
   return resolveGatewaySettings(readSettingOverrides(db), subject);
-}
-
-/** The same, with the layer each value came from — for a screen that explains inheritance. */
-export function settingSourcesFor(db: DB, subject: SettingSubject) {
-  return resolveGatewaySettingSources(readSettingOverrides(db), subject);
 }
 
 /** One row, as the settings screen lists them. */

@@ -1,15 +1,15 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { rollup, UptimeMonitor, type HealthItem } from "../control-plane/src/uptime.ts";
+import type { HealthItem, SyntheticsBucket } from "../shared/health.ts";
+import { rollup, UptimeMonitor } from "../control-plane/src/uptime.ts";
 import {
   availabilityOf,
   buildSyntheticsQuery,
-  emptyBuckets,
+  emptySyntheticsBuckets,
   hostOf,
   monitorIdFor,
   reshapeMonitor,
   SYNTHETICS_RANGES,
   trimUnelapsed,
-  type SyntheticsBucket,
 } from "../control-plane/src/synthetics.ts";
 import { makeCp, startBackend, type TestCp } from "./helpers.ts";
 
@@ -214,7 +214,7 @@ describe("uptime history buckets", () => {
   const now = Date.UTC(2026, 8, 5, 12, 0, 0);
 
   test("the shells cover the window and are interval-aligned", () => {
-    const buckets = emptyBuckets("6h", now);
+    const buckets = emptySyntheticsBuckets("6h", now);
     const { intervalMs, durationMs } = SYNTHETICS_RANGES["6h"];
     expect(buckets.length).toBe(durationMs / intervalMs);
     // Aligned, so two readers looking at the same range see a spike in the same place.

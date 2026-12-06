@@ -8,7 +8,8 @@ import {
   type GatewaySettings,
 } from "../../shared/gateway-settings.ts";
 import { canonicalIp, effectiveClientIp, ipInCidr } from "../../shared/net.ts";
-import { DEFAULT_DRAIN_MS, drain, onShutdown } from "../../shared/shutdown.ts";
+import { MAX_TIMEOUT_MS } from "../../shared/policy.ts";
+import { drain, onShutdown } from "../../shared/shutdown.ts";
 import { roundMs } from "../../shared/telemetry.ts";
 import { AccessLogWriter } from "./accesslog.ts";
 import { ArtifactCache } from "./artifacts.ts";
@@ -438,6 +439,10 @@ export class DataPlane {
     this.accessLog?.close();
   }
 
+  private get ready(): boolean {
+    return !this.client.decommissioned && this.client.table !== null;
+  }
+
   /**
    * Unauthenticated, and deliberately so (review V4-05): design section 8.1 puts a reverse proxy
    * in front that does not publish this path, and the body carries counters and a digest — no
@@ -449,7 +454,7 @@ export class DataPlane {
     const cpu = process.cpuUsage();
     const memory = process.memoryUsage();
     return {
-      ok: !this.client.decommissioned && table !== null,
+      ok: this.ready,
       service: "data-plane",
       name: this.config.name,
       runId: this.runId,
@@ -523,22 +528,32 @@ export class DataPlane {
    * perform the upgrade — it needs the `Server` object, which the pipeline deliberately does not
    * have (design section 5.8).
    */
-  async fetch(req: Request, clientIp: string): Promise<PipelineResult> {
-    const url = new URL(req.url);
-    const requestId = req.headers.get("x-request-id") ?? randomUUID();
+  async fetch(req: Request, clientIp: string, setSocketTimeout?: (seconds: number) => void): Promise<PipelineResult> {
+    const url = URL.parse(req.url);
+    // Bun supplies an origin-form target for an HTTP/1.0 probe with no Host. Health paths do not
+    // require an authority. Public routes do, so fall back to the path only for reserved endpoints.
+    const path = url?.pathname ?? req.url.split("?", 1)[0];
 
     // Reserved: a route base path may not shadow these (rejected at route-write time).
     // Counted below rather than here, so a monitoring probe never appears as traffic.
-    if (url.pathname === "/healthz") return Response.json(this.health());
-    if (url.pathname === "/readyz") {
+    if (path === "/healthz") return Response.json(this.health());
+    if (path === "/readyz") {
+      if (req.method === "HEAD") {
+        return new Response(null, {
+          status: this.ready ? 200 : 503,
+          headers: { "content-type": "application/json" },
+        });
+      }
       const health = this.health();
       return Response.json(health, { status: health.ok ? 200 : 503 });
     }
+    const requestId = req.headers.get("x-request-id") ?? randomUUID();
+    if (!url) return problem(400, "Bad Request", "the request target has no usable HTTP authority", requestId);
 
     this.inFlight++;
     this.peakInFlight = Math.max(this.peakInFlight, this.inFlight);
     try {
-      return await this.serve(req, url, clientIp, requestId);
+      return await this.serve(req, url, clientIp, requestId, setSocketTimeout);
     } finally {
       // Resolution of this promise, not delivery of the last byte: a streamed body outlives it.
       this.inFlight--;
@@ -565,6 +580,7 @@ export class DataPlane {
     url: URL,
     clientIp: string,
     requestId: string,
+    setSocketTimeout?: (seconds: number) => void,
   ): Promise<PipelineResult> {
     const started = performance.now();
     const countUnserved = (status: number, outcome: "decommissioned" | "no-config") => {
@@ -641,6 +657,7 @@ export class DataPlane {
       // Read per request rather than captured at construction: the fleet can turn it on for the
       // duration of a measurement and off again, and a request in flight either way is unaffected.
       serverTiming: this.settings.serverTiming,
+      setSocketTimeout,
       log: this.accessLog ? (record) => this.accessLog!.write(record) : undefined,
       // Absent when counting is off, which is also what tells the pipeline not to wrap the
       // response body in a counting stream.
@@ -658,9 +675,11 @@ interface SocketData {
 }
 
 export function startDataPlane(dp: DataPlane) {
+  const idleTimeout = 120;
   return Bun.serve<SocketData, never>({
     port: dp.config.port,
-    idleTimeout: 120,
+    idleTimeout,
+    maxRequestBodySize: GATEWAY_SETTING_DEFS.maxBodyBytes.max!,
     reusePort: dp.config.reusePort,
     /**
      * `Bun.serve` is in development mode unless it is told otherwise, and in that mode an uncaught
@@ -692,7 +711,13 @@ export function startDataPlane(dp: DataPlane) {
       );
     },
     async fetch(req, server) {
-      const result = await dp.fetch(req, server.requestIP(req)?.address ?? "0.0.0.0");
+      const result = await dp.fetch(
+        req,
+        server.requestIP(req)?.address ?? "0.0.0.0",
+        (seconds) => {
+          if (seconds === 0 || seconds > idleTimeout) server.timeout(req, seconds);
+        },
+      );
       if (result instanceof Response) return result;
 
       // The pipeline already authenticated, authorized, rate-limited and admitted this connection;
@@ -801,10 +826,13 @@ if (import.meta.main) {
   // rule that makes an unhandled signal disappear. The order is the whole content of the handler:
   // stop accepting first, so nothing writes a line after `dp.stop()` has flushed and closed the
   // access log.
+  // Give accepted requests their route deadline plus final response and log-flush time.
+  // The runtime's stop timeout must exceed both budgets (runtime-configuration § Stop on a signal).
+  const drainMs = MAX_TIMEOUT_MS + 5_000;
   onShutdown("dp", async () => {
-    await drain(server, DEFAULT_DRAIN_MS);
+    await drain(server, drainMs);
     dp.stop();
-  });
+  }, { graceMs: drainMs + 5_000 });
   console.log(
     `[dp] ${dp.config.name} on http://localhost:${server.port} — control plane ${dp.config.cpUrl}, ` +
       `poll ${dp.config.pollIntervalMs}ms, cache ${dp.config.cachePath}, ` +

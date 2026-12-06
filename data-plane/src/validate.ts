@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import type { OperationSchemas, ValidationArtifact } from "../../shared/artifact.ts";
-import { readJsonBounded, JsonError } from "../../shared/json-reader.ts";
+import { checkJsonBounded, readJsonBounded, JsonError } from "../../shared/json-reader.ts";
 import { coerceParameter, validate as validateJson, type ValidationIssue } from "../../shared/jsonschema.ts";
 import type { ValidateUnit } from "../../shared/policy.ts";
 import { emptyValidationCounters, type ValidationCounters } from "../../shared/telemetry.ts";
-import { validateXmlDocument, type XsdIssue } from "../../shared/xsd.ts";
+import { validateXmlElement, type XsdIssue } from "../../shared/xsd.ts";
+import type { XmlNode } from "../../shared/xml.ts";
 
 /**
  * Design section 5.1, on the request path.
@@ -56,9 +57,13 @@ export function jsonLimitsOf(validate: ValidateUnit) {
 export function readJsonBody(
   text: string,
   validate: ValidateUnit,
+  materialize = true,
 ): { value: unknown } | { error: ValidationIssue } {
   try {
-    return { value: readJsonBounded(text, jsonLimitsOf(validate)) };
+    const limits = jsonLimitsOf(validate);
+    if (materialize) return { value: readJsonBounded(text, limits) };
+    checkJsonBounded(text, limits);
+    return { value: undefined };
   } catch (err) {
     const jsonError = err instanceof JsonError ? err : null;
     return {
@@ -77,10 +82,9 @@ export interface BodyValidationInput {
   direction: "request" | "response";
   contentType: string | null;
   status?: number;
-  /** Already parsed for JSON, raw text for XML. */
+  /** Already parsed. A SOAP exchange supplies its envelope's body element. */
   json?: unknown;
-  xml?: string;
-  xmlLimits?: { maxBytes: number; maxDepth: number; maxElements: number };
+  xml?: XmlNode;
   maxErrors?: number;
 }
 
@@ -125,13 +129,10 @@ export function validateBody(input: BodyValidationInput): ValidationOutcome {
   if (input.artifact.kind === "xsd-set") {
     const element = input.direction === "request" ? op.inputElement : op.outputElement;
     if (!element || !input.xml || !input.artifact.xsd) return { ...OK, skipped: true };
-    const result = validateXmlDocument(
-      input.xml,
-      input.artifact.xsd,
-      input.xmlLimits ?? {},
-      { maxErrors: input.maxErrors ?? 20 },
-    );
-    // The SOAP body child is the element under test; `validateXmlDocument` was handed exactly it.
+    if (input.xml.qname !== element) {
+      return { ok: false, issues: [{ path: "/", rule: "element", message: `expected the SOAP body element ${element}, found ${input.xml.qname}` }], truncated: false };
+    }
+    const result = validateXmlElement(input.xml, input.artifact.xsd, { maxErrors: input.maxErrors ?? 20 });
     return { ok: result.ok, issues: toIssues(result.issues), truncated: result.truncated };
   }
 
@@ -402,16 +403,22 @@ export class ValidationCounterSet {
     return { ...this.counters };
   }
 
-  /** Cleared only when the control plane accepted the report, like the rollup windows. */
-  clear(): void {
-    this.counters = emptyValidationCounters();
+  /**
+   * Takes back exactly what the control plane accepted: the snapshot the report carried. Not a
+   * clear — the snapshot was read before the poll's round trip and this runs after it, so anything
+   * counted in between was in no report, and replacing the object dropped it on every poll
+   * (`formal/Formal/Counters.lean`, `delta_lost_in_flight`, `deltas_conserved`).
+   */
+  acknowledge(sent: ValidationCounters): void {
+    for (const key of Object.keys(sent) as (keyof ValidationCounters)[]) {
+      this.counters[key] = Math.max(0, this.counters[key] - sent[key]);
+    }
   }
 }
 
 /**
- * The blocking-mode memory ceiling (design section 8.4). `maxBodyBytes × in-flight blocking
- * requests` is the real number; this bounds it, and past the ceiling a request is shed rather than
- * validated half-way or let through unvalidated.
+ * The shared budget for inspected bodies (spec data-plane-gateway, "Bound every allocation").
+ * Required checks shed work at the ceiling. Optional inspection skips work without losing a body.
  */
 export class BlockingBudget {
   private used = 0;

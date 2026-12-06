@@ -37,7 +37,6 @@ export const TEMPLATE_VARS = [
 /** Families whose tail is contract- or request-supplied. */
 export const TEMPLATE_PREFIXES = ["path.", "query.", "jwt.claim."] as const;
 
-export type TemplateVar = (typeof TEMPLATE_VARS)[number];
 /** Keyed by variable name, including the prefixed families, which are resolved at request time. */
 export type TemplateContext = Record<string, string | undefined>;
 

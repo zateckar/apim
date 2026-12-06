@@ -225,9 +225,21 @@ export class InstanceTelemetry {
     };
   }
 
-  /** Clears exactly the windows the control plane took responsibility for. */
-  clearAccepted(windowStarts: string[]): void {
-    for (const windowStart of windowStarts) this.windows.delete(windowStart);
+  /**
+   * Clears the windows the control plane took responsibility for — but only those that had already
+   * closed on *this* instance's clock when the report was read (`readAtMs`). The control plane
+   * accepts a window once its own clock has left it, and a request is filed by this one's: a window
+   * still open here when it was read goes on counting through the round trip, and clearing it lost
+   * that tail. Worse, on a clock running behind the control plane's, the next request re-created
+   * the window from zero, and its report *replaced* the full count, because the control plane
+   * replaces rather than adds. A window kept here is simply sent again, whole, and accepted again
+   * (`formal/Formal/Counters.lean`, `window_tail_lost`, `skew_replaces_window`, `window_complete`).
+   */
+  clearAccepted(windowStarts: string[], readAtMs: number): void {
+    const openWhenRead = windowStartOf(readAtMs);
+    for (const windowStart of windowStarts) {
+      if (windowStart < openWhenRead) this.windows.delete(windowStart);
+    }
     this.batchSize = this.options.maxWindowsPerReport;
   }
 

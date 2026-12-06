@@ -212,6 +212,10 @@ screen explains something about their own APIs.
   continue on their own
 - AND resuming SHALL be one click, because it is the safe direction: held changes go out and
   nothing stops
+- AND an edit to the gateway that does not name `paused` SHALL leave it as it is when that edit is
+  written, not as it was when the edit began — a label change whose body was still arriving when
+  another administrator paused the gateway un-paused it, releasing everything the pause held
+  (`formal/Formal/StaleWrite.lean`)
 
 #### Scenario: A gateway's address is published
 

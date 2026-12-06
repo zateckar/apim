@@ -21,8 +21,8 @@ concurrency:
 
 env:
   # One version, pinned exactly, in five places: here, `images.yml`, `perf.yml`, and both
-  # Dockerfiles. README.md, "The two images", names all five, because they have to move together.
-  BUN_VERSION: "1.4.2"
+  # Bun Dockerfiles. README.md, "Container images", names all five.
+  BUN_VERSION: "1.4.5"
 
 jobs:
   check:
@@ -55,3 +55,20 @@ jobs:
       # failure found at the cheapest possible moment.
       - name: Build the SPA
         run: cd ui && bun run build
+
+  rust-gateway:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: data-plane-rust
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt
+      - name: Check formatting
+        run: cargo +1.100.1 fmt --check
+      - name: Run gateway tests
+        run: cargo +1.100.1 test --locked --release
+      - name: Check Clippy
+        run: cargo +1.100.1 clippy --locked --all-targets -- -D warnings

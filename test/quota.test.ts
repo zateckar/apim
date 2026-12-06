@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { QuotaCounters } from "../data-plane/src/quota.ts";
 import { QuotaService } from "../control-plane/src/quota.ts";
+import { pruneOldRows } from "../control-plane/src/telemetry.ts";
 import { windowStart, windowResetSec } from "../shared/quota.ts";
 import { makeCp, makeDp, publishApi, serveCp, startBackend, type TestCp } from "./helpers.ts";
 import type { DataPlane } from "../data-plane/src/server.ts";
@@ -198,6 +199,32 @@ describe("the control-plane aggregate", () => {
     // Nothing can be counted against a window that closed, so sending it would only cost bytes.
     expect(service.aggregatesFor("dev")).toHaveLength(0);
     expect(service.sweep()).toBe(1);
+  });
+
+  test("the retention job sweeps closed windows, and never one still open however old its last write", () => {
+    const now = Date.now();
+    const insert = (scopeId: string, periodSec: number, windowStartIso: string, updatedMsAgo: number) =>
+      cp.app.db.run(
+        `INSERT INTO usage_counter
+           (subscription_id, environment, scope_kind, scope_id, period_sec, window_start, count, updated_at)
+         VALUES ('sub_1', 'dev', 'route', ?, ?, ?, 1, ?)`,
+        [scopeId, periodSec, windowStartIso, new Date(now - updatedMsAgo).toISOString()],
+      );
+    // An hourly window that closed two hours ago, last written as it closed.
+    insert("closed", 3600, new Date(now - 3 * 3_600_000).toISOString(), 2 * 3_600_000);
+    // A monthly window opened ten days ago and last written a week ago: idle, not closed.
+    insert("open", 30 * 86_400, new Date(now - 10 * 86_400_000).toISOString(), 7 * 86_400_000);
+    // Closed, but written within the hour: an instance whose clock is behind may still add to it.
+    insert("recent", 60, new Date(now - 2 * 3_600_000).toISOString(), 60_000);
+    // Not a date, so never live.
+    insert("garbage", 3600, "not-a-date", 2 * 3_600_000);
+
+    expect(pruneOldRows(cp.app)).toContain("2 closed quota windows");
+    const left = cp.app.db
+      .query<{ scope_id: string }, []>("SELECT scope_id FROM usage_counter ORDER BY scope_id")
+      .all()
+      .map((row) => row.scope_id);
+    expect(left).toEqual(["open", "recent"]);
   });
 
   test("the payload is bounded in both directions, and the truncation is counted", () => {

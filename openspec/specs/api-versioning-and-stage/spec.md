@@ -210,6 +210,9 @@ an order. See *Release States* in `openspec/project.md`.
 - GIVEN a dry-run plan
 - WHEN the promotion is confirmed
 - THEN the confirmation SHALL name the plan, and a plan SHALL be confirmable once
+- AND the single-use check, the `pending` release, the revision's freeze and the queued reconcile
+  job SHALL be written in one transaction, so no release is ever left `pending` with no job to
+  settle it, and two control planes on one database cannot both confirm one plan
 - AND the dry run SHALL return the plan's digest, covering only its decided content — the resource,
   the revision, the two environments, the created, kept and local-only units, and the blocker codes
   — so a second dry run a minute later matches while a real change does not

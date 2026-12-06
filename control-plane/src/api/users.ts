@@ -23,7 +23,17 @@ import {
   type PrincipalRow,
   type Role,
 } from "../principals.ts";
-import { json, readJson, requireAdmin, requireUser, Router, type Ctx } from "../router.ts";
+import {
+  admin,
+  json,
+  owner,
+  READ,
+  readJson,
+  reauthorize,
+  Router,
+  type Ctx,
+  type SessionCtx,
+} from "../router.ts";
 import { nextCursor, pageOf } from "./common.ts";
 
 /**
@@ -98,8 +108,7 @@ function assertLocal(row: PrincipalRow, what: string): void {
 export function registerUserRoutes(router: Router): void {
   // ---------------------------------------------------------------- the directory
 
-  router.add("GET", "/api/users", "session", (ctx) => {
-    requireAdmin(ctx, "the user directory is admin-only");
+  router.add("GET", "/api/users", admin("the user directory is admin-only"), (ctx) => {
     const page = pageOf(ctx);
     const q = (ctx.url.searchParams.get("q") ?? "").trim().toLowerCase();
     const provider = ctx.url.searchParams.get("provider");
@@ -136,8 +145,8 @@ export function registerUserRoutes(router: Router): void {
     });
   });
 
-  router.add("POST", "/api/users", "session", async (ctx) => {
-    const actor = requireAdmin(ctx, "creating an account is admin-only");
+  router.add("POST", "/api/users", admin("creating an account is admin-only"), async (ctx) => {
+    const actor = ctx.user;
     if (!ctx.app.config.authProviders.includes("local")) {
       throw conflict(
         'this deployment does not have the "local" sign-in method enabled, so an account created ' +
@@ -184,8 +193,7 @@ export function registerUserRoutes(router: Router): void {
     return json(viewOf(row, 0), { status: 201 });
   });
 
-  router.add("GET", "/api/users/:id", "session", (ctx) => {
-    requireAdmin(ctx, "reading an account is admin-only");
+  router.add("GET", "/api/users/:id", admin("reading an account is admin-only"), (ctx) => {
     const row = principalOr404(ctx.app.db, ctx.params.id!);
     const memberships = membershipsOf(ctx.app.db, row.id);
     const granters = displayNames(
@@ -202,15 +210,20 @@ export function registerUserRoutes(router: Router): void {
     });
   });
 
-  router.add("PATCH", "/api/users/:id", "session", async (ctx) => {
-    const actor = requireAdmin(ctx, "changing an account is admin-only");
-    const row = principalOr404(ctx.app.db, ctx.params.id!);
+  router.add("PATCH", "/api/users/:id", admin("changing an account is admin-only"), async (ctx) => {
+    principalOr404(ctx.app.db, ctx.params.id!);
     const body = await readJson<{
       displayName?: string;
       email?: string;
       role?: string;
       disabled?: boolean;
     }>(ctx);
+    // Re-checked again, now that the body is in and with nothing awaited from here on. Taken before
+    // it, an administrator disabled while their own PATCH trickled in re-enabled themselves, and the
+    // last-administrator rule decided on a row from before the wait (`formal/Formal/Revocation.lean`).
+    reauthorize(ctx);
+    const actor = ctx.user;
+    const row = principalOr404(ctx.app.db, ctx.params.id!);
 
     const changed: Record<string, unknown> = {};
 
@@ -276,8 +289,8 @@ export function registerUserRoutes(router: Router): void {
     });
   });
 
-  router.add("POST", "/api/users/:id/password", "session", async (ctx) => {
-    const actor = requireAdmin(ctx, "resetting a password is admin-only");
+  router.add("POST", "/api/users/:id/password", admin("resetting a password is admin-only"), async (ctx) => {
+    const actor = ctx.user;
     const row = principalOr404(ctx.app.db, ctx.params.id!);
     assertLocal(row, "the password");
     const body = await readJson<{ password?: string }>(ctx);
@@ -295,8 +308,8 @@ export function registerUserRoutes(router: Router): void {
     return json({ id: row.id, mustChangePassword: true, sessionsRevoked: revoked });
   });
 
-  router.add("DELETE", "/api/users/:id/sessions", "session", (ctx) => {
-    const actor = requireAdmin(ctx, "signing somebody else out is admin-only");
+  router.add("DELETE", "/api/users/:id/sessions", admin("signing somebody else out is admin-only"), (ctx) => {
+    const actor = ctx.user;
     const row = principalOr404(ctx.app.db, ctx.params.id!);
     const revoked = revokeSessionsOf(ctx.app.db, row.id);
     writeAudit(ctx.app.db, {
@@ -311,8 +324,8 @@ export function registerUserRoutes(router: Router): void {
 
   // ---------------------------------------------------------------- membership
 
-  router.add("PUT", "/api/users/:id/applications/:applicationId", "session", (ctx) => {
-    const actor = requireAdmin(ctx, "granting application membership is admin-only");
+  router.add("PUT", "/api/users/:id/applications/:applicationId", admin("granting application membership is admin-only"), (ctx) => {
+    const actor = ctx.user;
     const row = principalOr404(ctx.app.db, ctx.params.id!);
     const application = applicationOr404(ctx, ctx.params.applicationId!);
     grantMembership(ctx.app.db, row.id, application.id, "local", actor.id);
@@ -326,8 +339,8 @@ export function registerUserRoutes(router: Router): void {
     return json({ memberships: membershipsOf(ctx.app.db, row.id) });
   });
 
-  router.add("DELETE", "/api/users/:id/applications/:applicationId", "session", (ctx) => {
-    const actor = requireAdmin(ctx, "revoking application membership is admin-only");
+  router.add("DELETE", "/api/users/:id/applications/:applicationId", admin("revoking application membership is admin-only"), (ctx) => {
+    const actor = ctx.user;
     const row = principalOr404(ctx.app.db, ctx.params.id!);
     const application = applicationOr404(ctx, ctx.params.applicationId!);
     const removed = revokeMembership(ctx.app.db, row.id, application.id);
@@ -357,8 +370,8 @@ export function registerUserRoutes(router: Router): void {
 
   // ---------------------------------------------------------------- applications
 
-  router.add("GET", "/api/applications", "session", (ctx) => {
-    const user = requireUser(ctx);
+  router.add("GET", "/api/applications", READ, (ctx) => {
+    const user = ctx.user;
     const rows = ctx.app.db
       .query<{ id: string; name: string; source_group: string | null }, []>(
         // Not the portal's own application: nobody can join it or pick it, so offering it in the
@@ -391,11 +404,16 @@ export function registerUserRoutes(router: Router): void {
     });
   });
 
-  router.add("GET", "/api/applications/:id", "session", (ctx) => {
-    const user = requireUser(ctx);
+  // Your own application's member list is yours to see; anybody else's is an admin question. The
+  // declared rule is a fixed string rather than the dynamic `${application.name} is not one of your
+  // applications` this used to throw — the message can no longer name the application before the
+  // resolver has looked it up — but a 403 is still a 403, and `owner`'s resolver still 404s first
+  // for an application that does not exist.
+  const applicationOwner = (ctx: SessionCtx) => applicationOr404(ctx, ctx.params.id!).id;
+
+  router.add("GET", "/api/applications/:id", owner("view this application's roster", applicationOwner), (ctx) => {
+    const user = ctx.user;
     const application = applicationOr404(ctx, ctx.params.id!);
-    // Your own application's member list is yours to see; anybody else's is an admin question.
-    if (!can(user, application.id)) requireAdmin(ctx, `${application.name} is not one of your applications`);
     const members = ctx.app.db
       .query<
         { user_id: string; source: string; granted_by: string | null; granted_at: string | null },
@@ -432,8 +450,8 @@ export function registerUserRoutes(router: Router): void {
     });
   });
 
-  router.add("POST", "/api/applications", "session", async (ctx) => {
-    const actor = requireAdmin(ctx, "creating an application is admin-only");
+  router.add("POST", "/api/applications", admin("creating an application is admin-only"), async (ctx) => {
+    const actor = ctx.user;
     const body = await readJson<{ name?: string; sourceGroup?: string; id?: string }>(ctx);
     const name = (body.name ?? "").trim();
     if (name.length < 2 || name.length > 80) throw badRequest("name: 2–80 characters");
@@ -469,8 +487,8 @@ export function registerUserRoutes(router: Router): void {
     return json({ id, name, sourceGroup, members: 0, mine: true }, { status: 201 });
   });
 
-  router.add("PATCH", "/api/applications/:id", "session", async (ctx) => {
-    const actor = requireAdmin(ctx, "changing an application is admin-only");
+  router.add("PATCH", "/api/applications/:id", admin("changing an application is admin-only"), async (ctx) => {
+    const actor = ctx.user;
     const application = applicationOr404(ctx, ctx.params.id!);
     const body = await readJson<{ name?: string; sourceGroup?: string | null }>(ctx);
     const changed: Record<string, unknown> = {};
@@ -504,8 +522,8 @@ export function registerUserRoutes(router: Router): void {
     return json({ id: application.id, ...changed });
   });
 
-  router.add("DELETE", "/api/applications/:id", "session", (ctx) => {
-    const actor = requireAdmin(ctx, "deleting an application is admin-only");
+  router.add("DELETE", "/api/applications/:id", admin("deleting an application is admin-only"), (ctx) => {
+    const actor = ctx.user;
     const application = applicationOr404(ctx, ctx.params.id!);
     const owns = ownedBy(ctx, application.id);
     const total = Object.values(owns).reduce((sum, n) => sum + n, 0);

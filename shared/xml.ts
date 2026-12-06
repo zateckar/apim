@@ -167,6 +167,7 @@ export function scan(input: string, handlers: ScanHandlers, options: ScanOptions
     if (lt === -1) {
       const tail = input.slice(i);
       if (tail.trim() !== "" && handlers.onText) handlers.onText(decodeEntities(tail, i), openTags.length);
+      if (openTags.length > 0) truncated();
       return;
     }
     if (lt > i) {
@@ -422,6 +423,9 @@ export function parseDocument(input: string, limits: Partial<XmlLimits> = {}): X
 
   const documentElement = root.children[0];
   if (!documentElement) throw new XmlError("the document has no root element", 0);
+  if (root.children.length > 1 || root.text.trim() !== "") {
+    throw new XmlError("the document must contain exactly one root element with no surrounding text", 0);
+  }
   return documentElement;
 }
 

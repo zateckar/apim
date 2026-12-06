@@ -14,7 +14,7 @@ export type DB = Database;
  * `foreignKeysOff` marks a migration that rebuilds a table. It is not cosmetic: `openDb` sets
  * `PRAGMA foreign_keys = ON`, SQLite *silently ignores* that pragma inside a transaction, and
  * with foreign keys on `DROP TABLE resource` deletes its rows first — cascading through every
- * revision, policy, route, binding, release and applied row in the database. The pragma
+ * revision, policy, route, binding and release row in the database. The pragma
  * therefore has to be toggled outside the transaction, by the runner, and `foreign_key_check`
  * has to be read rather than merely executed (review V1-02, V2-04).
  */
@@ -44,7 +44,7 @@ export const MIGRATIONS: Migration[] = [
     version: 8,
     name: "an environment has gateways, plural",
     file: "schema-008.sql",
-    // Rebuilds `target`, which `gateway_instance` and `applied` reference.
+    // Rebuilds `target`, which `gateway_instance` references.
     foreignKeysOff: true,
   },
   { version: 9, name: "a subscription's two keys have two ages", file: "schema-009.sql" },
@@ -56,6 +56,9 @@ export const MIGRATIONS: Migration[] = [
   { version: 15, name: "an application keeps its own credentials", file: "schema-015.sql" },
   { version: 16, name: "a Kafka topic is produced to through a generated API", file: "schema-016.sql" },
   { version: 17, name: "a Kafka topic is sized and described, and access is granted to a principal", file: "schema-017.sql" },
+  { version: 18, name: "a stage's own policy is the policy written there", file: "schema-018.sql" },
+  { version: 19, name: "what nothing reads is not kept", file: "schema-019.sql" },
+  { version: 20, name: "track changes to gateway configuration", file: "schema-020.sql" },
 ];
 
 /**
@@ -135,6 +138,16 @@ export function migrate(db: DB): void {
 
 export function nowIso(): string {
   return new Date().toISOString();
+}
+
+/**
+ * When a durable row that just failed its `attempts`-th try is due again: doubling from a second,
+ * capped at five minutes. One schedule for the three queues that retry — jobs, operations and the
+ * integration outbox — which each used to spell it out, and could drift apart one edit at a time.
+ * Here rather than in `jobs.ts` because the runner imports the other two queues.
+ */
+export function retryAt(attempts: number): string {
+  return new Date(Date.now() + Math.min(300_000, 1000 * 2 ** Math.min(attempts, 8))).toISOString();
 }
 
 const ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz";

@@ -17,6 +17,7 @@
 node_modules/
 ui/node_modules/
 ui/dist/
+data-plane-rust/target/
 
 # History and tooling that has no runtime role.
 .git/
@@ -26,9 +27,6 @@ reports/
 test/
 ui/test/
 tools/
-# The vendored reference portal — a different application, kept as a design reference. It carries
-# its own dependencies, its own build cache and its own licence, and none of it runs here.
-existing-portal-example/
 *.log
 
 # `scripts/` is deliberately absent from this list: `scripts/mint-instance.ts` runs inside the

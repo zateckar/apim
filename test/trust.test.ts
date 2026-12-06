@@ -182,23 +182,42 @@ describe("the certificate store", () => {
     expect(response.status).toBe(403);
   });
 
-  test("the instance channel serves the key; a session cookie does not", async () => {
-    const pavel = await cp.login("pavel");
-    const { response, generated } = await upload(pavel);
-    const created = await response.json();
+  test("the instance channel serves the key of a bound certificate; a session cookie does not", async () => {
+    const backend = startBackend();
+    try {
+      const pavel = await cp.login("pavel");
+      const { response, generated } = await upload(pavel);
+      const created = await response.json();
+      const fetchKey = () =>
+        cp.call("GET", `/api/gateway/certificates/${created.id}`, {
+          headers: { authorization: `Bearer ${cp.token}` },
+        });
 
-    const overChannel = await cp.call("GET", `/api/gateway/certificates/${created.id}`, {
-      headers: { authorization: `Bearer ${cp.token}` },
-    });
-    expect(overChannel.status).toBe(200);
-    // No-store: it is the one response in this API carrying a decrypted secret.
-    expect(overChannel.headers.get("cache-control")).toBe("no-store");
-    const material = await overChannel.json();
-    expect(material.thumbprint).toBe(created.thumbprint);
-    expect(material.keyPem).toBe(generated.keyPem.trim());
+      // Being in the instance's environment is not enough: until a route this gateway renders names
+      // it, the key is no business of the instance's, and one stolen token would otherwise read
+      // every private key in the environment.
+      expect((await fetchKey()).status).toBe(404);
 
-    expect((await cp.call("GET", `/api/gateway/certificates/${created.id}`, { cookie: pavel })).status).toBe(401);
-    expect((await cp.call("GET", `/api/gateway/certificates/${created.id}`)).status).toBe(401);
+      const api = await publishApi(cp, { backendUrl: backend.url });
+      const bound = await cp.call("PUT", `/api/resources/${api.resourceId}/binding`, {
+        cookie: api.pavel,
+        body: { environment: "dev", urls: [backend.url], clientCertRef: created.id },
+      });
+      expect(bound.status).toBe(200);
+
+      const overChannel = await fetchKey();
+      expect(overChannel.status).toBe(200);
+      // No-store: it is the one response in this API carrying a decrypted secret.
+      expect(overChannel.headers.get("cache-control")).toBe("no-store");
+      const material = await overChannel.json();
+      expect(material.thumbprint).toBe(created.thumbprint);
+      expect(material.keyPem).toBe(generated.keyPem.trim());
+
+      expect((await cp.call("GET", `/api/gateway/certificates/${created.id}`, { cookie: pavel })).status).toBe(401);
+      expect((await cp.call("GET", `/api/gateway/certificates/${created.id}`)).status).toBe(401);
+    } finally {
+      backend.stop();
+    }
   });
 
   test("an instance may not read another environment's certificate", async () => {
@@ -252,9 +271,50 @@ describe("the certificate store", () => {
   test("a binding may not point at a certificate belonging to another application", async () => {
     const backend = startBackend();
     try {
-      const pavel = await cp.login("pavel");
-      const { response } = await upload(pavel, { applicationId: "application_orders", name: "orders-identity" });
-      expect(response.status).toBe(403);
+      const api = await publishApi(cp, { backendUrl: backend.url });
+      // An administrator may upload for any application, and may edit any binding; what they may
+      // not do is present one application's identity as another's backend.
+      const alice = await cp.login("alice");
+      const { response } = await upload(alice, { applicationId: "application_orders", name: "orders-identity" });
+      expect(response.status).toBe(201);
+      const created = await response.json();
+
+      const bound = await cp.call("PUT", `/api/resources/${api.resourceId}/binding`, {
+        cookie: alice,
+        body: { environment: "dev", urls: [backend.url], clientCertRef: created.id },
+      });
+      expect(bound.status).toBe(400);
+      expect((await bound.json()).detail).toContain("must belong to the API's own application");
+    } finally {
+      backend.stop();
+    }
+  });
+
+  test("a binding may not point at an expired certificate, or one from another environment", async () => {
+    const backend = startBackend();
+    try {
+      const api = await publishApi(cp, { backendUrl: backend.url });
+      const bind = (clientCertRef: string) =>
+        cp.call("PUT", `/api/resources/${api.resourceId}/binding`, {
+          cookie: api.pavel,
+          body: { environment: "dev", urls: [backend.url], clientCertRef },
+        });
+
+      const stale = await (await upload(api.pavel, { name: "stale-identity" })).response.json();
+      // Upload refuses an expired certificate, so this one expires after it was stored — which is
+      // how one actually gets there.
+      cp.app.db.run("UPDATE certificate SET not_after = ? WHERE id = ?", [
+        new Date(Date.now() - 60_000).toISOString(),
+        stale.id,
+      ]);
+      const expired = await bind(stale.id);
+      expect(expired.status).toBe(400);
+      expect((await expired.json()).detail).toContain("expired at");
+
+      const prod = await (await upload(api.pavel, { name: "prod-identity", environment: "prod" })).response.json();
+      const elsewhere = await bind(prod.id);
+      expect(elsewhere.status).toBe(400);
+      expect((await elsewhere.json()).detail).toContain("is a prod certificate, not dev");
     } finally {
       backend.stop();
     }

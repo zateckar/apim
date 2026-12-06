@@ -154,6 +154,21 @@ export class CircuitBreaker {
     entry.state = "closed";
   }
 
+  /**
+   * Gives back what `tryAcquire` reserved when the attempt learned nothing about the backend: the
+   * request's time budget ran out before it was sent, the body outgrew its cap, backend auth could
+   * not get a token, the caller went away. Every admitted attempt ends in exactly one of this,
+   * `onSuccess` or `onFailure`. Without it a half-open probe that left by one of those doors held
+   * its slot for good — `state()` only resets the count on `open → half-open`, and a half-open
+   * entry never goes back to `open` by itself — so the backend was refused on this instance until
+   * it restarted (`formal/Formal/Breaker.lean`, `abandoned_probe_wedges`, `idle_admits_probe`).
+   */
+  release(key: string, settings: BreakerSettings | null): void {
+    if (!settings) return;
+    const entry = this.entries.get(key);
+    if (entry) entry.probesInFlight = Math.max(0, entry.probesInFlight - 1);
+  }
+
   onFailure(key: string, settings: BreakerSettings | null): void {
     if (!settings) return;
     const entry = this.entry(key);

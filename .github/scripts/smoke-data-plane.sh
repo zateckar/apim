@@ -25,6 +25,10 @@ cleanup() {
     docker logs "$NAME" 2>&1 | sed 's/^/[dp] /' || true
     docker rm -f "$NAME" >/dev/null 2>&1 || true
   fi
+  if [[ -n ${token_dir:-} ]]; then
+    rm -f "$token_dir/token"
+    rmdir "$token_dir"
+  fi
 }
 trap cleanup EXIT
 
@@ -32,7 +36,10 @@ echo "--- no token is a startup failure that names the variable"
 # Captured rather than piped into `grep`. A refusal is a non-zero exit by design, and under
 # `pipefail` that exit status is the pipeline's own — so `docker run | grep -q` reported failure
 # for the very run that passed, and said the gateway had not refused while printing its refusal.
-refusal=$(docker run --rm "$IMAGE" 2>&1 || true)
+if refusal=$(docker run --rm "$IMAGE" 2>&1); then
+  echo "expected the gateway to exit unsuccessfully without GATEWAY_TOKEN"
+  exit 1
+fi
 echo "$refusal"
 if grep -q "GATEWAY_TOKEN" <<<"$refusal"; then
   echo "refused, by name"
@@ -46,8 +53,14 @@ token_dir=$(mktemp -d)
 echo "not-a-real-token-nothing-will-accept-it" > "$token_dir/token"
 chmod 644 "$token_dir/token"
 
+network=(-p 127.0.0.1:18081:8081)
+if [[ ${SMOKE_NETWORK:-} == host ]]; then
+  # WSL labs may run the daemon with IPv4 forwarding disabled.
+  network=(--network host -e DP_PORT=18081)
+fi
+
 docker run -d --name "$NAME" \
-  -p 18081:8081 \
+  "${network[@]}" \
   -e DP_NAME=smoke-1 \
   -e GATEWAY_CP_URL=http://127.0.0.1:1 \
   -e GATEWAY_TOKEN_FILE=/run/secrets/token \

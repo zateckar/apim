@@ -6,16 +6,18 @@ import { newId, nowIso } from "../db.ts";
 import {
   badRequest,
   conflict,
-  forbidden,
   json,
   notFound,
+  owner,
+  ownerInBody,
+  READ,
   readJson,
   requireUser,
   Router,
   type Ctx,
+  type SessionCtx,
 } from "../router.ts";
-import type { User } from "../auth.ts";
-import { assertCan, environmentOf, nextCursor, pageOf } from "./common.ts";
+import { assertCan, assertEnvironment, assertName, environmentOf, nextCursor, pageOf } from "./common.ts";
 
 interface SubscriptionRow {
   purpose: string;
@@ -137,7 +139,7 @@ function subscriptionView(
 /**
  * A subscription plus the two applications that have a say in it: the one owning the **application** doing
  * the calling, and the one owning the **product** being called. They are usually different applications,
- * and the difference is the whole of `assertMayRevoke` below.
+ * and the difference is the whole of `subscriptionRevokeOwners` below.
  */
 type SubscriptionWithApplications = SubscriptionRow & {
   app_application: string;
@@ -174,19 +176,31 @@ function subscriptionOr404(ctx: Ctx, id: string): SubscriptionWithApplications {
  * could rotate another application's key could break their caller silently at a moment of their choosing,
  * and would learn a credential that is not theirs. So the publisher may end the relationship and
  * may not reach inside it — which is the same shape as ending a subscription to anything else.
+ *
+ * This used to raise a custom `forbidden` naming both applications by name (auth-and-access); the
+ * declared `owner` rule below raises the one generic message every owner check does instead
+ * (`test/authz.test.ts` was updated to match).
  */
-function assertMayRevoke(user: User, row: SubscriptionWithApplications): void {
-  if (can(user, row.app_application) || can(user, row.product_application)) return;
-  throw forbidden(
-    `you are in neither the application that owns ${row.app_name} nor the application that publishes ${row.product_name}`,
-    { fix: { screen: "applications" } },
-  );
+function subscriptionRevokeOwners(ctx: SessionCtx): [string, string] {
+  const row = subscriptionOr404(ctx, ctx.params.id!);
+  return [row.app_application, row.product_application];
+}
+
+/** The owner resolver for `/api/products/:id` and `/api/products/:id/members` — a missing product is a 404. */
+function productOr404(ctx: Ctx, id: string): { id: string; name: string; application_id: string } {
+  const row = ctx.app.db
+    .query<{ id: string; name: string; application_id: string }, [string]>(
+      "SELECT id, name, application_id FROM product WHERE id = ?",
+    )
+    .get(id);
+  if (!row) throw notFound(`no product ${id}`);
+  return row;
 }
 
 export function registerCatalogRoutes(router: Router): void {
   // ---------------------------------------------------------------- products
 
-  router.add("GET", "/api/products", "session", (ctx) => {
+  router.add("GET", "/api/products", READ, (ctx) => {
     const page = pageOf(ctx);
     const rows = ctx.app.db
       .query("SELECT * FROM product ORDER BY name LIMIT ? OFFSET ?")
@@ -209,14 +223,18 @@ export function registerCatalogRoutes(router: Router): void {
     });
   });
 
-  router.add("POST", "/api/products", "session", async (ctx) => {
-    const user = requireUser(ctx);
+  router.add(
+    "POST",
+    "/api/products",
+    ownerInBody<{ name?: string; applicationId?: string; resourceIds?: string[] }>(
+      "create a product for this application",
+      (body, ctx) => body.applicationId ?? ctx.user.applications[0],
+    ),
+    async (ctx) => {
+    const user = ctx.user;
     const body = await readJson<{ name?: string; applicationId?: string; resourceIds?: string[] }>(ctx);
-    if (!body.name || !/^[a-z0-9][a-z0-9-]{1,60}$/.test(body.name)) {
-      throw badRequest("name: expected 2-61 lowercase letters, digits or hyphens");
-    }
+    assertName(body.name);
     const applicationId = body.applicationId ?? user.applications[0];
-    assertCan(user, applicationId, "create a product for this application");
 
     return ctx.app.db.transaction(() => {
     const id = newId("prod");
@@ -248,17 +266,20 @@ export function registerCatalogRoutes(router: Router): void {
     });
     return json({ id, name: body.name, applicationId, members: body.resourceIds ?? [] }, { status: 201 });
     })();
-  });
+    },
+  );
 
-  router.add("PUT", "/api/products/:id/members", "session", async (ctx) => {
-    const user = requireUser(ctx);
-    const product = ctx.app.db
-      .query<{ id: string; application_id: string }, [string]>("SELECT id, application_id FROM product WHERE id = ?")
-      .get(ctx.params.id!);
-    if (!product) throw notFound(`no product ${ctx.params.id}`);
-    assertCan(user, product.application_id, "change this product's members");
+  const productOwner = (ctx: SessionCtx) => productOr404(ctx, ctx.params.id!).application_id;
 
+  router.add(
+    "PUT",
+    "/api/products/:id/members",
+    owner("change this product's members", productOwner),
+    async (ctx) => {
+    const user = ctx.user;
     const body = await readJson<{ resourceIds?: string[] }>(ctx);
+    // After the body, so the members written are checked against the product as it is now.
+    const product = productOr404(ctx, ctx.params.id!);
     const resourceIds = body.resourceIds ?? [];
     for (const resourceId of resourceIds) {
       const resource = ctx.app.db
@@ -285,22 +306,17 @@ export function registerCatalogRoutes(router: Router): void {
       detail: { resourceIds },
     });
     return json({ id: product.id, resourceIds });
-  });
+    },
+  );
 
   /**
    * A product with live subscriptions is a credential relationship, not just a row: deleting it
    * would turn every consumer's next call into a bare 404 with no explanation. So the delete
    * refuses and names the count, and revoking is an explicit act by whoever owns the application.
    */
-  router.add("DELETE", "/api/products/:id", "session", (ctx) => {
-    const user = requireUser(ctx);
-    const product = ctx.app.db
-      .query<{ id: string; name: string; application_id: string }, [string]>(
-        "SELECT id, name, application_id FROM product WHERE id = ?",
-      )
-      .get(ctx.params.id!);
-    if (!product) throw notFound(`no product ${ctx.params.id}`);
-    assertCan(user, product.application_id, "delete this product");
+  router.add("DELETE", "/api/products/:id", owner("delete this product", productOwner), (ctx) => {
+    const user = ctx.user;
+    const product = productOr404(ctx, ctx.params.id!);
 
     const active = ctx.app.db
       .query<{ n: number }, [string]>(
@@ -324,17 +340,15 @@ export function registerCatalogRoutes(router: Router): void {
     return new Response(null, { status: 204 });
   });
 
-  router.add("GET", "/api/subscriptions", "session", (ctx) => {
-    const user = requireUser(ctx);
+  router.add("GET", "/api/subscriptions", READ, (ctx) => {
+    const user = ctx.user;
     const applicationId = ctx.url.searchParams.get("application");
     const productId = ctx.url.searchParams.get("product");
     // Honoured rather than ignored (finding 4). The portal happens to filter client-side, so the
     // screens were right and every other caller that trusted the parameter was not — the worst
     // shape a filter can have.
     const environment = ctx.url.searchParams.get("environment");
-    if (environment && !ctx.app.config.promotionChain.includes(environment)) {
-      throw badRequest(`unknown environment "${environment}"`);
-    }
+    if (environment) assertEnvironment(ctx.app.config, environment);
     let sql =
       `SELECT s.*, a.id AS app_application, a.name AS app_name,
               p.application_id AS product_application, p.name AS product_name
@@ -378,10 +392,18 @@ export function registerCatalogRoutes(router: Router): void {
     });
   });
 
-  router.add("POST", "/api/subscriptions", "session", async (ctx) => {
-    const body = await readJson<{ productId?: string; applicationId?: string; environment?: string; purpose?: string }>(ctx);
-    return createSubscription(ctx, body);
-  });
+  router.add(
+    "POST",
+    "/api/subscriptions",
+    ownerInBody<{ productId?: string; applicationId?: string; environment?: string; purpose?: string }>(
+      "subscribe this application",
+      (body) => body.applicationId,
+    ),
+    async (ctx) => {
+      const body = await readJson<{ productId?: string; applicationId?: string; environment?: string; purpose?: string }>(ctx);
+      return createSubscription(ctx, body);
+    },
+  );
 
   registerSubscriptionRoutes(router);
 }
@@ -396,11 +418,8 @@ export function createSubscription(
   body: { productId?: string; applicationId?: string; environment?: string; purpose?: string },
 ): Response {
   const user = requireUser(ctx);
-  const environment = body.environment ?? environmentOf(ctx);
+  const environment = assertEnvironment(ctx.app.config, body.environment ?? environmentOf(ctx));
   {
-    if (!ctx.app.config.promotionChain.includes(environment)) {
-      throw badRequest(`unknown environment "${environment}"`);
-    }
     const product = ctx.app.db
       .query<{ id: string; name: string; lifecycle: string; application_id: string }, [string]>(
         "SELECT id, name, lifecycle, application_id FROM product WHERE id = ?",
@@ -474,13 +493,19 @@ export function createSubscription(
 
 /** The rest of a subscription's life: reveal, rotate, revoke — and the application list the UI needs. */
 function registerSubscriptionRoutes(router: Router): void {
-  router.add("POST", "/api/subscriptions/:id/reveal", "session", (ctx) => {
-    const user = requireUser(ctx);
+  // The consumer's own application: reveal and rotate are consumer-only (see `subscriptionRevokeOwners`'s
+  // comment above, on why revoke is not).
+  const subscriptionConsumerOwner = (ctx: SessionCtx) => subscriptionOr404(ctx, ctx.params.id!).app_application;
+
+  router.add(
+    "POST",
+    "/api/subscriptions/:id/reveal",
+    owner("reveal this subscription's keys", subscriptionConsumerOwner),
+    (ctx) => {
     const row = subscriptionOr404(ctx, ctx.params.id!);
-    assertCan(user, row.app_application, "reveal this subscription's keys");
     if (row.state !== "active") throw conflict("keys are available only after access is active");
     writeAudit(ctx.app.db, {
-      actor: user.id,
+      actor: ctx.user.id,
       action: "subscription.reveal",
       subject: `subscription:${row.id}`,
       outcome: "ok",
@@ -493,14 +518,19 @@ function registerSubscriptionRoutes(router: Router): void {
       },
       { headers: { "cache-control": "no-store" } },
     );
-  });
+    },
+  );
 
-  router.add("POST", "/api/subscriptions/:id/rotate", "session", async (ctx) => {
-    const user = requireUser(ctx);
-    const row = subscriptionOr404(ctx, ctx.params.id!);
-    assertCan(user, row.app_application, "rotate this subscription's keys");
-    if (row.state !== "active") throw conflict("only active subscription keys can be rotated");
+  router.add(
+    "POST",
+    "/api/subscriptions/:id/rotate",
+    owner("rotate this subscription's keys", subscriptionConsumerOwner),
+    async (ctx) => {
+    const user = ctx.user;
     const body = await readJson<{ which?: string }>(ctx);
+    // After the body, so the key rotated belongs to the subscription as it is now.
+    const row = subscriptionOr404(ctx, ctx.params.id!);
+    if (row.state !== "active") throw conflict("only active subscription keys can be rotated");
     const which = body.which ?? "primary";
     if (which !== "primary" && which !== "secondary") {
       throw badRequest('which: expected "primary" or "secondary"');
@@ -526,12 +556,16 @@ function registerSubscriptionRoutes(router: Router): void {
       detail: { which },
     });
     return json({ id: row.id, which, key }, { headers: { "cache-control": "no-store" } });
-  });
+    },
+  );
 
-  router.add("DELETE", "/api/subscriptions/:id", "session", (ctx) => {
-    const user = requireUser(ctx);
+  router.add(
+    "DELETE",
+    "/api/subscriptions/:id",
+    owner("revoke this subscription", subscriptionRevokeOwners),
+    (ctx) => {
+    const user = ctx.user;
     const row = subscriptionOr404(ctx, ctx.params.id!);
-    assertMayRevoke(user, row);
     const state = row.state === "pending" ? "cancelled" : ["cancelled", "rejected", "revoked"].includes(row.state) ? row.state : "revoking";
     ctx.app.db.run("UPDATE subscription SET state = ? WHERE id = ?", [state,row.id]);
     emitIntegration(ctx.app,row.application_id,"email","subscription.revoked",row.id,{subject:"Access withdrawn"});
@@ -550,7 +584,8 @@ function registerSubscriptionRoutes(router: Router): void {
     });
     // Revocation fails closed at the next config poll (design section 8.5).
     return json({ id: row.id, state });
-  });
+    },
+  );
 
   // `GET /api/applications` used to live here, next to the owner pickers that read it. Since v5 the applications
   // surface is a managed one — member counts, provenance, an admin-only `sourceGroup` — so it lives

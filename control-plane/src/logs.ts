@@ -1,3 +1,4 @@
+import type { HistogramBucket, LogEntry } from "../../shared/logs.ts";
 import type { ApiModel } from "../../shared/types.ts";
 import { can, type User } from "./auth.ts";
 import type { App } from "./router.ts";
@@ -23,35 +24,8 @@ import type { App } from "./router.ts";
  * that showed an error, because the numbers would look like observations.
  */
 
-/** One access-log line, in this system's vocabulary rather than the index's. */
-export interface LogEntry {
-  id: string;
-  /** ISO-8601, UTC. */
-  at: string;
-  environment: string;
-  /** The gateway's name within its environment, e.g. `managed`. */
-  gateway: string;
-  /** The replica that served it. Present when the index carries it. */
-  instance: string | null;
-  resourceId: string;
-  resourceName: string;
-  /** The matched operation, when the gateway could match one. `null` is a real answer: a 404 on an
-   * unmatched path is exactly the line somebody is looking for. */
-  operationId: string | null;
-  method: string;
-  path: string;
-  status: number;
-  durationMs: number;
-  /** Time spent upstream. `status` minus this is roughly what the gateway itself cost. */
-  backendMs: number | null;
-  subscriptionId: string | null;
-  consumerApplicationId: string | null;
-  clientIp: string | null;
-  /** The `x-request-id` the gateway assigned, which is what a consumer quotes in a ticket. */
-  requestId: string;
-  /** Set when the gateway refused or the backend failed; the reason, in the gateway's words. */
-  error: string | null;
-}
+// `LogEntry` and `HistogramBucket` are what the Logs tab renders, so they are declared once in
+// `shared/logs.ts` rather than here and again in the UI.
 
 export const STATUS_CLASSES = ["2xx", "3xx", "4xx", "5xx"] as const;
 export type StatusClass = (typeof STATUS_CLASSES)[number];
@@ -78,18 +52,6 @@ export interface LogPage {
   total: number;
   totalIsLowerBound: boolean;
   simulated: boolean;
-}
-
-export interface HistogramBucket {
-  /** Bucket start, ISO-8601 UTC. */
-  at: string;
-  total: number;
-  ok: number;
-  clientError: number;
-  serverError: number;
-  /** Mean over the bucket, rounded. `null` when the bucket is empty. */
-  p50Ms: number | null;
-  p95Ms: number | null;
 }
 
 export interface Histogram {
@@ -186,6 +148,49 @@ export function readableResourceIds(
 
 // ---------------------------------------------------------------------------- the ELK provider
 
+/** The cluster's credentials: an API key if there is one, else HTTP Basic, else nothing. */
+export function elkHeaders(config: LogsConfig): Record<string, string> {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (config.apiKey) headers.authorization = `ApiKey ${config.apiKey}`;
+  else if (config.username !== null) {
+    const basic = Buffer.from(`${config.username}:${config.password ?? ""}`).toString("base64");
+    headers.authorization = `Basic ${basic}`;
+  }
+  return headers;
+}
+
+/**
+ * One query against the cluster, parsed. Shared with the uptime strips (`synthetics.ts`), which
+ * read a different index on the same cluster and had a copy of this; `what` names the index in the
+ * error, because "the log index" and "the uptime index" send a reader to different places.
+ */
+export async function elkPost(config: LogsConfig, path: string, body: unknown, what: string): Promise<any> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), config.timeoutMs);
+  try {
+    const response = await fetch(`${config.url}${path}`, {
+      method: "POST",
+      headers: elkHeaders(config),
+      body: JSON.stringify(body),
+      signal: controller.signal,
+      // A log cluster that answers a redirect is a misconfiguration, not something to follow.
+      redirect: "manual",
+    });
+    const text = await response.text();
+    if (!response.ok) {
+      throw new Error(`${what} answered ${response.status}: ${text.slice(0, 400) || response.statusText}`);
+    }
+    return JSON.parse(text);
+  } catch (err) {
+    if ((err as Error).name === "AbortError") {
+      throw new Error(`${what} did not answer within ${config.timeoutMs} ms`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export class ElkLogSearch implements LogSearchProvider {
   readonly kind = "elk" as const;
 
@@ -193,43 +198,8 @@ export class ElkLogSearch implements LogSearchProvider {
     if (!config.url) throw new Error("ELK_URL is required when LOGS_PROVIDER=elk");
   }
 
-  private headers(): Record<string, string> {
-    const headers: Record<string, string> = { "content-type": "application/json" };
-    if (this.config.apiKey) headers.authorization = `ApiKey ${this.config.apiKey}`;
-    else if (this.config.username !== null) {
-      const basic = Buffer.from(`${this.config.username}:${this.config.password ?? ""}`).toString("base64");
-      headers.authorization = `Basic ${basic}`;
-    }
-    return headers;
-  }
-
-  private async post(path: string, body: unknown): Promise<any> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.config.timeoutMs);
-    try {
-      const response = await fetch(`${this.config.url}${path}`, {
-        method: "POST",
-        headers: this.headers(),
-        body: JSON.stringify(body),
-        signal: controller.signal,
-        // A log cluster that answers a redirect is a misconfiguration, not something to follow.
-        redirect: "manual",
-      });
-      const text = await response.text();
-      if (!response.ok) {
-        throw new Error(
-          `the log index answered ${response.status}: ${text.slice(0, 400) || response.statusText}`,
-        );
-      }
-      return JSON.parse(text);
-    } catch (err) {
-      if ((err as Error).name === "AbortError") {
-        throw new Error(`the log index did not answer within ${this.config.timeoutMs} ms`);
-      }
-      throw err;
-    } finally {
-      clearTimeout(timer);
-    }
+  private post(path: string, body: unknown): Promise<any> {
+    return elkPost(this.config, path, body, "the log index");
   }
 
   /** The filter clauses every query shares. Values are always passed as terms, never interpolated. */
@@ -339,7 +309,7 @@ export class ElkLogSearch implements LogSearchProvider {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), this.config.timeoutMs);
       const response = await fetch(`${this.config.url}/${encodeURIComponent(this.config.index)}/_count`, {
-        headers: this.headers(),
+        headers: elkHeaders(this.config),
         signal: controller.signal,
         redirect: "manual",
       }).finally(() => clearTimeout(timer));

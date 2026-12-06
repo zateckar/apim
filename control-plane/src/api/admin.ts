@@ -2,7 +2,7 @@ import { UNIT_CATALOGUE } from "../../../shared/policy.ts";
 import { RESOURCE_KINDS } from "../../../shared/types.ts";
 import { gatewayUrlsFor } from "../config.ts";
 import { displayNames } from "../principals.ts";
-import { badRequest, json, requireAdmin, notFound, Router } from "../router.ts";
+import { admin, badRequest, json, notFound, READ, Router } from "../router.ts";
 import { gatewayAddresses, gatewaysIn, instancesFor, publicGatewayUrl } from "./fleet.ts";
 
 export function registerAdminRoutes(router: Router): void {
@@ -12,7 +12,7 @@ export function registerAdminRoutes(router: Router): void {
    * gateway URL the playground may use, which is not something to hand an anonymous caller. The
    * sign-in screen now reads `GET /api/auth/providers` instead.
    */
-  router.add("GET", "/api/meta", "session", (ctx) => {
+  router.add("GET", "/api/meta", READ, (ctx) => {
     const all = instancesFor(ctx);
     const environments = ctx.app.config.promotionChain.map((environment) => {
       const instances = all.filter((i) => i.environment === environment);
@@ -70,7 +70,7 @@ export function registerAdminRoutes(router: Router): void {
 
   // ---------------------------------------------------------------- targets and fleet
 
-  router.add("GET", "/api/targets", "session", (ctx) =>
+  router.add("GET", "/api/targets", READ, (ctx) =>
     json({
       items: ctx.app.db
         .query(
@@ -81,14 +81,16 @@ export function registerAdminRoutes(router: Router): void {
     }),
   );
 
-  router.add("GET", "/api/jobs/:id", "session", (ctx) => {
+  // The whole row — payload, attempts, the last error verbatim — is the machinery under an
+  // operation, not the operation. An owner follows their own work on `/api/operations/:id`, which
+  // is owner-scoped; this is the administrator's view of the queue, like the audit log beside it.
+  router.add("GET", "/api/jobs/:id", admin("the job queue is admin-only; follow your own work on its operation"), (ctx) => {
     const row = ctx.app.db.query("SELECT * FROM job WHERE id = ?").get(ctx.params.id!);
     if (!row) throw notFound(`no job ${ctx.params.id}`);
     return json(row);
   });
 
-  router.add("GET", "/api/audit", "session", (ctx) => {
-    requireAdmin(ctx, "the audit log is admin-only");
+  router.add("GET", "/api/audit", admin("the audit log is admin-only"), (ctx) => {
     const limitRaw = ctx.url.searchParams.get("limit");
     const limit = limitRaw ? Number(limitRaw) : 100;
     if (!Number.isInteger(limit) || limit < 1 || limit > 500) {

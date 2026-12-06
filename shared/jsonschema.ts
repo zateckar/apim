@@ -26,6 +26,7 @@
  */
 import { canonicalJson } from "./canonical.ts";
 import { lintPattern } from "./policy.ts";
+import { regexFor } from "./regex.ts";
 
 export type JsonSchemaNode = Record<string, unknown>;
 
@@ -238,7 +239,7 @@ export class SchemaCompiler {
         case "properties":
         case "patternProperties": {
           if (!isObject(value)) throw new SchemaUnsupported(keyword, where, "expected an object");
-          const map: Record<string, JsonSchemaNode> = {};
+          const map: Record<string, JsonSchemaNode> = Object.create(null);
           for (const [key, sub] of Object.entries(value)) {
             if (keyword === "patternProperties") {
               const errors = lintPattern(key, `${where}.patternProperties`);
@@ -362,6 +363,7 @@ export interface ValidateOptions {
 interface Ctx {
   defs: Record<string, JsonSchemaNode>;
   issues: ValidationIssue[];
+  segments: Array<string | number>;
   maxErrors: number;
   maxPatternInputBytes: number;
   maxDepth: number;
@@ -375,16 +377,6 @@ export interface ValidationResult {
   truncated: boolean;
 }
 
-const patternCache = new Map<string, RegExp>();
-function compiledPattern(pattern: string): RegExp {
-  let regex = patternCache.get(pattern);
-  if (!regex) {
-    regex = new RegExp(pattern, "u");
-    patternCache.set(pattern, regex);
-  }
-  return regex;
-}
-
 export function validate(
   value: unknown,
   schema: JsonSchemaNode,
@@ -394,21 +386,29 @@ export function validate(
   const ctx: Ctx = {
     defs,
     issues: [],
+    segments: [],
     maxErrors: options.maxErrors ?? 20,
     maxPatternInputBytes: options.maxPatternInputBytes ?? 4096,
     maxDepth: options.maxDepth ?? 64,
     truncated: false,
   };
-  check(value, schema, "", ctx, 0);
+  check(value, schema, 0, ctx, 0);
   return { ok: ctx.issues.length === 0, issues: ctx.issues, truncated: ctx.truncated };
 }
 
-function add(ctx: Ctx, path: string, rule: string, message: string): void {
+function add(ctx: Ctx, pathLength: number, rule: string, message: string): void {
   if (ctx.issues.length >= ctx.maxErrors) {
     ctx.truncated = true;
     return;
   }
-  ctx.issues.push({ path: path === "" ? "/" : path, rule, message });
+  // Synchronous branches share the stack. Only active ancestors are read and each issue
+  // gets a stable pointer before the walk reuses its slots for another property or item.
+  let path = "";
+  for (let i = 0; i < pathLength; i++) {
+    const segment = ctx.segments[i]!;
+    path += `/${typeof segment === "string" ? pointerSegment(segment) : segment}`;
+  }
+  ctx.issues.push({ path: path || "/", rule, message });
 }
 
 /**
@@ -460,20 +460,20 @@ function sameValue(a: unknown, b: unknown): boolean {
   return canonicalJson(a) === canonicalJson(b);
 }
 
-function check(value: unknown, schema: JsonSchemaNode, path: string, ctx: Ctx, depth: number): void {
+function check(value: unknown, schema: JsonSchemaNode, pathLength: number, ctx: Ctx, depth: number): void {
   if (full(ctx)) return;
   if (depth > ctx.maxDepth) {
-    add(ctx, path, "depth", `schema evaluation nested deeper than ${ctx.maxDepth}`);
+    add(ctx, pathLength, "depth", `schema evaluation nested deeper than ${ctx.maxDepth}`);
     return;
   }
 
   if (typeof schema.$ref === "string") {
     const target = ctx.defs[schema.$ref];
     if (!target) {
-      add(ctx, path, "$ref", `the compiled bundle has no definition "${schema.$ref}"`);
+      add(ctx, pathLength, "$ref", `the compiled bundle has no definition "${schema.$ref}"`);
       return;
     }
-    check(value, target, path, ctx, depth + 1);
+    check(value, target, pathLength, ctx, depth + 1);
     // 2020-12 keywords beside $ref still apply; OAS 3.0 documents rarely have them.
     if (Object.keys(schema).length === 1) return;
   }
@@ -482,10 +482,12 @@ function check(value: unknown, schema: JsonSchemaNode, path: string, ctx: Ctx, d
   if (schema.nullableAny === true && value === null) return;
 
   const types = schema.type as string[] | undefined;
-  if (types && !types.some((t) => matchesType(value, t))) {
+  if (types && !(types.length === 1
+    ? matchesType(value, types[0]!)
+    : types.some((t) => matchesType(value, t)))) {
     add(
       ctx,
-      path,
+      pathLength,
       "type",
       `expected ${types.join(" or ")}, got ${typeOf(value)}`,
     );
@@ -495,87 +497,98 @@ function check(value: unknown, schema: JsonSchemaNode, path: string, ctx: Ctx, d
   if (schema.enum !== undefined) {
     const allowed = schema.enum as unknown[];
     if (!allowed.some((candidate) => sameValue(candidate, value))) {
-      add(ctx, path, "enum", `expected one of ${allowed.map((v) => JSON.stringify(v)).join(", ")}`);
+      add(ctx, pathLength, "enum", `expected one of ${allowed.map((v) => JSON.stringify(v)).join(", ")}`);
     }
   }
   if (schema.const !== undefined && !sameValue(schema.const, value)) {
-    add(ctx, path, "const", `expected ${JSON.stringify(schema.const)}`);
+    add(ctx, pathLength, "const", `expected ${JSON.stringify(schema.const)}`);
   }
 
-  if (typeof value === "string") checkString(value, schema, path, ctx);
-  else if (typeof value === "number") checkNumber(value, schema, path, ctx);
-  else if (Array.isArray(value)) checkArray(value, schema, path, ctx, depth);
-  else if (isObject(value)) checkObject(value, schema, path, ctx, depth);
+  if (typeof value === "string") checkString(value, schema, pathLength, ctx);
+  else if (typeof value === "number") checkNumber(value, schema, pathLength, ctx);
+  else if (Array.isArray(value)) checkArray(value, schema, pathLength, ctx, depth);
+  else if (isObject(value)) checkObject(value, schema, pathLength, ctx, depth);
 
-  checkApplicators(value, schema, path, ctx, depth);
+  checkApplicators(value, schema, pathLength, ctx, depth);
 }
 
-function checkString(value: string, schema: JsonSchemaNode, path: string, ctx: Ctx): void {
-  // Code points, not UTF-16 units: "🙂".length is 2 and its JSON Schema length is 1.
-  const length = [...value].length;
-  if (typeof schema.minLength === "number" && length < schema.minLength) {
-    add(ctx, path, "minLength", `shorter than ${schema.minLength} characters`);
-  }
-  if (typeof schema.maxLength === "number" && length > schema.maxLength) {
-    add(ctx, path, "maxLength", `longer than ${schema.maxLength} characters`);
+function checkString(value: string, schema: JsonSchemaNode, pathLength: number, ctx: Ctx): void {
+  const { minLength: min, maxLength: max } = schema;
+  if (typeof min === "number" || typeof max === "number") {
+    let length = value.length;
+    const lower = Math.ceil(length / 2);
+    // Code points occupy one or two UTF-16 units. Count the pairs only if those bounds leave
+    // either length check undecided. RegExp.test advances without making a character array.
+    if ((typeof min === "number" && length >= min && lower < min) ||
+        (typeof max === "number" && length > max && lower <= max)) {
+      const pairs = /[\ud800-\udbff][\udc00-\udfff]/g;
+      while (pairs.test(value)) length--;
+    }
+    if (typeof min === "number" && length < min) {
+      add(ctx, pathLength, "minLength", `shorter than ${min} characters`);
+    }
+    if (typeof max === "number" && length > max) {
+      add(ctx, pathLength, "maxLength", `longer than ${max} characters`);
+    }
   }
   if (typeof schema.pattern === "string") {
     if (Buffer.byteLength(value, "utf8") > ctx.maxPatternInputBytes) {
-      add(ctx, path, "pattern", `longer than ${ctx.maxPatternInputBytes} bytes, so it was not matched`);
-    } else if (!compiledPattern(schema.pattern).test(value)) {
-      add(ctx, path, "pattern", `does not match ${schema.pattern}`);
+      add(ctx, pathLength, "pattern", `longer than ${ctx.maxPatternInputBytes} bytes, so it was not matched`);
+    } else if (!regexFor(schema.pattern, "u").test(value)) {
+      add(ctx, pathLength, "pattern", `does not match ${schema.pattern}`);
     }
   }
   if (typeof schema.format === "string") {
     const message = formatError(schema.format, value);
-    if (message) add(ctx, path, "format", message);
+    if (message) add(ctx, pathLength, "format", message);
   }
 }
 
-function checkNumber(value: number, schema: JsonSchemaNode, path: string, ctx: Ctx): void {
+function checkNumber(value: number, schema: JsonSchemaNode, pathLength: number, ctx: Ctx): void {
   if (typeof schema.minimum === "number" && value < schema.minimum) {
-    add(ctx, path, "minimum", `less than ${schema.minimum}`);
+    add(ctx, pathLength, "minimum", `less than ${schema.minimum}`);
   }
   if (typeof schema.maximum === "number" && value > schema.maximum) {
-    add(ctx, path, "maximum", `greater than ${schema.maximum}`);
+    add(ctx, pathLength, "maximum", `greater than ${schema.maximum}`);
   }
   if (typeof schema.exclusiveMinimum === "number" && value <= schema.exclusiveMinimum) {
-    add(ctx, path, "exclusiveMinimum", `not greater than ${schema.exclusiveMinimum}`);
+    add(ctx, pathLength, "exclusiveMinimum", `not greater than ${schema.exclusiveMinimum}`);
   }
   if (typeof schema.exclusiveMaximum === "number" && value >= schema.exclusiveMaximum) {
-    add(ctx, path, "exclusiveMaximum", `not less than ${schema.exclusiveMaximum}`);
+    add(ctx, pathLength, "exclusiveMaximum", `not less than ${schema.exclusiveMaximum}`);
   }
   if (typeof schema.multipleOf === "number" && schema.multipleOf > 0) {
     const quotient = value / schema.multipleOf;
     if (Math.abs(quotient - Math.round(quotient)) > 1e-9) {
-      add(ctx, path, "multipleOf", `not a multiple of ${schema.multipleOf}`);
+      add(ctx, pathLength, "multipleOf", `not a multiple of ${schema.multipleOf}`);
     }
   }
   if (typeof schema.format === "string") {
     const message = formatError(schema.format, value);
-    if (message) add(ctx, path, "format", message);
+    if (message) add(ctx, pathLength, "format", message);
   }
 }
 
 function checkArray(
   value: unknown[],
   schema: JsonSchemaNode,
-  path: string,
+  pathLength: number,
   ctx: Ctx,
   depth: number,
 ): void {
   if (typeof schema.minItems === "number" && value.length < schema.minItems) {
-    add(ctx, path, "minItems", `fewer than ${schema.minItems} items`);
+    add(ctx, pathLength, "minItems", `fewer than ${schema.minItems} items`);
   }
   if (typeof schema.maxItems === "number" && value.length > schema.maxItems) {
-    add(ctx, path, "maxItems", `more than ${schema.maxItems} items`);
+    add(ctx, pathLength, "maxItems", `more than ${schema.maxItems} items`);
   }
   if (schema.uniqueItems === true) {
     const seen = new Set<string>();
     for (let i = 0; i < value.length; i++) {
       const key = canonicalJson(value[i]);
       if (seen.has(key)) {
-        add(ctx, `${path}/${i}`, "uniqueItems", "duplicates an earlier item");
+        ctx.segments[pathLength] = i;
+        add(ctx, pathLength + 1, "uniqueItems", "duplicates an earlier item");
         break;
       }
       seen.add(key);
@@ -585,14 +598,16 @@ function checkArray(
   const prefix = schema.prefixItems as JsonSchemaNode[] | undefined;
   if (prefix) {
     for (let i = 0; i < Math.min(prefix.length, value.length); i++) {
-      check(value[i], prefix[i]!, `${path}/${i}`, ctx, depth + 1);
+      ctx.segments[pathLength] = i;
+      check(value[i], prefix[i]!, pathLength + 1, ctx, depth + 1);
       if (full(ctx)) return;
     }
   }
   const items = schema.items as JsonSchemaNode | undefined;
   if (items) {
     for (let i = prefix?.length ?? 0; i < value.length; i++) {
-      check(value[i], items, `${path}/${i}`, ctx, depth + 1);
+      ctx.segments[pathLength] = i;
+      check(value[i], items, pathLength + 1, ctx, depth + 1);
       if (full(ctx)) return;
     }
   }
@@ -602,33 +617,34 @@ function checkArray(
     let matches = 0;
     for (const item of value) {
       const probe: Ctx = { ...ctx, issues: [], truncated: false, maxErrors: 1 };
-      check(item, contains, path, probe, depth + 1);
+      check(item, contains, pathLength, probe, depth + 1);
       if (probe.issues.length === 0) matches++;
     }
     const min = typeof schema.minContains === "number" ? schema.minContains : 1;
     const max = typeof schema.maxContains === "number" ? schema.maxContains : Infinity;
-    if (matches < min) add(ctx, path, "contains", `fewer than ${min} items match "contains"`);
-    if (matches > max) add(ctx, path, "maxContains", `more than ${max} items match "contains"`);
+    if (matches < min) add(ctx, pathLength, "contains", `fewer than ${min} items match "contains"`);
+    if (matches > max) add(ctx, pathLength, "maxContains", `more than ${max} items match "contains"`);
   }
 }
 
 function checkObject(
   value: Record<string, unknown>,
   schema: JsonSchemaNode,
-  path: string,
+  pathLength: number,
   ctx: Ctx,
   depth: number,
 ): void {
   const keys = Object.keys(value);
   if (typeof schema.minProperties === "number" && keys.length < schema.minProperties) {
-    add(ctx, path, "minProperties", `fewer than ${schema.minProperties} properties`);
+    add(ctx, pathLength, "minProperties", `fewer than ${schema.minProperties} properties`);
   }
   if (typeof schema.maxProperties === "number" && keys.length > schema.maxProperties) {
-    add(ctx, path, "maxProperties", `more than ${schema.maxProperties} properties`);
+    add(ctx, pathLength, "maxProperties", `more than ${schema.maxProperties} properties`);
   }
   for (const name of (schema.required as string[] | undefined) ?? []) {
-    if (!Object.prototype.hasOwnProperty.call(value, name)) {
-      add(ctx, `${path}/${pointerSegment(name)}`, "required", `required property "${name}" is missing`);
+    if (!Object.hasOwn(value, name)) {
+      ctx.segments[pathLength] = name;
+      add(ctx, pathLength + 1, "required", `required property "${name}" is missing`);
       if (full(ctx)) return;
     }
   }
@@ -637,27 +653,28 @@ function checkObject(
   const patternProperties = schema.patternProperties as Record<string, JsonSchemaNode> | undefined;
   const additional = schema.additionalProperties as JsonSchemaNode | undefined;
   const propertyNames = schema.propertyNames as JsonSchemaNode | undefined;
+  const childLength = pathLength + 1;
 
   for (const key of keys) {
-    const child = `${path}/${pointerSegment(key)}`;
-    if (propertyNames) check(key, propertyNames, child, ctx, depth + 1);
+    ctx.segments[pathLength] = key;
+    if (propertyNames) check(key, propertyNames, childLength, ctx, depth + 1);
 
     let matched = false;
-    if (properties && Object.prototype.hasOwnProperty.call(properties, key)) {
+    if (properties && Object.hasOwn(properties, key)) {
       matched = true;
-      check(value[key], properties[key]!, child, ctx, depth + 1);
+      check(value[key], properties[key]!, childLength, ctx, depth + 1);
     }
     if (patternProperties) {
       for (const [pattern, sub] of Object.entries(patternProperties)) {
-        if (compiledPattern(pattern).test(key)) {
+        if (regexFor(pattern, "u").test(key)) {
           matched = true;
-          check(value[key], sub, child, ctx, depth + 1);
+          check(value[key], sub, childLength, ctx, depth + 1);
         }
       }
     }
     if (!matched && additional) {
       // `additionalProperties: false` compiles to `{ not: {} }`, which fails everything.
-      check(value[key], additional, child, ctx, depth + 1);
+      check(value[key], additional, childLength, ctx, depth + 1);
     }
     if (full(ctx)) return;
   }
@@ -666,14 +683,14 @@ function checkObject(
 function checkApplicators(
   value: unknown,
   schema: JsonSchemaNode,
-  path: string,
+  pathLength: number,
   ctx: Ctx,
   depth: number,
 ): void {
   const allOf = schema.allOf as JsonSchemaNode[] | undefined;
   if (allOf) {
     for (const sub of allOf) {
-      check(value, sub, path, ctx, depth + 1);
+      check(value, sub, pathLength, ctx, depth + 1);
       if (full(ctx)) return;
     }
   }
@@ -684,7 +701,7 @@ function checkApplicators(
     let ok = false;
     for (const sub of anyOf) {
       const probe: Ctx = { ...ctx, issues: [], truncated: false, maxErrors: 3 };
-      check(value, sub, path, probe, depth + 1);
+      check(value, sub, pathLength, probe, depth + 1);
       if (probe.issues.length === 0) {
         ok = true;
         break;
@@ -694,7 +711,7 @@ function checkApplicators(
     if (!ok) {
       add(
         ctx,
-        path,
+        pathLength,
         "anyOf",
         `matched none of the ${anyOf.length} alternatives (${failures
           .slice(0, 3)
@@ -710,14 +727,14 @@ function checkApplicators(
     const failures: ValidationIssue[] = [];
     for (const sub of oneOf) {
       const probe: Ctx = { ...ctx, issues: [], truncated: false, maxErrors: 3 };
-      check(value, sub, path, probe, depth + 1);
+      check(value, sub, pathLength, probe, depth + 1);
       if (probe.issues.length === 0) matches++;
       else failures.push(...probe.issues);
     }
     if (matches !== 1) {
       add(
         ctx,
-        path,
+        pathLength,
         "oneOf",
         matches === 0
           ? `matched none of the ${oneOf.length} alternatives (${failures
@@ -732,16 +749,16 @@ function checkApplicators(
   const not = schema.not as JsonSchemaNode | undefined;
   if (not) {
     const probe: Ctx = { ...ctx, issues: [], truncated: false, maxErrors: 1 };
-    check(value, not, path, probe, depth + 1);
-    if (probe.issues.length === 0) add(ctx, path, "not", "matched a schema it must not match");
+    check(value, not, pathLength, probe, depth + 1);
+    if (probe.issues.length === 0) add(ctx, pathLength, "not", "matched a schema it must not match");
   }
 
   const ifSchema = schema.if as JsonSchemaNode | undefined;
   if (ifSchema) {
     const probe: Ctx = { ...ctx, issues: [], truncated: false, maxErrors: 1 };
-    check(value, ifSchema, path, probe, depth + 1);
+    check(value, ifSchema, pathLength, probe, depth + 1);
     const branch = probe.issues.length === 0 ? schema.then : schema.else;
-    if (branch) check(value, branch as JsonSchemaNode, path, ctx, depth + 1);
+    if (branch) check(value, branch as JsonSchemaNode, pathLength, ctx, depth + 1);
   }
 }
 

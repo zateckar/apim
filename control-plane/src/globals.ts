@@ -31,13 +31,16 @@ export interface UnitOrigin {
   origin: "resource" | "global";
 }
 
-export function globalUnits(db: DB, environment: string): Map<string, unknown> {
-  const rows = db
+function globalRows(db: DB, environment: string): Array<{ unit_key: string; value_json: string }> {
+  return db
     .query<{ unit_key: string; value_json: string }, [string]>(
       "SELECT unit_key, value_json FROM global_policy_entry WHERE environment = ? ORDER BY unit_key",
     )
     .all(environment);
-  return new Map(rows.map((row) => [row.unit_key, JSON.parse(row.value_json)]));
+}
+
+export function globalUnits(db: DB, environment: string): Map<string, unknown> {
+  return new Map(globalRows(db, environment).map((row) => [row.unit_key, JSON.parse(row.value_json)]));
 }
 
 /**
@@ -55,13 +58,19 @@ export function inheritedUnits(db: DB, environment: string): Map<string, unknown
 }
 
 export function globalDocument(db: DB, environment: string): PolicyDocument {
-  const rows = db
-    .query<{ unit_key: string; value_json: string }, [string]>(
-      "SELECT unit_key, value_json FROM global_policy_entry WHERE environment = ? ORDER BY unit_key",
-    )
-    .all(environment);
-  return assembleDocument(rows);
+  return assembleDocument(globalRows(db, environment));
 }
+
+/**
+ * "Validation downgraded", as a predicate over `policy_entry p`: a `validate` unit whose `request`
+ * is set and is not `blocking`. `json_extract` is NULL when the key is absent, and NULL fails the
+ * comparison. One string because three places ask it — the dashboard's count, the attention rule
+ * and `GET /api/validation/downgrades` — and a downgrade that is on one list and not another is a
+ * screen contradicting itself.
+ */
+export const VALIDATION_DOWNGRADED = `p.unit_key = 'validate'
+  AND json_extract(p.value_json, '$.request') IS NOT NULL
+  AND json_extract(p.value_json, '$.request') <> 'blocking'`;
 
 export function resourceUnits(db: DB, resourceId: string, environment: string): Map<string, unknown> {
   const rows = db

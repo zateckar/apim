@@ -8,9 +8,7 @@ import { makeCp, ORIGIN, type TestCp } from "./helpers.ts";
  * check in front of every cookie-authenticated write (design §9, v5 plan §5.6).
  *
  * The property worth stating once: since v5 a session no longer *carries* roles and applications, it
- * carries a pointer to the directory (D35). `roles_json` and `applications_json` are still written and
- * are still the login-time snapshot — an audit answer, not an authorization one — and several of
- * the tests below are about the difference.
+ * carries a pointer to the directory (D35), and since schema-019 not even a login-time copy of them.
  */
 
 function sessionRowOf(cp: TestCp, cookie: string) {
@@ -24,8 +22,6 @@ function sessionRowOf(cp: TestCp, cookie: string) {
         expires_at: string;
         revoked_at: string | null;
         last_seen_at: string | null;
-        roles_json: string;
-        applications_json: string;
       },
       [string]
     >("SELECT * FROM session WHERE id = ?")
@@ -93,16 +89,15 @@ describe("the two bounds", () => {
 });
 
 describe("the directory is read live", () => {
-  test("the snapshot is kept for the audit and is not what authorizes anything", async () => {
+  test("an application granted mid-session is seen on the session she already had", async () => {
     const cp = makeCp();
     try {
       const clara = await cp.login("clara");
-      const snapshot = sessionRowOf(cp, clara);
-      expect(JSON.parse(snapshot.roles_json)).toEqual(["member"]);
-      expect(JSON.parse(snapshot.applications_json)).toEqual(["application_orders"]);
+      const before = sessionRowOf(cp, clara);
+      // Nothing about her authority is on the row to go stale.
+      expect(Object.keys(before)).not.toContain("applications_json");
 
-      // An admin grants an application while clara is signed in. Nothing invalidates her session and
-      // nothing rewrites the snapshot.
+      // An admin grants an application while clara is signed in. Nothing invalidates her session.
       const alice = await cp.login("alice");
       await cp.call("PUT", "/api/users/clara/applications/application_platform", { cookie: alice });
 
@@ -111,8 +106,7 @@ describe("the directory is read live", () => {
       };
       // The request sees the new application, on the session she already had.
       expect(me.user.applications.sort()).toEqual(["application_orders", "application_platform"]);
-      // And the row still says what it said when she signed in, which is the audit answer.
-      expect(JSON.parse(sessionRowOf(cp, clara).applications_json)).toEqual(["application_orders"]);
+      expect(sessionRowOf(cp, clara).id).toBe(before.id);
     } finally {
       cp.close();
     }
@@ -286,9 +280,8 @@ describe("retention", () => {
       // can still explain what happened this week.
       const ancient = new Date(Date.now() - 45 * 86_400_000).toISOString();
       cp.app.db.run(
-        `INSERT INTO session (id, user_id, roles_json, applications_json, created_at, idle_until, expires_at,
-                              provider, revoked_at)
-         VALUES ('ses_ancient', 'clara', '[]', '[]', ?, ?, ?, 'dev', ?)`,
+        `INSERT INTO session (id, user_id, created_at, idle_until, expires_at, provider, revoked_at)
+         VALUES ('ses_ancient', 'clara', ?, ?, ?, 'dev', ?)`,
         [ancient, ancient, ancient, ancient],
       );
 

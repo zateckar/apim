@@ -79,23 +79,25 @@ gets it without naming it. `pwsh -File scripts/demo.ps1` walks the journeys as a
 
 ## Deploy it
 
-### The two images
+### Container images
 
 | | |
 |---|---|
 | `docker/control-plane.Dockerfile` | The portal: the API, the database, the job runner, the compilers, and the built web interface |
-| `docker/data-plane.Dockerfile` | One gateway: the request pipeline and nothing else |
+| `docker/data-plane-rust.Dockerfile` | Primary Rust gateway |
+| `docker/data-plane.Dockerfile` | Bun gateway for targets that require Bun features |
 
 ```
 ghcr.io/<owner>/<repo>/control-plane
+ghcr.io/<owner>/<repo>/data-plane-rust
 ghcr.io/<owner>/<repo>/data-plane
 ```
 
-They share no runtime state, are versioned independently, and both run as a non-root user, read
+The images share no runtime state, are versioned independently, and run as a non-root user, read
 every setting from the environment and from mounted files, carry a `HEALTHCHECK`, and start with
 **no repository checkout**.
 
-Both pin `oven/bun:1.4.2-alpine` exactly rather than to a floating minor. The same version is
+The control plane and Bun gateway pin `oven/bun:1.4.5-alpine`. The same version is
 pinned in **five** places and they must move together:
 
 ```
@@ -112,24 +114,16 @@ changing a line.
 **What the control-plane image deliberately does not set:** `AUTH_PROVIDERS`. It is required, has
 no default, and an image that guessed would make that guess for every deployment at once.
 
-**What the gateway image deliberately does not set:** `GATEWAY_CP_URL`, `GATEWAY_TOKEN_FILE`,
-`DP_NAME`, `TRUSTED_PROXY_CIDRS`. Each is a deployment decision, and an image that guessed would
-make that guess for every deployment at once.
+**Rust gateway startup** requires `GATEWAY_CP_URL` and a minted token. Use
+`GATEWAY_TOKEN_FILE` with a read-only mount readable by UID 1000. Remote control planes should
+use an HTTPS origin trusted by the image. [Rust gateway operator notes](data-plane-rust/README.md)
 
-Only one of them stops the process: **the token**. Without `GATEWAY_TOKEN_FILE` or `GATEWAY_TOKEN`
-the gateway refuses to start and names both. The other three have code defaults, and those defaults
-are the argument for setting them rather than a reason to relax about them — a gateway with no
-`GATEWAY_CP_URL` polls `http://localhost:8080` and looks like a network fault, and one with no
-`TRUSTED_PROXY_CIDRS` logs and rate-limits on whatever client IP the caller asked for. That is why
-`GATEWAY_CP_URL` has no default in [`docker-compose.data-plane.yml`](docker-compose.data-plane.yml):
-the refusal an operator needs is the compose file's, before a container exists.
-
-**What the gateway image cannot set at all:** the body cap, the concurrency and buffer ceilings, the
+**The Bun gateway image takes these values from the control plane:** the body cap, the concurrency and buffer ceilings, the
 cache sizes, the JWKS floor, the telemetry bounds and the access-log switches. Those are gateway
 settings, held by the control plane and delivered in the configuration document, and a container
 that still sets one of their old variables refuses to start naming it.
 
-**What the gateway image does set:** `BUN_CONFIG_MAX_HTTP_REQUESTS=16384`. This is the runtime's own
+**The Bun gateway image sets** `BUN_CONFIG_MAX_HTTP_REQUESTS=16384`. This is the runtime's own
 outbound queue, so it can only be a per-container value; the gateway refuses to start, and refuses
 to activate a document, unless it is at least the `maxConcurrentRequests` setting. That check exists
 precisely to catch the pairing an image setting neither would inherit — the runtime's small default
@@ -143,23 +137,29 @@ which is not a default anybody should inherit. Copy them out, edit them, mount t
 
 ### Compose, on a clean machine
 
-There are **two** compose files, one per plane, and the split is the point:
+Run the control plane and the selected gateway as separate services.
 
 | | |
 |---|---|
 | [`docker-compose.control-plane.yml`](docker-compose.control-plane.yml) | The portal. Holds state, one writer, one volume worth backing up, does not scale |
-| [`docker-compose.data-plane.yml`](docker-compose.data-plane.yml) | One gateway. Holds nothing that is not derived from elsewhere, scales horizontally, disposable |
+| [`docker-compose.data-plane.yml`](docker-compose.data-plane.yml) | Primary Rust gateway |
+| [`docker-compose.data-plane-bun.yml`](docker-compose.data-plane-bun.yml) | Bun gateway for targets that require Bun features |
 
 A single file would imply the two move and scale together, and they do not. In any real deployment
 they are on different hosts — the portal beside its backup schedule, the gateways beside the
 traffic. Both declare the project name `apim` and a network called `apim`, so passing both to one
 `docker compose` merges them into one project on one network.
 
-Both **pull the published image** rather than building one — there is no `build:` section in either
-file, because the images are what a deployment consumes and building from a checkout is a different
-activity with different inputs. The tag is the minor line, `ghcr.io/…/control-plane:1.2`, so patch
-releases arrive without an edit; `APIM_VERSION` pins an exact one. To run your own build, build it
-and override `image:` in a `docker-compose.override.yml`.
+Each file pulls a published image. Pin `APIM_VERSION` to a matching published tag for production.
+The Rust Compose file defaults to `main`. The control-plane and Bun files default to `1.2`.
+Use `APIM_VERSION=main` for both services when deploying the current development images.
+To test the Rust image from this checkout, build it with
+`docker build -f docker/data-plane-rust.Dockerfile -t ghcr.io/zateckar/apim/data-plane-rust:main .`.
+
+Assign supported routes to a dedicated Rust gateway target and direct its ingress to Rust replicas
+that pass `/readyz`. Keep other routes on a Bun target. Use separate Compose project names,
+published ports, and minted instance tokens to run both pools on one host. The Bun Compose file
+retains the Bun token mount, cache volume and environment settings for rollback.
 
 Each file lists **every** variable its plane reads, in two groups — the ones with no default, which
 compose refuses to start without and names, and the ones with one. Nothing is missing and nothing
@@ -211,14 +211,11 @@ setting.
 
 ### Three things that are easy to get wrong
 
-**Mint before you bring the gateway up.** `.secrets/dev-1` is mounted as a *file*, and Docker
-silently creates an empty *directory* at that path if it does not exist. The gateway then fails to
-read its token, and the message blames the token rather than the missing file.
+**Mint before you bring the gateway up.** Compose binds `.secrets/dev-1` as a read-only file.
+If the host user differs from UID 1000, grant the container user read access before starting it.
 
-**A second gateway is a copied service block, not `deploy.replicas`.** Replicas would share one
-name and one cache directory; each instance needs its own `DP_NAME`, its own volume, its own minted
-token and its own published port. And rate limits are per instance, so two of them mean twice the
-configured number in total.
+**Give each gateway its own service or Compose project.** Each instance needs its own
+`DP_NAME`, minted token and published port. Give each Bun instance its own cache volume.
 
 **There is deliberately no sample backend service.** `tools/` is excluded from the images, because a
 published image should not carry a toy HTTP server — so a service pointing at one could not start.
@@ -489,12 +486,9 @@ does not make one syscall per request. An orderly shutdown flushes; a `SIGKILL` 
 still in the buffer. That is the trade, and it is the same one every proxy that does not write
 through makes.
 
-**`docker stop` and `podman stop` are the orderly case.** The gateway handles `SIGTERM`, stops
-accepting, waits a bounded moment for requests in flight, and flushes the log before it exits.
-It did not always — and because a container's main process is PID 1, and the
-kernel discards a signal PID 1 has installed no handler for, the runtime hard-killed it after the
-grace period instead. Every restart lost the tail of the log. If you have a wrapper that reaches
-for `kill -9`, or a `stop_grace_period` shortened to work around the old behaviour, both can go.
+The gateway handles `SIGTERM` from `docker stop` and `podman stop`. It stops accepting work,
+drains in-flight requests within its deadline, and flushes the log before it exits. Use the
+container stop timeout under Upgrading to give the gateway its full drain period.
 
 `openspec/project.md` § The Access Log Line is the field list and what each one lands in on the ELK
 side. Two things about its contents are worth knowing before you build a dashboard on it: **no
@@ -539,9 +533,17 @@ interoperate. That is what makes a rolling gateway upgrade possible.
 **The order that works: control plane first, then gateways.** The reverse can leave a new gateway
 asking an old portal for a document version it does not know how to produce.
 
-Rolling the gateways one at a time is safe by construction: each is stateless, converges within one
-poll, and the fleet's rate limits are per instance, so removing one instance lowers the fleet
-ceiling proportionally rather than shifting load into a shared counter.
+Roll the gateways one at a time. Stop assigning new work to the old instance at the load balancer
+before stopping its container, and keep enough capacity for the remaining instances. Instance rate
+limits reduce fleet capacity while a replica is out of rotation. The data-plane Compose file sets a
+255-second container stop timeout. Apply at least the same timeout to other deployments, such as
+`docker stop --timeout 255`, so the replica has time to serve in-flight requests and flush its logs.
+Long-lived streams should reconnect and resume from an application checkpoint after a rollout.
+
+API and policy changes propagate from the control plane without reloading NGINX. When you need to
+change NGINX itself, roll ingress replicas one at a time. Stop assigning new work to the replica
+being changed, wait for its active requests to drain, reload it, and put it back only after a
+readiness check passes. Size the other replicas to serve the traffic while one is out of rotation.
 
 **Upgrading to 1.3: the gateway's own limits moved into the portal, and the old variables are now a
 startup failure.** `MAX_BODY_BYTES`, `MAX_CONCURRENT_REQUESTS`, `MAX_CONCURRENT_UPGRADES`,
@@ -615,6 +617,12 @@ configured rate limit by the replica count. That arithmetic is stated in the por
 an autoscaler makes the multiplier variable — which is a product decision, not an infrastructure
 one.
 
+Blocking body validation runs in the request-serving gateway process. The validation pool schedules
+optional samples. On a shared Linux host, start with scheduler-managed CPU placement and scale the
+number of gateway processes. Bun uses additional threads for network and runtime work. Compare
+throughput and p99 with representative body sizes before constraining affinity. In the WSL lab,
+one-logical-CPU affinity reduced large-JSON throughput and raised p99.
+
 **3. Each gateway needs its own artifact cache directory and its own instance token.** The cache
 cannot be shared: certificate material in it is written `0600` and two pods would race on names and
 permissions. So gateways want a `StatefulSet` with per-pod volumes and per-pod token secrets, not a
@@ -628,10 +636,11 @@ allows. A container runtime's default limit is reached long before any of these 
 awkward part for a chart is that the ceiling is now changed from a browser while `nofile` and the
 runtime queue are in the manifest, so leave headroom in both rather than matching them exactly.
 
-**5. Readiness must use the right endpoint per plane.** The control plane's `/readyz`; the gateway's
-`/healthz`, and a gateway serving its last-good document during a control-plane outage must stay in
-the load balancer. A readiness probe that removed it would turn a control-plane outage into the
-traffic outage the whole architecture exists to prevent.
+**5. Use `/readyz` to route traffic and `/healthz` for diagnostics.** A gateway serving its last-good
+document during a control-plane outage remains ready. Give the HTTP readiness response its own
+timeout, separate from the probe cadence and TCP connect timeout. The HAProxy lab sends
+`HEAD /readyz` every 250 ms and allows two seconds for an HTTP response so that a burst of
+validation work does not remove a busy replica from rotation.
 
 Two more, smaller: the key-encryption key belongs in a `Secret` and not on the same volume as the
 database, and the two mounted configuration files belong in a `ConfigMap` — except the parts of
@@ -687,13 +696,18 @@ cd formal && lake build
 
 Machine-checked models, in Lean 4 with no Mathlib, of the six state machines whose mistakes do not
 show up in a single request: the subscription lifecycle, the operation spine, releases, a
-revision's freeze, correction and pruning, the gateway's config poll, and the circuit breaker. Each
-file's header names the statements it models, one step per writer. It needs
+revision's freeze, correction and pruning, the gateway's config poll, and the circuit breaker. Four
+more model races between a check and the write it guards, across an `await`: local sign-in's
+lockout counter and the session it issues (`LocalLogin`), rows written back from a copy read before
+the body arrived (`StaleWrite`), authority checked at dispatch and used after the body
+(`Revocation`), and counters cleared after the poll that reported them (`Counters`). Each file's
+header names the statements it models, one step per writer. It needs
 [elan](https://github.com/leanprover/elan) once; `formal/lean-toolchain` pins the version.
 
 A green build does **not** mean every property holds. Some theorems prove that a property *fails*
-by exhibiting a reachable counterexample. The two `Breaker` scenarios are of that kind, and so are
-the `Unguarded` sections of `Release`, `Revision` and `ConfigClient`, which keep the code from
+by exhibiting a reachable counterexample. The first two `Breaker` scenarios are of that kind, and
+so are the `Unguarded` sections of `Release`, `Revision`, `ConfigClient`, `LocalLogin`,
+`StaleWrite`, `Revocation` and `Counters` and `Breaker`'s abandoned probe, which keep the code from
 before a fix as the proof that the fix was needed. Each one's comment says what it shows.
 
 ### Measuring it

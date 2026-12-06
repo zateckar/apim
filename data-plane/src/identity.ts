@@ -1,5 +1,6 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
 import { audiencesOf, decodeJwt, JwksCache, timeWindowOk, verifyJwtSignature } from "../../shared/jwt.ts";
+import { constantTimeEquals } from "../../shared/timing.ts";
 import type { ConfigIssuer, ConfigReferences } from "../../shared/config-doc.ts";
 import type {
   BasicAuthUnit,
@@ -138,13 +139,6 @@ export function scopeMapMisses(
 }
 
 // --------------------------------------------------------------------------- basic
-
-function constantTimeEquals(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) return false;
-  return timingSafeEqual(bufA, bufB);
-}
 
 /**
  * The estate's shared-secret gate is a `!=` on the whole `Authorization` header: timing-variable
@@ -353,7 +347,7 @@ export function readClientCertificate(
 }
 
 /** `CN=SAFMEC9, O=…` → `SAFMEC9`, tolerating the escaping RFC 4514 allows. */
-export function cnOf(dn: string): string {
+function cnOf(dn: string): string {
   const match = /(?:^|,)\s*CN=((?:\\.|[^,])*)/i.exec(dn);
   if (!match) return "";
   return match[1]!.replace(/\\(.)/g, "$1").trim();

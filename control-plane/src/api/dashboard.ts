@@ -1,5 +1,5 @@
 import { buildDashboard } from "../dashboard.ts";
-import { badRequest, forbidden, notFound, json, requireUser, Router } from "../router.ts";
+import { badRequest, forbidden, notFound, json, READ, Router } from "../router.ts";
 
 /**
  * `GET /api/dashboard?environment=all|dev|test|prod&sinceMin=…` (G2, plan §6.1).
@@ -9,9 +9,12 @@ import { badRequest, forbidden, notFound, json, requireUser, Router } from "../r
  * never a silent clamp, which would answer a question nobody asked (design §11, `[P2-11]`).
  */
 export function registerDashboardRoutes(router: Router): void {
-  router.add("GET", "/api/dashboard", "session", (ctx) => {
-    const user = requireUser(ctx);
+  router.add("GET", "/api/dashboard", READ, (ctx) => {
+    const user = ctx.user;
     const applicationId = ctx.url.searchParams.get("applicationId") ?? undefined;
+    // Narrower than the route's own rule (READ, anybody signed in): filtering the dashboard down to
+    // one application is a membership question, decided here rather than declared, because it is
+    // an optional query parameter rather than the route's own resource.
     if (applicationId) {
       if (!user.isAdmin && !user.applications.includes(applicationId)) throw forbidden("Select an application you belong to");
       if (!ctx.app.db.query("SELECT id FROM application WHERE id = ?").get(applicationId)) throw notFound("No such application");

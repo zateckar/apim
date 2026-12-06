@@ -2,13 +2,14 @@ import { runOperations } from "./operations.ts";
 import { runIntegrationEvents } from "./integrations.ts";
 import { runKeyExpiry } from "./key-expiry.ts";
 import type { App } from "./router.ts";
-import { newId, nowIso, type DB } from "./db.ts";
+import { newId, nowIso, retryAt, type DB } from "./db.ts";
 import { writeAudit } from "./audit.ts";
 import { compileMissingArtifacts } from "./artifacts.ts";
-import { appliedDigest, buildRoutes, COMPILER_VERSION, limitsFor } from "./config-build.ts";
+import { buildRoutes, limitsFor } from "./config-build.ts";
 import { denyRulesFor } from "./deny-rules.ts";
-import { applySeededUnits, computePlan, planDigest, type ReleasePlan } from "./promotion.ts";
+import { applySeededUnits, computePlan, planDigest } from "./promotion.ts";
 import { pruneOldRows } from "./telemetry.ts";
+import type { ReleasePlan } from "../../shared/promotion.ts";
 import { REACHED_FLEET_STATES } from "../../shared/types.ts";
 
 /**
@@ -179,11 +180,6 @@ function reconcile(app: App, payload: ReconcilePayload): string {
         );
         // Every gateway in the environment, not just the one that happened to be the job's handle:
         // "withdrawn from TEST" cannot mean "withdrawn from half of TEST".
-        db.run(
-          `DELETE FROM applied WHERE resource_id = ?
-             AND target_id IN (SELECT id FROM target WHERE environment = ?)`,
-          [payload.resourceId, target.environment],
-        );
         db.run("DELETE FROM route_gateway WHERE resource_id = ? AND environment = ?", [
           payload.resourceId,
           target.environment,
@@ -326,42 +322,20 @@ function reconcile(app: App, payload: ReconcilePayload): string {
       // Which gateways it goes on. A release that came through the promotion API has already said
       // so; one that arrived any other way lands on every gateway the environment has, which is
       // what "released into TEST" meant before an environment could hold more than one.
-      let bound = db
+      const bound = db
         .query<{ target_id: string }, [string, string]>(
           "SELECT target_id FROM route_gateway WHERE resource_id = ? AND environment = ?",
         )
-        .all(payload.resourceId, target.environment)
-        .map((r) => r.target_id);
+        .all(payload.resourceId, target.environment);
       if (bound.length === 0) {
-        bound = db
+        for (const { id } of db
           .query<{ id: string }, [string]>("SELECT id FROM target WHERE environment = ?")
-          .all(target.environment)
-          .map((r) => r.id);
-        for (const id of bound) {
+          .all(target.environment)) {
           db.run(
             "INSERT INTO route_gateway (resource_id, environment, target_id) VALUES (?, ?, ?)",
             [payload.resourceId, target.environment, id],
           );
         }
-      }
-      for (const id of bound) {
-        db.run(
-          `INSERT INTO applied (target_id, resource_id, revision_id, applied_digest, compiler_version, applied_at)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT (target_id, resource_id) DO UPDATE SET
-             revision_id = excluded.revision_id,
-             applied_digest = excluded.applied_digest,
-             compiler_version = excluded.compiler_version,
-             applied_at = excluded.applied_at`,
-          [
-            id,
-            payload.resourceId,
-            release.revision_id,
-            appliedDigest(route),
-            COMPILER_VERSION,
-            nowIso(),
-          ],
-        );
       }
       writeAudit(db, {
         actor: "reconciler",
@@ -422,7 +396,7 @@ export function runDueJobs(app: App): number {
       // succeed fails. Every other kind stops after `MAX_ATTEMPTS`.
       const finished =
         err instanceof Unrecoverable || (job.kind !== "reconcile" && attempts >= MAX_ATTEMPTS);
-      db.run("UPDATE job SET next_attempt_at=? WHERE id=?", [new Date(Date.now()+Math.min(300000,1000*2**Math.min(attempts,8))).toISOString(),job.id]);
+      db.run("UPDATE job SET next_attempt_at = ? WHERE id = ?", [retryAt(attempts), job.id]);
       db.run("UPDATE job SET state = ?, result = ?, updated_at = ? WHERE id = ?", [
         finished ? "failed" : "queued",
         message,

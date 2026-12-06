@@ -1,11 +1,12 @@
 import { RESOURCE_KINDS, type ApiModel, type ApiOperation } from "../../../shared/types.ts";
 import { can } from "../auth.ts";
 import { bm25Expression, matchExpression } from "../search.ts";
-import { badRequest, json, notFound, readJson, requireUser, Router, type Ctx } from "../router.ts";
+import { badRequest, json, notFound, ownerInBody, READ, readJson, Router, type Ctx } from "../router.ts";
 import { createSubscription } from "./catalog.ts";
-import { environmentOf, pageOf, nextCursor, type ResourceRow } from "./common.ts";
+import { assertEnvironment, environmentOf, pageOf, nextCursor, type ResourceRow } from "./common.ts";
 import { DOMAINS, findDomain } from "../../../shared/domains.ts";
 import { publishedUrlsFor } from "./fleet.ts";
+import { openWindowsOf } from "../quota.ts";
 
 /**
  * The Catalog (goal G6, plan section 11.2) — a marketplace over APIs, MCP servers and A2A agents.
@@ -50,7 +51,7 @@ interface Ranked {
 }
 
 export function registerMarketRoutes(router: Router): void {
-  router.add("GET", "/api/catalog", "session", (ctx) => {
+  router.add("GET", "/api/catalog", READ, (ctx) => {
     const page = pageOf(ctx);
     const filters = readFilters(ctx);
     const ranked = rank(ctx, filters);
@@ -64,7 +65,7 @@ export function registerMarketRoutes(router: Router): void {
   });
 
   // Before `/:resourceId`, because the router is first-match-wins and `facets` is not an id.
-  router.add("GET", "/api/catalog/facets", "session", (ctx) => {
+  router.add("GET", "/api/catalog/facets", READ, (ctx) => {
     const { rows: visible, ceilingHit } = visibleResources(ctx);
     const kinds: Record<string, number> = {};
     const tags: Record<string, number> = {};
@@ -125,7 +126,7 @@ export function registerMarketRoutes(router: Router): void {
     });
   });
 
-  router.add("GET", "/api/catalog/:resourceId", "session", (ctx) => {
+  router.add("GET", "/api/catalog/:resourceId", READ, (ctx) => {
     const row = ctx.app.db
       .query<ResourceRow, [string]>("SELECT * FROM resource WHERE id = ?")
       .get(ctx.params.resourceId!);
@@ -184,23 +185,31 @@ export function registerMarketRoutes(router: Router): void {
    * path, because that is the shape the Subscribe dialog has in hand — the product is what it is
    * looking at, and the application is what the consumer chose.
    */
-  router.add("POST", "/api/catalog/:productId/subscribe", "session", async (ctx) => {
-    const body = await readJson<{ applicationId?: string; environment?: string; purpose?: string }>(ctx);
-    return createSubscription(ctx, {
-      productId: ctx.params.productId,
-      applicationId: body.applicationId,
-      purpose: body.purpose,
-      environment: body.environment ?? environmentOf(ctx),
-    });
-  });
+  router.add(
+    "POST",
+    "/api/catalog/:productId/subscribe",
+    ownerInBody<{ applicationId?: string; environment?: string; purpose?: string }>(
+      "subscribe this application",
+      (body) => body.applicationId,
+    ),
+    async (ctx) => {
+      const body = await readJson<{ applicationId?: string; environment?: string; purpose?: string }>(ctx);
+      return createSubscription(ctx, {
+        productId: ctx.params.productId,
+        applicationId: body.applicationId,
+        purpose: body.purpose,
+        environment: body.environment ?? environmentOf(ctx),
+      });
+    },
+  );
 
   /**
    * What a consumer needs to answer "am I about to be cut off" (plan `[R2-38]`): the quota already
    * spent against the fleet aggregate, when the window resets, and how often they have been
    * rejected lately.
    */
-  router.add("GET", "/api/subscriptions/:id/usage", "session", (ctx) => {
-    const user = requireUser(ctx);
+  router.add("GET", "/api/subscriptions/:id/usage", READ, (ctx) => {
+    const user = ctx.user;
     const row = ctx.app.db
       .query<
         { id: string; environment: string; state: string; app_application: string; product_id: string },
@@ -214,34 +223,17 @@ export function registerMarketRoutes(router: Router): void {
     if (!row) throw notFound(`no subscription ${ctx.params.id}`);
     if (!can(user, row.app_application)) throw notFound(`no subscription ${ctx.params.id}`);
 
-    const counters = ctx.app.db
-      .query<
-        { scope_kind: string; scope_id: string; period_sec: number; window_start: string; count: number },
-        [string, string]
-      >(
-        `SELECT scope_kind, scope_id, period_sec, window_start, count
-           FROM usage_counter WHERE subscription_id = ? AND environment = ?
-          ORDER BY window_start DESC LIMIT 100`,
-      )
-      .all(row.id, row.environment);
-
     const now = Date.now();
-    const windows = counters
-      .map((entry) => {
-        const endsAt = Date.parse(entry.window_start) + entry.period_sec * 1000;
-        return {
-          scopeKind: entry.scope_kind,
-          scopeId: entry.scope_id,
-          periodSec: entry.period_sec,
-          windowStart: entry.window_start,
-          used: entry.count,
-          // Pending deltas are not written yet, so this is a floor rather than an exact figure —
-          // which is what "enforcement, not a ledger" means (deviation D15).
-          resetsInSec: Math.max(0, Math.round((endsAt - now) / 1000)),
-          open: endsAt > now,
-        };
-      })
-      .filter((entry) => entry.open);
+    const windows = openWindowsOf(ctx.app.db, row.id, row.environment, now).map((entry) => ({
+      scopeKind: entry.scopeKind,
+      scopeId: entry.scopeId,
+      periodSec: entry.periodSec,
+      windowStart: entry.windowStart,
+      // Pending deltas are not written yet, so this is a floor rather than an exact figure —
+      // which is what "enforcement, not a ledger" means (deviation D15).
+      used: entry.count,
+      resetsInSec: Math.max(0, Math.round((entry.endsAt - now) / 1000)),
+    }));
 
     const rejections = ctx.app.db
       .query<{ outcome: string; n: number }, [string]>(
@@ -290,9 +282,7 @@ function readFilters(ctx: Ctx): Filters {
     throw badRequest(`kind: expected one of ${RESOURCE_KINDS.join(", ")}`);
   }
   const environment = ctx.url.searchParams.get("environment");
-  if (environment && !ctx.app.config.promotionChain.includes(environment)) {
-    throw badRequest(`unknown environment "${environment}"`);
-  }
+  if (environment) assertEnvironment(ctx.app.config, environment);
   const domain = ctx.url.searchParams.get("domain");
   if (domain && domain !== UNCLASSIFIED && !findDomain(domain)) {
     throw badRequest(`domain: "${domain}" is not one of ${DOMAINS.map((d) => d.name).join(", ")}`);

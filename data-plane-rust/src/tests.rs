@@ -1,0 +1,1125 @@
+use super::*;
+use flate2::{
+    Compression,
+    write::{GzEncoder, ZlibEncoder},
+};
+use hyper::server::conn::http1;
+use std::io::Write;
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut writer = GzEncoder::new(Vec::new(), Compression::fast());
+    writer.write_all(bytes).unwrap();
+    writer.finish().unwrap()
+}
+
+#[tokio::test]
+async fn soap_twelve_reads_media_action_and_returns_versioned_faults() {
+    let mut headers = HeaderMap::new();
+    headers.insert("soapaction", HeaderValue::from_static(r#""other""#));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(r#"application/soap+xml; charset=utf-8; ACTION="urn:test;a""#),
+    );
+    assert_eq!(
+        declared_soap_action(SoapVersion::V12, &headers),
+        Ok("urn:test;a")
+    );
+    assert_eq!(
+        declared_soap_action(SoapVersion::V11, &headers),
+        Ok("other")
+    );
+    let fault = soap_fault(
+        Status::BAD_REQUEST,
+        SoapVersion::V12,
+        "Invalid <body>",
+        "abc",
+    );
+    assert_eq!(fault.status(), Status::BAD_REQUEST);
+    assert_eq!(
+        fault.headers()[header::CONTENT_TYPE],
+        "application/soap+xml; charset=utf-8"
+    );
+    let body = fault.into_body().collect().await.unwrap().to_bytes();
+    let text = std::str::from_utf8(&body).unwrap();
+    assert!(text.contains("s:Sender"));
+    assert!(text.contains("Invalid &lt;body&gt;"));
+    assert!(text.contains("<apim:requestId>abc</apim:requestId>"));
+}
+
+#[tokio::test]
+async fn soap_operation_preserves_fragmented_input_and_passes_through_a_single_frame() {
+    use http_body_util::StreamBody;
+    use std::convert::Infallible;
+
+    let envelope = Bytes::from_static(
+        br#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><read xmlns="urn:test">value</read></s:Body></s:Envelope>"#,
+    );
+    for frame_size in [7, envelope.len()] {
+        let frames = (0..envelope.len()).step_by(frame_size).map(|offset| {
+            let end = (offset + frame_size).min(envelope.len());
+            Ok::<_, Infallible>(Frame::data(envelope.slice(offset..end)))
+        });
+        let mut body = StreamBody::new(futures_util::stream::iter(frames));
+        let (prefix, element) = read_soap_operation(&mut body, SoapVersion::V11, 256, 8, 8, 256)
+            .await
+            .expect("the operation is readable across transport frames");
+        assert_eq!(element, "{urn:test}read");
+        if frame_size == envelope.len() {
+            assert_eq!(prefix.as_ptr(), envelope.as_ptr());
+        }
+        let collected = collect_prefixed(&mut body, 256, true, prefix, None)
+            .await
+            .expect("operation detection leaves the complete body available");
+        assert_eq!(collected, envelope);
+    }
+}
+
+#[test]
+fn gzip_is_bounded_and_checks_the_last_member_and_crc() {
+    let mut compound = gzip(b"one");
+    compound.extend(gzip(b"two"));
+    assert_eq!(
+        ContentEncoding::Gzip
+            .decompress(&compound, 6)
+            .unwrap()
+            .as_ref(),
+        b"onetwo"
+    );
+    assert!(matches!(
+        ContentEncoding::Gzip.decompress(&compound, 5),
+        Err(Failure::Buffer)
+    ));
+    let crc = compound.len() - 8;
+    compound[crc] ^= 0x80;
+    assert!(matches!(
+        ContentEncoding::Gzip.decompress(&compound, 6),
+        Err(Failure::Encoding)
+    ));
+}
+
+#[tokio::test]
+async fn streaming_gzip_charges_retained_output_and_checks_every_member() {
+    for direct_output in [false, true] {
+        check_streaming_gzip(direct_output).await;
+    }
+}
+
+async fn check_streaming_gzip(direct_output: bool) {
+    use http_body_util::StreamBody;
+    use std::convert::Infallible;
+
+    let payload = vec![b'x'; 98_304];
+    let first = gzip(&payload[..65_536]);
+    let mut compressed = first;
+    compressed.extend(gzip(&payload[65_536..]));
+    let run = |wire: Vec<u8>, limit, budget, pool: Arc<body_admission::Budget>| async move {
+        let chunks: Vec<_> = wire
+            .chunks(7)
+            .map(|chunk| Ok::<_, Infallible>(Frame::data(Bytes::copy_from_slice(chunk))))
+            .collect();
+        let mut body = StreamBody::new(futures_util::stream::iter(chunks));
+        compressed_body::gzip(&mut body, limit, &pool, budget, direct_output).await
+    };
+    let pool = Arc::<body_admission::Budget>::default();
+    let tight = (320 << 10) + payload.len() + 16;
+    let (decoded, charge) = run(compressed.clone(), 32 << 20, tight, pool.clone())
+        .await
+        .unwrap();
+    assert_eq!(decoded.as_ref(), payload);
+    assert_eq!(pool.used(), charge.amount);
+    assert_eq!(
+        serde_json::to_value(pool.usage()).unwrap()["reservedBytes"],
+        charge.amount
+    );
+    assert!(charge.amount < 128 << 10);
+    drop((decoded, charge));
+    assert_eq!(pool.used(), 0);
+
+    let (decoded, charge) = run(compressed.clone(), payload.len(), tight, pool.clone())
+        .await
+        .unwrap();
+    assert_eq!(decoded.as_ref(), payload);
+    drop((decoded, charge));
+
+    assert!(matches!(
+        run(compressed.clone(), payload.len() - 1, 1 << 20, pool.clone()).await,
+        Err(Failure::Buffer)
+    ));
+    assert!(matches!(
+        run(compressed.clone(), 32 << 20, 350 << 10, pool.clone()).await,
+        Err(Failure::Budget)
+    ));
+    let usage = serde_json::to_value(pool.usage()).unwrap();
+    assert_eq!(usage["reservedBytes"], 0);
+    assert_eq!(usage["gzipOutputRejections"], 1);
+    assert_eq!(usage["gzipScratchRejections"], 0);
+    assert_eq!(usage["gzipFrameRejections"], 0);
+    let truncated = compressed[..compressed.len() - 1].to_vec();
+    let mut trailing = compressed.clone();
+    trailing.push(0);
+    let checksum = compressed.len() - 8;
+    compressed[checksum] ^= 0x80;
+    for invalid in [compressed, truncated, trailing, Vec::new()] {
+        assert!(matches!(
+            run(invalid, 32 << 20, 1 << 20, pool.clone()).await,
+            Err(Failure::Encoding)
+        ));
+    }
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
+fn unix_peer_uses_proxy_identity_without_trusting_tcp() {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-forwarded-for", HeaderValue::from_static("192.0.2.10"));
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let tcp = IngressPeer::Tcp(loopback);
+    assert!(!tcp.trusted(&[]));
+    assert_eq!(tcp.client_ip(&headers, &[]), loopback);
+    assert!(IngressPeer::Unix.trusted(&[]));
+    assert_eq!(
+        IngressPeer::Unix.client_ip(&headers, &[]),
+        "192.0.2.10".parse::<IpAddr>().unwrap()
+    );
+}
+
+#[test]
+fn a_proxy_protocol_connection_replaces_what_the_client_wrote() {
+    let certificates = CertificateHeaders::default();
+    let proxies: Vec<ipnet::IpNet> = vec!["127.0.0.1/32".parse().unwrap()];
+    let peer = IngressPeer::Tcp(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let spoofed = || {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("x-forwarded-for", "192.0.2.66"),
+            ("x-forwarded-proto", "https"),
+            ("forwarded", "for=192.0.2.66"),
+            ("x-client-cert-subject-dn", "CN=Mallory"),
+            ("x-client-cert-verify", "SUCCESS"),
+        ] {
+            headers.insert(name, HeaderValue::from_static(value));
+        }
+        headers
+    };
+
+    // A connection without a header is the loopback peer's own, whatever the client claims.
+    let mut headers = spoofed();
+    Proxied(None).rewrite(&mut headers, &certificates);
+    assert_eq!(headers.len(), 0);
+    assert_eq!(peer.client_ip(&headers, &proxies), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert!(certificates.template_certificate(&headers).is_none());
+
+    // With one, only the front's assertions survive, under the configured header names.
+    let mut headers = spoofed();
+    let header = proxy_protocol::Header {
+        source: Some("203.0.113.7".parse().unwrap()),
+        tls: true,
+        verified: true,
+        certificate: [Some("CN=Alice,O=Lab".into()), Some("CN=CA".into()), Some("AB12".into()), None],
+    };
+    Proxied(Some(Arc::new(header))).rewrite(&mut headers, &certificates);
+    assert_eq!(peer.client_ip(&headers, &proxies), "203.0.113.7".parse::<IpAddr>().unwrap());
+    assert_eq!(headers["x-forwarded-proto"], "https");
+    assert!(!headers.contains_key("forwarded"));
+    assert!(certificates.matches_verified(&headers, &["CN=CA".into()], &["Alice".into()], &[]));
+    assert_eq!(certificates.template_certificate(&headers).unwrap().thumbprint, "AB12");
+
+    // A certificate the front could not verify is passed on, but not as verified.
+    let mut headers = spoofed();
+    let header = proxy_protocol::Header {
+        source: None,
+        tls: true,
+        verified: false,
+        certificate: [Some("CN=Alice".into()), None, None, None],
+    };
+    Proxied(Some(Arc::new(header))).rewrite(&mut headers, &certificates);
+    assert!(!headers.contains_key("x-forwarded-for"));
+    assert!(!certificates.matches_verified(&headers, &[], &[], &[]));
+}
+
+#[test]
+fn deflate_validates_the_checksum_and_bounds_the_decoded_body() {
+    let mut writer = ZlibEncoder::new(Vec::new(), Compression::fast());
+    writer.write_all(b"payload").unwrap();
+    let mut encoded = writer.finish().unwrap();
+    let coding = ContentEncoding::Deflate;
+    assert_eq!(coding.decompress(&encoded, 7).unwrap().as_ref(), b"payload");
+    assert!(matches!(
+        coding.decompress(&encoded, 6),
+        Err(Failure::Buffer)
+    ));
+    let mut prefix = Vec::new();
+    assert_eq!(coding.decode_prefix(&encoded, 3, &mut prefix).unwrap(), 3);
+    assert_eq!(prefix, b"pay");
+    *encoded.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        coding.decompress(&encoded, 7),
+        Err(Failure::Encoding)
+    ));
+}
+
+#[tokio::test]
+async fn a_deflate_response_is_charged_as_it_decodes_and_waits_for_room() {
+    let payload = (0..5_000_000u32).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+    let mut writer = ZlibEncoder::new(Vec::new(), Compression::fast());
+    writer.write_all(&payload).unwrap();
+    let wire = Bytes::from(writer.finish().unwrap());
+    let coding = ContentEncoding::Deflate;
+
+    let pool = Arc::<body_admission::Budget>::default();
+    let (decoded, charge) =
+        compressed_body::decode(coding, wire.clone(), 8 << 20, &pool, 64 << 20)
+            .await
+            .unwrap();
+    assert_eq!(decoded.as_ref(), payload);
+    assert_eq!(charge.amount, payload.len().next_multiple_of(4096));
+    assert_eq!(pool.used(), charge.amount);
+    drop((decoded, charge));
+    assert_eq!(pool.used(), 0);
+    assert!(matches!(
+        compressed_body::decode(coding, wire.clone(), payload.len() - 1, &pool, 64 << 20).await,
+        Err(Failure::Buffer)
+    ));
+    // Without a queue there is no wait, so a budget smaller than the body refuses it.
+    assert!(matches!(
+        compressed_body::decode(coding, wire.clone(), 8 << 20, &pool, 4 << 20).await,
+        Err(Failure::Budget)
+    ));
+    assert_eq!(pool.used(), 0);
+
+    // With requests refused at once, the response still waits for another exchange to finish.
+    let pool = Arc::new(body_admission::Budget::new(Duration::ZERO));
+    let held = pool.try_charge(60 << 20, 64 << 20).unwrap();
+    let decoding = tokio::spawn({
+        let pool = pool.clone();
+        let wire = wire.clone();
+        async move { compressed_body::decode(coding, wire, 8 << 20, &pool, 64 << 20).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!decoding.is_finished());
+    drop(held);
+    let (decoded, charge) = decoding.await.unwrap().unwrap();
+    assert_eq!(decoded.len(), payload.len());
+    drop((decoded, charge));
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
+fn buffer_charge_lives_until_the_last_forwarded_clone_is_released() {
+    let pool = Arc::<AtomicUsize>::default();
+    let charge = Charge::new(&pool, 3, 5).unwrap();
+    assert!(Charge::new(&pool, 3, 5).is_none());
+    let forwarded = Bytes::from_owner(ChargedBytes {
+        bytes: Bytes::from_static(b"abc"),
+        _charge: charge,
+    });
+    let clone = forwarded.clone();
+    drop(forwarded);
+    assert_eq!(pool.load(Relaxed), 3);
+    drop(clone);
+    assert_eq!(pool.load(Relaxed), 0);
+}
+
+#[tokio::test]
+async fn control_requires_verified_artifacts_and_reuses_them_after_activation() {
+    use hyper::header::AUTHORIZATION;
+    use sha2::{Digest, Sha256};
+    use std::{convert::Infallible, sync::atomic::AtomicU8};
+
+    let artifact = json!({"kind":"json-schema","defs":{"schema":{"type":["string"]}},
+        "operations":{"write":{"state":"ok","request":{"required":true,"content":{"application/json":"schema"}}}}}).to_string();
+    let hash = format!("sha256:{:x}", Sha256::digest(artifact.as_bytes()));
+    let document = json!({"config":{"configVersion":6,"digest":"test-snapshot",
+        "settings":{"maxBodyBytes":1024,"blockingBufferBudgetBytes":2048,"maxConcurrentRequests":16},
+        "limits":{"xml":{"maxBytes":1024,"maxElements":16,"maxDepth":8},"validation":{"maxBodyBytes":1024}},
+        "routes":[{"kind":"rest","host":"*","basePath":"/test","lifecycle":"active",
+            "policy":{"rewrite":{"stripBasePath":true},"validate":{"request":"blocking","response":"disabled","body":true,
+                "always":{"maxBodyBytes":512,"maxDepth":8,"contentType":["application/json"],
+                    "json":{"duplicateKeys":"reject","maxArrayLength":16},"xml":{"maxElements":16}}}},
+            "backend":{"pool":[{"url":"http://127.0.0.1:1234"}],"tls":{"mode":"verify"}},
+            "operations":[{"id":"write","method":"POST","template":"/write"}],
+            "artifacts":[{"kind":"json-schema","digest":hash}]}]}}).to_string();
+    let socket = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let address = socket.local_addr().unwrap();
+    let scenario = Arc::new(AtomicU8::new(0));
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let server = tokio::spawn({
+        let scenario = scenario.clone();
+        let downloads = downloads.clone();
+        async move {
+            loop {
+                let (stream, _) = socket.accept().await.unwrap();
+                let scenario = scenario.clone();
+                let downloads = downloads.clone();
+                let artifact = artifact.clone();
+                let document = document.clone();
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(|request: Request<Incoming>| {
+                        let scenario = &scenario;
+                        let downloads = &downloads;
+                        let artifact = &artifact;
+                        let document = &document;
+                        async move {
+                            assert_eq!(request.headers()[AUTHORIZATION], "Bearer local-test-token");
+                            let reply = if request.uri().path() == "/api/gateway/poll" {
+                                let state = scenario.load(Relaxed);
+                                let raw =
+                                    collect(&mut request.into_body(), 4096, true).await.unwrap();
+                                let poll: Value = serde_json::from_slice(&raw).unwrap();
+                                assert_eq!(poll["wireVersion"], 6);
+                                match state {
+                                    3 => {
+                                        response(Status::FORBIDDEN, "application/json", "{}".into())
+                                    }
+                                    2 => {
+                                        assert_eq!(
+                                            poll["instance"]["activeDigest"],
+                                            "test-snapshot"
+                                        );
+                                        response(
+                                            Status::OK,
+                                            "application/json",
+                                            r#"{"unchanged":true}"#.into(),
+                                        )
+                                    }
+                                    _ => response(
+                                        Status::OK,
+                                        "application/json",
+                                        document.clone().into(),
+                                    ),
+                                }
+                            } else {
+                                downloads.fetch_add(1, Relaxed);
+                                let bytes = if scenario.load(Relaxed) == 0 {
+                                    "{}"
+                                } else {
+                                    artifact
+                                };
+                                response(
+                                    Status::OK,
+                                    "application/json",
+                                    Bytes::copy_from_slice(bytes.as_bytes()),
+                                )
+                            };
+                            Ok::<_, Infallible>(reply)
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        }
+    });
+    let mut control = Control::new(
+        format!("http://{address}"),
+        HeaderValue::from_static("Bearer local-test-token"),
+        "test".into(),
+        "test-run".into(),
+        ControlClient::Http(client()),
+    );
+    assert!(
+        matches!(control.poll("", 0, None).await, Err(ControlError::Retry(reason)) if reason == "artifact digest mismatch")
+    );
+    scenario.store(1, Relaxed);
+    let active = control.poll("", 0, None).await.unwrap().unwrap();
+    assert_eq!(active.supported, 1);
+    assert_eq!(
+        control.poll("", 0, None).await.unwrap().unwrap().digest,
+        active.digest
+    );
+    scenario.store(2, Relaxed);
+    assert!(
+        control
+            .poll(&active.digest, 0, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(downloads.load(Relaxed), 2);
+    scenario.store(3, Relaxed);
+    assert!(matches!(
+        control.poll(&active.digest, 0, None).await,
+        Err(ControlError::Revoked)
+    ));
+    server.abort();
+    check_rejected_upload(active).await;
+}
+
+async fn check_rejected_upload(snapshot: Snapshot) {
+    use std::convert::Infallible;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        sync::Notify,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let started = Arc::new(Notify::new());
+    let server = tokio::spawn({
+        let started = started.clone();
+        async move {
+            let (socket, peer) = listener.accept().await.unwrap();
+            let gateway = Gateway {
+                active: ArcSwapOption::new(Some(Arc::new(snapshot))),
+                bytes: Arc::default(),
+                body_buffers: None,
+                gzip_direct_output: false,
+                write_stall: Duration::from_secs(30),
+                in_flight: Arc::default(),
+                requests_total: AtomicUsize::new(0),
+                id: AtomicUsize::new(0),
+                run_id: "upload-regression".into(),
+                name: "upload-regression".into(),
+                log: None,
+                telemetry: Arc::default(),
+                client: client(),
+                optimized: true,
+                require_full_coverage: true,
+                trusted_proxies: Vec::new(),
+                unix_ingress: false,
+                cert_headers: CertificateHeaders::default(),
+                identity: IdentityTransport::new(None),
+                counters: Arc::default(),
+                streams: Arc::default(),
+                stream_access: watch::channel(streaming::Access::default()).0,
+                serving_from_cache: AtomicBool::new(false),
+                failures: std::array::from_fn(|_| AtomicUsize::new(0)),
+                warning: Arc::default(),
+            };
+            let service = hyper::service::service_fn(|request| async {
+                started.notify_one();
+                Ok::<_, Infallible>(gateway.handle(request, IngressPeer::Tcp(peer.ip())).await)
+            });
+            http1::Builder::new()
+                .serve_connection(TokioIo::new(socket), service)
+                .await
+        }
+    });
+    let mut socket = TcpStream::connect(address).await.unwrap();
+    socket.write_all(b"POST /test/write HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 600\r\nX-Request-Id: upload-test\r\nConnection: close\r\n\r\n").await.unwrap();
+    socket.write_all(&[b'x'; 300]).await.unwrap();
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    let mut result = Vec::new();
+    assert!(
+        timeout(Duration::from_millis(50), socket.read_u8())
+            .await
+            .is_err()
+    );
+    socket.write_all(&[b'x'; 300]).await.unwrap();
+    timeout(Duration::from_secs(2), socket.read_to_end(&mut result))
+        .await
+        .unwrap()
+        .unwrap();
+    let result = String::from_utf8(result).unwrap();
+    assert!(result.starts_with("HTTP/1.1 413 "), "{result}");
+    assert!(result.contains("x-request-id: upload-test"));
+    server.await.unwrap().unwrap();
+}
+
+async fn local_http<F, Fut>(handler: F) -> (SocketAddr, tokio::task::JoinHandle<()>)
+where
+    F: Fn(Request<Incoming>, SocketAddr) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = Response<Body>> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((socket, peer)) = listener.accept().await {
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |request| {
+                    let reply = handler(request, peer);
+                    async { Ok::<_, std::convert::Infallible>(reply.await) }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await;
+            });
+        }
+    });
+    (address, server)
+}
+
+async fn send(
+    client: &Client,
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    key: Option<&str>,
+    body: &'static str,
+) -> Response<Incoming> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(format!("http://{address}{path}"))
+        .header("authorization", "Bearer must-stay-at-gateway")
+        .header("x-order", "client");
+    if let Some(key) = key {
+        request = request.header("x-subscription-key", key);
+    }
+    if !body.is_empty() {
+        request = request.header("content-type", "application/json");
+    }
+    client
+        .request(
+            request
+                .body(full(Bytes::from_static(body.as_bytes())))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn jwt_algorithms_and_jwks_cache_are_bound_to_the_registered_issuer() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as b64};
+    use bearer::{JwksCache, Jwt};
+    use ring::{
+        rand::SystemRandom,
+        signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair},
+    };
+
+    let random = SystemRandom::new();
+    let algorithm = &ECDSA_P256_SHA256_FIXED_SIGNING;
+    let key = EcdsaKeyPair::generate_pkcs8(algorithm, &random).unwrap();
+    let key = EcdsaKeyPair::from_pkcs8(algorithm, key.as_ref(), &random).unwrap();
+    let point = key.public_key().as_ref();
+    let jwks = json!({"keys":[{"kid":"test-key","kty":"EC","crv":"P-256","alg":"ES256",
+        "x":b64.encode(&point[1..33]),"y":b64.encode(&point[33..])}]})
+    .to_string();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (endpoint, server) = local_http({
+        let calls = calls.clone();
+        move |request, _| {
+            assert_eq!(request.uri().path(), "/keys");
+            let body = jwks.clone();
+            calls.fetch_add(1, Relaxed);
+            async move { response(Status::OK, "application/json", body.into()) }
+        }
+    })
+    .await;
+    let issuers = serde_json::from_value(json!({"demo":{
+        "issuer":"urn:test","jwksUrl":format!("http://{endpoint}/keys"),
+        "algorithms":["ES256","RS256","RS384","RS512","PS256","ES384"],
+        "audienceDefault":["test-api"]
+    }}))
+    .unwrap();
+    let mut keys = JwksCache::default();
+    let with_scope = Jwt::compile(
+        &json!({"issuerRef":"demo","requiredScopes":["read"]}),
+        &issuers,
+        60,
+        &mut keys,
+    )
+    .unwrap();
+    let other = Jwt::compile(
+        &json!({"issuerRef":"demo","requiredScopes":["write"]}),
+        &issuers,
+        60,
+        &mut keys,
+    )
+    .unwrap();
+    let authorize_header = |alg: &str| {
+        let protected = json!({"alg":alg,"kid":"test-key"}).to_string();
+        let exp = time::OffsetDateTime::now_utc().unix_timestamp() + 120;
+        let claims =
+            json!({"iss":"urn:test","aud":"test-api","exp":exp,"scope":"read"}).to_string();
+        let message = format!("{}.{}", b64.encode(protected), b64.encode(claims));
+        let signature = key.sign(&random, message.as_bytes()).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!(
+                "Bearer {message}.{}",
+                b64.encode(signature.as_ref())
+            ))
+            .unwrap(),
+        );
+        headers
+    };
+    let transport = IdentityTransport::new(None);
+    let http = client();
+    let valid = authorize_header("ES256");
+    let (allowed, denied) = tokio::join!(
+        with_scope.authorize(&valid, &transport, &http),
+        other.authorize(&valid, &transport, &http),
+    );
+    assert_eq!(allowed.unwrap().scopes, ["read"]);
+    assert_eq!(denied.unwrap_err().0, Status::FORBIDDEN);
+    assert_eq!(calls.load(Relaxed), 1);
+    for wrong in ["none", "RS256", "ES384"] {
+        let mismatch = authorize_header(wrong);
+        assert_eq!(
+            with_scope
+                .authorize(&mismatch, &transport, &http)
+                .await
+                .unwrap_err()
+                .0,
+            Status::UNAUTHORIZED
+        );
+    }
+    assert_eq!(calls.load(Relaxed), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn backend_oauth_shares_cold_fetches_and_old_rejections_keep_new_grants() {
+    use backend_auth::{BackendAuth, TokenClients};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (endpoint, server) = local_http({
+        let calls = calls.clone();
+        move |request, _| {
+            let calls = calls.clone();
+            async move {
+                assert_eq!(request.method(), "POST");
+                assert_eq!(
+                    request.headers()[header::AUTHORIZATION],
+                    "Basic dXNlcjpwYXNz"
+                );
+                let mut body = request.into_body();
+                assert_eq!(
+                    collect(&mut body, 1024, true).await.unwrap(),
+                    "grant_type=client_credentials&scope=write+test"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let generation = calls.fetch_add(1, Relaxed) + 1;
+                if generation == 3 {
+                    return response(Status::SERVICE_UNAVAILABLE, "application/json", "{}".into());
+                }
+                response(
+                    Status::OK,
+                    "application/json",
+                    json!({"access_token":format!("token-{generation}")})
+                        .to_string()
+                        .into(),
+                )
+            }
+        }
+    })
+    .await;
+    let refs = serde_json::from_value(json!({"tokenProviders":{"demo":{
+        "tokenUrl":format!("http://{endpoint}/token"),"grant":"client_credentials",
+        "scope":"write test","credential":"user:pass"
+    }}}))
+    .unwrap();
+    let mut clients = TokenClients::new();
+    let default_scope = BackendAuth::compile(
+        &json!({
+            "type":"oauth2-client-credentials","tokenProviderRef":"demo"
+        }),
+        &refs,
+        false,
+        &mut clients,
+    )
+    .unwrap()
+    .unwrap();
+    let explicit_scope = BackendAuth::compile(
+        &json!({
+            "type":"oauth2-client-credentials","tokenProviderRef":"demo","scope":"write test"
+        }),
+        &refs,
+        false,
+        &mut clients,
+    )
+    .unwrap()
+    .unwrap();
+    let a = default_scope.oauth().unwrap();
+    let b = explicit_scope.oauth().unwrap();
+    let transport = IdentityTransport::new(None);
+    let http = client();
+    let get_a = || a.token(&transport, &http);
+    let get_b = || b.token(&transport, &http);
+    let (first, shared, other) = tokio::join!(get_a(), get_b(), get_a());
+    let first = first.unwrap();
+    assert!(Arc::ptr_eq(&first, &shared.unwrap()));
+    assert!(Arc::ptr_eq(&first, &other.unwrap()));
+    assert_eq!(first.header, "Bearer token-1");
+    a.reject(Status::UNAUTHORIZED, &first);
+    let second = get_b().await.unwrap();
+    assert_eq!(second.header, "Bearer token-2");
+    a.reject(Status::FORBIDDEN, &first);
+    assert!(Arc::ptr_eq(&second, &get_a().await.unwrap()));
+    a.reject(Status::OK, &second);
+    assert!(Arc::ptr_eq(&second, &get_b().await.unwrap()));
+    a.reject(Status::FORBIDDEN, &second);
+    let (failed, shared) = tokio::join!(get_a(), get_b());
+    assert!(failed.is_err() && shared.is_err());
+    assert_eq!(calls.load(Relaxed), 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn rest_policies_and_coverage_follow_live_snapshots() {
+    use sha2::{Digest, Sha256};
+    use tokio::sync::Notify;
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (origin, origin_server) = local_http({
+        let (entered, release, calls) = (entered.clone(), release.clone(), calls.clone());
+        move |request, _| {
+            let (entered, release, calls) = (entered.clone(), release.clone(), calls.clone());
+            async move {
+                calls.fetch_add(1, Relaxed);
+                assert!(request.headers().get("authorization").is_none());
+                assert!(request.headers().get("x-subscription-key").is_none());
+                assert_eq!(
+                    request
+                        .headers()
+                        .get_all("x-order")
+                        .iter()
+                        .collect::<Vec<_>>(),
+                    ["set", "append"]
+                );
+                let uri = request.uri().to_string();
+                if uri.ends_with("/paused?who=caller") {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                if uri.ends_with("/slow") {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let body = if request.method() == "HEAD" {
+                    Bytes::new()
+                } else {
+                    uri.into()
+                };
+                response(Status::OK, "text/plain", body)
+            }
+        }
+    })
+    .await;
+
+    let artifact = json!({"kind":"json-schema","defs":{"text":{"type":["string"]}},
+        "operations":{
+            "template":{"state":"no-schema"},
+            "literal":{"state":"ok","request":{"required":true,"content":{"application/json":"text"}}},
+            "read":{"state":"no-schema"},
+            "head":{"state":"no-schema"}
+        }
+    }).to_string();
+    let hash = format!("sha256:{:x}", Sha256::digest(artifact.as_bytes()));
+    let json_key = |key: &str| format!("sha256:{:x}", Sha256::digest(key.as_bytes()));
+    let document = json!({"configVersion":6,
+        "settings":{"maxBodyBytes":1024,"blockingBufferBudgetBytes":4096,"maxConcurrentRequests":16},
+        "limits":{"xml":{"maxBytes":1024,"maxElements":16,"maxDepth":8},"validation":{"maxBodyBytes":1024}},
+        "subscriptions":[{"productId":"allowed","keyHashes":[json_key("good+key")]},
+                        {"productId":"other","keyHashes":[json_key("other-key")]}],
+        "routes":[{"kind":"rest","host":"*","basePath":"/rest","lifecycle":"published",
+            "productIds":["allowed"],
+            "policy":{
+                "rewrite":{"stripBasePath":false},
+                "auth.subscriptionKey":{"in":"header","name":"x-subscription-key"},
+                "headers.request":{"remove":["x-order"],"set":{"X-Order":"set"},
+                    "append":{"X-Order":"append"},"skip":{"X-Order":"skip"}},
+                "headers.response":{"set":{"X-Policy":"original"}},
+                "timeoutMs":1000,
+                "operations[\"literal\"].validate":{"request":"blocking"},
+                "operations[\"head\"].timeoutMs":10,
+                "validate":{"request":"disabled","response":"disabled","body":true,
+                    "always":{"maxBodyBytes":512,"maxDepth":8,"contentType":["application/json"],
+                    "json":{"duplicateKeys":"reject","maxArrayLength":2},"xml":{"maxElements":16}}}},
+            "backend":{"pool":[{"url":format!("http://{origin}/backend")}],"tls":{"mode":"verify"}},
+            "operations":[{"id":"template","method":"POST","template":"/{value}"},
+                {"id":"literal","method":"POST","template":"/literal"},
+                {"id":"read","method":"GET","template":"/slow"},
+                {"id":"head","method":"HEAD","template":"/slow"}],
+            "artifacts":[{"kind":"json-schema","digest":hash}]}]});
+    let versions = Arc::new(AtomicUsize::new(0));
+    let reported_block = Arc::new(Notify::new());
+    let (control, control_server) = local_http({
+        let versions = versions.clone();
+        let reported_block = reported_block.clone();
+        move |request, _| {
+            assert_eq!(request.headers()["authorization"], "Bearer test-control");
+            let versions = versions.clone();
+            let reported_block = reported_block.clone();
+            let mut document = document.clone();
+            let artifact = artifact.clone();
+            async move {
+                if request.uri().path() != "/api/gateway/poll" {
+                    return response(Status::OK, "application/json", artifact.into());
+                }
+                let phase = versions.load(Relaxed);
+                let digest = format!("phase-{phase}");
+                let raw = collect(&mut request.into_body(), 4096, true).await.unwrap();
+                let poll: Value = serde_json::from_slice(&raw).unwrap();
+                assert!(
+                    poll["instance"]["startedAt"]
+                        .as_str()
+                        .is_some_and(|s| s.ends_with('Z'))
+                );
+                if phase == 1
+                    && poll["instance"]["activationBlocked"]
+                        == "Rust coverage: 0 unsupported routes, 1 unsupported operations"
+                {
+                    assert!(poll["instance"]["requestsTotal"].as_u64().unwrap() >= 8);
+                    reported_block.notify_one();
+                }
+                if poll["instance"]["activeDigest"] == digest {
+                    return response(
+                        Status::OK,
+                        "application/json",
+                        r#"{"unchanged":true}"#.into(),
+                    );
+                }
+                document["digest"] = json!(digest);
+                if phase > 0 {
+                    document["routes"][0]["policy"]["headers.response"]["set"]["X-Policy"] =
+                        json!("updated");
+                    document["routes"][0]["policy"]["auth.subscriptionKey"] =
+                        json!({"in":"query","name":"key"});
+                }
+                if phase == 1 {
+                    document["routes"][0]["lifecycle"] = json!("deprecated");
+                    document["routes"][0]["sunsetAt"] = json!("2027-01-03T02:03:04+01:00");
+                    document["routes"][0]["backend"] = json!({
+                        "rule":"round-robin",
+                        "pool":[{"url":format!("http://{origin}/backend"),"weight":2},
+                                {"url":format!("http://{origin}/secondary")}],
+                        "tls":{"mode":"verify"}
+                    });
+                    document["routes"][0]["policy"]["operations[\"literal\"].validate"] =
+                        json!({"request":"future-mode"});
+                }
+                if phase == 2 {
+                    document["subscriptions"][0]["keyHashes"] = json!([]);
+                }
+                response(
+                    Status::OK,
+                    "application/json",
+                    json!({"config":document}).to_string().into(),
+                )
+            }
+        }
+    })
+    .await;
+    let gateway = Arc::new(Gateway {
+        active: ArcSwapOption::empty(),
+        bytes: Arc::default(),
+        body_buffers: Some(Arc::default()),
+        gzip_direct_output: false,
+                write_stall: Duration::from_secs(30),
+        in_flight: Arc::default(),
+        requests_total: AtomicUsize::new(0),
+        id: AtomicUsize::new(0),
+        run_id: "live-policies".into(),
+        name: "live-policies".into(),
+        log: None,
+        telemetry: Arc::default(),
+        client: client(),
+        optimized: true,
+        require_full_coverage: true,
+        trusted_proxies: Vec::new(),
+        unix_ingress: false,
+        cert_headers: CertificateHeaders::default(),
+        identity: IdentityTransport::new(None),
+        counters: Arc::default(),
+        streams: Arc::default(),
+        stream_access: watch::channel(streaming::Access::default()).0,
+        serving_from_cache: AtomicBool::new(false),
+        failures: std::array::from_fn(|_| AtomicUsize::new(0)),
+        warning: Arc::default(),
+    });
+    let polls = tokio::spawn({
+        let gateway = gateway.clone();
+        async move {
+            gateway
+                .poll(
+                    Control::new(
+                        format!("http://{control}"),
+                        HeaderValue::from_static("Bearer test-control"),
+                        "test".into(),
+                        gateway.run_id.clone(),
+                        ControlClient::Http(client()),
+                    ),
+                    Duration::from_millis(10),
+                )
+                .await;
+        }
+    });
+    let (address, gateway_server) = local_http({
+        let gateway = gateway.clone();
+        move |request, peer| {
+            let gateway = gateway.clone();
+            async move { gateway.handle(request, IngressPeer::Tcp(peer.ip())).await }
+        }
+    })
+    .await;
+    let requester = client();
+    let wait = |phase: usize| {
+        let requester = requester.clone();
+        async move {
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let mut reply = send(&requester, address, "GET", "/readyz", None, "").await;
+                    let status = reply.status();
+                    let body = collect(reply.body_mut(), 4096, true).await.unwrap();
+                    let health: Value = serde_json::from_slice(&body).unwrap();
+                    if health["configDigest"] == format!("phase-{phase}") {
+                        assert_eq!(health["runId"], "live-policies");
+                        break (status, health);
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(wait(0).await.0, Status::OK);
+    for (key, status) in [
+        (None, Status::UNAUTHORIZED),
+        (Some("other-key"), Status::FORBIDDEN),
+    ] {
+        assert_eq!(
+            send(&requester, address, "POST", "/rest/example", key, "[]")
+                .await
+                .status(),
+            status
+        );
+    }
+    for (path, body) in [
+        ("/rest/literal", "[]"),
+        ("/rest/example", r#"{"a":1,"\u0061":2}"#),
+        ("/rest/example", "[1,2,3]"),
+    ] {
+        assert_eq!(
+            send(&requester, address, "POST", path, Some("good+key"), body)
+                .await
+                .status(),
+            Status::BAD_REQUEST
+        );
+    }
+    assert_eq!(calls.load(Relaxed), 0);
+    assert_eq!(
+        send(
+            &requester,
+            address,
+            "HEAD",
+            "/rest/slow",
+            Some("good+key"),
+            ""
+        )
+        .await
+        .status(),
+        Status::GATEWAY_TIMEOUT
+    );
+    assert_eq!(
+        send(
+            &requester,
+            address,
+            "GET",
+            "/rest/slow",
+            Some("good+key"),
+            ""
+        )
+        .await
+        .status(),
+        Status::OK
+    );
+    let in_flight = tokio::spawn({
+        let requester = requester.clone();
+        async move {
+            send(
+                &requester,
+                address,
+                "POST",
+                "/rest/paused?who=caller",
+                Some("good+key"),
+                "[]",
+            )
+            .await
+        }
+    });
+    timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    versions.store(1, Relaxed);
+    let (status, health) = wait(1).await;
+    assert_eq!(status, Status::SERVICE_UNAVAILABLE);
+    assert_eq!(health["supportedRoutes"], 1);
+    assert_eq!(health["unsupportedRoutes"], 0);
+    assert_eq!(health["unsupportedOperations"], 1);
+    timeout(Duration::from_secs(2), reported_block.notified())
+        .await
+        .unwrap();
+    release.notify_one();
+    let original = in_flight.await.unwrap();
+    assert_eq!(original.headers()["x-policy"], "original");
+    assert!(!original.headers().contains_key("deprecation"));
+    let rejected = send(
+        &requester,
+        address,
+        "POST",
+        "/rest/literal?key=good%2Bkey",
+        None,
+        "[]",
+    )
+    .await;
+    assert_eq!(rejected.status(), Status::SERVICE_UNAVAILABLE);
+    assert_eq!(rejected.headers()["deprecation"], "true");
+    assert_eq!(
+        rejected.headers()["sunset"],
+        "Sun, 03 Jan 2027 01:03:04 GMT"
+    );
+    let mut new_request = send(
+        &requester,
+        address,
+        "POST",
+        "/rest/example?%6bey=good%2Bkey&key=also-private&who=caller",
+        None,
+        "[]",
+    )
+    .await;
+    assert_eq!(new_request.status(), Status::OK);
+    assert_eq!(new_request.headers()["x-policy"], "updated");
+    assert_eq!(new_request.headers()["deprecation"], "true");
+    assert_eq!(
+        collect(new_request.body_mut(), 4096, true).await.unwrap(),
+        "/backend/rest/example?who=caller"
+    );
+    for selected in ["/secondary", "/backend"] {
+        let mut reply = send(
+            &requester,
+            address,
+            "POST",
+            "/rest/example?key=good%2Bkey",
+            None,
+            "[]",
+        )
+        .await;
+        assert_eq!(reply.status(), Status::OK);
+        assert_eq!(
+            collect(reply.body_mut(), 4096, true).await.unwrap(),
+            format!("{selected}/rest/example")
+        );
+    }
+    versions.store(2, Relaxed);
+    assert_eq!(wait(2).await.0, Status::OK);
+    assert_eq!(
+        send(
+            &requester,
+            address,
+            "POST",
+            "/rest/example?key=good%2Bkey",
+            None,
+            "[]"
+        )
+        .await
+        .status(),
+        Status::UNAUTHORIZED
+    );
+    assert_eq!(calls.load(Relaxed), 6);
+    polls.abort();
+    gateway_server.abort();
+    control_server.abort();
+    origin_server.abort();
+}

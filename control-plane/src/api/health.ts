@@ -1,10 +1,6 @@
-import { badRequest, json, requireUser, Router, type App, type Ctx } from "../router.ts";
-import {
-  createSynthetics,
-  SYNTHETICS_RANGE_KEYS,
-  type SyntheticsProvider,
-  type SyntheticsRange,
-} from "../synthetics.ts";
+import type { SyntheticsRange } from "../../../shared/health.ts";
+import { badRequest, json, READ, Router, type App, type Ctx } from "../router.ts";
+import { createSynthetics, SYNTHETICS_RANGE_KEYS, type SyntheticsProvider } from "../synthetics.ts";
 import { UptimeMonitor } from "../uptime.ts";
 
 /**
@@ -57,8 +53,7 @@ function rangeOf(ctx: Ctx): SyntheticsRange {
 }
 
 export function registerHealthRoutes(router: Router): void {
-  router.add("GET", "/api/health/uptime", "session", async (ctx) => {
-    requireUser(ctx);
+  router.add("GET", "/api/health/uptime", READ, async (ctx) => {
     const monitor = uptimeMonitorFor(ctx.app);
     const snapshot = monitor.snapshot();
     /*
@@ -76,8 +71,8 @@ export function registerHealthRoutes(router: Router): void {
     return json(snapshot);
   });
 
-  router.add("GET", "/api/health/synthetics", "session", async (ctx) => {
-    const user = requireUser(ctx);
+  router.add("GET", "/api/health/synthetics", READ, async (ctx) => {
+    const user = ctx.user;
     const range = rangeOf(ctx);
     const provider = syntheticsFor(ctx.app);
     // `admin` decides only whether the failure *text* comes back; the strips themselves are the

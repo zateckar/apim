@@ -51,6 +51,8 @@ control-plane/  API, SQLite, migrations, promotion, jobs, telemetry and quota ag
                 the directory
 data-plane/     config poll, route table, the request pipeline, validation, rate limit, quota,
                 backend pool and breaker, response cache, stream registry, counters, trust store
+data-plane-rust/ the production gateway: the same config contract in Rust (Tokio, hyper, rustls);
+                its own `cargo test`; data-plane/ remains only until the tests move to it
 ui/             React + Vite SPA, served by the control plane
                 ui/src/App.tsx        signing in, and the session every screen is handed
                 ui/src/lib/routes.ts  the one route table: every address, title, purpose, nav entry
@@ -60,13 +62,13 @@ ui/             React + Vite SPA, served by the control plane
                 ui/src/views/         the plainer screens the shell embeds
                 ui/src/lib/           glossary · status · capabilities · attention · changelog
 docker/         one Dockerfile per plane; one docker-compose.<plane>.yml each, at the root
-tools/          the local upstreams (REST/SOAP/SSE/WebSocket, MCP, A2A) and the two load harnesses
-scripts/        seed · stack · demo · mint-instance · schedule-perf
+tools/          the local upstreams (REST/SOAP/SSE/WebSocket, MCP, A2A, Kafka REST)
+scripts/        seed · stack · demo · mint-instance
 test/           bun test — control plane, data plane, shared
 ui/test/        bun test — the parts of the interface that are decisions rather than markup
 e2e/            Playwright — read-only smoke tests against a running stack
 formal/         Lean 4 — the lifecycle state machines, modelled and proved (`lake build`)
-reports/        generated measurements: perf and capacity
+reports/        gateway-capacity.md, the one kept measurement; anything else here is ignored
 openspec/       the behavioural source of truth (see above)
 README.md       the operator's half — running, deploying, sizing, backup, upgrade, CI
 ```

@@ -6,7 +6,7 @@ import type { App } from "./router.ts";
 /** The dev provider's two applications. They live with the directory; this is the name history used. */
 export const SEED_APPLICATIONS = DEV_APPLICATIONS;
 
-/** The fleet the demo and the load harness expect: two in DEV, one each in TEST and PROD. */
+/** The fleet the demo expects: two in DEV, one each in TEST and PROD. */
 export const SEED_FLEET: Array<{ environment: string; name: string; port: number }> = [
   { environment: "dev", name: "dev-1", port: 8081 },
   { environment: "dev", name: "dev-2", port: 8082 },

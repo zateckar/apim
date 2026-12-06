@@ -87,6 +87,8 @@ control-plane/  API, SQLite, migrations, promotion, jobs, telemetry and quota ag
                 the directory
 data-plane/     config poll, route table, the request pipeline, validation, rate limit, quota,
                 backend pool and breaker, response cache, stream registry, counters, trust store
+data-plane-rust/ the production gateway: the same config contract in Rust (Tokio, hyper, rustls);
+                its own `cargo test`; data-plane/ remains only until the tests move to it
 ui/             React + Vite SPA, served by the control plane
                 ui/src/App.tsx        signing in, and the session every screen is handed
                 ui/src/screens.tsx    which component answers which route id
@@ -95,12 +97,12 @@ ui/             React + Vite SPA, served by the control plane
                 ui/src/views/         the plainer screens the shell embeds
                 ui/src/lib/           routes · glossary · status · capabilities · attention · datetime
 docker/         one Dockerfile per plane; one docker-compose.<plane>.yml each, at the root
-tools/          the local upstreams (REST/SOAP/SSE/WebSocket, MCP, A2A) and the two load harnesses
-scripts/        seed · stack · demo · mint-instance · schedule-perf
+tools/          the local upstreams (REST/SOAP/SSE/WebSocket, MCP, A2A, Kafka REST)
+scripts/        seed · stack · demo · mint-instance
 test/           bun test — control plane, data plane, shared
 ui/test/        bun test — the parts of the interface that are decisions rather than markup
 e2e/            Playwright — read-only smoke tests against a running stack
-reports/        generated measurements: perf and capacity
+reports/        gateway-capacity.md, the one kept measurement; anything else here is ignored
 openspec/       the behavioural source of truth, and the only one
 README.md       the operator's half — running, deploying, sizing, backup, upgrade, CI
 CHANGELOG.md    the portal's version and what changed in it — see release-notes-and-changelog
@@ -141,9 +143,7 @@ Modules named by more than one capability spec:
 | `frontend-visual-system` | Tokens, tone vocabulary, and the rules `ui/test/hygiene.test.ts` enforces |
 | `control-plane-surface` | Durable operations, the reconciler, jobs, artifacts, retention |
 | `data-plane-gateway` | The poll, fail-static, the pipeline order, limits, rate limit, quota, cache |
-| `go-gateway-qualification` | The Go comparison instance and its qualified REST and SOAP subset |
-| `rust-gateway-qualification` | The Rust comparison instance, bounded body validation and the matching Go qualification |
-| `gateway-ingress-replay` | Bounded POST recovery across gateway instances under an explicit origin idempotency contract |
+| `rust-gateway-qualification` | The production gateway: its contract, bounded body validation, PROXY protocol ingress |
 | `gateway-settings` | The fleet's operational bounds, set centrally in three layers and applied without a restart |
 | `workspace-api-catalog` | My APIs, the Catalog, visibility, facets, search, ownership |
 | `api-publish-flow` | The three-step wizard and what a publish creates |

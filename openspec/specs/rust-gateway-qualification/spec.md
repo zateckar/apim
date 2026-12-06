@@ -2,8 +2,8 @@
 
 ## Purpose
 
-Define the Rust data plane's supported behavior and compare candidate runtimes using the same API
-estate, gateway CPU allocation, origin and integrity checks.
+Define the supported behavior of the Rust data plane, the production gateway. It is deployed behind
+NGINX `http`; its measured capacity is in `reports/gateway-capacity.md`.
 
 ## Requirements
 
@@ -446,15 +446,6 @@ quota counts in the v6 poll. Applicable operation limits SHALL apply in addition
 - **WHEN** a new subscriber quota key arrives and every stored window still holds unreported admissions or a live fleet count
 - **THEN** the gateway SHALL refuse the exchange with HTTP 503 rather than reset a live window
 - **AND** it SHALL evict only a window that holds no unreported admissions and either has expired or has no fleet count
-
-### Requirement: Reproducible runtime comparison
-
-The qualification SHALL measure identical fixed-rate workloads for Rust and Go on the same WSL estate. The report SHALL state offered, dispatched and successful load, p99, integrity errors and the CPU allocation. It SHALL distinguish successful qualification from untested runtime features.
-
-#### Scenario: Large structured and large compressed payloads
-
-- **WHEN** the runtime is measured against the shared estate
-- **THEN** the comparison includes large JSON, plain and structured SOAP, a 40 MiB SOAP upload and a gzip response with 20 MiB decoded XML
 
 ### Requirement: Verify HTTPS backend identity and isolate client credentials
 

@@ -6,7 +6,7 @@ The primary Linux gateway uses Tokio, Hyper and rustls. The default [Compose dep
 
 Use a dedicated control-plane target for Rust. Monitor `/readyz` and the unsupported route and operation counts in `/healthz` before directing traffic to it. An unsupported change withdraws readiness and reports the coverage failure to the control plane. The new snapshot still applies, and the affected endpoints reject requests before proxying. In-flight requests keep their original snapshot.
 
-Rust accepts MCP and A2A routes that use supported JSON-RPC contracts and gateway policies. Configure SSE passthrough for MCP session access and A2A streaming methods. The JWT verifier supports RSA PKCS#1, RSA-PSS and ECDSA with the SHA-2 algorithms listed in the [Rust gateway contract](../openspec/specs/rust-gateway-qualification/spec.md). Keep the [Bun Compose deployment](../docker-compose.data-plane-bun.yml) available for issuer configurations outside the Rust contract and unsupported contract or policy shapes. [WSL catalog results](../reports/gateway-rust-parity-validation.md) · [Ingress and RPC validation](../reports/gateway-rust-ingress-and-rpc-validation.md)
+Rust accepts MCP and A2A routes that use supported JSON-RPC contracts and gateway policies. Configure SSE passthrough for MCP session access and A2A streaming methods. The JWT verifier supports RSA PKCS#1, RSA-PSS and ECDSA with the SHA-2 algorithms listed in the [Rust gateway contract](../openspec/specs/rust-gateway-qualification/spec.md). Keep the [Bun Compose deployment](../docker-compose.data-plane-bun.yml) available for issuer configurations outside the Rust contract and unsupported contract or policy shapes.
 
 The default container mounts a private snapshot volume at `/var/lib/apim`. Assign one volume per replica, keep its gateway token stable, and restrict host access to both. The saved snapshot is authenticated and contains plaintext configuration secrets and backend certificate material. Monitor `servingFromCache` on `/healthz` after a control-plane outage. Set `GATEWAY_CONFIG_CACHE` to an absolute file path in a private directory when running outside Compose.
 
@@ -26,7 +26,7 @@ These are the measured zero-loss limits for one gateway on four vCPUs. The workl
 mixed estate with blocking validation in both directions, 500 KB to 40 MiB bodies, and 20 % of
 exchanges against a backend that waits 500 ms. Each limit held for a 10-minute soak with no failed
 exchange; the next step up failed within two minutes. The proxy ran on two physical cores of its
-own. Details are in [the four-vCPU report](../reports/rust-gateway-four-vcpu-optimization.md).
+own. Details are in [the capacity report](../reports/gateway-capacity.md).
 
 | Topology | Zero-loss limit | Gateway CPU | Proxy CPU | Budget | Client certificates per route |
 |---|---|---|---|---|---|
@@ -211,9 +211,9 @@ Until items 1–5 exist, put NGINX `stream` in front. It costs 100/s of capacity
 1,150) and 1.3 vCPU of its own. It also covers items 1, 3 and 6 with `limit_conn`, `proxy_timeout`
 and NGINX's certificate handling.
 
-For fleet access logs, set `DP_ACCESS_LOG_PATH` to a file in a private writable directory when using a file-based shipper. The default sink is standard output. The gateway reads capture and telemetry settings from the control plane. Monitor `accessLog.lines`, `accessLog.errors` and `upstreamFailures.budget` on `/healthz`. [Rust observability validation](../reports/gateway-rust-observability-and-h2-validation.md)
+For fleet access logs, set `DP_ACCESS_LOG_PATH` to a file in a private writable directory when using a file-based shipper. The default sink is standard output. The gateway reads capture and telemetry settings from the control plane. Monitor `accessLog.lines`, `accessLog.errors` and `upstreamFailures.budget` on `/healthz`.
 
-Allocation reuse is on by default; `APIM_RUST_BODY_BUFFER_REUSE=0` turns it off. Include up to 16 MiB per process for idle allocations when sizing the container. Compare `validationBufferReuse.reused` with `validationBufferReuse.eligible` on `/healthz`, along with RSS, verified throughput and `upstreamFailures.budget`. [Four-vCPU capacity measurements](../reports/gateway-large-body-capacity-goal.md)
+Allocation reuse is on by default; `APIM_RUST_BODY_BUFFER_REUSE=0` turns it off. Include up to 16 MiB per process for idle allocations when sizing the container. Compare `validationBufferReuse.reused` with `validationBufferReuse.eligible` on `/healthz`, along with RSS, verified throughput and `upstreamFailures.budget`.
 
 `APIM_RUST_VALIDATION_WAIT_MS` bounds the wait for blocking validation memory; it defaults to 2000. Watch `validationBufferAdmission` on `/healthz`: a growing `timedOut` means the budget is too small for the offered rate, and raising the wait past a few seconds only lets waiters convoy behind it. Set it to zero for immediate refusal.
 

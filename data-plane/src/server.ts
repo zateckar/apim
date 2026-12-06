@@ -687,9 +687,7 @@ export function startDataPlane(dp: DataPlane) {
      * frame and the file paths** — to whoever sent the request. That is a source-disclosure hole in
      * a process that faces the internet, so it is turned off here rather than through `NODE_ENV`:
      * an environment variable an image or a compose file forgets is a hole that reopens silently,
-     * and the local stack and the tests run this same line. `tools/capacity/world.ts` already
-     * starts gateways with `NODE_ENV=production`, so this also makes the deployed process match
-     * the measured one.
+     * and the local stack and the tests run this same line.
      */
     development: false,
     /**

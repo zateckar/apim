@@ -13,8 +13,6 @@
     "test:ui": "cd ui && bun test ./test",
     "test:e2e": "playwright test",
     "typecheck": "tsc --noEmit && cd ui && bun run typecheck",
-    "perf": "bun run tools/loadgen/index.ts",
-    "capacity": "bun run tools/capacity/index.ts",
     "build:ui": "cd ui && bun install && bun run build",
     "dev:ui": "cd ui && bun run dev",
     "stack": "pwsh -File scripts/stack.ps1 -Up",

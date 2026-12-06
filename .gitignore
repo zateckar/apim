@@ -1,6 +1,5 @@
 # Everything the local stack generates: the SQLite database and its key encryption key, one env
-# file per gateway, each gateway's artifact cache, and the perf and capacity harnesses' scratch
-# space. All of it is rebuilt by `bun run seed` and `scripts/stack.ps1 -Up`; none of it is input.
+# file per gateway and each gateway's artifact cache. All of it is rebuilt by `bun run seed` and `scripts/stack.ps1 -Up`; none of it is input.
 .data/
 node_modules/
 formal/.lake/
@@ -12,7 +11,10 @@ ui/dist/
 # minted gateway token per instance. `.env.example` is committed and neither of these ever is.
 .env
 .secrets/
-reports/
+
+# Measurements are regenerated, not kept, apart from the one curated capacity report.
+reports/*
+!reports/gateway-capacity.md
 
 # Private keys, wherever they land. Deploying to a host puts its SSH key next to the compose file
 # it deploys, and a working tree that quietly stages one is a worse outcome than a noisy pattern.
@@ -22,4 +24,7 @@ reports/
 # committed, team-wide half; this one is not, because what a machine is allowed to reach from here
 # is a property of that machine.
 .claude/settings.local.json
+
+# Agent worktrees are checkouts of their own branches, never content of this one.
+.claude/worktrees/
 Claude.md

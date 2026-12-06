@@ -98,14 +98,13 @@ every setting from the environment and from mounted files, carry a `HEALTHCHECK`
 **no repository checkout**.
 
 The control plane and Bun gateway pin `oven/bun:1.4.5-alpine`. The same version is
-pinned in **five** places and they must move together:
+pinned in **four** places and they must move together:
 
 ```
 docker/control-plane.Dockerfile      two FROM lines
 docker/data-plane.Dockerfile         one FROM line
 .github/workflows/ci.yml             BUN_VERSION
 .github/workflows/images.yml         BUN_VERSION
-.github/workflows/perf.yml           bun-version
 ```
 
 A Dockerfile that floated to a minor would make a reproducible build stop being one without anybody
@@ -654,20 +653,21 @@ database, and the two mounted configuration files belong in a `ConfigMap` — ex
 bun test
 ```
 
-998 tests across 50 files: the shared vocabulary, the JSON Schema and XSD validators, the control
+About 1,220 tests across 59 files: the shared vocabulary, the JSON Schema and XSD validators, the control
 plane, the gateway pipeline, promotion, versioning, telemetry, the fleet, gateway settings and the
 three layers they resolve from, SOAP, artifacts,
 validation in all three states, backend pools and the breaker, trust anchors, quota, streaming, the
 global tier, MCP, A2A, the catalog, the playground, the dashboard, revisions and the structural
 diff, the concurrency bulkheads, local and OIDC authentication against a real in-process identity
-provider, users, applications and sessions, a migration test that upgrades a real v1 database, and a
-performance guardrail (`PERF_GUARD=0` skips it).
+provider, users, applications and sessions, and a migration test that upgrades a real v1 database.
+They run against the Bun gateway in `data-plane/`; the Rust gateway has its own `cargo test`
+suite in `data-plane-rust/`.
 
 ```bash
 bun run test:ui
 ```
 
-114 tests across 12 files, over the parts of the interface that are decisions rather than markup:
+About 290 tests across 23 files, over the parts of the interface that are decisions rather than markup:
 the attention vocabulary and its ordering, capabilities for owner / other application /
 administrator, glossary coverage, status totality, that every route has a title and a purpose, that
 the route table and the screen registry cover each other exactly, that a fresh account's primary
@@ -710,34 +710,14 @@ so are the `Unguarded` sections of `Release`, `Revision`, `ConfigClient`, `Local
 `StaleWrite`, `Revocation` and `Counters` and `Breaker`'s abandoned probe, which keep the code from
 before a fix as the proof that the fix was needed. Each one's comment says what it shows.
 
-### Measuring it
+### Capacity
 
-Two harnesses, answering two different questions. Neither is a substitute for the other.
-
-```bash
-bun run perf --profile=quick
-```
-
-**What the gateway adds.** 27 scenarios, each paired with the identical work sent straight to the
-backend, writing `reports/perf-report.md`. The headline number is always the *difference*, because
-absolute throughput on one machine measures that machine.
-
-Read it carefully in one respect: every scenario runs a fixed number of workers, so throughput is
-roughly concurrency ÷ latency. For a scenario whose backend is deliberately asleep for 30 seconds,
-the requests-per-second figure is arithmetic and says nothing about the gateway — the columns that
-mean something there are the added p50 and p95. The report prints concurrency and sample counts
-beside every rate so this is checkable rather than a trap.
-
-```bash
-bun run capacity --profile=standard --cpus=4
-```
-
-**What one gateway takes.** Every piece in its own operating-system process, the gateway pinned to a
-stated number of cores that nothing else may touch, load generated from processes that are not
-allowed near them, and each workload swept up a concurrency ladder until throughput stops rising. It
-writes `reports/capacity-report.md`. It deliberately does *not* report CPU per request: that figure
-could not be measured on this platform to a standard worth publishing, and the report says why
-rather than printing a number it cannot stand behind.
+[`reports/gateway-capacity.md`](reports/gateway-capacity.md) is the one kept measurement: the
+zero-loss limits of the Rust gateway on four vCPUs, alone and behind NGINX, against a 1,000-route
+estate with blocking validation. The settings to deploy with are in
+[`data-plane-rust/README.md`](data-plane-rust/README.md). The harness that produced it, and the
+earlier Bun load and capacity harnesses, were removed when testing moved to the API lifecycle; they
+are in git history.
 
 ### Continuous integration
 
@@ -745,7 +725,6 @@ rather than printing a number it cannot stand behind.
 |---|---|
 | `.github/workflows/ci.yml` | Type-checks and runs both test suites on every push |
 | `.github/workflows/images.yml` | Builds, smoke-tests and publishes both images |
-| `.github/workflows/perf.yml` | The performance harness, for when this has a remote |
 
 The images workflow builds for the runner's own architecture first and **loads it locally**, so the
 smoke test runs against the image that is about to be published rather than against a rebuild of it.
@@ -773,6 +752,8 @@ control-plane/  API, SQLite, migrations, promotion, jobs, telemetry and quota ag
                 trust anchors, the playground, the dashboard, authentication and the directory
 data-plane/     config poll, route table, the request pipeline, validation, rate limit, quota,
                 backend pool and breaker, response cache, stream registry, counters, trust store
+data-plane-rust/ the production gateway: the same config contract in Rust (Tokio, hyper, rustls);
+                its own `cargo test`; data-plane/ remains only until the tests move to it
 ui/             React + Vite SPA, served by the control plane
                 ui/src/App.tsx      signing in, and the session every screen is handed
                 ui/src/lib/routes.ts  every address, its title, purpose and sidebar entry
@@ -780,13 +761,13 @@ ui/             React + Vite SPA, served by the control plane
                 ui/src/portal/      the branded shell and the screens built for it
                 ui/src/views/       the plainer screens the shell embeds
 docker/         one Dockerfile per plane; one docker-compose.<plane>.yml each, at the root
-tools/          the local upstreams (REST/SOAP/SSE/WebSocket, MCP, A2A) and the two load harnesses
-scripts/        seed · stack · demo · mint-instance · schedule-perf
+tools/          the local upstreams (REST/SOAP/SSE/WebSocket, MCP, A2A, Kafka REST)
+scripts/        seed · stack · demo · mint-instance
 test/           bun test — control plane, data plane, shared
 ui/test/        bun test — the parts of the interface that are decisions rather than markup
 e2e/            Playwright — read-only smoke tests against a running stack
 formal/         Lean 4 — the lifecycle state machines, modelled and proved
-reports/        generated measurements: perf and capacity
+reports/        gateway-capacity.md, the one kept measurement; anything else here is ignored
 openspec/       the behavioural source of truth
 CHANGELOG.md    the portal's version and what changed in it
 ```

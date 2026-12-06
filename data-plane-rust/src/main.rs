@@ -2960,8 +2960,8 @@ async fn serve() -> Result<(), BoxError> {
     // progress, and a 503 for it was the dominant failure at four-vCPU capacity. Two seconds,
     // not thirty: behind NGINX a 30 s wait let some 1,500 waiters convoy and halved throughput,
     // while 2 s took the 1,050/s mixed window from 7,000-9,400 refusals at zero wait to between
-    // 175 and 4,550 (reports/rust-gateway-four-vcpu-optimization.md). Zero restores immediate
-    // refusal.
+    // 175 and 4,550 (four-vCPU lab, 2026-12-06; reports/gateway-capacity.md). Zero restores
+    // immediate refusal.
     let validation_wait = env::var("APIM_RUST_VALIDATION_WAIT_MS")
         .unwrap_or_else(|_| "2000".into())
         .parse::<u64>()

@@ -4,9 +4,10 @@
 //! connection unchanged, so the gateway's HTTP/2 flow control, multiplexing and body admission
 //! are its own, as with direct TLS: the four-vCPU runs behind HTTP-mode NGINX and HAProxy lost
 //! 120-160 requests a second to the proxy's per-connection event loop, and the TLS-only front did
-//! not (reports/rust-gateway-four-vcpu-optimization.md). Such a front parses no HTTP, so it can
-//! neither overwrite `X-Forwarded-For` nor strip a client's certificate headers; the client's
-//! address, its scheme and the certificate the front verified arrive in this header instead.
+//! not (four-vCPU lab, 2026-12-06; reports/gateway-capacity.md). Such a front parses no HTTP,
+//! so it can neither overwrite `X-Forwarded-For` nor strip a client's certificate headers; the
+//! client's address, its scheme and the certificate the front verified arrive in this header
+//! instead.
 //!
 //! The header is optional on each connection so that a local health probe needs none. A
 //! connection without one is served with every forwarded and certificate header removed, never

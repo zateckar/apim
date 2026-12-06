@@ -18,6 +18,20 @@ services:
       TOKIO_WORKER_THREADS: ${TOKIO_WORKER_THREADS:-2}
       TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
       TRUSTED_PROXY_CLIENT_CERT_HEADERS: ${TRUSTED_PROXY_CLIENT_CERT_HEADERS:-}
+      # 127.0.0.1 when NGINX shares this container's network namespace (the production shape,
+      # data-plane-rust/README.md); 0.0.0.0 when the published port is the only way in.
+      DP_BIND_IP: ${DP_BIND_IP:-0.0.0.0}
+      # Empty writes the access log to stdout.
+      DP_ACCESS_LOG_PATH: ${DP_ACCESS_LOG_PATH:-}
+      # Only behind a TLS-only front (NGINX `stream`, HAProxy `mode tcp`) on loopback.
+      APIM_RUST_PROXY_HTTP2: ${APIM_RUST_PROXY_HTTP2:-0}
+      APIM_RUST_PROXY_PROTOCOL: ${APIM_RUST_PROXY_PROTOCOL:-0}
+      # Every number repeats the gateway's own default: compose substitutes "" for an unset
+      # variable, and the gateway refuses to start on a value it cannot parse.
+      APIM_RUST_HTTP2_CONN_WINDOW_MIB: ${APIM_RUST_HTTP2_CONN_WINDOW_MIB:-16}
+      APIM_RUST_HTTP2_STREAM_WINDOW_KIB: ${APIM_RUST_HTTP2_STREAM_WINDOW_KIB:-512}
+      APIM_RUST_VALIDATION_WAIT_MS: ${APIM_RUST_VALIDATION_WAIT_MS:-2000}
+      APIM_RUST_WRITE_STALL_MS: ${APIM_RUST_WRITE_STALL_MS:-30000}
       APIM_RUST_REQUIRE_FULL_COVERAGE: "1"
     volumes:
       - gateway-state:/var/lib/apim

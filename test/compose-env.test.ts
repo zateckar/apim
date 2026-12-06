@@ -98,6 +98,12 @@ const PLANES: Record<string, Plane> = {
     notInCompose: {
       GATEWAY_TOKEN: "use the mounted GATEWAY_TOKEN_FILE",
       APIM_RUST_BASELINE: "used only by the performance comparison",
+      DP_UNIX_SOCKET: "a listener on a shared socket volume, which this single-service file has no " +
+        "second service to share with",
+      APIM_RUST_BODY_BUFFER_REUSE: "a kill switch for buffer reuse, on by default; set it only to " +
+        "rule reuse out while diagnosing memory",
+      APIM_RUST_GZIP_DIRECT_OUTPUT: "an experiment, off by default, not a deployment choice",
+      APIM_RUST_VALIDATION_RESIDENCY: "a diagnostic: per-phase budget hold times on /healthz",
     },
   },
 };

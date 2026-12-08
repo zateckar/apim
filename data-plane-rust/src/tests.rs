@@ -578,6 +578,503 @@ async fn check_rejected_upload(snapshot: Snapshot) {
     server.await.unwrap().unwrap();
 }
 
+/// A document holding the given routes, sealed as a control plane would serve it.
+fn config_with(routes: Vec<Value>) -> Value {
+    sealed(json!({"configVersion":7,
+        "settings":{"maxBodyBytes":1024,"blockingBufferBudgetBytes":4096,"maxConcurrentRequests":16},
+        "limits":{"xml":{"maxBytes":1024,"maxElements":16,"maxDepth":8},"validation":{"maxBodyBytes":1024}},
+        "routes":routes}))
+}
+
+/// The route's validation policy, which every route carries. Response validation is off, because an
+/// event stream cannot be validated and the passthrough cases below need it off.
+fn json_validation() -> Value {
+    json!({"request":"blocking","response":"disabled","body":true,
+        "always":{"maxBodyBytes":512,"maxDepth":8,"contentType":["application/json"],
+            "json":{"duplicateKeys":"reject","maxArrayLength":2},"xml":{"maxElements":16}}})
+}
+
+/// A route of `kind` at `base`, with no operations, carrying the validation policy and `policy`.
+fn route_with_policy(backend: SocketAddr, base: &str, kind: &str, policy: Value) -> Value {
+    route_with_operations(backend, base, kind, policy, json!([]))
+}
+
+fn route_with_operations(
+    backend: SocketAddr,
+    base: &str,
+    kind: &str,
+    policy: Value,
+    operations: Value,
+) -> Value {
+    let mut policy = policy;
+    policy["validate"] = json_validation();
+    let soap = if kind == "soap" {
+        json!({"version":"1.1"})
+    } else {
+        Value::Null
+    };
+    json!({"kind":kind,"host":"*","basePath":base,"lifecycle":"active",
+        "soap":soap,
+        "policy":policy,
+        "backend":{"pool":[{"url":format!("http://{backend}/backend")}],"tls":{"mode":"verify"}},
+        "operations":operations,"artifacts":[]})
+}
+
+/// Compiles the routes through a real control poll, as a gateway does at activation.
+async fn compile(routes: Vec<Value>) -> Snapshot {
+    // The poll answers with an envelope whose `config` is the document, as the control plane does.
+    let document = json!({"config": config_with(routes)}).to_string();
+    let (control, server) = local_http(move |_, _| {
+        let document = document.clone();
+        async move { response(Status::OK, "application/json", document.into()) }
+    })
+    .await;
+    let mut poll = Control::new(
+        format!("http://{control}"),
+        HeaderValue::from_static("Bearer local-test-token"),
+        "test".into(),
+        "test-run".into(),
+        ControlClient::Http(client()),
+    );
+    let snapshot = poll.poll("", 0, None).await.unwrap().unwrap();
+    server.abort();
+    snapshot
+}
+
+/// The reason a route is refused, or `None` when it is served.
+fn refusal(snapshot: &Snapshot, base: &str) -> Option<&'static str> {
+    snapshot
+        .route("example.test", base)
+        .unwrap()
+        .rules
+        .as_ref()
+        .err()
+        .copied()
+}
+
+/// Serves one snapshot on a socket the way `serve` does, and returns its address.
+async fn gateway_at(snapshot: Snapshot) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let gateway = Arc::new(Gateway {
+        active: ArcSwapOption::new(Some(Arc::new(snapshot))),
+        bytes: Arc::default(),
+        body_buffers: None,
+        gzip_direct_output: false,
+        write_stall: Duration::from_secs(30),
+        in_flight: Arc::default(),
+        requests_total: AtomicUsize::new(0),
+        id: AtomicUsize::new(0),
+        run_id: "parity".into(),
+        name: "parity".into(),
+        log: None,
+        telemetry: Arc::default(),
+        client: client(),
+        optimized: true,
+        require_full_coverage: true,
+        trusted_proxies: Vec::new(),
+        unix_ingress: false,
+        cert_headers: CertificateHeaders::default(),
+        identity: IdentityTransport::new(None),
+        counters: Arc::default(),
+        streams: Arc::default(),
+        stream_access: watch::channel(streaming::Access::default()).0,
+        serving_from_cache: AtomicBool::new(false),
+        failures: std::array::from_fn(|_| AtomicUsize::new(0)),
+        warning: Arc::default(),
+        key_exchange: crate::key_exchange::Handshakes::new(),
+    });
+    tokio::spawn(async move {
+        while let Ok((socket, peer)) = listener.accept().await {
+            let gateway = gateway.clone();
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |request| {
+                    let gateway = gateway.clone();
+                    async move {
+                        Ok::<_, std::convert::Infallible>(
+                            gateway.handle(request, IngressPeer::Tcp(peer.ip())).await,
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await;
+            });
+        }
+    });
+    address
+}
+
+/// One request through the gateway, read whole: its status, headers and body as text.
+async fn exchange(
+    method: &str,
+    uri: String,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (Status, HeaderMap, String) {
+    let mut request = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let reply = client()
+        .request(
+            request
+                .body(full(Bytes::copy_from_slice(body.as_bytes())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (parts, mut body) = reply.into_parts();
+    let bytes = collect(&mut body, 1 << 20, true).await.unwrap();
+    (
+        parts.status,
+        parts.headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+/// A backend that answers with what it was sent: the method, path and query, and the headers the
+/// tests care about. An absent header reads as `-`.
+async fn echo_backend() -> SocketAddr {
+    local_http(|request, _| async move {
+        let header = |name: &str| {
+            request
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("-")
+                .to_owned()
+        };
+        let seen = format!(
+            "{} {} route={} request-id={} soapaction={}",
+            request.method(),
+            request.uri(),
+            header("x-route"),
+            header("x-request-id"),
+            header("soapaction"),
+        );
+        response(Status::OK, "text/plain", seen.into())
+    })
+    .await
+    .0
+}
+
+#[tokio::test]
+async fn a_rest_route_with_no_operations_forwards_everything_under_its_base_path() {
+    let backend = echo_backend().await;
+    let snapshot = compile(vec![
+        json!({"kind":"rest","host":"*","basePath":"/open","lifecycle":"active",
+        "policy":{
+            "headers.request":{"set":{"X-Route":"open","X-Request-Id":"fixed"}},
+            "headers.response":{"set":{"X-Policy":"open"}},
+            "validate":json_validation()},
+        "backend":{"pool":[{"url":format!("http://{backend}/backend")}],"tls":{"mode":"verify"}},
+        "operations":[],"artifacts":[]}),
+    ])
+    .await;
+    assert!(
+        snapshot.complete(),
+        "no operations is a route with no contract, not an unsupported one"
+    );
+    let address = gateway_at(snapshot).await;
+    for (method, path, body) in [
+        ("GET", "/open/pets/1?x=1", ""),
+        ("DELETE", "/open", ""),
+        ("POST", "/open/anything/at/all", "{\"a\":1}"),
+    ] {
+        let (status, headers, text) = exchange(
+            method,
+            format!("http://{address}{path}"),
+            &[
+                ("content-type", "application/json"),
+                ("x-request-id", "abc"),
+            ],
+            body,
+        )
+        .await;
+        assert_eq!(status, Status::OK, "{method} {path}: {text}");
+        assert_eq!(
+            headers["x-policy"], "open",
+            "route-level response headers still apply"
+        );
+        assert!(
+            text.contains("route=open"),
+            "the route's request headers still apply: {text}"
+        );
+        // The caller's id survives a rule on x-request-id, as it does in Bun.
+        assert!(text.contains("request-id=abc"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_soap_route_whose_operations_have_no_schema_still_matches_its_envelope() {
+    let backend = echo_backend().await;
+    let snapshot = compile(vec![
+        json!({"kind":"soap","soap":{"version":"1.1"},"host":"*",
+        "basePath":"/soap","lifecycle":"active",
+        "policy":{"validate":{"request":"blocking","response":"disabled","body":true,
+            "always":{"maxBodyBytes":512,"maxDepth":8,"contentType":["text/xml"],
+                "json":{"duplicateKeys":"reject","maxArrayLength":2},"xml":{"maxElements":16}}}},
+        "backend":{"pool":[{"url":format!("http://{backend}/backend")}],"tls":{"mode":"verify"}},
+        "operations":[{"id":"ping","method":"POST","template":"/","element":"Ping",
+            "soapAction":"urn:ping","schemaState":"no-schema"}],
+        "artifacts":[]}),
+    ])
+    .await;
+    assert!(
+        snapshot.complete(),
+        "a SOAP route with no schema is served, not refused"
+    );
+    let address = gateway_at(snapshot).await;
+    // Unvalidated, but the body still names an operation and the SOAPAction still has to agree.
+    let (status, _, text) = soap_post(address, "urn:ping", "Ping").await;
+    assert_eq!(status, Status::OK, "{text}");
+    assert!(text.contains("POST /backend"), "{text}");
+    let (status, _, _) = soap_post(address, "urn:other", "Ping").await;
+    assert_eq!(
+        status,
+        Status::BAD_REQUEST,
+        "a declared action that disagrees is refused"
+    );
+    let (status, _, _) = soap_post(address, "urn:ping", "Pong").await;
+    assert_eq!(
+        status,
+        Status::BAD_REQUEST,
+        "a body element the API does not declare is refused"
+    );
+}
+
+/// A SOAP 1.1 call to `/soap` whose body is one empty operation element.
+async fn soap_post(
+    address: SocketAddr,
+    action: &str,
+    element: &str,
+) -> (Status, HeaderMap, String) {
+    let envelope = format!(
+        "<soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\">\
+         <soap:Body><{element}/></soap:Body></soap:Envelope>"
+    );
+    exchange(
+        "POST",
+        format!("http://{address}/soap"),
+        &[
+            ("content-type", "text/xml; charset=utf-8"),
+            ("soapaction", action),
+        ],
+        &envelope,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn no_op_transforms_are_accepted_and_soap_to_json_needs_a_soap_route() {
+    let backend = echo_backend().await;
+    let snapshot = compile(vec![
+        route_with_policy(backend, "/empty", "rest", json!({"transform":{}})),
+        route_with_policy(
+            backend,
+            "/response-none",
+            "rest",
+            json!({"transform":{"response":"none"}}),
+        ),
+        route_with_policy(
+            backend,
+            "/both-none",
+            "rest",
+            json!({"transform":{"request":"none","response":"none"}}),
+        ),
+        route_with_policy(
+            backend,
+            "/soap-empty",
+            "soap",
+            json!({"transform":{"request":"none"}}),
+        ),
+        route_with_policy(
+            backend,
+            "/soap-json",
+            "soap",
+            json!({"transform":{"response":"soap-to-json"}}),
+        ),
+        route_with_policy(
+            backend,
+            "/rest-soap-json",
+            "rest",
+            json!({"transform":{"response":"soap-to-json"}}),
+        ),
+        route_with_policy(
+            backend,
+            "/request-json",
+            "rest",
+            json!({"transform":{"request":"soap-to-json"}}),
+        ),
+    ])
+    .await;
+    for base in [
+        "/empty",
+        "/response-none",
+        "/both-none",
+        "/soap-empty",
+        "/soap-json",
+    ] {
+        assert_eq!(
+            refusal(&snapshot, base),
+            None,
+            "{base} is a no-op or a SOAP transform"
+        );
+    }
+    assert_eq!(
+        refusal(&snapshot, "/rest-soap-json"),
+        Some("unsupported transform policy")
+    );
+    assert_eq!(
+        refusal(&snapshot, "/request-json"),
+        Some("unsupported transform policy")
+    );
+}
+
+#[tokio::test]
+async fn passthrough_combinations_follow_what_the_gateway_runs() {
+    let backend = echo_backend().await;
+    let cache = json!({"ttlSec": 30, "maxBodyBytes": 1024});
+    let snapshot = compile(vec![
+        route_with_policy(
+            backend,
+            "/rest-sse",
+            "rest",
+            json!({"passthrough":{"sse":true}}),
+        ),
+        route_with_policy(
+            backend,
+            "/soap-sse",
+            "soap",
+            json!({"passthrough":{"sse":true}}),
+        ),
+        route_with_policy(
+            backend,
+            "/soap-ws",
+            "soap",
+            json!({"passthrough":{"websocket":true}}),
+        ),
+        route_with_policy(
+            backend,
+            "/mcp-ws",
+            "mcp",
+            json!({"passthrough":{"websocket":true,"sse":true}}),
+        ),
+        route_with_policy(
+            backend,
+            "/mcp-sse",
+            "mcp",
+            json!({"passthrough":{"sse":true}}),
+        ),
+        route_with_policy(
+            backend,
+            "/rest-sse-cache",
+            "rest",
+            json!({"passthrough":{"sse":true},"cache":cache}),
+        ),
+        route_with_operations(
+            backend,
+            "/rest-sse-scoped-cache",
+            "rest",
+            json!({"passthrough":{"sse":true},"operations[\"ping\"].cache":cache}),
+            json!([{"id":"ping","method":"GET","template":"/ping","schemaState":"no-schema"}]),
+        ),
+        route_with_policy(
+            backend,
+            "/rest-ws-cache",
+            "rest",
+            json!({"passthrough":{"websocket":true},"cache":cache}),
+        ),
+    ])
+    .await;
+    for base in ["/rest-sse", "/soap-sse", "/mcp-sse"] {
+        assert_eq!(refusal(&snapshot, base), None, "{base} streams its answer");
+    }
+    for base in ["/soap-ws", "/mcp-ws"] {
+        assert_eq!(
+            refusal(&snapshot, base),
+            Some("unsupported stream policy combination"),
+            "{base}: only a REST route can be upgraded"
+        );
+    }
+    for base in [
+        "/rest-sse-cache",
+        "/rest-sse-scoped-cache",
+        "/rest-ws-cache",
+    ] {
+        assert_eq!(
+            refusal(&snapshot, base),
+            Some("unsupported stream policy combination"),
+            "{base}: a cache would replay a body in place of a stream"
+        );
+    }
+}
+
+#[tokio::test]
+async fn operation_validate_carries_the_no_op_keys_without_refusing_the_operation() {
+    let backend = echo_backend().await;
+    let snapshot = compile(vec![
+        json!({"kind":"rest","host":"*","basePath":"/scoped","lifecycle":"active",
+        "policy":{
+            "validate":json_validation(),
+            "operations[\"read\"].validate":{"maxConcurrent":4,"onSaturated":"skip",
+                "logEvents":{"includeBodyExcerptBytes":0}}},
+        "backend":{"pool":[{"url":format!("http://{backend}/backend")}],"tls":{"mode":"verify"}},
+        "operations":[{"id":"read","method":"GET","template":"/x","schemaState":"no-schema"}],
+        "artifacts":[]}),
+    ])
+    .await;
+    let rules = snapshot
+        .route("example.test", "/scoped")
+        .unwrap()
+        .rules
+        .as_ref()
+        .ok()
+        .unwrap();
+    let operation = rules
+        .operation(&hyper::Method::GET, "/x")
+        .expect("the declared operation");
+    assert!(
+        operation.rules.is_ok(),
+        "the operation is served, not refused"
+    );
+}
+
+#[test]
+fn header_rules_may_name_end_to_end_headers_but_not_the_hops_framing() {
+    use crate::config::parse_header;
+    for name in [
+        "content-type",
+        "x-request-id",
+        "accept-language",
+        "x-tenant",
+    ] {
+        assert!(
+            parse_header(name).is_ok(),
+            "{name} is end-to-end, so a rule may name it"
+        );
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "content-length",
+        "content-encoding",
+        "host",
+        "proxy-authorization",
+        "proxy-connection",
+    ] {
+        assert!(
+            parse_header(name).is_err(),
+            "{name} belongs to the hop, so a rule may not name it"
+        );
+    }
+}
+
 pub(crate) async fn local_http<F, Fut>(handler: F) -> (SocketAddr, tokio::task::JoinHandle<()>)
 where
     F: Fn(Request<Incoming>, SocketAddr) -> Fut + Clone + Send + 'static,

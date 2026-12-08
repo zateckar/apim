@@ -1895,7 +1895,6 @@ impl Gateway {
         parts
             .headers
             .insert("x-forwarded-proto", HeaderValue::from_static(public_scheme));
-        parts.headers.insert(&REQUEST_ID, id.clone());
         if let Some(key) = &rules.subscription_key {
             key.scrub_headers(&mut parts.headers);
         }
@@ -1939,12 +1938,17 @@ impl Gateway {
             }
         }
         rules.request.apply(&mut parts.headers, &template_context);
+        // After the request rules, as Bun's outbound step writes it: a rule on x-request-id cannot change
+        // the id the backend reads, and the caller's id is still the one the gateway keeps.
+        parts.headers.insert(&REQUEST_ID, id.clone());
         let credential_query;
         let query = if let Some(auth) = &admission.backend_auth {
-            let (_, template) = op
+            // The open operation of a route that declares no operations has no template; Bun signs the
+            // request's own relative path there (`operationTemplate` in proxy.ts), so that is what it gets.
+            let template = op
                 .method_template
                 .split_once(' ')
-                .expect("compiled operation template");
+                .map_or(suffix, |(_, template)| template);
             let authenticated = auth
                 .apply(&mut parts.headers, &parts.method, template)
                 .and_then(|()| auth.query(query));

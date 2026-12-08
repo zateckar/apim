@@ -107,6 +107,9 @@ const PLANES: Record<string, Plane> = {
       DP_TLS_CLIENT_CA_FILE: "direct TLS, like the DP_TLS_* settings beside it that live in the TLS " +
         "module: this file serves plain HTTP behind the operator's front, and README's direct-TLS " +
         "section says how to switch a gateway to terminating TLS itself",
+      DP_REUSE_PORT: "several processes sharing one port on one host; a container runs one",
+      GATEWAY_ARTIFACT_CACHE: "read only to say it is ignored: the configuration cache holds each " +
+        "document's artifacts, so there is nothing to point it at",
     },
   },
 };

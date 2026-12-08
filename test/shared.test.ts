@@ -4,6 +4,7 @@ import { hashSubscriptionKey } from "../shared/keys.ts";
 import { canonicalIp, effectiveClientIp, ipInCidr } from "../shared/net.ts";
 import {
   DEFAULT_TIMEOUT_MS,
+  FRAMING_HEADERS,
   isGloballyAttachable,
   lintDocument,
   lintPattern,
@@ -461,6 +462,113 @@ describe("spec normalization", () => {
 
   test("YAML is refused with an explanation rather than mis-parsed", () => {
     expect(() => normalizeSpec("swagger: '2.0'\ninfo:\n  title: x")).toThrow(/YAML/);
+  });
+});
+
+// The write-time half of the gateway-parity rules (openspec api-policy-controls, "Only end-to-end headers
+// are named by a policy", "A passthrough combination the gateway cannot serve is refused"). Each refusal
+// here has a twin in data-plane-rust, so a publish that passes this check is one the Rust gateway serves.
+describe("write-time refusals shared with the Rust gateway", () => {
+  test("a header rule may not name the hop's own framing or encoding, in any unit that names one", () => {
+    for (const name of FRAMING_HEADERS) {
+      const rule = validateDocument({ "headers.request": { set: { [name]: "x" } } }, { kind: "rest" });
+      expect(rule.join()).toContain(`"${name}" is a framing or encoding header`);
+    }
+    expect(validateDocument({ "headers.request": { remove: ["Connection"] } }, { kind: "rest" }).join()).toContain(
+      "headers.request.remove[0]: is a framing or encoding header",
+    );
+    expect(validateDocument({ "headers.response": { append: { "Content-Length": "1" } } }).join()).toContain(
+      '"Content-Length" is a framing or encoding header',
+    );
+    expect(
+      validateDocument({
+        "headers.request": { skip: { "Transfer-Encoding": "chunked" } },
+        "headers.response": { remove: ["Upgrade"] },
+      }).length,
+    ).toBe(2);
+  });
+
+  test("the other units that name a header refuse the same names", () => {
+    expect(
+      validateUnit("preconditions", [
+        { requireQuery: "k", deny: { status: 403, reason: "no", headers: { Host: "x" } } },
+      ]).join(),
+    ).toContain('"Host" is a framing or encoding header');
+    expect(validateUnit("auth.jwt", { issuerRef: "i", audience: ["a"], headerName: "Connection" }).join()).toContain(
+      "auth.jwt.headerName: is a framing or encoding header",
+    );
+    expect(
+      validateUnit("backendAuth", { type: "api-key", credentialRef: "k", in: "header", name: "Host" }).join(),
+    ).toContain('backendAuth.name: "Host" is a framing or encoding header');
+    expect(
+      validateUnit("backendAuth", {
+        type: "hmac-sa-key-lite",
+        schemeRef: "s",
+        dateHeader: "Upgrade",
+        serviceShortcut: "x",
+      }).join(),
+    ).toContain("backendAuth.dateHeader: is a framing or encoding header");
+    expect(validateUnit("auth.subscriptionKey", { in: "header", name: "Upgrade" }).join()).toContain(
+      '"Upgrade" is a framing or encoding header',
+    );
+  });
+
+  test("content-type and x-request-id stay writable, because Bun forwards and reads both", () => {
+    expect(
+      validateDocument(
+        { "headers.request": { set: { "Content-Type": "text/xml", "X-Request-Id": "fixed" } } },
+        { kind: "soap" },
+      ),
+    ).toEqual([]);
+    expect(validateUnit("auth.jwt", { issuerRef: "i", audience: ["a"], headerName: "X-Token" })).toEqual([]);
+  });
+
+  test("a no-op transform is accepted on every kind, and soap-to-json only on a SOAP route", () => {
+    for (const kind of ["rest", "soap", "mcp", "a2a"]) {
+      for (const value of [{}, { response: "none" }, { request: "none", response: "none" }]) {
+        expect(validateDocument({ transform: value }, { kind })).toEqual([]);
+      }
+    }
+    expect(validateDocument({ transform: { response: "soap-to-json" } }, { kind: "rest" }).join()).toContain(
+      "soap-to-json is only valid on a soap API",
+    );
+  });
+
+  test("a websocket upgrade is refused on every kind but REST", () => {
+    for (const kind of ["soap", "mcp", "a2a"]) {
+      expect(validateDocument({ passthrough: { websocket: true } }, { kind }).join()).toContain(
+        "passthrough.websocket: only a rest API can be upgraded",
+      );
+    }
+    expect(validateDocument({ passthrough: { websocket: true } }, { kind: "rest" })).toEqual([]);
+  });
+
+  test("sse streams a SOAP answer, and nothing streams with a cache, route-level or per operation", () => {
+    expect(validateDocument({ passthrough: { sse: true }, validate: { response: "disabled" } }, { kind: "soap" })).toEqual(
+      [],
+    );
+    expect(
+      validateDocument(
+        { passthrough: { sse: true }, [operationUnitKey("read", "cache")]: { ttlSec: 30 } },
+        { kind: "rest" },
+      ).join(),
+    ).toContain("passthrough.sse: cache cannot be attached");
+    expect(
+      validateDocument(
+        { passthrough: { websocket: true }, [operationUnitKey("read", "cache")]: { ttlSec: 30 } },
+        { kind: "rest" },
+      ).join(),
+    ).toContain("passthrough.websocket: cache cannot be attached");
+  });
+
+  test("operation validate keeps the keys the gateways read nowhere, and refuses nothing for them", () => {
+    expect(
+      validateUnit(operationUnitKey("read", "validate"), {
+        maxConcurrent: 4,
+        onSaturated: "skip",
+        logEvents: { includeBodyExcerptBytes: 0 },
+      }),
+    ).toEqual([]);
   });
 });
 

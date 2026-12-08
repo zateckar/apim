@@ -430,6 +430,39 @@ export const VALIDATE_DEFAULTS = {
 };
 
 const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
+
+/**
+ * The framing and encoding headers no policy may write, read or name. The hop's own framing (the
+ * connection, its length, its encoding and its upgrade) is the gateway's to set: a rule that touched
+ * it would let the backend read a different message from the one this gateway validated, which is
+ * the request-smuggling class. Rust's `parse_header` refuses the same names (data-plane-rust
+ * config.rs), so a route carrying one would be refused at activation; refusing it here means the
+ * publish never succeeds instead. `content-type` and `x-request-id` are not on the list: Bun forwards
+ * and reads both, and so does Rust.
+ */
+export const FRAMING_HEADERS: readonly string[] = [
+  "connection",
+  "content-encoding",
+  "content-length",
+  "host",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "proxy-connection",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+];
+
+/** Why a header name a policy names is refused, or `null` when it may stand. */
+function headerNameProblem(name: string, invalid: string): string | null {
+  if (!HEADER_NAME.test(name)) return invalid;
+  if (FRAMING_HEADERS.includes(name.toLowerCase())) {
+    return "is a framing or encoding header, which no policy may name";
+  }
+  return null;
+}
 const REF_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 /**
@@ -563,7 +596,8 @@ function stringMap(value: unknown, where: string, errors: string[]): void {
     return;
   }
   for (const [name, v] of Object.entries(value)) {
-    if (!HEADER_NAME.test(name)) errors.push(`${where}: "${name}" is not a valid header name`);
+    const problem = headerNameProblem(name, "is not a valid header name");
+    if (problem) errors.push(`${where}: "${name}" ${problem}`);
     if (typeof v !== "string") errors.push(`${where}.${name}: expected a string`);
   }
   errors.push(...templateErrorsDeep(value, where));
@@ -689,8 +723,9 @@ function validateSubscriptionKey(value: unknown): string[] {
   }
   if (typeof value.name !== "string" || value.name.length === 0) {
     errors.push("auth.subscriptionKey.name: expected a non-empty string");
-  } else if (value.in === "header" && !HEADER_NAME.test(value.name)) {
-    errors.push(`auth.subscriptionKey.name: "${value.name}" is not a valid header name`);
+  } else if (value.in === "header") {
+    const problem = headerNameProblem(value.name, "is not a valid header name");
+    if (problem) errors.push(`auth.subscriptionKey.name: "${value.name}" ${problem}`);
   }
   boolField(value.forwardCredentials, "auth.subscriptionKey.forwardCredentials", errors);
   return errors;
@@ -728,8 +763,12 @@ function validateJwt(value: unknown): string[] {
     ),
   );
   refField(value.issuerRef, "auth.jwt.issuerRef", errors);
-  if (value.headerName !== undefined && (typeof value.headerName !== "string" || !HEADER_NAME.test(value.headerName))) {
-    errors.push("auth.jwt.headerName: expected a valid header name");
+  if (value.headerName !== undefined) {
+    const problem =
+      typeof value.headerName !== "string"
+        ? "expected a valid header name"
+        : headerNameProblem(value.headerName, "expected a valid header name");
+    if (problem) errors.push(`auth.jwt.headerName: ${problem}`);
   }
   if (value.scheme !== undefined && typeof value.scheme !== "string") {
     errors.push("auth.jwt.scheme: expected a string");
@@ -1161,7 +1200,7 @@ function validateHeaderRules(value: unknown, unit: string): string[] {
   errors.push(...unknownKeys(value, ["remove", "set", "append", "skip"], unit));
   if (value.remove !== undefined) {
     stringArrayField(value.remove, `${unit}.remove`, errors, (item) =>
-      HEADER_NAME.test(item) ? null : "expected a valid header name",
+      headerNameProblem(item, "expected a valid header name"),
     );
   }
   for (const action of ["set", "append", "skip"] as const) {
@@ -1366,8 +1405,9 @@ function validateBackendAuth(value: unknown): string[] {
       }
       if (typeof value.name !== "string" || value.name.length === 0) {
         errors.push("backendAuth.name: expected a non-empty string");
-      } else if (value.in === "header" && !HEADER_NAME.test(value.name)) {
-        errors.push(`backendAuth.name: "${value.name}" is not a valid header name`);
+      } else if (value.in === "header") {
+        const problem = headerNameProblem(value.name, "is not a valid header name");
+        if (problem) errors.push(`backendAuth.name: "${value.name}" ${problem}`);
       }
       break;
     case "oauth2-client-credentials":
@@ -1395,8 +1435,12 @@ function validateBackendAuth(value: unknown): string[] {
         ...unknownKeys(value, ["type", "schemeRef", "dateHeader", "serviceShortcut"], "backendAuth"),
       );
       credentialRefField(value.schemeRef, "backendAuth.schemeRef", errors);
-      if (value.dateHeader !== undefined && (typeof value.dateHeader !== "string" || !HEADER_NAME.test(value.dateHeader))) {
-        errors.push("backendAuth.dateHeader: expected a valid header name");
+      if (value.dateHeader !== undefined) {
+        const problem =
+          typeof value.dateHeader !== "string"
+            ? "expected a valid header name"
+            : headerNameProblem(value.dateHeader, "expected a valid header name");
+        if (problem) errors.push(`backendAuth.dateHeader: ${problem}`);
       }
       if (typeof value.serviceShortcut !== "string" || value.serviceShortcut.length === 0) {
         errors.push("backendAuth.serviceShortcut: expected a non-empty string");
@@ -1559,6 +1603,18 @@ export function validateDocument(
   const passthrough = doc.passthrough as PassthroughUnit | undefined;
   const validate = doc.validate as ValidateUnit | undefined;
   const transform = doc.transform as TransformUnit | undefined;
+  // A cache unit on any operation counts as a cache on the route: a hit would replay a stored body in
+  // place of a live stream, whichever operation the stream came from.
+  const cached = doc.cache !== undefined || Object.keys(doc).some((key) => parseOperationUnitKey(key)?.unit === "cache");
+  // An upgrade is a REST contract. On mcp and a2a the GET that would upgrade is not a declared method,
+  // and after the upgrade no JSON-RPC message is checked against the declared selectors; on soap the
+  // upgrade GET is never an operation, so the route could not upgrade at all. Rust refuses the same.
+  if (passthrough?.websocket && opts.kind !== undefined && opts.kind !== "rest") {
+    errors.push(
+      `passthrough.websocket: only a rest API can be upgraded (this one is "${opts.kind}"), because the ` +
+        "upgrade is a REST operation and nothing checks the messages after it",
+    );
+  }
   if (passthrough?.websocket) {
     if (validate?.request !== undefined && validate.request !== "disabled") {
       errors.push(
@@ -1573,7 +1629,7 @@ export function validateDocument(
     if (transform && (transform.response ?? "none") !== "none") {
       errors.push("passthrough.websocket: transform.response must be none");
     }
-    if (doc.cache !== undefined) errors.push("passthrough.websocket: cache cannot be attached");
+    if (cached) errors.push("passthrough.websocket: cache cannot be attached");
   }
   if (passthrough?.sse) {
     if (validate?.response !== undefined && validate.response !== "disabled") {
@@ -1584,7 +1640,7 @@ export function validateDocument(
     if (transform && (transform.response ?? "none") !== "none") {
       errors.push("passthrough.sse: transform.response must be none");
     }
-    if (doc.cache !== undefined) errors.push("passthrough.sse: cache cannot be attached");
+    if (cached) errors.push("passthrough.sse: cache cannot be attached");
   }
 
   if (transform?.response === "soap-to-json" && opts.kind !== undefined && opts.kind !== "soap") {

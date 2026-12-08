@@ -12,6 +12,7 @@ mod config;
 mod edge_tls;
 mod exchange;
 mod json_schema;
+mod mcp_rest;
 mod origin_pool;
 mod paced_body;
 mod parameters;
@@ -1328,7 +1329,13 @@ impl Gateway {
             {
                 Some(session)
             } else {
-                return errors.problem(Status::METHOD_NOT_ALLOWED, "This RPC route accepts POST");
+                // Stateless: the server offers no stream to GET and no session to DELETE, and says so.
+                let mut reply =
+                    errors.problem(Status::METHOD_NOT_ALLOWED, "This RPC route accepts POST");
+                reply
+                    .headers_mut()
+                    .insert(header::ALLOW, HeaderValue::from_static("POST"));
+                return reply;
             }
         } else if let (Some(version), Some((max_prefix, depth, elements))) =
             (route.soap, rules.soap_prefix)
@@ -1583,16 +1590,72 @@ impl Gateway {
             return reply;
         }
         let mut exceeded = None;
+        // A generated tool's REST request, once its arguments have passed the tool's schema (mcp-from-rest).
+        let mut mapped: Option<mcp_rest::Mapped> = None;
         let checked = if let Some(body) = rpc_body {
             if let Some(validator) = validator
                 && let Err(reason) = validator.check(&body, optimized)
             {
                 return errors.validation(Status::BAD_REQUEST, validator.issues(&body, reason));
             }
+            // A generated server answers its protocol methods itself, from the document. They never reach
+            // a backend, so they have no request to map and no response to read.
+            if let (Some(generated), None) = (rules.generated.as_ref(), op.rest.as_ref()) {
+                let Some(reply) = generated.answer(&op.id, &errors.id, &body) else {
+                    return errors.problem(Status::NOT_FOUND, "Operation not found");
+                };
+                let mut answer = match reply {
+                    mcp_rest::Reply::Json(bytes) => response(
+                        Status::OK,
+                        "application/json; charset=utf-8",
+                        Bytes::from(bytes),
+                    ),
+                    mcp_rest::Reply::Accepted => {
+                        let mut empty = Response::new(full(Bytes::new()));
+                        *empty.status_mut() = Status::ACCEPTED;
+                        empty
+                    }
+                };
+                rules
+                    .response
+                    .apply(answer.headers_mut(), &template_context);
+                return answer;
+            }
+            // The tool's arguments become the request. An argument that cannot be sent faithfully is an
+            // invalid-params error, and it is refused here, before the backend has been asked anything.
+            if let Some(call) = op.rest.as_ref() {
+                mapped = Some(match call.build(&body) {
+                    Ok(built) => built,
+                    Err(message) => return errors.rpc(Status::BAD_REQUEST, -32602, &message),
+                });
+            }
             if let Some(observation) = request_observation(request.headers(), body.len()) {
                 observation.submit(body.clone());
             }
-            request.map(|_| full(body))
+            let outbound = match mapped.as_ref() {
+                Some(call) => {
+                    *request.method_mut() = call.method.clone();
+                    match call.body.clone() {
+                        Some(json_body) => {
+                            request.headers_mut().insert(
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static("application/json"),
+                            );
+                            request
+                                .headers_mut()
+                                .insert(header::CONTENT_LENGTH, HeaderValue::from(json_body.len()));
+                            json_body
+                        }
+                        None => {
+                            request.headers_mut().remove(header::CONTENT_TYPE);
+                            request.headers_mut().remove(header::CONTENT_LENGTH);
+                            Bytes::new()
+                        }
+                    }
+                }
+                None => body,
+            };
+            request.map(|_| full(outbound))
         } else if let Some(validator) = validator {
             if !matches!(encoding(request.headers()), Some(ContentEncoding::Identity)) {
                 return errors.problem(Status::BAD_REQUEST, "Unsupported request content encoding");
@@ -1781,6 +1844,11 @@ impl Gateway {
             request.headers_mut().remove(header::CONTENT_LENGTH);
             request.map(|_| full(Bytes::new()))
         };
+        // A generated tool's path and query are what its arguments name, not what the client sent to the endpoint.
+        let (upstream_path, query) = match mapped.as_ref() {
+            Some(call) => (call.path.as_str(), call.query.as_deref()),
+            None => (upstream_path, query),
+        };
         let (mut parts, body) = checked.into_parts();
         strip_hops(&mut parts.headers);
         self.cert_headers.strip(&mut parts.headers);
@@ -1838,6 +1906,13 @@ impl Gateway {
                 HeaderValue::from_static("identity"),
             );
         }
+        // A generated tool's headers come after the scrubbing above, which is why the control plane refuses
+        // every header that would be a credential or a hop's framing: nothing here can undo that.
+        if let Some(call) = mapped.as_ref() {
+            for (name, value) in &call.headers {
+                parts.headers.insert(name.clone(), value.clone());
+            }
+        }
         rules.request.apply(&mut parts.headers, &template_context);
         let credential_query;
         let query = if let Some(auth) = &admission.backend_auth {
@@ -1869,6 +1944,8 @@ impl Gateway {
         let paced = parts.version == hyper::Version::HTTP_2;
         parts.version = hyper::Version::HTTP_11;
         let deadline = Instant::now() + op.timeout;
+        // The JSON-RPC id the tool's result answers, when the call was a generated tool's.
+        let mcp_id = mapped.is_some().then(|| errors.id.clone());
         let mut response_issues = Issues::default();
         let exchange = async {
             let oauth = admission
@@ -1953,6 +2030,9 @@ impl Gateway {
                     &mut response_issues,
                 )
                 .await?;
+            if let Some(id) = &mcp_id {
+                response = self.mcp_result(response, id, rules.cap, budget).await?;
+            }
             if let Some(transform) = rules.transform {
                 response = self
                     .transform_response(response, transform, rules.cap, budget)
@@ -2490,6 +2570,38 @@ impl Gateway {
             }
         }
         Ok(Response::from_parts(parts, full(bytes)))
+    }
+
+    /// A generated tool's answer, read whole and turned into the MCP result (mcp-from-rest). A body too
+    /// large to read, or one that arrived coded, cannot be turned into a result, so it is refused as a bad
+    /// gateway: passing its bytes through would hand the client something it would misread as a result.
+    async fn mcp_result(
+        &self,
+        upstream: Response<Body>,
+        id: &Value,
+        cap: usize,
+        budget: usize,
+    ) -> Result<Response<Body>, Failure> {
+        let (parts, bytes) = match self.inspect_response(upstream, cap, budget).await? {
+            Inspection::Complete(parts, bytes) => (parts, bytes),
+            Inspection::Passthrough(_) => return Err(Failure::Buffer),
+        };
+        if !matches!(encoding(&parts.headers), Some(ContentEncoding::Identity)) {
+            return Err(Failure::Encoding);
+        }
+        let media = parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok());
+        let reply = mcp_rest::tool_result(id, parts.status, media, &bytes).ok_or(Failure::Body)?;
+        if reply.len() > cap {
+            return Err(Failure::Buffer);
+        }
+        Ok(response(
+            Status::OK,
+            "application/json; charset=utf-8",
+            Bytes::from(reply),
+        ))
     }
 
     fn observation(

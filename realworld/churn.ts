@@ -97,11 +97,15 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       headers: { [KEY_HEADER]: keyOf(api, environment), "x-rw-id": `churn-${Date.now()}-${Math.random()}`, ...headers },
     });
 
+  // Salted per run: an unsalted counter restarts at 1 in every run, so round 4 sent rw-0948 the
+  // exact spec round 3 had released as its r2, the control plane rightly answered with that r2, and
+  // the operation "served before its release" had been served since round 3 (2026-12-08).
+  const salt = Date.now().toString(36);
   let n = 0;
   const actions: Record<string, () => Promise<Omit<ActionResult, "action" | "ok" | "apiMs"> & { apiMs: number }>> = {
     async policy() {
       const api = pick("rest-plain")!;
-      const marker = `churn-${++n}`;
+      const marker = `churn-${salt}-${++n}`;
       flux.enter(api.id);
       try {
         const t0 = Date.now();
@@ -120,16 +124,17 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       try {
         const t0 = Date.now();
         const spec = restSpec("Real-world enterprise REST", api.operations) as { paths: Record<string, unknown> };
-        spec.paths[`/fast/churn-${++n}`] = { get: { operationId: `churn${n}`, responses: { "200": { description: "OK" } } } };
+        const path = `/fast/churn-${salt}-${++n}`;
+        spec.paths[path] = { get: { operationId: `churn${n}`, responses: { "200": { description: "OK" } } } };
         const revision = await publisher.post<{ rev: number }>(`/api/resources/${api.id}/revisions`, { spec });
         // Not yet released: the new operation must not be served.
-        const before = await gw(api, `/fast/churn-${n}`);
+        const before = await gw(api, path);
         await before.arrayBuffer();
         await release(publisher, api.id, revision.rev, "dev");
         api.released.dev = revision.rev;
         const apiMs = Date.now() - t0;
         if (before.status === 200) throw new Error(`r${revision.rev}'s operation was served before its release`);
-        const propagationMs = await propagated(`r${revision.rev} of ${api.name}`, () => gw(api, `/fast/churn-${n}`), (r) => r.status === 200);
+        const propagationMs = await propagated(`r${revision.rev} of ${api.name}`, () => gw(api, path), (r) => r.status === 200);
         return { api: api.name, apiMs, propagationMs };
       } finally {
         flux.leave(api.id);
@@ -224,9 +229,14 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
         saveState(state);
         const apiMs = Date.now() - t0;
         const probe = (key: string) => call(`${GATEWAY}${api.basePath}`, { headers: { [KEY_HEADER]: key } });
+        // Judged on the subscription-key verdict alone: an API that also wants a bearer token or a
+        // password answers the fresh key 401 too, for the credential the probe does not carry, and
+        // round 3 waited out a rotation that had propagated (rw-rest-introspection, 2026-12-08).
+        const keyRefused = async (r: Response) => r.status === 401 && /subscription key/i.test(await r.text());
         const propagationMs = await propagated(`rotation on ${product.name}`, async () => {
           const [o, f] = await Promise.all([probe(old), probe(fresh)]);
-          return new Response(null, { status: o.status === 401 && f.status !== 401 ? 200 : 503 });
+          const [oldRefused, freshRefused] = await Promise.all([keyRefused(o), keyRefused(f)]);
+          return new Response(null, { status: oldRefused && !freshRefused ? 200 : 503 });
         }, (r) => r.status === 200);
         return { api: product.name, apiMs, propagationMs };
       } finally {

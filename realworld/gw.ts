@@ -186,12 +186,19 @@ async function verify() {
     // 409, not 400: the file is a valid certificate, it is the substitution of an identity that is
     // refused (control-plane/src/api/trust.ts, "a different subject").
     expect(stranger.status === 409 && stranger.text.includes("same identity"), `renewal with another subject → ${stranger.status}`);
-    const renewed = await publisher.post<{ thumbprint: string; notAfter: string; id: string }>(`/api/certificates/${id}/renew`, {
+    const renewal = await publisher.request("POST", `/api/certificates/${id}/renew`, {
       certPem: readFileSync(`${PKI}/backend-client-renewed.pem`, "utf8"),
       keyPem: readFileSync(`${PKI}/backend-client-renewed.key`, "utf8"),
     });
-    expect(renewed.thumbprint !== before.thumbprint, "thumbprint unchanged");
-    expect(Date.parse(renewed.notAfter) > Date.parse(before.notAfter), "expiry not later");
+    // The renewal file is fixed, so a second `verify` on the same estate offers what the first one
+    // installed, and the control plane rightly refuses a renewal that changes nothing.
+    const already = renewal.status === 409 && renewal.text.includes("already installed");
+    expect(renewal.status === 200 || already, `renewal → ${renewal.status} ${renewal.text.slice(0, 200)}`);
+    const renewed = already ? before : (JSON.parse(renewal.text) as { thumbprint: string; notAfter: string; id: string });
+    if (!already) {
+      expect(renewed.thumbprint !== before.thumbprint, "thumbprint unchanged");
+      expect(Date.parse(renewed.notAfter) > Date.parse(before.notAfter), "expiry not later");
+    }
     const bound = await publisher.request("DELETE", `/api/certificates/${id}`);
     expect(bound.status === 409, `deleting a bound certificate → ${bound.status}`);
     // The mTLS backends keep answering through the renewal: the gateway fetches the new material.
@@ -199,7 +206,10 @@ async function verify() {
     const key = state.keys[api.productId!]!.dev!.primaryKey;
     const served = await tlsFetch(`${GATEWAY}${api.basePath}/mtls-only`, { headers: { [KEY_HEADER]: key } });
     expect(served.status === 200 && served.headers.get("x-rw-transport") === "mtls", `mTLS backend after renewal → ${served.status} ${served.headers.get("x-rw-transport")}`);
-    return `thumbprint ${before.thumbprint.slice(0, 12)}… → ${renewed.thumbprint.slice(0, 12)}…, expiry ${before.notAfter} → ${renewed.notAfter}; delete while bound → 409`;
+    const renewedText = already
+      ? `already renewed by an earlier run (thumbprint ${before.thumbprint.slice(0, 12)}…, expiry ${before.notAfter})`
+      : `thumbprint ${before.thumbprint.slice(0, 12)}… → ${renewed.thumbprint.slice(0, 12)}…, expiry ${before.notAfter} → ${renewed.notAfter}`;
+    return `${renewedText}; delete while bound → 409`;
   });
 
   await check("ingress mTLS: auth.mtls on the edge gateway admits the allowed subject only", async () => {

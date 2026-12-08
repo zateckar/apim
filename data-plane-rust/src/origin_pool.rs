@@ -22,6 +22,12 @@ struct WireRetry {
 pub struct Retry {
     pub attempts: usize,
     pub connect: bool,
+    /// `timeout` in `on`. Honoured as `data-plane/src/pipeline/proxy.ts` honours it: a timed-out
+    /// attempt is repeated only while the exchange deadline has room, which `proxy_origins` checks
+    /// before each attempt. Every attempt shares that one deadline, so in practice the condition
+    /// never fires, and a timed-out attempt answers 504 (backend-integration-surface, "A request
+    /// times out"). Accepting it keeps the control plane's own default `retries` value servable.
+    pub timeout: bool,
     statuses: Vec<Status>,
 }
 
@@ -29,6 +35,9 @@ impl Retry {
     pub fn compile(raw: &Value) -> Result<Self, &'static str> {
         let wire: WireRetry =
             serde_json::from_value(raw.clone()).map_err(|_| "invalid retry policy")?;
+        // `idempotentOnly: false` stays refused. The control plane refuses it at publish, and the
+        // spec says a write is never replayed (rust-gateway-qualification, "a write SHALL NOT be
+        // replayed"), which the Bun gateway does not honour (proxy.ts, `idempotentOnly !== false`).
         if wire.idempotent_only == Some(false)
             || !(1..=8).contains(&wire.attempts)
             || wire.on.is_empty()
@@ -36,6 +45,7 @@ impl Retry {
             return Err("unsupported retry policy");
         }
         let mut connect = false;
+        let mut timeout = false;
         let mut statuses = Vec::new();
         for condition in wire.on {
             match condition.as_str() {
@@ -43,28 +53,31 @@ impl Retry {
                 "502" => statuses.push(Status::BAD_GATEWAY),
                 "503" => statuses.push(Status::SERVICE_UNAVAILABLE),
                 "504" => statuses.push(Status::GATEWAY_TIMEOUT),
-                // Accepted and inert. Every attempt shares the exchange deadline, so an attempt
-                // that timed out has left no time for another (backend-integration-surface, "A
-                // request times out"; this spec's "never answers" scenario answers 504 without a
-                // second attempt). Refusing it made the control plane's own default `retries`
-                // value an unsupported route (api-lifecycle-qualification).
-                "timeout" => {}
+                "timeout" => timeout = true,
                 _ => return Err("unsupported retry condition"),
             }
         }
         Ok(Self {
             attempts: wire.attempts,
             connect,
+            timeout,
             statuses,
         })
     }
 
-    pub fn allows(&self, method: &Method, has_body: bool) -> bool {
-        !has_body
-            && matches!(
-                *method,
-                Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
-            )
+    /// Whether a request with this method may be repeated: the methods RFC 9110 calls idempotent,
+    /// which is `isIdempotent` in `shared/policy.ts` and the default `idempotentOnly: true`. The
+    /// body is a separate question, answered by whether it was buffered (`proxy_origins`).
+    pub fn allows(&self, method: &Method) -> bool {
+        matches!(
+            *method,
+            Method::GET
+                | Method::HEAD
+                | Method::OPTIONS
+                | Method::TRACE
+                | Method::PUT
+                | Method::DELETE
+        )
     }
 
     pub fn on_status(&self, status: Status) -> bool {

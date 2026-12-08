@@ -108,17 +108,25 @@ presents. Backends live in `binding`, per environment, **never in policy**.
 - AND past the end of the order the last backend SHALL be tried once more, so a route with a single
   backend still gets one retry
 - AND a request whose method is not safe to repeat SHALL not be retried after the backend has
-  received it
+  received it: the repeatable methods are GET, HEAD, OPTIONS, TRACE, PUT and DELETE
+- AND a request SHALL be repeated with its body only when the gateway already holds that body in
+  memory, such as a body a validation step buffered, which SHALL be sent again byte for byte
+- AND a body that streams upstream SHALL NOT be repeated, and a body over the buffer ceiling SHALL be
+  refused before any attempt is made
+- AND an attempt the breaker refuses at admission SHALL still count as an attempt spent
+- AND the reason SHALL be that repeating a write would apply it twice, and a streamed body is gone
+  once it has been sent
 
 #### Scenario: A retries unit asks for what the gateway will not do
 
 - GIVEN a `retries` unit being written
 - WHEN it sets `idempotentOnly: false`
 - THEN the control plane SHALL refuse it, saying the gateway never retries a request that may have
-  changed state
+  changed state, and the gateway SHALL refuse the same unit
 - AND WHEN `on` names `timeout`, it SHALL be accepted with a warning that a timeout never causes a
-  retry, because every attempt shares the route's deadline, and the gateway SHALL serve the route
-  treating that condition as inert
+  retry, because every attempt shares the route's deadline
+- AND a timed-out attempt SHALL be repeated only while the route's deadline has room, which it never
+  has once the attempt has timed out, so the condition never causes a second attempt
 - AND the unit's default SHALL NOT name `timeout`
 
 #### Scenario: A request times out

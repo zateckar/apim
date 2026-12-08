@@ -1712,3 +1712,414 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
     control_server.abort();
     origin_server.abort();
 }
+
+type Requests = Arc<std::sync::Mutex<Vec<(String, Bytes)>>>;
+
+/// An origin that answers 503 to its first `failures` requests and 200 after, recording each request's
+/// method and body.
+async fn flaky_origin(failures: usize) -> (SocketAddr, Requests) {
+    let seen: Requests = Arc::default();
+    let (address, _) = local_http({
+        let seen = seen.clone();
+        move |request, _| {
+            let seen = seen.clone();
+            async move {
+                let method = request.method().to_string();
+                let body = collect(&mut request.into_body(), 4096, true).await.unwrap();
+                let answer_503 = {
+                    let mut calls = seen.lock().unwrap();
+                    calls.push((method, body));
+                    calls.len() <= failures
+                };
+                if answer_503 {
+                    response(
+                        Status::SERVICE_UNAVAILABLE,
+                        "text/plain",
+                        Bytes::from_static(b"busy"),
+                    )
+                } else {
+                    response(Status::OK, "text/plain", Bytes::from_static(b"ok"))
+                }
+            }
+        }
+    })
+    .await;
+    (address, seen)
+}
+
+/// A REST route to `origin` with the given policy and operations. Every route carries a validation
+/// policy, which a REST route must have to be served at all; a JSON body is buffered by it, and any
+/// other body streams.
+fn retry_route(origin: SocketAddr, mut policy: Value, operations: Value) -> Value {
+    policy["validate"] = json!({"request":"disabled","response":"disabled","body":true,
+        "always":{"maxBodyBytes":1024,"maxDepth":8,"contentType":["application/json","text/plain"],
+            "json":{"duplicateKeys":"reject","maxArrayLength":16},"xml":{"maxElements":16}}});
+    json!({"kind":"rest","host":"*","basePath":"/rest","lifecycle":"published","resourceId":"items",
+        "policy":policy,
+        "backend":{"pool":[{"url":format!("http://{origin}")}],"tls":{"mode":"verify"}},
+        "operations":operations})
+}
+
+/// A gateway serving `route` from a sealed document, once it has activated that document.
+async fn gateway_serving(settings: Value, mut route: Value) -> SocketAddr {
+    use sha2::{Digest, Sha256};
+
+    // Every operation is served without a schema (`no-schema`), which is what a route of plain
+    // operations has; the artifact that says so is fetched by digest like any other.
+    let states: serde_json::Map<String, Value> = route["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|op| {
+            (
+                op["id"].as_str().unwrap().to_owned(),
+                json!({"state":"no-schema"}),
+            )
+        })
+        .collect();
+    let artifact = json!({"kind":"json-schema","defs":{},"operations":states}).to_string();
+    let hash = format!("sha256:{:x}", Sha256::digest(artifact.as_bytes()));
+    route["artifacts"] = json!([{"kind":"json-schema","digest":hash}]);
+    let document = sealed(json!({"configVersion":7,"settings":settings,
+        "limits":{"xml":{"maxBytes":1024,"maxElements":16,"maxDepth":8},"validation":{"maxBodyBytes":1024}},
+        "subscriptions":[],"routes":[route]}));
+    let digest = document["digest"].as_str().unwrap().to_owned();
+    let (control, _control_server) = local_http({
+        let (document, artifact) = (document.clone(), artifact.clone());
+        move |request, _| {
+            let (document, artifact) = (document.clone(), artifact.clone());
+            async move {
+                if request.uri().path() != "/api/gateway/poll" {
+                    return response(Status::OK, "application/json", artifact.into());
+                }
+                let raw = collect(&mut request.into_body(), 4096, true).await.unwrap();
+                let poll: Value = serde_json::from_slice(&raw).unwrap();
+                if poll["instance"]["activeDigest"] == document["digest"] {
+                    return response(
+                        Status::OK,
+                        "application/json",
+                        r#"{"unchanged":true}"#.into(),
+                    );
+                }
+                response(
+                    Status::OK,
+                    "application/json",
+                    json!({"config":document}).to_string().into(),
+                )
+            }
+        }
+    })
+    .await;
+    let gateway = Arc::new(Gateway {
+        active: ArcSwapOption::empty(),
+        bytes: Arc::default(),
+        body_buffers: Some(Arc::default()),
+        gzip_direct_output: false,
+        write_stall: Duration::from_secs(30),
+        in_flight: Arc::default(),
+        requests_total: AtomicUsize::new(0),
+        id: AtomicUsize::new(0),
+        run_id: "retry-policy".into(),
+        name: "retry-policy".into(),
+        log: None,
+        telemetry: Arc::default(),
+        client: client(),
+        optimized: true,
+        require_full_coverage: true,
+        trusted_proxies: Vec::new(),
+        unix_ingress: false,
+        cert_headers: CertificateHeaders::default(),
+        identity: IdentityTransport::new(None),
+        counters: Arc::default(),
+        streams: Arc::default(),
+        stream_access: watch::channel(streaming::Access::default()).0,
+        serving_from_cache: AtomicBool::new(false),
+        failures: std::array::from_fn(|_| AtomicUsize::new(0)),
+        warning: Arc::default(),
+        key_exchange: crate::key_exchange::Handshakes::new(),
+    });
+    tokio::spawn({
+        let gateway = gateway.clone();
+        async move {
+            gateway
+                .poll(
+                    Control::new(
+                        format!("http://{control}"),
+                        HeaderValue::from_static("Bearer test-control"),
+                        "test".into(),
+                        gateway.run_id.clone(),
+                        ControlClient::Http(client()),
+                    ),
+                    Duration::from_millis(10),
+                )
+                .await;
+        }
+    });
+    let (address, _gateway_server) = local_http({
+        let gateway = gateway.clone();
+        move |request, peer| {
+            let gateway = gateway.clone();
+            async move { gateway.handle(request, IngressPeer::Tcp(peer.ip())).await }
+        }
+    })
+    .await;
+    let requester = client();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let mut reply = send(&requester, address, "GET", "/readyz", None, "").await;
+            let body = collect(reply.body_mut(), 4096, true).await.unwrap();
+            let health: Value = serde_json::from_slice(&body).unwrap();
+            if health["configDigest"] == digest.as_str() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    address
+}
+
+fn json_settings(max_body_bytes: usize) -> Value {
+    json!({"maxBodyBytes":max_body_bytes,"blockingBufferBudgetBytes":4096,"maxConcurrentRequests":16})
+}
+
+#[test]
+fn retries_repeat_only_the_methods_and_conditions_the_gateway_names() {
+    use crate::origin_pool::Retry;
+    use hyper::Method;
+
+    let retry = Retry::compile(&json!({"attempts":2,"on":["503","timeout","connect"]})).unwrap();
+    assert_eq!(retry.attempts, 2);
+    assert!(retry.connect && retry.timeout);
+    for method in [
+        Method::GET,
+        Method::HEAD,
+        Method::OPTIONS,
+        Method::TRACE,
+        Method::PUT,
+        Method::DELETE,
+    ] {
+        assert!(retry.allows(&method), "{method} is idempotent");
+    }
+    for method in [Method::POST, Method::PATCH] {
+        assert!(!retry.allows(&method), "{method} is not repeated");
+    }
+    // The control plane refuses `idempotentOnly: false` at publish; the gateway refuses it too.
+    assert!(Retry::compile(&json!({"attempts":1,"on":["503"],"idempotentOnly":false})).is_err());
+    assert!(Retry::compile(&json!({"attempts":1,"on":["500"]})).is_err());
+}
+
+#[tokio::test]
+async fn a_retried_put_sends_its_buffered_body_again_byte_for_byte() {
+    let (origin, seen) = flaky_origin(1).await;
+    let address = gateway_serving(
+        json_settings(1024),
+        retry_route(
+            origin,
+            json!({"timeoutMs":1000,"retries":{"attempts":1,"on":["503"]}}),
+            json!([{"id":"put","method":"PUT","template":"/item"}]),
+        ),
+    )
+    .await;
+    let body = r#"{"name":"widget","sizes":[1,2,3]}"#;
+    let reply = send(&client(), address, "PUT", "/rest/item", None, body).await;
+    assert_eq!(reply.status(), Status::OK);
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "the 503 was retried once");
+    for (method, sent) in &calls {
+        assert_eq!(method, "PUT");
+        assert_eq!(&sent[..], body.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn a_retried_delete_without_a_body_is_repeated() {
+    let (origin, seen) = flaky_origin(1).await;
+    let address = gateway_serving(
+        json_settings(1024),
+        retry_route(
+            origin,
+            json!({"timeoutMs":1000,"retries":{"attempts":1,"on":["503"]}}),
+            json!([{"id":"delete","method":"DELETE","template":"/item"}]),
+        ),
+    )
+    .await;
+    let reply = send(&client(), address, "DELETE", "/rest/item", None, "").await;
+    assert_eq!(reply.status(), Status::OK);
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls
+            .iter()
+            .all(|(method, sent)| method == "DELETE" && sent.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn a_post_is_not_repeated_under_the_default_idempotent_only() {
+    let (origin, seen) = flaky_origin(usize::MAX).await;
+    let address = gateway_serving(
+        json_settings(1024),
+        retry_route(
+            origin,
+            json!({"timeoutMs":1000,"retries":{"attempts":2,"on":["503"]}}),
+            json!([{"id":"post","method":"POST","template":"/item"}]),
+        ),
+    )
+    .await;
+    let reply = send(&client(), address, "POST", "/rest/item", None, r#"{"a":1}"#).await;
+    assert_eq!(reply.status(), Status::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "a write that reached the backend is not sent again"
+    );
+}
+
+#[tokio::test]
+async fn a_streamed_body_is_sent_once_even_for_an_idempotent_method() {
+    let (origin, seen) = flaky_origin(usize::MAX).await;
+    let address = gateway_serving(
+        json_settings(1024),
+        retry_route(
+            origin,
+            json!({"timeoutMs":1000,"retries":{"attempts":2,"on":["503"]}}),
+            json!([{"id":"put","method":"PUT","template":"/item"}]),
+        ),
+    )
+    .await;
+    // Not JSON, so nothing buffers it for validation: it streams, and a streamed body is never replayed.
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!("http://{address}/rest/item"))
+        .header("content-type", "text/plain")
+        .body(full(Bytes::from_static(b"streamed text")))
+        .unwrap();
+    let reply = client().request(request).await.unwrap();
+    assert_eq!(reply.status(), Status::SERVICE_UNAVAILABLE);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_body_too_large_to_buffer_is_refused_before_any_attempt() {
+    let (origin, seen) = flaky_origin(usize::MAX).await;
+    let address = gateway_serving(
+        json_settings(64),
+        retry_route(
+            origin,
+            json!({"timeoutMs":1000,"retries":{"attempts":2,"on":["503"]}}),
+            json!([{"id":"put","method":"PUT","template":"/item"}]),
+        ),
+    )
+    .await;
+    // Larger than the gateway's 1024-byte ceiling, so it is refused before it is buffered, let alone sent.
+    let body = format!(r#"{{"padding":"{}"}}"#, "x".repeat(2048));
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!("http://{address}/rest/item"))
+        .header("content-type", "application/json")
+        .body(full(Bytes::from(body)))
+        .unwrap();
+    let reply = client().request(request).await.unwrap();
+    assert_eq!(reply.status(), Status::PAYLOAD_TOO_LARGE);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_timed_out_attempt_is_not_repeated_once_the_deadline_has_passed() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (origin, _origin_server) = local_http({
+        let calls = calls.clone();
+        move |_, _| {
+            let calls = calls.clone();
+            async move {
+                calls.fetch_add(1, Relaxed);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                response(Status::OK, "text/plain", Bytes::new())
+            }
+        }
+    })
+    .await;
+    let address = gateway_serving(
+        json_settings(1024),
+        retry_route(
+            origin,
+            json!({"timeoutMs":200,"retries":{"attempts":2,"on":["timeout"]}}),
+            json!([{"id":"read","method":"GET","template":"/slow"}]),
+        ),
+    )
+    .await;
+    let started = Instant::now();
+    let reply = send(&client(), address, "GET", "/rest/slow", None, "").await;
+    assert_eq!(reply.status(), Status::GATEWAY_TIMEOUT);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "one deadline, not one per attempt"
+    );
+    assert_eq!(calls.load(Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_timed_out_attempt_counts_against_the_breaker_and_opens_it() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (origin, _origin_server) = local_http({
+        let calls = calls.clone();
+        move |_, _| {
+            let calls = calls.clone();
+            async move {
+                calls.fetch_add(1, Relaxed);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                response(Status::OK, "text/plain", Bytes::new())
+            }
+        }
+    })
+    .await;
+    let address = gateway_serving(
+        json_settings(1024),
+        retry_route(
+            origin,
+            json!({"timeoutMs":200,"retries":{"attempts":2,"on":["timeout"]},
+                "circuitBreaker":{"failures":1,"windowSec":30,"openSec":30}}),
+            json!([{"id":"read","method":"GET","template":"/slow"}]),
+        ),
+    )
+    .await;
+    // The timed-out attempt is one failure, which opens the breaker. The next attempt is then
+    // refused at admission, so the caller gets the pool's 503 rather than a second 504.
+    let first = send(&client(), address, "GET", "/rest/slow", None, "").await;
+    assert_eq!(first.status(), Status::SERVICE_UNAVAILABLE);
+    let second = send(&client(), address, "GET", "/rest/slow", None, "").await;
+    assert_eq!(second.status(), Status::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        calls.load(Relaxed),
+        1,
+        "an open breaker sends nothing to the backend"
+    );
+}
+
+#[tokio::test]
+async fn every_503_attempt_counts_against_the_breaker_as_bun_counts_it() {
+    let (origin, seen) = flaky_origin(usize::MAX).await;
+    let address = gateway_serving(
+        json_settings(1024),
+        retry_route(
+            origin,
+            json!({"timeoutMs":1000,"retries":{"attempts":2,"on":["503"]},
+                "circuitBreaker":{"failures":2,"windowSec":30,"openSec":30}}),
+            json!([{"id":"read","method":"GET","template":"/item"}]),
+        ),
+    )
+    .await;
+    // One origin, so the order is [origin, origin]: two attempts, both 503, which is the threshold.
+    let first = send(&client(), address, "GET", "/rest/item", None, "").await;
+    assert_eq!(first.status(), Status::SERVICE_UNAVAILABLE);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    let second = send(&client(), address, "GET", "/rest/item", None, "").await;
+    assert_eq!(second.status(), Status::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        2,
+        "the open breaker refused the second request"
+    );
+}

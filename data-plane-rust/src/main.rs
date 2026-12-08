@@ -1617,6 +1617,9 @@ impl Gateway {
         let mut exceeded = None;
         // A generated tool's REST request, once its arguments have passed the tool's schema (mcp-from-rest).
         let mut mapped: Option<mcp_rest::Mapped> = None;
+        // The body as far as a retry can repeat it: `Some` when it is already in memory (or absent),
+        // `None` when it streams upstream and the first attempt is its only send (proxy.ts, `stream !== null`).
+        let mut replay: Option<Bytes> = None;
         let checked = if let Some(body) = rpc_body {
             if let Some(validator) = validator
                 && let Err(reason) = validator.check(&body, optimized)
@@ -1680,6 +1683,7 @@ impl Gateway {
                 }
                 None => body,
             };
+            replay = Some(outbound.clone());
             request.map(|_| full(outbound))
         } else if let Some(validator) = validator {
             if !matches!(encoding(request.headers()), Some(ContentEncoding::Identity)) {
@@ -1832,6 +1836,7 @@ impl Gateway {
                     .headers_mut()
                     .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
             }
+            replay = Some(body.clone());
             request.map(|_| full(body))
         } else if operation.stream_request && has_body {
             if input_length(original, prefix.len()).is_some_and(|n| n > rules.cap) {
@@ -1867,6 +1872,7 @@ impl Gateway {
                 self.warning.observed.fetch_add(1, Relaxed);
             }
             request.headers_mut().remove(header::CONTENT_LENGTH);
+            replay = Some(Bytes::new());
             request.map(|_| full(Bytes::new()))
         };
         // A generated tool's path and query are what its arguments name, not what the client sent to the endpoint.
@@ -2003,7 +2009,7 @@ impl Gateway {
             let request = Request::from_parts(parts, body);
             observed.upstream_attempt(request.uri());
             let result = self
-                .proxy_origins(rules, request, upstream_path, query, has_body, deadline)
+                .proxy_origins(rules, request, upstream_path, query, replay, deadline)
                 .await?;
             observed.upstream_status(result.status());
             if let (Some(oauth), Some(grant)) = (oauth, grant) {
@@ -2163,13 +2169,15 @@ impl Gateway {
         request: Request<Body>,
         path: &str,
         query: Option<&str>,
-        has_body: bool,
+        replay: Option<Bytes>,
         deadline: Instant,
     ) -> Result<Response<Incoming>, Failure> {
+        // proxy.ts, `maxAttempts`: a retry needs an idempotent method and a body the gateway holds
+        // in memory. A streamed body has gone upstream by the first attempt, so it is never repeated.
         let can_retry = rules
             .retries
             .as_ref()
-            .filter(|retry| retry.allows(request.method(), has_body));
+            .filter(|retry| replay.is_some() && retry.allows(request.method()));
         // The fast path is for a route with nothing to decide. It used to skip the loop whenever
         // there was one origin and no breaker, retries or not, so `retries` on a single-backend
         // route was silently inert here while the reference gateway retried it (real-world run,
@@ -2193,21 +2201,33 @@ impl Gateway {
             let origin = &rules.origins[index];
             let probe = if let Some(breaker) = &origin.breaker {
                 let Some(attempt) = breaker.admit() else {
+                    // A refused admission is an attempt spent, as proxy.ts counts it, and its
+                    // last-error is the pool's answer if nothing else follows. The next origin
+                    // is still tried, which is the pool failover this route has always had.
+                    remaining = remaining.saturating_sub(1);
+                    last = Err(Failure::Pool);
                     continue;
                 };
                 Some(attempt)
             } else {
                 None
             };
+            // proxy.ts checks the remaining budget after admission and before the backend is
+            // called. A slot taken with no time left is released, not settled: nothing was asked.
+            if Instant::now() >= deadline {
+                return Err(Failure::Timeout);
+            }
             let mut outbound = parts.clone();
             if index != 0 {
                 outbound.uri =
                     upstream(&origin.uri, path, query).map_err(|_| Failure::Transport)?;
             }
-            let request = Request::from_parts(
-                outbound,
-                first_body.take().unwrap_or_else(|| full(Bytes::new())),
-            );
+            // A replayable body is sent again in full on every attempt, byte for byte.
+            let body = match &replay {
+                Some(bytes) => full(bytes.clone()),
+                None => first_body.take().unwrap_or_else(|| full(Bytes::new())),
+            };
+            let request = Request::from_parts(outbound, body);
             // Bound each attempt by the exchange deadline here, so a backend that accepts the
             // connection and never answers still counts as a breaker failure instead of being
             // dropped unsettled by the outer timeout.
@@ -2224,11 +2244,13 @@ impl Gateway {
             if let Some(attempt) = probe {
                 attempt.settle(!failed);
             }
-            remaining -= 1;
+            remaining = remaining.saturating_sub(1);
+            // A timed-out attempt is repeated only under `timeout`, and only if the deadline still
+            // has room: the check at the top of the loop answers 504 when it does not (proxy.ts).
             let retry = remaining != 0
                 && can_retry.is_some_and(|retry| match &result {
                     Ok(response) => retry.on_status(response.status()),
-                    Err(Failure::Timeout) => false,
+                    Err(Failure::Timeout) => retry.timeout,
                     Err(_) => retry.connect,
                 });
             if !retry {

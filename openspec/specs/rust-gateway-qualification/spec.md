@@ -837,3 +837,37 @@ Routes in one active snapshot SHALL share a JWKS cache by registered issuer.
 - **THEN** the gateway SHALL allow an absent audience claim
 - **AND** it SHALL reject a malformed or invalid expiration or not-before claim when that claim is present
 
+#### Scenario: A signed token names its key, and the key set is read strictly
+
+- **WHEN** a signed JWT header carries no `kid`, or an empty one, or one longer than 256 bytes
+- **THEN** the gateway SHALL refuse the token, because the key is selected by `kid` and by no other means
+- **AND** a key in the issuer's set that carries no `kid` SHALL be skipped rather than matched by position or by algorithm alone
+- **AND** a key whose `use` is not `sig`, or whose `key_ops` does not include `verify`, SHALL be skipped
+- **AND** a JWT header carrying `crit`, `jwk`, `jku`, `x5u` or `b64` SHALL be refused, because each one names key material or a rule for reading the payload that this gateway does not take from the token
+
+#### Scenario: A route with no operations, and an operation with no schema, are served
+
+- **GIVEN** a SOAP, REST, MCP or A2A route whose operations all carry the state `no-schema`, or a REST route that declares no operations at all
+- **WHEN** the control plane supplies no validation artifact for it
+- **THEN** the gateway SHALL serve the route and not refuse it as unsupported
+- **AND** a SOAP route SHALL still match the envelope's body element and agree the declared SOAPAction with its operation, as an operation with a schema does
+- **AND** a REST route with no operations SHALL forward any method and path under its base path, applying its route-level policies and no operation contract, as the data-plane gateway's "The definition declares no operations at all" requires
+
+#### Scenario: A passthrough combination the gateway refuses
+
+- **GIVEN** a route whose `passthrough` unit enables `websocket` on a `soap`, `mcp` or `a2a` route, or enables `sse` or `websocket` together with a route-level or per-operation `cache`
+- **WHEN** the route is activated
+- **THEN** the route SHALL be refused as an unsupported stream policy combination and SHALL be reported on readiness
+- **AND** the same combinations SHALL be refused at write time by the control plane, so a publish cannot succeed and then be uncovered at the gateway
+
+#### Scenario: A request path the gateway refuses to route
+
+- **WHEN** a request path contains an empty segment (`//`), a dot segment (`.` or `..`), or an encoded dot segment (`%2e`, `.%2e`, `%2e.`, `%2e%2e`, in any case)
+- **THEN** the gateway SHALL answer `400` with the title "Unsupported path encoding" and call no backend
+- **AND** the gateway SHALL do so before it matches a route, so no route's policy is applied to a path it would have to normalise
+
+#### Scenario: A compressed request body reaches a single-endpoint route
+
+- **WHEN** a `POST` with a non-identity `Content-Encoding` reaches a SOAP, MCP or A2A route
+- **THEN** the gateway SHALL answer `400` with "Unsupported request content encoding", because the envelope or JSON-RPC document must be read as the backend will read it, and it cannot read a compressed one without a second decoder on the path
+

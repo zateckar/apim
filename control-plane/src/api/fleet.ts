@@ -1,5 +1,4 @@
 import { writeAudit } from "../audit.ts";
-import { buildConfig } from "../config-build.ts";
 import { hashToken, mintInstanceToken } from "../crypto.ts";
 import { newId, nowIso, type DB } from "../db.ts";
 import { assertEnvironment } from "./common.ts";
@@ -622,9 +621,9 @@ export function healthFor(ctx: Ctx, environment: string) {
   if (!target) return null;
 
   // The environment-wide document: every route it serves anywhere. It is what the admin config
-  // projection shows and what `routes` counts, and with one gateway it is byte-identical to that
-  // gateway's own config.
-  const config = buildConfig(ctx.app.db, ctx.app.kek, environment, ctx.app.config);
+  // projection shows and what `routes` counts. Both it and each gateway's own come from the shared
+  // cache — the dashboard asks this of every environment on every refresh.
+  const config = ctx.app.gatewayConfig.forEnvironment(environment);
   const instances = instancesFor(ctx, environment);
   const live = instances.filter((i) => !i.stale && !i.revoked);
   // Every replica that has not been revoked is still part of this gateway, whether or not it is
@@ -634,10 +633,9 @@ export function healthFor(ctx: Ctx, environment: string) {
   const expected = instances.filter((i) => !i.revoked);
 
   const gateways = targets.map((row) => {
-    const own =
-      targets.length === 1
-        ? config
-        : buildConfig(ctx.app.db, ctx.app.kek, environment, ctx.app.config, row.id);
+    // Its own document even when it is the only gateway: a gateway-scope setting makes that differ
+    // from the environment-wide one, and its replicas would read `behind` forever.
+    const own = ctx.app.gatewayConfig.forTarget(environment, row.id);
     const mine = instances.filter((i) => i.targetId === row.id);
     const mineExpected = mine.filter((i) => !i.revoked);
     const mineBehind = mineExpected.filter(

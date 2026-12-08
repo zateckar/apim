@@ -25,6 +25,8 @@ import { render, templateErrorsDeep } from "../shared/template.ts";
 import { RateLimiter } from "../data-plane/src/ratelimit.ts";
 import { normalizeSpec, toOpenApi31, assertSelfContained } from "../control-plane/src/normalize.ts";
 import { MINI_SPEC } from "./helpers.ts";
+import { pollBody } from "../control-plane/src/api/gateway.ts";
+import type { PollResponse } from "../shared/telemetry.ts";
 
 describe("canonical JSON and digests", () => {
   test("key order does not change the digest", () => {
@@ -37,6 +39,23 @@ describe("canonical JSON and digests", () => {
 
   test("a different value is a different digest", () => {
     expect(digestOf({ a: 1 })).not.toBe(digestOf({ a: 2 }));
+  });
+
+  test("the poll answer reuses the document's text and is still canonical, byte for byte", () => {
+    const config = { routes: [{ b: 1, a: [2, { z: 1, y: undefined }] }], digest: "sha256:x" };
+    const full = {
+      wireVersion: 7,
+      unchanged: false,
+      digest: "sha256:x",
+      acceptedWindows: [{ start: 1, id: "w" }],
+      config,
+      quotaAggregates: undefined,
+    } as unknown as PollResponse;
+    expect(pollBody(full)).toBe(canonicalJson(full));
+    // The second answer for the same document comes from the cache and must not differ.
+    expect(pollBody(full)).toBe(canonicalJson(full));
+    const idle = { wireVersion: 7, unchanged: true, digest: "sha256:x", acceptedWindows: [] } as unknown as PollResponse;
+    expect(pollBody(idle)).toBe(canonicalJson(idle));
   });
 });
 

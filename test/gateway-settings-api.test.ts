@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { buildConfig } from "../control-plane/src/config-build.ts";
+import { fleetApplied } from "../control-plane/src/operations.ts";
 import { readSettingOverrides, settingsFor } from "../control-plane/src/settings.ts";
 import { GATEWAY_SETTING_DEFS } from "../shared/gateway-settings.ts";
 import {
@@ -276,6 +277,44 @@ describe("a running gateway", () => {
       // The live components followed the same document, not just the record of it.
       expect(dp.gate.maxTotal).toBe(GATEWAY_SETTING_DEFS.maxConcurrentRequests.default);
       expect((dp.health().settings as { maxBodyBytes: number }).maxBodyBytes).toBe(1024);
+    } finally {
+      dp.stop();
+    }
+  });
+
+  test("a setting of the only gateway's own still converges", async () => {
+    await publishApi(cp, {
+      backendUrl: backend.url,
+      basePath: "/petstore",
+      policy: { rewrite: { stripBasePath: true } },
+    });
+    const gateways = cp.app.db
+      .query<{ id: string }, []>("SELECT id FROM target WHERE environment = 'dev'")
+      .all();
+    expect(gateways).toHaveLength(1);
+    const dp = makeDp(served.url, cp.token, cp.dir, { pollIntervalMs: 3_600_000 });
+    // The fixture's second replica acknowledged once and will not poll again; only the running one
+    // is under test.
+    cp.app.db.run(
+      "UPDATE gateway_instance SET revoked_at = ? WHERE target_id = ? AND name <> 'dev-1'",
+      [new Date().toISOString(), gateways[0]!.id],
+    );
+    try {
+      await patch({ scope: "gateway", scopeId: gateways[0]!.id, values: { maxConcurrentRequests: 512 } });
+      await dp.client.pollOnce();
+      expect(dp.gate.maxTotal).toBe(512);
+      // A replica reports the digest it has activated on the poll after it activated it.
+      await dp.client.pollOnce();
+
+      // The environment-wide document has no gateway layer, so it differs from what the replica
+      // runs. Both checks used to compare against it when there was one gateway, and read the
+      // replica as behind forever (real-world run, 2026-12-08).
+      const health = (await (
+        await cp.call("GET", "/api/targets/dev/health", { cookie: admin })
+      ).json()) as { inSync: boolean; gateways: Array<{ inSync: boolean }> };
+      expect(health.gateways[0]!.inSync).toBe(true);
+      expect(health.inSync).toBe(true);
+      expect(fleetApplied(cp.app, "dev")).toBe(true);
     } finally {
       dp.stop();
     }

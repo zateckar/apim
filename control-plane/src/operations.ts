@@ -1182,17 +1182,15 @@ export function registerOperationRoutes(router: Router) {
  * converged on anything; it is an environment that is down.
  */
 export function fleetApplied(app: App, environment: string): boolean {
-  if (buildConfig(app.db, app.kek, environment, app.config).errors.length) {
+  if (app.gatewayConfig.forEnvironment(environment).errors.length) {
     return false;
   }
   const targets = gatewaysIn(app.db, environment);
+  // Each gateway's own document, the one its replicas poll — for a single gateway too. The
+  // environment-wide build used to stand in for it there, which differs as soon as that gateway has
+  // a setting of its own: the replica's digest never matched and the environment never converged.
   const digests = new Map(
-    targets.map((t) => [
-      t.id,
-      targets.length === 1
-        ? buildConfig(app.db, app.kek, environment, app.config).digest
-        : buildConfig(app.db, app.kek, environment, app.config, t.id).digest,
-    ]),
+    targets.map((t) => [t.id, app.gatewayConfig.forTarget(environment, t.id).digest]),
   );
   const abandonedBefore = Date.now() - app.config.instanceAbandonedAfterSec * 1000;
   const counted = app.db
@@ -1413,7 +1411,20 @@ export function runOperations(app: App): void {
       );
     }
   }
+  // Ask the fleet only where a row is waiting on its answer. With none, the transaction below
+  // changes nothing, so skipping it is the same step the formal model's `converge` takes over an
+  // empty selection — and it keeps an idle job loop from reading every environment's documents.
+  const waiting = new Set(
+    db
+      .query<{ environment: string }, []>(
+        `SELECT environment FROM operation WHERE state='waiting-for-gateways'
+         UNION SELECT environment FROM subscription WHERE state IN ('activating','revoking')`,
+      )
+      .all()
+      .map((r) => r.environment),
+  );
   for (const environment of app.config.promotionChain) {
+    if (!waiting.has(environment)) continue;
     if (!fleetApplied(app, environment)) continue;
     db.transaction(() => {
       const done = db

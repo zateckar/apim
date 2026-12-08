@@ -152,6 +152,8 @@ carried out by a runner, not inside the request.
 - AND each instance SHALL be compared against its own gateway's document rather than the union,
   because two gateways in one environment serve different subsets and comparing both to the union
   would say "behind" forever
+- AND this SHALL hold for an environment's only gateway too, whose document differs from the
+  environment-wide one as soon as it carries a gateway-scope setting
 
 ### Requirement: Run background work as durable jobs with a lease
 

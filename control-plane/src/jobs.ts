@@ -311,6 +311,9 @@ function reconcile(app: App, payload: ReconcilePayload): string {
         target.environment,
         limitsFor(app.config.integrations),
         denyRulesFor(db, app.config.publicUrl),
+        undefined,
+        undefined,
+        payload.resourceId,
       ).routes.find((r) => r.resourceId === payload.resourceId);
       if (!route) {
         throw new Error(

@@ -309,7 +309,12 @@ export function buildRoutes(
   denyRules: DenyRule[],
   targetId?: string,
   at = new Date(),
+  // One API's route, for a caller that asks "does this one build" — the reconciler. Every row is
+  // built independently of the others, so narrowing the query changes nothing about the answer for
+  // that row, and a thousand-route environment no longer builds a thousand to find one.
+  resourceId?: string,
 ): { routes: ConfigRoute[]; errors: GatewayConfig["errors"] } {
+  const params = [environment, ...(targetId ? [targetId] : []), ...(resourceId ? [resourceId] : [])];
   const rows = db
     .query<RouteRow, string[]>(
       `SELECT r.id          AS resource_id,
@@ -342,9 +347,10 @@ export function buildRoutes(
                                 AND rg.target_id   = ?)`
               : ""
           }
+          ${resourceId ? "AND r.id = ?" : ""}
         ORDER BY rt.base_path, rt.host`,
     )
-    .all(...(targetId ? [environment, targetId] : [environment]));
+    .all(...params);
 
   const now = at.toISOString();
   const routes: ConfigRoute[] = [];
@@ -800,17 +806,4 @@ export function buildConfig(
     digest: digestOf(body),
     generatedAt: at.toISOString(),
   };
-}
-
-/** Every artifact digest this environment's config references — the scope check on the channel. */
-export function artifactDigestsFor(db: DB, environment: string, config: BuildInput): Set<string> {
-  const { routes } = buildRoutes(
-    db,
-    environment,
-    limitsFor(config.integrations),
-    denyRulesFor(db, config.publicUrl),
-  );
-  const digests = new Set<string>();
-  for (const route of routes) for (const artifact of route.artifacts) digests.add(artifact.digest);
-  return digests;
 }

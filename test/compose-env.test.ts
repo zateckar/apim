@@ -104,6 +104,9 @@ const PLANES: Record<string, Plane> = {
         "rule reuse out while diagnosing memory",
       APIM_RUST_GZIP_DIRECT_OUTPUT: "an experiment, off by default, not a deployment choice",
       APIM_RUST_VALIDATION_RESIDENCY: "a diagnostic: per-phase budget hold times on /healthz",
+      DP_TLS_CLIENT_CA_FILE: "direct TLS, like the DP_TLS_* settings beside it that live in the TLS " +
+        "module: this file serves plain HTTP behind the operator's front, and README's direct-TLS " +
+        "section says how to switch a gateway to terminating TLS itself",
     },
   },
 };

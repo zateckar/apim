@@ -58,6 +58,33 @@ async function readReport(ctx: Ctx): Promise<PollRequest> {
  * could fetch a bundle for a route it will never be told about. The poll and fetch channels
  * share the same current target document.
  */
+/**
+ * A cached document's canonical text, made once rather than once per replica per change. The
+ * document is the multi-megabyte part of a poll answer and the cache hands every replica of a
+ * gateway the same object until the epoch moves, so keying on the object is exact; a WeakMap lets
+ * the text go with it.
+ */
+const canonicalConfig = new WeakMap<object, string>();
+
+/** `canonicalJson(response)`, byte for byte, with the config's text reused. */
+export function pollBody(response: PollResponse): string {
+  const members = response as unknown as Record<string, unknown>;
+  const parts: string[] = [];
+  for (const key of Object.keys(members).sort()) {
+    const value = members[key];
+    if (value === undefined) continue;
+    let text: string;
+    if (key === "config" && value !== null && typeof value === "object") {
+      text = canonicalConfig.get(value) ?? canonicalJson(value);
+      canonicalConfig.set(value, text);
+    } else {
+      text = canonicalJson(value);
+    }
+    parts.push(`${JSON.stringify(key)}:${text}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+
 function artifactReachableFrom(ctx: Ctx, digest: string): boolean {
   const config = ctx.app.gatewayConfig.forTarget(ctx.instance!.environment, ctx.instance!.targetId);
   return config.routes.some((route) => route.artifacts.some((ref) => ref.digest === digest));
@@ -187,7 +214,7 @@ export function registerGatewayRoutes(router: Router): void {
       ...(quotaAggregates.length > 0 ? { quotaAggregates } : {}),
     };
     // Canonical body, so the bytes served and the digest inside them always agree.
-    return new Response(canonicalJson(response), {
+    return new Response(pollBody(response), {
       headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
     });
   });

@@ -513,3 +513,86 @@ globally attachable nor overridable per operation.
 - GIVEN the policy panel open
 - WHEN time passes
 - THEN it SHALL NOT silently refresh underneath the editor, which would discard what is being typed
+
+### Requirement: Refuse a header name that belongs to the hop
+
+A policy that names a header SHALL NOT name one of the hop's own framing or encoding headers, and the
+control plane SHALL refuse the document when it does. The names are `Connection`, `Keep-Alive`, `TE`,
+`Trailer`, `Transfer-Encoding`, `Upgrade`, `Content-Length`, `Content-Encoding`, `Host`,
+`Proxy-Authenticate`, `Proxy-Authorization` and `Proxy-Connection`. Those describe the connection and
+the body the gateway itself sends, and a rule that wrote one would let the backend read a different
+message from the one this gateway validated. The same names are refused by the Rust gateway, which is
+the production one, so a publish cannot succeed and then be uncovered at activation.
+
+The units that name a header are `headers.request` and `headers.response` (every action and `remove`),
+`preconditions` (`deny.headers`), `auth.jwt` (`headerName`), `auth.subscriptionKey` (`name` when `in`
+is `header`), `backendAuth` (`name` of an `api-key` in a header, and `dateHeader` of
+`hmac-sa-key-lite`).
+
+#### Scenario: A rule sets a framing header
+
+- GIVEN a `headers.request` unit that sets `Transfer-Encoding` or removes `Connection`
+- WHEN the document is validated
+- THEN the refusal SHALL name the header and say it is a framing or encoding header
+- AND the publish SHALL NOT succeed
+
+#### Scenario: A rule names an end-to-end header
+
+- GIVEN a rule naming `Content-Type`, `X-Request-Id` or any other end-to-end header
+- WHEN the document is validated
+- THEN it SHALL be accepted, because the backend reads those headers and the gateway forwards them as
+  the Bun gateway does
+
+### Requirement: Refuse a passthrough combination the gateway cannot serve
+
+A `passthrough` unit SHALL be refused, at write time and at activation, in the combinations that would
+either never run or would run in a way no caller can rely on:
+
+- `passthrough.websocket` on a `soap`, `mcp` or `a2a` API. An upgrade is a REST operation: the SOAP
+  route never has a `GET` operation to upgrade, and on `mcp` and `a2a` nothing checks the messages after
+  the upgrade against the declared operations.
+- `passthrough.sse` or `passthrough.websocket` with a route-level `cache`, or with a per-operation
+  `operations["<id>"].cache`. A cache hit replays a stored body in place of the live stream, and a
+  cached non-stream answer on the same route would mask the stream for the whole TTL.
+
+The combinations that run are these, and SHALL NOT be refused:
+
+- `passthrough.sse` on a `soap` API, whose response is then streamed unvalidated, as on a REST API. The
+  request is still enveloped, matched to its operation and validated first.
+- `passthrough.sse` on `mcp` and `a2a` APIs, which serve the server-to-client stream and streamed methods.
+
+#### Scenario: A websocket passthrough on a SOAP, MCP or A2A API
+
+- GIVEN a document with `passthrough.websocket` and an API of kind `soap`, `mcp` or `a2a`
+- WHEN it is validated
+- THEN the refusal SHALL say that only a REST API can be upgraded
+- AND the same route SHALL be refused by the gateway as an unsupported stream policy combination
+
+#### Scenario: A stream beside a cache
+
+- GIVEN `passthrough.sse` or `passthrough.websocket` with a `cache` unit, route-level or on an operation
+- WHEN it is validated
+- THEN it SHALL be refused with "cache cannot be attached"
+
+### Requirement: Accept a transform that changes nothing
+
+A `transform` unit whose `request` and `response` are each absent or `none` SHALL be accepted on every
+kind of API, and changes nothing: `{}` and `{"response":"none"}` are as valid as the explicit form. The
+gateway reads only the response side, and only `soap-to-json` does anything, so a no-op value never
+reaches it as a transform. `soap-to-json` on the response SHALL be accepted only on a `soap` API, and
+any request-side value other than `none` SHALL be refused.
+
+#### Scenario: A transform with no effect is published
+
+- GIVEN a `transform` of `{}` on a `rest` API, or `{"request":"none","response":"none"}` on an `mcp` API
+- WHEN the document is validated
+- THEN it SHALL be accepted
+- AND the gateway SHALL serve the route with no transform
+
+#### Scenario: Operation validation carries keys the gateways do not read
+
+- GIVEN an operation-scoped `validate` unit carrying `maxConcurrent`, `onSaturated` or `logEvents`
+- WHEN the document is validated and activated
+- THEN the value SHALL be accepted, as it is at route level
+- AND the operation SHALL be served, because neither gateway applies those keys: the operation's
+  behaviour is what its other keys say

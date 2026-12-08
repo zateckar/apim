@@ -379,6 +379,9 @@ unvalidated as well, since validation has no schema without an operation.
 - GIVEN a route whose definition yields no operations
 - WHEN any path under its base path arrives
 - THEN it SHALL be forwarded, because there is no contract to enforce
+- AND its route-level policies SHALL apply as they do to any request: its header rules, its JSON
+  structure limits on a JSON body, its subscription and its rate limits
+- AND its body SHALL stream to the backend without schema validation, since there is no schema
 - AND this SHALL be the only way to publish a pass-through route
 
 #### Scenario: The variants agree
@@ -442,6 +445,19 @@ the backend reads is the gateway's.
   so the caller's trace id survives and its span id does not
 - AND `X-Request-Id` SHALL be the caller's when it sent one, because that is the identifier it will
   quote back, and a minted one otherwise
+- AND a caller's `X-Request-Id` SHALL be kept only when it is at most 128 bytes of visible ASCII;
+  a longer or unprintable one SHALL be replaced by a minted one, so an identifier that is written
+  into the access log and echoed on every response is bounded
+
+#### Scenario: A header rule names the request identifier
+
+- GIVEN a `headers.request` or `headers.response` unit that sets, appends, skips or removes
+  `X-Request-Id`
+- WHEN the request is forwarded and answered
+- THEN the identifier the backend reads and the one the caller reads SHALL still be the gateway's,
+  written after the rules run, exactly as the gateway writes it when no rule names the header
+- AND the rule SHALL be accepted when the route is published, because `X-Request-Id` is
+  end-to-end and not framing
 
 #### Scenario: A hop-by-hop header arrives
 

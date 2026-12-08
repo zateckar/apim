@@ -30,7 +30,7 @@ use hyper::{
     HeaderMap, Method, Request, StatusCode, Uri,
     header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue},
 };
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
@@ -450,6 +450,15 @@ struct OperationValidation {
     sample: Option<Sampling>,
     #[serde(default, rename = "downgradeReason")]
     _downgrade_reason: Option<String>,
+    // Accepted by shared/policy.ts and carried on the wire, and read by neither gateway: the route's
+    // `validate` ignores them too. They are named here so the operation is not refused for a key
+    // every other validate unit may carry (see the spec's "Operation validation carries no-op keys").
+    #[serde(default, rename = "maxConcurrent")]
+    _max_concurrent: Option<IgnoredAny>,
+    #[serde(default, rename = "onSaturated")]
+    _on_saturated: Option<IgnoredAny>,
+    #[serde(default, rename = "logEvents")]
+    _log_events: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -571,6 +580,15 @@ impl Headers {
     }
 }
 
+/// The header names a policy may not write, read or name. These are the hop's own framing and the
+/// body's encoding: a rule that set one would change how the next hop frames the message, or what
+/// the backend believes the bytes are, away from what this gateway validated. The control plane
+/// refuses the same names at write time (`FRAMING_HEADERS` in shared/policy.ts).
+///
+/// `content-type` and `x-request-id` are not here. Bun forwards and reads both, so a rule on either
+/// works as it does there: `x-request-id` is overwritten by the gateway's own id after the rules
+/// run, on the way out and back, exactly as Bun does (data-plane-gateway spec, "A caller sends the
+/// forwarding and trace headers").
 pub(crate) fn parse_header(name: &str) -> Result<HeaderName, &'static str> {
     let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| "invalid header name")?;
     if matches!(
@@ -578,7 +596,6 @@ pub(crate) fn parse_header(name: &str) -> Result<HeaderName, &'static str> {
         "connection"
             | "content-length"
             | "content-encoding"
-            | "content-type"
             | "host"
             | "keep-alive"
             | "proxy-authenticate"
@@ -587,10 +604,9 @@ pub(crate) fn parse_header(name: &str) -> Result<HeaderName, &'static str> {
             | "trailer"
             | "transfer-encoding"
             | "upgrade"
-            | "x-request-id"
             | "proxy-connection"
     ) {
-        return Err("unsupported framing or request-ID header rule");
+        return Err("unsupported framing or encoding header rule");
     }
     Ok(name)
 }
@@ -857,6 +873,8 @@ pub struct RouteRules {
     pub backend_tls: Option<TlsPolicy>,
     operations: Vec<Operation>,
     operation_index: OperationIndex,
+    /// The forward-everything operation of a REST route that declares none. `None` otherwise.
+    open: Option<Operation>,
 }
 
 impl RouteRules {
@@ -875,7 +893,10 @@ impl RouteRules {
     }
 
     pub fn operation(&self, method: &Method, path: &str) -> Option<&Operation> {
-        self.operation_index.lookup(&self.operations, method, path)
+        // `open` exists only when there are no operations, and then the index finds nothing.
+        self.operation_index
+            .lookup(&self.operations, method, path)
+            .or(self.open.as_ref())
     }
 }
 
@@ -1104,6 +1125,37 @@ pub fn kafka_name(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WireTransform {
+    request: Option<String>,
+    response: Option<String>,
+}
+
+/// The `transform` unit, as shared/policy.ts accepts it. `none` on either side is a no-op, and an
+/// absent key is `none`, so `{}` and `{"request":"none","response":"none"}` change nothing — as they
+/// change nothing in Bun, whose runtime reads `transform?.response ?? "none"` and never the request
+/// side. `soap-to-json` is the only transform there is, and only a SOAP route can carry it.
+fn transform_unit(
+    raw: &Value,
+    kind: &str,
+    xml: &XmlLimits,
+) -> Result<Option<SoapTransform>, &'static str> {
+    let wire: WireTransform =
+        serde_json::from_value(raw.clone()).map_err(|_| "unsupported transform policy")?;
+    match (
+        wire.request.as_deref().unwrap_or("none"),
+        wire.response.as_deref().unwrap_or("none"),
+    ) {
+        ("none", "none") => Ok(None),
+        ("none", "soap-to-json") if kind == "soap" => Ok(Some(SoapTransform {
+            depth: xml.max_depth,
+            elements: xml.max_elements,
+        })),
+        _ => Err("unsupported transform policy"),
+    }
+}
+
 fn timeout_ms(raw: &Value) -> Result<Duration, &'static str> {
     raw.as_u64()
         .filter(|n| (1..=240_000).contains(n))
@@ -1320,16 +1372,7 @@ impl WireRoute {
                 "circuitBreaker" => breaker = Some(BreakerSettings::compile(raw)?),
                 "quota" => subscriber_limits.quota = Some(SubscriberLimit::compile(raw, true)?),
                 "rateLimit" => subscriber_limits.rate = Some(SubscriberLimit::compile(raw, false)?),
-                "transform"
-                    if self.kind == "soap"
-                        && *raw == json!({"request":"none","response":"soap-to-json"}) =>
-                {
-                    transform = Some(SoapTransform {
-                        depth: doc.limits.xml.max_depth,
-                        elements: doc.limits.xml.max_elements,
-                    });
-                }
-                "transform" => return Err("unsupported transform policy"),
+                "transform" => transform = transform_unit(raw, &self.kind, &doc.limits.xml)?,
                 "kafkaProduce" if self.kind == "rest" && !self.policy.contains_key("rewrite") => {
                     let kafka: KafkaProduce = serde_json::from_value(raw.clone())
                         .map_err(|_| "invalid Kafka produce policy")?;
@@ -1343,9 +1386,20 @@ impl WireRoute {
             }
         }
         let policy: Policy = validate.ok_or("validation policy required")?;
+        // The passthrough combinations, as shared/policy.ts refuses them and Bun runs them. An upgrade is
+        // a REST contract: on mcp, a2a and soap the GET that would upgrade is not a declared operation,
+        // and after an upgrade no message is checked against the declared methods. An event stream is
+        // streamed unvalidated and uncached (Bun's `streamEvents` never stores), so a cache unit on any
+        // operation would replay a finished body in place of a live stream. A SOAP route may stream
+        // its answer like a REST one: its request is still enveloped, matched and validated first.
+        let scoped_cache = self
+            .policy
+            .keys()
+            .any(|key| key.starts_with("operations[\"") && key.ends_with("\"].cache"));
         if streams.is_some_and(|stream| {
-            (self.kind != "rest" && (rpc.is_none() || stream.websocket))
+            (stream.websocket && self.kind != "rest")
                 || cache.is_some()
+                || scoped_cache
                 || transform.is_some()
                 || (rpc.is_none() && stream.sse && policy.response != "disabled")
         }) {
@@ -1518,7 +1572,10 @@ impl WireRoute {
                 }
             })
             .collect();
-        if operations.iter().all(|op| op.rules.is_err()) {
+        // A route that declares no operations is not an unsupported one. `all` over an empty list is
+        // vacuously true, so the check needs the emptiness test; Bun serves such a route, and so does
+        // `RouteRules::operation` through `open` below.
+        if !operations.is_empty() && operations.iter().all(|op| op.rules.is_err()) {
             return Err("no supported operation");
         }
         let operation_index = OperationIndex::compile(
@@ -1565,8 +1622,37 @@ impl WireRoute {
                 stream_request: false,
             }),
         });
+        // A REST route with no operations forwards whatever arrives under its base path, with its
+        // route-level policies and no per-operation contract, as Bun's `resolveOperation` does (the
+        // definition declares no operations at all). Its body streams: there is nothing to validate it
+        // against. The empty id and the request's own path are what Bun records for it.
+        let open = (self.kind == "rest" && operations.is_empty()).then(|| Operation {
+            id: String::new(),
+            method_template: String::new(),
+            method: String::new(),
+            segments: Vec::new(),
+            literals: 0,
+            action: None,
+            element: None,
+            topic_segment: None,
+            timeout: pre.timeout,
+            rest: None,
+            rules: Ok(OperationRules {
+                subscriber_limits: SubscriberLimits::default(),
+                cache: None,
+                parameters: Parameters::default(),
+                validate_request: None,
+                response: None,
+                warn_request: None,
+                request_sampling: None,
+                warn_parameters: false,
+                request_required: false,
+                stream_request: true,
+            }),
+        });
         Ok(RouteRules {
             resource_id: self.resource_id.clone(),
+            open,
             subscriber_limits: pre.subscriber_limits,
             streams: pre.streams,
             stream_count: Arc::default(),
@@ -2486,16 +2572,22 @@ impl Control {
                     }
                     route.operations(pre, &doc, artifact)
                 }
+                // No artifact at all is what the control plane sends when no operation of the route has a
+                // schema (`artifactsFor` in config-build.ts). The gateway serves those operations unvalidated,
+                // but still checks what the envelope or body says it is: a SOAP route still matches its body
+                // element and SOAPAction (Bun's `resolveOperation`), and a REST or RPC route its declared paths.
                 (Ok(pre), [])
-                    if (route.kind == "rest"
-                        || crate::rpc::Kind::from_route(&route.kind).is_some())
-                        && route
-                            .operations
-                            .iter()
-                            .all(|op| op.schema_state.as_deref() == Some("no-schema")) =>
+                    if route
+                        .operations
+                        .iter()
+                        .all(|op| op.schema_state.as_deref() == Some("no-schema")) =>
                 {
                     let artifact = Artifact {
-                        kind: "json-schema".into(),
+                        kind: if route.kind == "soap" {
+                            "xsd-set".into()
+                        } else {
+                            "json-schema".into()
+                        },
                         defs: Arc::new(Value::Null),
                         xsd: None,
                         operations: route

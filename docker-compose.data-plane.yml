@@ -32,6 +32,9 @@ services:
       APIM_RUST_HTTP2_STREAM_WINDOW_KIB: ${APIM_RUST_HTTP2_STREAM_WINDOW_KIB:-512}
       APIM_RUST_VALIDATION_WAIT_MS: ${APIM_RUST_VALIDATION_WAIT_MS:-2000}
       APIM_RUST_WRITE_STALL_MS: ${APIM_RUST_WRITE_STALL_MS:-30000}
+      # hybrid-preferred, classical or hybrid-only (data-plane-rust/README.md); the gateway
+      # refuses any other value at startup.
+      APIM_RUST_TLS_KEY_EXCHANGE: ${APIM_RUST_TLS_KEY_EXCHANGE:-hybrid-preferred}
       APIM_RUST_REQUIRE_FULL_COVERAGE: "1"
     volumes:
       - gateway-state:/var/lib/apim

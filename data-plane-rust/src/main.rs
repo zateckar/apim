@@ -12,6 +12,7 @@ mod config;
 mod edge_tls;
 mod exchange;
 mod json_schema;
+mod key_exchange;
 mod origin_pool;
 mod paced_body;
 mod parameters;
@@ -597,6 +598,7 @@ struct Gateway {
     serving_from_cache: AtomicBool,
     failures: [AtomicUsize; FAILURES.len()],
     warning: Arc<Warnings>,
+    key_exchange: key_exchange::Handshakes,
 }
 
 #[derive(Clone, Copy)]
@@ -609,7 +611,8 @@ enum IngressPeer {
 enum IngressProtocol {
     Http1,
     ProxyHttp2(Http2Windows),
-    Tls(Http2Windows),
+    /// Direct TLS, with the key-exchange group its handshake used.
+    Tls(Http2Windows, &'static str),
 }
 
 /// HTTP/2 receive windows. A stream waiting for blocking-validation memory is not read, so the
@@ -848,6 +851,7 @@ impl Gateway {
             "observed": self.warning.observed.load(Relaxed),
             "sampleDropped": self.warning.dropped.load(Relaxed),
         });
+        result["tlsKeyExchange"] = self.key_exchange.to_json();
         if let Some(log) = &self.log {
             result["accessLog"] = json!({"lines": log.lines.load(Relaxed), "errors": log.errors.load(Relaxed),
                 "enabled": snapshot.is_none_or(|config| config.settings.access_log)});
@@ -2863,6 +2867,9 @@ fn main() -> Result<(), BoxError> {
 }
 
 async fn serve() -> Result<(), BoxError> {
+    // Before any TLS leg is built: the ingress, origin and control-plane configs all read the
+    // policy, and an unknown value stops the gateway here rather than at the first handshake.
+    key_exchange::activate(key_exchange::from_env()?);
     let edge_tls = edge_tls::from_env()?;
     let token = if let Ok(path) = env::var("GATEWAY_TOKEN_FILE") {
         fs::read_to_string(&path)
@@ -3052,6 +3059,7 @@ async fn serve() -> Result<(), BoxError> {
         serving_from_cache: AtomicBool::new(false),
         failures: std::array::from_fn(|_| AtomicUsize::new(0)),
         warning: warnings,
+        key_exchange: key_exchange::Handshakes::new(),
     });
     let listener = TcpListener::bind(SocketAddr::new(address, port)).await?;
     let unix = if let Some(path) = unix_path {
@@ -3101,8 +3109,17 @@ async fn serve() -> Result<(), BoxError> {
                                 result = timeout(Duration::from_secs(10), tls.accept(buffered_io::BufferedTcp::new(socket))) => result,
                                 _ = async { let _ = shutdown.wait_for(|stop| *stop).await; } => return,
                             };
-                            if let Ok(Ok(stream)) = stream {
-                                serve_peer(gateway, stream, peer, shutdown, IngressProtocol::Tls(http2_windows), None).await;
+                            match stream {
+                                Ok(Ok(stream)) => {
+                                    let group = stream.get_ref().1.negotiated_key_exchange_group().map(|group| group.name());
+                                    gateway.key_exchange.record(group);
+                                    let label = key_exchange::label(group);
+                                    serve_peer(gateway, stream, peer, shutdown, IngressProtocol::Tls(http2_windows, label), None).await;
+                                }
+                                // Every handshake that did not complete counts, whatever the cause: no
+                                // shared group, a bad certificate, plaintext on the port, or the ten
+                                // seconds running out. The connection is closed either way.
+                                Ok(Err(_)) | Err(_) => gateway.key_exchange.fail(),
                             }
                         } else {
                             let trusted = peer.trusted(&gateway.trusted_proxies);
@@ -3173,9 +3190,9 @@ async fn serve_peer<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
             if let Some(proxied) = proxied {
                 proxied.rewrite(request.headers_mut(), &gateway.cert_headers);
             }
-            let direct_tls = matches!(protocol, IngressProtocol::Tls(_));
-            if direct_tls {
-                request.extensions_mut().insert(edge_tls::DirectTls);
+            let direct_tls = matches!(protocol, IngressProtocol::Tls(..));
+            if let IngressProtocol::Tls(_, group) = protocol {
+                request.extensions_mut().insert(edge_tls::DirectTls(group));
             }
             if request.version() == hyper::Version::HTTP_2
                 && (direct_tls || !request.headers().contains_key(header::HOST))
@@ -3207,7 +3224,7 @@ async fn serve_peer<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
             }
             return;
         }
-        IngressProtocol::ProxyHttp2(windows) | IngressProtocol::Tls(windows) => windows,
+        IngressProtocol::ProxyHttp2(windows) | IngressProtocol::Tls(windows, _) => windows,
     };
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder

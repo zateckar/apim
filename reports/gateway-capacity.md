@@ -82,4 +82,4 @@ gateway's own listener does not yet do (the README lists what it would need).
 
 - Multi-hour soaks, and soaks on a real four-vCPU VM rather than pinned cores of a larger host.
 - Client certificate verification in NGINX under load (the soaks used server-side TLS only).
-- Post-quantum key exchange (X25519MLKEM768) in either leg; its handshake cost is not measured.
+- Post-quantum key exchange (X25519MLKEM768) in either leg; its handshake cost is not measured. The default `hybrid-preferred` offers the hybrid group first, so a peer that does not speak it should add a HelloRetryRequest round trip to each new handshake. No capacity run has priced that.

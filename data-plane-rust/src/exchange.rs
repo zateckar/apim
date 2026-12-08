@@ -209,13 +209,18 @@ impl Exchange {
     ) {
         let trace = Trace::new(request.headers());
         let uri = request.uri();
-        let values = json!({
+        let mut values = json!({
             "requestId": id.request.to_str().ok(), "traceId": trace.as_ref().map(|t| &t.id),
             "spanId": trace.as_ref().map(|t| &t.span), "parentSpanId": trace.as_ref().and_then(|t| t.parent.as_ref()),
             "environment": id.environment, "gateway": id.gateway, "instance": id.instance,
             "method": request.method().as_str(), "path": uri.path(), "query": access_log::redact_query(uri.query(), None),
             "host": request.headers().get(header::HOST).and_then(|host| host.to_str().ok()), "clientIp": id.client,
         });
+        // Only a request the gateway terminated TLS for carries the key-exchange group; a line
+        // without the field came in clear, through a front that terminated TLS, or through NGINX.
+        if let Some(tls) = request.extensions().get::<crate::edge_tls::DirectTls>() {
+            values["tls"] = json!({"kxGroup": tls.0});
+        }
         self.log = Some(LogContext {
             permit,
             values,

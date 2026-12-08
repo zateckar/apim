@@ -507,6 +507,7 @@ async fn check_rejected_upload(snapshot: Snapshot) {
                 serving_from_cache: AtomicBool::new(false),
                 failures: std::array::from_fn(|_| AtomicUsize::new(0)),
                 warning: Arc::default(),
+                key_exchange: crate::key_exchange::Handshakes::new(),
             };
             let service = hyper::service::service_fn(|request| async {
                 started.notify_one();
@@ -949,6 +950,7 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
         serving_from_cache: AtomicBool::new(false),
         failures: std::array::from_fn(|_| AtomicUsize::new(0)),
         warning: Arc::default(),
+        key_exchange: crate::key_exchange::Handshakes::new(),
     });
     let polls = tokio::spawn({
         let gateway = gateway.clone();

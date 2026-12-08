@@ -1049,6 +1049,7 @@ names it and the setting that replaced it.
 | `APIM_RUST_WRITE_STALL_MS` (Rust) | `30000` | how long an ingress connection, or an HTTP/2 stream carrying a validated response, may accept no response byte before it is closed or reset, from 1000 to 600000 |
 | `DP_TLS_CERT_FILE`, `DP_TLS_KEY_FILE` (Rust) | *(none)* | PEM chain and private key, both required to enable direct TLS 1.3 ingress |
 | `DP_TLS_CLIENT_CA_FILE` (Rust) | *(none)* | PEM CA bundle for mandatory client-certificate verification on the direct TLS listener |
+| `APIM_RUST_TLS_KEY_EXCHANGE` (Rust) | `hybrid-preferred` | key-exchange groups for direct ingress, origin connections and the control plane: `hybrid-preferred` offers X25519MLKEM768 then the classical groups, `classical` offers no ML-KEM, `hybrid-only` offers X25519MLKEM768 alone and refuses classical peers; any other value refuses startup |
 | `GATEWAY_CP_URL` | `http://localhost:8080` | |
 | `GATEWAY_TOKEN` / `GATEWAY_TOKEN_FILE` | *(none)* | the minted instance token |
 | `GATEWAY_CONFIG_CACHE` | `.data/dp-<name>-config.json` | what fail-static serves from |

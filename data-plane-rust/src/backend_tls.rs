@@ -1,14 +1,31 @@
-use crate::{Body, Failure, backend_connector, buffered_io::BufferedConnector, client_builder};
+use crate::{
+    Body, Failure, backend_connector,
+    buffered_io::BufferedConnector,
+    client_builder,
+    key_exchange::{self, Policy},
+};
 use hyper::{Request, Response, body::Incoming};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
-use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
+use rustls::{
+    ClientConfig, ConfigBuilder, RootCertStore, client::WantsClientCert, pki_types::CertificateDer,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub(crate) type SecureClient = Client<HttpsConnector<BufferedConnector>, Body>;
+
+/// The client half of an origin or control-plane leg: TLS 1.2 and 1.3, the policy's key-exchange
+/// groups, and the given roots. Callers choose the client authentication.
+pub(crate) fn tls_builder(
+    roots: RootCertStore,
+    policy: Policy,
+) -> Result<ConfigBuilder<ClientConfig, WantsClientCert>, rustls::Error> {
+    Ok(ClientConfig::builder_with_provider(policy.provider())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots))
+}
 
 pub(crate) fn control_client() -> Result<SecureClient, &'static str> {
     let mut roots = RootCertStore::empty();
@@ -16,12 +33,9 @@ pub(crate) fn control_client() -> Result<SecureClient, &'static str> {
     if roots.is_empty() {
         return Err("GATEWAY_CP_URL uses HTTPS but the system has no usable CA certificates");
     }
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|_| "invalid control plane TLS protocol configuration")?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    let config = tls_builder(roots, key_exchange::active())
+        .map_err(|_| "invalid control plane TLS protocol configuration")?
+        .with_no_client_auth();
     Ok(secure_client(config))
 }
 
@@ -111,11 +125,8 @@ impl Trust {
         &self,
         identity: Option<(&WireIdentity, Material)>,
     ) -> Result<SecureBackend, &'static str> {
-        let config =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|_| "invalid TLS protocol configuration")?
-                .with_root_certificates(self.roots.clone());
+        let config = tls_builder(self.roots.clone(), key_exchange::active())
+            .map_err(|_| "invalid TLS protocol configuration")?;
         let mut expires = self.expires;
         let config = if let Some((reference, material)) = identity {
             let mut chain = certificates(&material.cert_pem)?;

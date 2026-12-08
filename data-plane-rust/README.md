@@ -18,7 +18,7 @@ For an NGINX process on the same host, set `DP_BIND_IP=127.0.0.1` when both proc
 
 To use a Unix socket on the same host, set `DP_UNIX_SOCKET=/run/apim-ingress/gateway.sock`. Create the parent directory with mode `2750`, owned by the gateway user and the NGINX worker group. Mount it read-write in the gateway and read-only in NGINX. Point the NGINX upstream at `server unix:/run/apim-ingress/gateway.sock;` and retain the HTTP/1.1 upstream configuration. Have NGINX overwrite forwarded client addresses and schemes, and strip or overwrite certificate headers with values it verifies. Keep using the loopback TCP listener for health checks. Use one socket directory or path per instance, and keep the adjacent lock file in place while instances use that path.
 
-To terminate TLS in Rust, set `DP_TLS_CERT_FILE` and `DP_TLS_KEY_FILE` to the server's PEM chain and private key. The listener serves TLS 1.3 with HTTP/2 and HTTP/1.1. Set `DP_TLS_CLIENT_CA_FILE` to a PEM CA bundle to require trusted client certificates at the handshake for the entire listener. Per-route client-certificate policies use a trusted terminating proxy to supply verified certificate attributes. TLS files are read at startup. Rotate certificates with a rolling restart.
+To terminate TLS in Rust, set `DP_TLS_CERT_FILE` and `DP_TLS_KEY_FILE` to the server's PEM chain and private key. The listener serves TLS 1.3 with HTTP/2 and HTTP/1.1. `APIM_RUST_TLS_KEY_EXCHANGE` chooses the key-exchange groups for this listener, for origin connections and for the control plane: `hybrid-preferred` (the default) offers X25519MLKEM768 first and the classical groups after it, `classical` offers no ML-KEM, and `hybrid-only` offers X25519MLKEM768 alone and refuses classical peers. Any other value stops the gateway at startup. The gateway reports the group each direct-TLS handshake used in `tls.kxGroup` on its access lines and in `tlsKeyExchange` on `/healthz`. Set `DP_TLS_CLIENT_CA_FILE` to a PEM CA bundle to require trusted client certificates at the handshake for the entire listener. Per-route client-certificate policies use a trusted terminating proxy to supply verified certificate attributes. TLS files are read at startup. Rotate certificates with a rolling restart.
 
 ## Production exposure: capacity and settings
 
@@ -68,6 +68,7 @@ stream {
         ssl_certificate     /etc/nginx/gateway.pem;
         ssl_certificate_key /etc/nginx/gateway.key;
         ssl_protocols TLSv1.3;
+        ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;
         ssl_alpn h2 http/1.1;
         ssl_session_cache shared:TLS:10m;
         proxy_pass 127.0.0.1:8081;
@@ -126,6 +127,7 @@ http {
         ssl_certificate     /etc/nginx/gateway.pem;
         ssl_certificate_key /etc/nginx/gateway.key;
         ssl_protocols TLSv1.3;
+        ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;
         ssl_session_cache shared:TLS:10m;
         client_max_body_size 48m;       # at least the largest route body limit
         client_body_timeout 180s;
@@ -166,6 +168,8 @@ http {
 
 WebSocket routes need their own location with the usual `Upgrade` and `Connection` mapping.
 
+Both layouts above terminate client TLS in NGINX, so post-quantum key exchange with clients is NGINX's. The `ssl_ecdh_curve` line offers X25519MLKEM768 first and the classical groups after it. It needs NGINX built against OpenSSL 3.5 or later, such as an nginx image on Debian trixie. An NGINX built against an older OpenSSL fails its configuration test on that line; remove the line on such a build, and clients then get the classical groups only. The hop from NGINX to the gateway is clear HTTP on loopback, so no key exchange happens there. `APIM_RUST_TLS_KEY_EXCHANGE` governs the gateway's own legs (origins and the control plane) and direct TLS, not NGINX. The gateway's `tls.kxGroup` field is absent for these layouts because the gateway never sees the client's handshake.
+
 ### The gateway alone on the internet
 
 The gateway can terminate TLS itself (`DP_TLS_CERT_FILE`, `DP_TLS_KEY_FILE`) and is then the fastest
@@ -173,7 +177,7 @@ topology. Exposing that listener to the internet directly needs the following fi
 
 What it already has:
 
-- TLS 1.3 only, through rustls, with a 10 s handshake timeout.
+- TLS 1.3 only, through rustls on the aws-lc-rs provider, with a 10 s handshake timeout. X25519MLKEM768 is offered and preferred by default (`APIM_RUST_TLS_KEY_EXCHANGE`).
 - A 10 s timeout for an HTTP/1.1 request head, a 400 KB head buffer and 100 headers.
 - An HTTP/2 header list limit of 16 KiB.
 - Protection against HTTP/2 rapid-reset (20 pending remote resets) and MadeYouReset (1,024 local

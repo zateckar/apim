@@ -67,6 +67,29 @@ The Rust gateway SHALL offer direct TLS when supplied local server credentials a
 - **THEN** the gateway SHALL read the socket in blocks of 64 KiB and serve the TLS layer from that buffer rather than issuing one read per 4 KiB the TLS layer requests
 - **AND** writes SHALL pass to the socket unbuffered, so no response byte waits on a flush
 
+#### Scenario: The key-exchange policy selects the groups every TLS leg uses
+
+- **GIVEN** the operator sets `APIM_RUST_TLS_KEY_EXCHANGE` to `hybrid-preferred`, `classical` or `hybrid-only`, or leaves it unset
+- **WHEN** the gateway starts
+- **THEN** every direct TLS listener, origin connection and control-plane connection SHALL be built on the aws-lc-rs provider offering the groups of that policy in this order: `hybrid-preferred` X25519MLKEM768, X25519, secp256r1, secp384r1; `classical` X25519, secp256r1, secp384r1; `hybrid-only` X25519MLKEM768 alone
+- **AND** an unset variable SHALL select `hybrid-preferred`
+- **AND** any other value, including an empty or non-UTF-8 one, SHALL fail startup with a message that names `APIM_RUST_TLS_KEY_EXCHANGE` and its three legal values
+- **AND** no TLS configuration SHALL rely on a process-default crypto provider
+
+#### Scenario: A direct TLS handshake reports the group it used
+
+- **GIVEN** the gateway terminates TLS
+- **WHEN** a handshake completes and its request is logged
+- **THEN** the terminal access line SHALL carry `tls.kxGroup` naming the negotiated group, one of `X25519MLKEM768`, `X25519`, `secp256r1`, `secp384r1`, or `other`
+- **AND** a line for a request that did not arrive over direct TLS SHALL omit `tls`
+- **AND** `/healthz` SHALL report `tlsKeyExchange.policy`, the completed handshakes per group under the same five keys, and the handshakes that did not complete, so the key set stays fixed whatever clients send
+
+#### Scenario: A hybrid-only listener refuses a classical client
+
+- **GIVEN** `APIM_RUST_TLS_KEY_EXCHANGE=hybrid-only`
+- **WHEN** a client offers no X25519MLKEM768 key share and no hybrid group
+- **THEN** the handshake SHALL fail, the connection SHALL NOT be served, and the failure SHALL count in `tlsKeyExchange.handshakes.failed`
+
 #### Scenario: NGINX connects through a private Unix socket
 
 - **GIVEN** the operator enables the Unix listener in a gateway-owned directory that denies write access to the proxy group and any access to other users
@@ -470,6 +493,14 @@ The candidate SHALL build a dedicated verified backend transport for each client
 - **AND** wait for the configured client certificate material and matching leaf fingerprint before activating a changed snapshot
 - **AND** isolate connections by snapshot trust and client identity
 - **AND** refuse to use pools whose configured anchor or identity has expired
+
+#### Scenario: Origin and control-plane connections use the key-exchange policy
+
+- **GIVEN** the operator sets `APIM_RUST_TLS_KEY_EXCHANGE`
+- **WHEN** the instance opens a verified connection to an origin or to the HTTPS control plane
+- **THEN** the connection SHALL offer the groups of that policy, with TLS 1.2 and 1.3 as before
+- **AND** `hybrid-only` SHALL fail a connection to an origin that does not accept X25519MLKEM768, and the failure SHALL surface as a transport failure
+- **AND** the gateway SHALL NOT downgrade a `hybrid-only` connection to a classical group
 
 ### Requirement: Forward explicitly unvalidated REST streams
 

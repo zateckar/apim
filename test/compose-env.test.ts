@@ -93,7 +93,7 @@ const PLANES: Record<string, Plane> = {
   },
   "Rust data plane": {
     file: "docker-compose.data-plane.yml",
-    sources: ["data-plane-rust/src/main.rs"],
+    sources: ["data-plane-rust/src/main.rs", "data-plane-rust/src/key_exchange.rs"],
     atLeast: 9,
     notInCompose: {
       GATEWAY_TOKEN: "use the mounted GATEWAY_TOKEN_FILE",

@@ -396,7 +396,8 @@ test("the Rust gateway's delta fixture is what this control plane produces", asy
     `"expectedDigest":${JSON.stringify(expected.digest)}}\n`;
   const path = new URL("../data-plane-rust/src/testdata/config_delta.json", import.meta.url);
   if (process.env.UPDATE_FIXTURES === "1") await Bun.write(path, text);
-  expect(await Bun.file(path).text()).toBe(text);
+  // Compared with line endings folded: a checkout with `core.autocrlf` writes CRLF, and git stores LF.
+  expect((await Bun.file(path).text()).replace(/\r\n/g, "\n")).toBe(text);
 });
 
 describe("the poll", () => {

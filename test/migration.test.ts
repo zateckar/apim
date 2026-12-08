@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { MIGRATIONS, openDb } from "../control-plane/src/db.ts";
 import { CONFIG_VERSION } from "../shared/config-doc.ts";
 import { makeCp, makeDp, poll, serveCp } from "./helpers.ts";
+import { writeFixture } from "./fixtures.ts";
 
 /**
  * Migration 2 rebuilds `resource`, which is the one migration that can destroy the database:
@@ -410,6 +411,23 @@ describe("wire version 4", () => {
       const process = JSON.parse(row?.process_json ?? "{}") as { activationBlocked?: string };
       expect(process.activationBlocked).toContain("wire version");
       expect(process.activationBlocked).toContain(String(CONFIG_VERSION));
+    } finally {
+      cp.close();
+    }
+  });
+
+  test("the refusal the Rust gateway is shown is the one this control plane answers", async () => {
+    const cp = makeCp();
+    try {
+      // The gateway reads the status, the content type and the two numbers; nothing else matters.
+      const { response } = await poll(cp, { wireVersion: CONFIG_VERSION - 1 });
+      // `requestId` is minted per request and is the one member that changes run to run.
+      const { requestId: _requestId, ...body } = (await response.json()) as Record<string, unknown>;
+      await writeFixture(
+        "migration_refusal",
+        { status: response.status, contentType: response.headers.get("content-type"), body },
+        "test/migration.test.ts",
+      );
     } finally {
       cp.close();
     }

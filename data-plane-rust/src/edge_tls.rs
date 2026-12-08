@@ -264,11 +264,9 @@ mod tests {
     use super::*;
     use crate::config::{Control, ControlClient};
     use crate::{
-        Gateway, Http2Windows, IdentityTransport, IngressPeer, IngressProtocol, Proxied,
-        backend_tls, client,
+        Gateway, Http2Windows, IngressPeer, IngressProtocol, Proxied, backend_tls, client,
         client_mtls::{CertificateHeaders, ClientMtls},
-        key_exchange::Handshakes,
-        serve_peer, streaming,
+        serve_peer,
     };
     use hyper::{HeaderMap, header::HeaderValue};
     use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
@@ -276,10 +274,7 @@ mod tests {
         NamedGroup,
         pki_types::{PrivatePkcs8KeyDer, ServerName},
     };
-    use std::{
-        net::SocketAddr,
-        sync::atomic::{AtomicBool, AtomicUsize},
-    };
+    use std::net::SocketAddr;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
@@ -845,34 +840,9 @@ mod tests {
         )
         .with_client_certificates(true);
         let snapshot = control.poll("", 0, None).await.unwrap().unwrap();
-        Arc::new(Gateway {
-            active: arc_swap::ArcSwapOption::new(Some(Arc::new(snapshot))),
-            bytes: Arc::default(),
-            body_buffers: None,
-            gzip_direct_output: false,
-            write_stall: std::time::Duration::from_secs(30),
-            in_flight: Arc::default(),
-            requests_total: AtomicUsize::new(0),
-            id: AtomicUsize::new(0),
-            run_id: "mtls".into(),
-            name: "mtls".into(),
-            log: None,
-            telemetry: Arc::default(),
-            client: client(),
-            optimized: true,
-            require_full_coverage: true,
-            trusted_proxies: Vec::new(),
-            unix_ingress: false,
-            cert_headers: CertificateHeaders::default(),
-            identity: IdentityTransport::new(None),
-            counters: Arc::default(),
-            streams: Arc::default(),
-            stream_access: watch::channel(streaming::Access::default()).0,
-            serving_from_cache: AtomicBool::new(false),
-            failures: std::array::from_fn(|_| AtomicUsize::new(0)),
-            warning: Arc::default(),
-            key_exchange: Handshakes::new(),
-        })
+        crate::tests::test_gateway("mtls")
+            .snapshot(snapshot)
+            .build_arc()
     }
 
     #[tokio::test]

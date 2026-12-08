@@ -1,43 +1,16 @@
+mod data_plane;
+mod harness;
+mod migration;
+
+pub(crate) use harness::*;
+
 use super::*;
 use flate2::{
     Compression,
     write::{GzEncoder, ZlibEncoder},
 };
-use hyper::server::conn::http1;
+use hyper::{StatusCode, server::conn::http1};
 use std::io::Write;
-
-/// Keys sorted the way the control plane's canonical JSON sorts them, all the way down.
-fn canonical(value: Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut members: Vec<(String, Value)> = map.into_iter().collect();
-            members.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
-            Value::Object(
-                members
-                    .into_iter()
-                    .map(|(k, v)| (k, canonical(v)))
-                    .collect(),
-            )
-        }
-        Value::Array(items) => Value::Array(items.into_iter().map(canonical).collect()),
-        other => other,
-    }
-}
-
-/// A document as a control plane would serve it: canonical, with the digest its content hashes
-/// to. The gateway refuses any other since incremental-config, so a fake control plane needs this.
-pub(crate) fn sealed(document: Value) -> Value {
-    use sha2::{Digest, Sha256};
-    let mut document = document;
-    let members = document.as_object_mut().unwrap();
-    members.remove("digest");
-    members.remove("generatedAt");
-    let body = canonical(document);
-    let digest = format!("sha256:{:x}", Sha256::digest(body.to_string().as_bytes()));
-    let mut document = body;
-    document["digest"] = json!(digest);
-    canonical(document)
-}
 
 fn gzip(bytes: &[u8]) -> Vec<u8> {
     let mut writer = GzEncoder::new(Vec::new(), Compression::fast());
@@ -518,34 +491,7 @@ async fn check_rejected_upload(snapshot: Snapshot) {
         let started = started.clone();
         async move {
             let (socket, peer) = listener.accept().await.unwrap();
-            let gateway = Gateway {
-                active: ArcSwapOption::new(Some(Arc::new(snapshot))),
-                bytes: Arc::default(),
-                body_buffers: None,
-                gzip_direct_output: false,
-                write_stall: Duration::from_secs(30),
-                in_flight: Arc::default(),
-                requests_total: AtomicUsize::new(0),
-                id: AtomicUsize::new(0),
-                run_id: "upload-regression".into(),
-                name: "upload-regression".into(),
-                log: None,
-                telemetry: Arc::default(),
-                client: client(),
-                optimized: true,
-                require_full_coverage: true,
-                trusted_proxies: Vec::new(),
-                unix_ingress: false,
-                cert_headers: CertificateHeaders::default(),
-                identity: IdentityTransport::new(None),
-                counters: Arc::default(),
-                streams: Arc::default(),
-                stream_access: watch::channel(streaming::Access::default()).0,
-                serving_from_cache: AtomicBool::new(false),
-                failures: std::array::from_fn(|_| AtomicUsize::new(0)),
-                warning: Arc::default(),
-                key_exchange: crate::key_exchange::Handshakes::new(),
-            };
+            let gateway = test_gateway("upload-regression").snapshot(snapshot).build();
             let service = hyper::service::service_fn(|request| async {
                 started.notify_one();
                 Ok::<_, Infallible>(gateway.handle(request, IngressPeer::Tcp(peer.ip())).await)
@@ -576,59 +522,6 @@ async fn check_rejected_upload(snapshot: Snapshot) {
     assert!(result.starts_with("HTTP/1.1 413 "), "{result}");
     assert!(result.contains("x-request-id: upload-test"));
     server.await.unwrap().unwrap();
-}
-
-pub(crate) async fn local_http<F, Fut>(handler: F) -> (SocketAddr, tokio::task::JoinHandle<()>)
-where
-    F: Fn(Request<Incoming>, SocketAddr) -> Fut + Clone + Send + 'static,
-    Fut: Future<Output = Response<Body>> + Send + 'static,
-{
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        while let Ok((socket, peer)) = listener.accept().await {
-            let handler = handler.clone();
-            tokio::spawn(async move {
-                let service = hyper::service::service_fn(move |request| {
-                    let reply = handler(request, peer);
-                    async { Ok::<_, std::convert::Infallible>(reply.await) }
-                });
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(socket), service)
-                    .await;
-            });
-        }
-    });
-    (address, server)
-}
-
-async fn send(
-    client: &Client,
-    address: SocketAddr,
-    method: &str,
-    path: &str,
-    key: Option<&str>,
-    body: &'static str,
-) -> Response<Incoming> {
-    let mut request = Request::builder()
-        .method(method)
-        .uri(format!("http://{address}{path}"))
-        .header("authorization", "Bearer must-stay-at-gateway")
-        .header("x-order", "client");
-    if let Some(key) = key {
-        request = request.header("x-subscription-key", key);
-    }
-    if !body.is_empty() {
-        request = request.header("content-type", "application/json");
-    }
-    client
-        .request(
-            request
-                .body(full(Bytes::from_static(body.as_bytes())))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
 }
 
 #[tokio::test]
@@ -975,34 +868,7 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
         }
     })
     .await;
-    let gateway = Arc::new(Gateway {
-        active: ArcSwapOption::empty(),
-        bytes: Arc::default(),
-        body_buffers: Some(Arc::default()),
-        gzip_direct_output: false,
-        write_stall: Duration::from_secs(30),
-        in_flight: Arc::default(),
-        requests_total: AtomicUsize::new(0),
-        id: AtomicUsize::new(0),
-        run_id: "live-policies".into(),
-        name: "live-policies".into(),
-        log: None,
-        telemetry: Arc::default(),
-        client: client(),
-        optimized: true,
-        require_full_coverage: true,
-        trusted_proxies: Vec::new(),
-        unix_ingress: false,
-        cert_headers: CertificateHeaders::default(),
-        identity: IdentityTransport::new(None),
-        counters: Arc::default(),
-        streams: Arc::default(),
-        stream_access: watch::channel(streaming::Access::default()).0,
-        serving_from_cache: AtomicBool::new(false),
-        failures: std::array::from_fn(|_| AtomicUsize::new(0)),
-        warning: Arc::default(),
-        key_exchange: crate::key_exchange::Handshakes::new(),
-    });
+    let gateway = test_gateway("live-policies").body_buffers().build_arc();
     let polls = tokio::spawn({
         let gateway = gateway.clone();
         async move {

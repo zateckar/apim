@@ -601,6 +601,8 @@ struct Gateway {
     failures: [AtomicUsize; FAILURES.len()],
     warning: Arc<Warnings>,
     key_exchange: key_exchange::Handshakes,
+    /// The reason the last poll failed, `None` after one that was answered. Read by `/healthz`.
+    poll_error: std::sync::Mutex<Option<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -762,16 +764,7 @@ impl Gateway {
             let mut next = interval;
             let active = self.active.load_full();
             let digest = active.as_ref().map_or("", |cfg| &cfg.digest);
-            let coverage = active
-                .as_ref()
-                .filter(|cfg| self.require_full_coverage && !cfg.complete())
-                .map(|cfg| {
-                    format!(
-                        "Rust coverage: {} unsupported routes, {} unsupported operations",
-                        cfg.total - cfg.supported,
-                        cfg.unsupported_operations
-                    )
-                });
+            let coverage = self.coverage_reason(active.as_deref());
             let blocked = last_error.as_deref().or(coverage.as_deref());
             match control
                 .poll(digest, self.requests_total.load(Relaxed), blocked)
@@ -813,21 +806,57 @@ impl Gateway {
                     last_error = Some(reason);
                     if can_restore {
                         can_restore = false;
-                        match control.restore().await {
-                            Ok(Some(snapshot)) => self.activate(snapshot, true),
-                            Ok(None) => {}
-                            Err(ControlError::Retry(reason) | ControlError::Resync(reason)) => {
-                                eprintln!("could not restore the gateway snapshot: {reason}")
-                            }
-                            Err(ControlError::Revoked) => {
-                                unreachable!("snapshot restoration uses local assets")
-                            }
-                        }
+                        self.restore(&mut control).await;
+                    }
+                }
+                Err(ControlError::Skew(reason)) => {
+                    // The control plane speaks another wire version. Nothing it answers can be
+                    // activated by this build, so what is serving is kept, and the reason goes out
+                    // on every poll and on /healthz until the build is upgraded (Bun's
+                    // `activationBlocked`). The next poll goes out at the interval, as for any
+                    // refusal: the answer does not change until someone upgrades a side.
+                    if last_error.as_ref() != Some(&reason) {
+                        eprintln!("control plane poll: {reason}");
+                    }
+                    last_error = Some(reason);
+                    if can_restore {
+                        can_restore = false;
+                        self.restore(&mut control).await;
                     }
                 }
             }
+            *self.poll_error.lock().unwrap_or_else(|e| e.into_inner()) = last_error.clone();
             tokio::time::sleep(next).await;
         }
+    }
+
+    /// The snapshot the control plane could not give this instance, restored from disk when a poll
+    /// fails before anything is activated.
+    async fn restore(&self, control: &mut Control) {
+        match control.restore().await {
+            Ok(Some(snapshot)) => self.activate(snapshot, true),
+            Ok(None) => {}
+            Err(ControlError::Retry(reason) | ControlError::Resync(reason)) => {
+                eprintln!("could not restore the gateway snapshot: {reason}")
+            }
+            Err(ControlError::Skew(_) | ControlError::Revoked) => {
+                unreachable!("snapshot restoration uses local assets")
+            }
+        }
+    }
+
+    /// Why a snapshot that does not cover every route is not treated as serving, when full coverage
+    /// is required. Reported to the control plane as `activationBlocked`, and on `/healthz`.
+    fn coverage_reason(&self, snapshot: Option<&Snapshot>) -> Option<String> {
+        snapshot
+            .filter(|cfg| self.require_full_coverage && !cfg.complete())
+            .map(|cfg| {
+                format!(
+                    "Rust coverage: {} unsupported routes, {} unsupported operations",
+                    cfg.total - cfg.supported,
+                    cfg.unsupported_operations
+                )
+            })
     }
 
     fn status(&self, snapshot: Option<&Snapshot>, ready: bool) -> Response<Body> {
@@ -843,6 +872,20 @@ impl Gateway {
             result["unsupportedOperations"] = json!(config.unsupported_operations);
             result["configDigest"] = json!(config.digest);
         }
+        // Bun's names, so the fleet view reads both gateways the same way: why the last poll failed,
+        // and why the digest above is not the one the control plane offers. A wire-version skew shows
+        // in both, naming both versions.
+        let last_error = self
+            .poll_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        result["activationBlocked"] = json!(
+            last_error
+                .clone()
+                .or_else(|| self.coverage_reason(snapshot))
+        );
+        result["lastError"] = json!(last_error);
         result["upstreamFailures"] = FAILURES
             .into_iter()
             .map(|failure| {
@@ -3205,6 +3248,7 @@ async fn serve() -> Result<(), BoxError> {
         failures: std::array::from_fn(|_| AtomicUsize::new(0)),
         warning: warnings,
         key_exchange: key_exchange::Handshakes::new(),
+        poll_error: std::sync::Mutex::default(),
     });
     let listener = TcpListener::bind(SocketAddr::new(address, port)).await?;
     let unix = if let Some(path) = unix_path {

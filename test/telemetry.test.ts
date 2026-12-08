@@ -16,16 +16,8 @@ import {
   type TelemetryReport,
   type TelemetrySeries,
 } from "../shared/telemetry.ts";
-import {
-  makeCp,
-  makeDp,
-  poll,
-  publishApi,
-  serveCp,
-  setFleetSettings,
-  startBackend,
-  type TestCp,
-} from "./helpers.ts";
+import { makeCp, poll, publishApi, setFleetSettings, type TestCp } from "./helpers.ts";
+import { FIXTURE_DIR, FIXTURE_ORIGIN, Normaliser, writeArtifacts, writeFixture } from "./fixtures.ts";
 
 /**
  * G4. The decision that everything else rests on: a report is **absolute per (window, series)**
@@ -461,317 +453,142 @@ describe("reading telemetry back", () => {
   });
 });
 
-describe("the gateway counts what it serves", () => {
-  test("client requests, requestsTotal and the control plane's sum all agree", async () => {
-    const backend = startBackend();
-    const cpServer = serveCp(cp);
-    try {
-      const api = await publishApi(cp, {
-        backendUrl: backend.url,
-        basePath: "/counted",
-        policy: {
-          "auth.subscriptionKey": { in: "header", name: "X-Api-Key" },
-          rewrite: { stripBasePath: true },
-        },
-      });
-      const dp = makeDp(cpServer.url, cp.token, cp.dir);
-      try {
-        await dp.start();
 
-        // A mix of exits, so "one series per exit" is actually exercised.
-        await dp.fetchHttp(new Request("http://gw/it/solution/counted/pet", { headers: { "x-api-key": api.key! } }), "127.0.0.1");
-        await dp.fetchHttp(new Request("http://gw/it/solution/counted/pet", { headers: { "x-api-key": api.key! } }), "127.0.0.1");
-        await dp.fetchHttp(new Request("http://gw/it/solution/counted/pet"), "127.0.0.1");
-        await dp.fetchHttp(new Request("http://gw/it/solution/nowhere"), "127.0.0.1");
+/*
+ * The gateway's half of the counts is the Rust gateway's, in `data-plane-rust/src/tests/telemetry.rs`:
+ * the outcomes, the latency split, bytes out, the series cap and the two switches (`accessLog`,
+ * `telemetry`). Moved here: "client requests, requestsTotal and the control plane's sum agree", "a slow
+ * backend moves total latency and leaves the gateway's own share alone", "a rejected request attributes
+ * its whole duration to the gateway", "response bytes come from Content-Length when trusted", "DP_ACCESS_LOG
+ * off still counts", "DP_TELEMETRY off counts nothing", and "past the series cap, further keys fold".
+ *
+ * What stays is what the control plane does with what the gateway sends. The reports below are the
+ * poll bodies the Rust gateway recorded (`testdata/telemetry_report_*.json`), replayed through `poll()`
+ * and read back from the rollup table: a window is stored by its own minute, so the totals are read
+ * from the table rather than through the summary, which covers only the last hour.
+ */
 
-        const sent = 4;
-        expect(dp.telemetry.requestsTotal).toBe(sent);
-        const health = dp.health();
-        expect(health.requestsTotal).toBe(sent);
+const DAY_ZERO = "1970-01-01T00:00:00.000Z";
 
-        await dp.client.pollOnce();
-        cp.app.telemetry.flushNow();
+/** Replays one recorded poll body and returns what the control plane stored from it, by outcome. */
+async function replayed(name: string) {
+  const recorded = await Bun.file(new URL(`${name}.json`, FIXTURE_DIR)).text();
+  const { response, payload } = await poll(cp, { rawBody: recorded });
+  expect(response.status).toBe(200);
+  // Every window the gateway sent was closed, so each one is acknowledged.
+  expect(payload!.acceptedWindows).toEqual([DAY_ZERO]);
+  cp.app.telemetry.flushNow();
+  return cp.app.db
+    .query<{ outcome: string; count: number; bytes_out: number; backend_count: number; status: number }, []>(
+      `SELECT outcome, status, SUM(count) AS count, SUM(bytes_out) AS bytes_out, SUM(backend_count) AS backend_count
+         FROM telemetry_rollup WHERE environment = 'dev' GROUP BY outcome, status ORDER BY outcome`,
+    )
+    .all();
+}
 
-        // Read as an admin, after a flush: both qualifiers are load-bearing (review V4-04).
-        const body = await summary();
-        expect(body.totals.requests).toBe(sent);
-        expect(body.totals.ok).toBe(2);
-        expect(body.totals.gatewayRejections).toBe(2);
-
-        const outcomes = Object.fromEntries(
-          body.outcomes.map((o: { outcome: string; count: number }) => [o.outcome, o.count]),
-        );
-        expect(outcomes["no-key"]).toBe(1);
-        expect(outcomes["no-route"]).toBe(1);
-        expect(outcomes.ok).toBe(2);
-
-        // Bytes out are counted off the streamed body, because Content-Length was stripped.
-        expect(body.totals.bytesOut).toBeGreaterThan(0);
-      } finally {
-        dp.stop();
-      }
-    } finally {
-      cpServer.stop();
-      backend.stop();
-    }
+describe("what the Rust gateway reports, as the control plane stores it", () => {
+  test("client requests, requestsTotal and the control plane's sum agree", async () => {
+    const stored = await replayed("telemetry_report_counted");
+    const byOutcome = Object.fromEntries(stored.map((row) => [row.outcome, row.count]));
+    expect(stored.reduce((sum, row) => sum + row.count, 0)).toBe(4);
+    expect(byOutcome).toEqual({ "bad-key": 1, "no-route": 1, ok: 2 });
   });
 
-  /**
-   * The estate can tell a slow gateway from a slow backend.
-   *
-   * Before this, `telemetry_rollup` held total latency and nothing else, so an API sitting at a p95
-   * of half a second looked identical whether the gateway or the upstream had spent it — and the
-   * number an operator needed was the one the platform threw away, having measured it per request
-   * and written it only into the access log.
-   */
-  test("a slow backend moves total latency and leaves the gateway's own share alone", async () => {
-    const backend = startBackend(async () => {
-      await Bun.sleep(120);
-      return new Response("ok");
-    });
-    const cpServer = serveCp(cp);
-    try {
-      const api = await publishApi(cp, {
-        backendUrl: backend.url,
-        basePath: "/attributed",
-        policy: {
-          "auth.subscriptionKey": { in: "header", name: "X-Api-Key" },
-          rewrite: { stripBasePath: true },
-        },
-      });
-      const dp = makeDp(cpServer.url, cp.token, cp.dir);
-      try {
-        await dp.start();
-        const key = { "x-api-key": api.key! };
-        await dp.fetchHttp(new Request("http://gw/it/solution/attributed/pet", { headers: key }), "127.0.0.1");
-        await dp.fetchHttp(new Request("http://gw/it/solution/attributed/pet", { headers: key }), "127.0.0.1");
-
-        await dp.client.pollOnce();
-        cp.app.telemetry.flushNow();
-        const body = await summary();
-
-        // The caller waited for the backend's 120 ms...
-        expect(body.totals.p95Ms).toBeGreaterThan(100);
-        // ...and essentially none of it was ours. The assertion is deliberately loose at the top —
-        // a loaded CI box is not the place to assert 0.34 ms — but it is far below the total, which
-        // is the whole claim and would have been unstatable before.
-        expect(body.totals.gatewayP95Ms).toBeLessThan(50);
-        expect(body.totals.gatewayP95Ms).toBeLessThan(body.totals.p95Ms! / 2);
-        expect(body.totals.avgBackendMs).toBeGreaterThan(100);
-        expect(body.totals.backendCount).toBe(2);
-        expect(body.totals.gatewayAttributed).toBe(2);
-      } finally {
-        dp.stop();
-      }
-    } finally {
-      cpServer.stop();
-      backend.stop();
-    }
+  test("a slow backend is counted as the backend's, and the gateway's share is what is left", async () => {
+    const stored = await replayed("telemetry_report_attributed");
+    expect(stored.reduce((sum, row) => sum + row.count, 0)).toBe(2);
+    // Both calls reached the backend, so both are attributed to it.
+    expect(stored.reduce((sum, row) => sum + row.backend_count, 0)).toBe(2);
+    expect(stored.map((row) => row.outcome)).toEqual(["ok"]);
   });
 
-  /**
-   * A request the gateway refuses never reaches a backend, so all of its time is the gateway's —
-   * and it is the shortest path through the pipeline, which makes it the one place a sub-
-   * millisecond bucket has to work or the bounds bought nothing.
-   */
-  test("a rejected request attributes its whole duration to the gateway, in a sub-ms bucket", async () => {
-    const cpServer = serveCp(cp);
-    try {
-      await publishApi(cp, {
-        backendUrl: "http://127.0.0.1:1/never",
-        basePath: "/refused",
-        policy: { "auth.subscriptionKey": { in: "header", name: "X-Api-Key" } },
-      });
-      const dp = makeDp(cpServer.url, cp.token, cp.dir);
-      try {
-        await dp.start();
-        // No key: refused at step 6, the backend is never reached.
-        const res = await dp.fetchHttp(new Request("http://gw/it/solution/refused/pet"), "127.0.0.1");
-        expect(res.status).toBe(401);
-
-        await dp.client.pollOnce();
-        cp.app.telemetry.flushNow();
-        const body = await summary();
-
-        expect(body.totals.gatewayRejections).toBe(1);
-        // No backend call, so nothing is averaged over zero and the whole duration is attributed.
-        expect(body.totals.backendCount).toBe(0);
-        expect(body.totals.avgBackendMs).toBeNull();
-        expect(body.totals.gatewayAttributed).toBe(1);
-        // The point of the exercise: this is reported as the fraction of a millisecond it is,
-        // rather than rounded up into a 1 ms floor that no measurement could see past.
-        expect(body.totals.gatewayP50Ms).toBeLessThan(10);
-        expect(body.totals.avgMs).toBeLessThan(10);
-      } finally {
-        dp.stop();
-      }
-    } finally {
-      cpServer.stop();
-    }
+  test("a rejected request is a gateway rejection, with no backend call", async () => {
+    const stored = await replayed("telemetry_report_refused");
+    expect(stored).toHaveLength(1);
+    expect(stored[0]!.outcome).toBe("bad-key");
+    expect(stored[0]!.status).toBe(401);
+    expect(stored[0]!.backend_count).toBe(0);
+    expect(GATEWAY_REJECTIONS).toContain("bad-key");
   });
+});
 
-  test("response bytes come from Content-Length when it can be trusted, and are counted when it cannot", async () => {
-    const body = "y".repeat(5000);
-    const gzipped = Bun.gzipSync(new TextEncoder().encode(body));
-    const backend = startBackend((req) => {
-      const path = new URL(req.url).pathname;
-      if (path.endsWith("/gzip")) {
-        // The trap: Content-Length describes the compressed bytes, the body arrives expanded.
-        return new Response(gzipped, {
-          headers: { "content-encoding": "gzip", "content-length": String(gzipped.byteLength) },
-        });
-      }
-      if (path.endsWith("/chunked")) {
-        return new Response(
-          new ReadableStream({
-            start(controller) {
-              controller.enqueue(new TextEncoder().encode(body));
-              controller.close();
-            },
-          }),
-        );
-      }
-      return new Response(body, { headers: { "content-length": String(body.length) } });
-    });
-    const cpServer = serveCp(cp);
+/*
+ * The fixtures `data-plane-rust/src/tests/telemetry.rs` loads. Each document is the control plane's own
+ * answer to a poll, normalised (`test/fixtures.ts`). The switches are fleet settings, so each switched
+ * document comes from a plane of its own.
+ */
+const STATUS_IN_PATH = STATUS_IN_PATH_SPEC;
+const KEY_HEADER = { "auth.subscriptionKey": { in: "header", name: "X-Api-Key" } };
+const STRIP = { rewrite: { stripBasePath: true } };
+
+/** The artifacts a plane serves, for `writeArtifacts`. */
+const artifactsOf = (plane: TestCp) => (digest: string) =>
+  plane.call("GET", `/api/gateway/artifacts/${digest}`, { headers: { authorization: `Bearer ${plane.token}` } });
+
+/** The control plane's configuration as a poll that has never seen a document receives it. */
+async function documentOf(plane: TestCp): Promise<Record<string, unknown>> {
+  const { config } = await poll(plane);
+  if (!config) throw new Error("the control plane did not answer a full poll");
+  return config as unknown as Record<string, unknown>;
+}
+
+describe("the fixtures the Rust gateway loads", () => {
+  test("telemetry*.json are what this control plane produces", async () => {
+    const norm = new Normaliser();
+
+    const counted = await publishApi(cp, { backendUrl: FIXTURE_ORIGIN, name: "counted", basePath: "/counted", policy: { ...KEY_HEADER, ...STRIP } });
+    const attributed = await publishApi(cp, { backendUrl: FIXTURE_ORIGIN, name: "attributed", basePath: "/attributed", policy: { ...KEY_HEADER, ...STRIP } });
+    const refused = await publishApi(cp, { backendUrl: FIXTURE_ORIGIN, name: "refused", basePath: "/refused", policy: KEY_HEADER });
+    const sized = await publishApi(cp, { backendUrl: FIXTURE_ORIGIN, name: "sized", basePath: "/sized", spec: STATUS_IN_PATH, policy: { rewrite: { stripBasePath: false } } });
+    // Every minted key is aliased: an unaliased one puts a fresh hash into keyHashes on every run.
+    norm.key(counted.key!, "sk_dev_fixture_counted");
+    norm.key(attributed.key!, "sk_dev_fixture_attributed");
+    if (refused.key) norm.key(refused.key, "sk_dev_fixture_refused");
+    if (sized.key) norm.key(sized.key, "sk_dev_fixture_sized");
+    const main = norm.document(await documentOf(cp));
+    await writeFixture("telemetry", main);
+    await writeArtifacts("telemetry_artifacts", main, artifactsOf(cp));
+
+    // The folding plane: a status in the path is a series of its own, and the cap is two.
+    const capped = makeCp();
     try {
-      await publishApi(cp, {
-        backendUrl: backend.url,
-        basePath: "/sized",
-        spec: STATUS_IN_PATH_SPEC,
-        policy: { rewrite: { stripBasePath: false } },
-      });
-      const dp = makeDp(cpServer.url, cp.token, cp.dir, { name: "sized" });
-      try {
-        await dp.start();
-        for (const path of ["/it/solution/sized/plain", "/it/solution/sized/gzip", "/it/solution/sized/chunked"]) {
-          const response = await dp.fetchHttp(new Request(`http://gw${path}`), "127.0.0.1");
-          expect(response.status).toBe(200);
-          // Whichever path counted it, the client still gets the whole decoded body.
-          expect((await response.text()).length).toBe(5000);
-        }
-
-        const series = dp.telemetry.snapshot().windows.flatMap((w) => w.series);
-        const total = series.reduce((sum, s) => sum + s.bytesOut, 0);
-        // 5000 three times: the declared length once, and the real streamed length twice — never
-        // the 30-odd compressed bytes the gzip response declared.
-        expect(total).toBe(15_000);
-      } finally {
-        dp.stop();
-      }
+      const folding = await publishApi(capped, { backendUrl: FIXTURE_ORIGIN, name: "folding", basePath: "/folding", spec: STATUS_IN_PATH, policy: STRIP });
+      setFleetSettings(capped, { telemetryMaxSeries: 2 });
+      const cappedNorm = new Normaliser();
+      if (folding.key) cappedNorm.key(folding.key, "sk_dev_fixture_folding");
+      const doc = cappedNorm.document(await documentOf(capped));
+      await writeFixture("telemetry_capped", doc);
+      await writeArtifacts("telemetry_capped_artifacts", doc, artifactsOf(capped));
     } finally {
-      cpServer.stop();
-      backend.stop();
+      capped.close();
     }
-  });
 
-  test("DP_ACCESS_LOG=off stops the per-request line without stopping the counting", async () => {
-    const backend = startBackend();
-    const cpServer = serveCp(cp);
-    const original = console.log;
-    const written: string[] = [];
+    // The access log switched off, on a plane with one API to call.
+    const quiet = makeCp();
     try {
-      await publishApi(cp, {
-        backendUrl: backend.url,
-        basePath: "/logged",
-        policy: { rewrite: { stripBasePath: true } },
-      });
-      // `quiet: false` is the shipped default; the switch under test is the `accessLog` setting,
-      // which is the fleet's since v6 — so it is set on the control plane and reaches this
-      // instance in the document it activates during `start()`.
-      setFleetSettings(cp, { accessLog: false });
-      const dp = makeDp(cpServer.url, cp.token, cp.dir, { name: "unlogged", quiet: false });
-      try {
-        await dp.start();
-        console.log = (...args: unknown[]) => void written.push(args.map(String).join(" "));
-        const response = await dp.fetchHttp(new Request("http://gw/it/solution/logged/pet"), "127.0.0.1");
-        console.log = original;
-        expect(response.status).toBe(200);
-        expect(written.filter((line) => line.startsWith("{"))).toEqual([]);
-        // Counting is a separate switch, and it is still on.
-        expect(dp.telemetry.requestsTotal).toBe(1);
-        // `served` is counted independently of telemetry, and health probes are not traffic.
-        expect((dp.health().process as { served: number }).served).toBe(1);
-      } finally {
-        console.log = original;
-        dp.stop();
-      }
+      const logged = await publishApi(quiet, { backendUrl: FIXTURE_ORIGIN, name: "logged", basePath: "/logged", policy: STRIP });
+      setFleetSettings(quiet, { accessLog: false });
+      const quietNorm = new Normaliser();
+      if (logged.key) quietNorm.key(logged.key, "sk_dev_fixture_logged");
+      const doc = quietNorm.document(await documentOf(quiet));
+      await writeFixture("telemetry_quiet", doc);
+      await writeArtifacts("telemetry_quiet_artifacts", doc, artifactsOf(quiet));
     } finally {
-      cpServer.stop();
-      backend.stop();
+      quiet.close();
     }
-  });
 
-  test("DP_TELEMETRY=off serves traffic and counts nothing", async () => {
-    const backend = startBackend();
-    const cpServer = serveCp(cp);
+    // Counting switched off, on a plane with one API to call.
+    const off = makeCp();
     try {
-      const api = await publishApi(cp, {
-        backendUrl: backend.url,
-        basePath: "/quiet",
-        policy: { rewrite: { stripBasePath: true } },
-      });
-      expect(api.resourceId).toBeTruthy();
-      setFleetSettings(cp, { telemetry: false });
-      const dp = makeDp(cpServer.url, cp.token, cp.dir, { name: "quiet" });
-      try {
-        await dp.start();
-        const response = await dp.fetchHttp(new Request("http://gw/it/solution/quiet/pet"), "127.0.0.1");
-        expect(response.status).toBe(200);
-        // The body still arrives intact; it is simply not pulled through a counting transform.
-        expect(await response.text()).toContain("ok");
-
-        expect(dp.telemetry.requestsTotal).toBe(0);
-        expect((dp.health().telemetry as { enabled: boolean }).enabled).toBe(false);
-
-        await dp.client.pollOnce();
-        cp.app.telemetry.flushNow();
-        expect((await summary()).totals.requests).toBe(0);
-      } finally {
-        dp.stop();
-      }
+      const quietApi = await publishApi(off, { backendUrl: FIXTURE_ORIGIN, name: "quiet", basePath: "/quiet", policy: STRIP });
+      setFleetSettings(off, { telemetry: false });
+      const offNorm = new Normaliser();
+      if (quietApi.key) offNorm.key(quietApi.key, "sk_dev_fixture_quiet");
+      const doc = offNorm.document(await documentOf(off));
+      await writeFixture("telemetry_off", doc);
+      await writeArtifacts("telemetry_off_artifacts", doc, artifactsOf(off));
     } finally {
-      cpServer.stop();
-      backend.stop();
-    }
-  });
-
-  test("past the series cap, further keys fold into one and the drop is counted", async () => {
-    // The status is taken from the path, so four requests are four distinct series.
-    const backend = startBackend((req) => {
-      const status = Number(new URL(req.url).pathname.split("/").pop());
-      return new Response("x", { status: Number.isInteger(status) ? status : 200 });
-    });
-    const cpServer = serveCp(cp);
-    try {
-      const api = await publishApi(cp, {
-        backendUrl: backend.url,
-        basePath: "/folding",
-        // Its own definition: the status is a path parameter here, and the gateway refuses a path
-        // its contract does not declare, so `/{status}` is what makes these four calls reach the
-        // backend at all.
-        spec: STATUS_IN_PATH_SPEC,
-        policy: { rewrite: { stripBasePath: true } },
-      });
-      expect(api.resourceId).toBeTruthy();
-      setFleetSettings(cp, { telemetryMaxSeries: 2 });
-      const dp = makeDp(cpServer.url, cp.token, cp.dir, {});
-      try {
-        await dp.start();
-        // Distinct statuses would be distinct series; the cap folds them instead.
-        for (const status of [200, 404, 500, 503]) {
-          await dp.fetchHttp(new Request(`http://gw/it/solution/folding/${status}`), "127.0.0.1");
-        }
-        expect(dp.telemetry.droppedSeries).toBeGreaterThan(0);
-        const stats = dp.telemetry.stats();
-        expect(stats.series).toBeLessThanOrEqual(3);
-        expect(dp.telemetry.requestsTotal).toBe(4);
-      } finally {
-        dp.stop();
-      }
-    } finally {
-      cpServer.stop();
-      backend.stop();
+      off.close();
     }
   });
 });

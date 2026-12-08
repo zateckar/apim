@@ -131,3 +131,26 @@ export class Normaliser {
     return value;
   }
 }
+
+/**
+ * Writes the compiled artifacts `document` refers to, by digest, as `<name>.json`: the bytes the control
+ * plane serves at `/api/gateway/artifacts/<digest>`, held as the text it served. A gateway fetches each by
+ * its digest and refuses bytes that do not hash to it, so the text is never re-encoded. Read by
+ * `tests::harness::artifacts` on the Rust side.
+ */
+export async function writeArtifacts(
+  name: string,
+  document: unknown,
+  fetchArtifact: (digest: string) => Promise<Response>,
+  producer = DEFAULT_PRODUCER,
+): Promise<void> {
+  const served: Record<string, string> = {};
+  for (const route of (document as { routes: { artifacts: { digest: string }[] }[] }).routes) {
+    for (const artifact of route.artifacts) {
+      const response = await fetchArtifact(artifact.digest);
+      if (response.status !== 200) throw new Error(`artifact ${artifact.digest}: ${response.status}`);
+      served[artifact.digest] = await response.text();
+    }
+  }
+  await writeFixture(name, served, producer);
+}

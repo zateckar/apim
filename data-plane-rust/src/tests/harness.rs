@@ -141,6 +141,9 @@ struct FakeState {
     phase: usize,
     refusal: Option<(u16, String, String)>,
     polls: Vec<Value>,
+    /// Compiled artifacts by digest, served from `/api/gateway/artifacts/<digest>` (see
+    /// [`FakeControl::serve_artifacts`]).
+    artifacts: Vec<(String, Vec<u8>)>,
 }
 
 impl FakeControl {
@@ -183,6 +186,12 @@ impl FakeControl {
         self.state.lock().unwrap().refusal = None;
     }
 
+    /// The compiled artifacts this plane serves, by digest, exactly as the control plane stores them:
+    /// a gateway fetches one by its digest and refuses bytes that do not hash to it.
+    pub(crate) fn serve_artifacts(&self, artifacts: Vec<(String, Vec<u8>)>) {
+        self.state.lock().unwrap().artifacts = artifacts;
+    }
+
     /// Every poll body received so far, oldest first, as the gateway sent it.
     pub(crate) fn polls(&self) -> Vec<Value> {
         self.state.lock().unwrap().polls.clone()
@@ -214,6 +223,19 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
         != Some(CONTROL_AUTH.as_bytes())
     {
         return response(Status::UNAUTHORIZED, "application/json", "{}".into());
+    }
+    if let Some(digest) = request.uri().path().strip_prefix("/api/gateway/artifacts/") {
+        let found = state
+            .lock()
+            .unwrap()
+            .artifacts
+            .iter()
+            .find(|(known, _)| known == digest)
+            .map(|(_, bytes)| bytes.clone());
+        return match found {
+            Some(bytes) => response(Status::OK, "application/json", bytes.into()),
+            None => response(Status::NOT_FOUND, "application/json", "{}".into()),
+        };
     }
     if request.uri().path() != "/api/gateway/poll" {
         return response(Status::NOT_FOUND, "application/json", "{}".into());
@@ -670,4 +692,63 @@ impl Plane {
         // Not `get`: that prefixes the fixture domain, and `/healthz` is answered at the root.
         call(self.address, "GET", "/healthz", &[], "").await.json()
     }
+}
+
+impl Plane {
+    /// [`Plane::start`], with the gateway built by `configure` before it is shared: what a production
+    /// gateway gets from its environment (an access log, say) and a test needs too.
+    pub(crate) async fn start_configured(
+        texts: &[&str],
+        backend: SocketAddr,
+        configure: impl FnOnce(&mut Gateway),
+    ) -> Self {
+        let documents: Vec<Value> = texts.iter().map(|text| fixture(text, backend)).collect();
+        let fake = FakeControl::start(documents.clone()).await;
+        let mut gateway = test_gateway("data-plane").build();
+        configure(&mut gateway);
+        let gateway = Arc::new(gateway);
+        let control = fake.control("data-plane").with_status(gateway.poll.clone());
+        let (address, listener) = listen(gateway.clone()).await;
+        Self {
+            gateway,
+            control: Some(control),
+            fake,
+            address,
+            documents,
+            _listener: listener,
+        }
+    }
+}
+
+/// Attaches an access log writing to `path` (created with its directory), as `main` does at start.
+pub(crate) fn access_log_to(gateway: &mut Gateway, path: &std::path::Path) {
+    let (log, _drain) = access_log::Log::spawn(Some(path.to_path_buf())).unwrap();
+    gateway.log = Some(log);
+}
+
+/// The access log lines written to `path` so far, parsed. A file that does not exist yet has none.
+pub(crate) fn log_lines(path: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_str(line).expect("an access log line is JSON"))
+        .collect()
+}
+
+/// A file under the system temp directory, unique to this test run, for a log or a cache.
+pub(crate) fn scratch_path(name: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("apim-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    path
+}
+
+/// The compiled artifacts a fixture set holds (`<name>_artifacts.json`, written by `test/fixtures.ts`
+/// `writeArtifacts`), by digest, in the form [`FakeControl::serve_artifacts`] takes.
+pub(crate) fn artifacts(text: &str) -> Vec<(String, Vec<u8>)> {
+    let map: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(text).expect("an artifact fixture is a JSON object");
+    map.into_iter()
+        .map(|(digest, body)| (digest, body.into_bytes()))
+        .collect()
 }

@@ -219,6 +219,25 @@ A configuration SHALL NOT be activated unless everything it needs is already hel
 - AND `HEAD /readyz` SHALL return the same readiness status without collecting diagnostics or sending a body
 - AND none of these probes SHALL be counted as traffic or appear in telemetry
 
+#### Scenario: The health body says what the poll and this process are doing
+
+- GIVEN `GET /healthz` on a gateway that has polled
+- WHEN it is answered
+- THEN the body SHALL carry `service` (`data-plane`), `name`, `runId`, `environment`,
+  `configDigest`, `routes`, `subscriptions`, `trustSystemRoots`, `lastPollAt` (the last poll the
+  control plane answered, `null` before the first), `stale` (true when no poll has been answered
+  within three poll intervals and at least ten seconds), `decommissioned`, `lastError`, and
+  `activationBlocked`
+- AND `lastError` SHALL carry an unreachable control plane, a refused delta and a revoked token, while
+  `activationBlocked` SHALL carry only the coverage this gateway lacks and a document it refused, so
+  an outage of the control plane is never reported as a block
+- AND the body SHALL carry `settings` (what this instance enforces), `streams`, `quotaKeys`,
+  `breakers` (the backends that are not closed, and no others), `responseCache`, and `process` with
+  `pid`, `rssBytes`, `cpuUserMs`, `cpuSystemMs`, `uptimeSec` (from startup), `inFlight`,
+  `peakInFlight` and `served`
+- AND a field with no counterpart in this runtime (the Bun heap and DNS cache, the concurrency gauge,
+  the artifact cache) SHALL be absent rather than reported as zero
+
 #### Scenario: An HTTP/1.0 probe omits Host
 
 - GIVEN a request whose origin-form target lacks an HTTP authority
@@ -563,6 +582,15 @@ the backend reads is the gateway's.
 - GIVEN `TRUST_SYSTEM_ROOTS=0`
 - WHEN the trust set is composed at activation
 - THEN only the environment's registered anchors SHALL be trusted
+- AND with no live anchor the platform roots SHALL still apply
+
+#### Scenario: An exception stops on the request that follows its expiry
+
+- GIVEN a route with an active `pin`, `skip-hostname` or `insecure` exception
+- WHEN a request reaches its backend at or after `expiresAt` on the instance clock
+- THEN that request SHALL verify the backend as `verify` does
+- AND the reason SHALL be that an exception must end at its date whether or not a configuration poll
+  has happened since
 
 ### Requirement: Announce deprecation and CORS on every response, including refusals
 
@@ -916,10 +944,22 @@ whose change is a typed confirmation and a named audit entry (see `gateway-setti
 
 - GIVEN any request the listener accepted — served, refused by the gateway, or failed upstream
 - WHEN it finishes
-- THEN exactly one line SHALL be written
+- THEN exactly one request line SHALL be written
 - AND a request refused before a route matched SHALL be logged with the route fields absent rather
   than not logged, because "a call arrived and was rejected" is the compliance question more often
   than "a call succeeded"
+
+#### Scenario: A blocking rejection also writes a validation line
+
+- GIVEN a request that a validation rule rejected in blocking mode
+- WHEN it finishes
+- THEN its request line SHALL be written as above, and one further line with `event`
+  `validation.failed` SHALL be written for the same `requestId`
+- AND that line SHALL carry `schema` (`request`, or `response` for a 502 the backend's reply failed),
+  the resource, API version, environment, operation, subscription and application, and `errors`
+  holding at most five issues, with `truncated` true when there were more
+- AND a sampled observation that did not reject the request SHALL NOT write this line, so a
+  validation line always names a request that was refused
 
 #### Scenario: The line is built
 
@@ -934,6 +974,16 @@ whose change is a typed confirmation and a named audit entry (see `gateway-setti
   dashboard cell cannot disagree about what happened
 - AND every line SHALL be built in **one** place, so a field cannot be present on the served path
   and missing on the refused one
+
+#### Scenario: An error is a sentence in words
+
+- GIVEN a request that failed
+- WHEN its line is built
+- THEN `error` SHALL be a string: the transport error and its causes, or the sentence the gateway
+  wrote for a 5xx it produced itself, followed by the backend origin where one was tried
+- AND `error` SHALL NOT be an object, so the log store maps it to `error.message` as one type
+- AND a 5xx the gateway wrote SHALL carry that same sentence as `responseBody`, whatever the capture
+  window says (see "Always record the reason a request failed below HTTP")
 
 ### Requirement: Never write a credential into a line
 

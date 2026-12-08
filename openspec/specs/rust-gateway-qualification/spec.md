@@ -502,7 +502,28 @@ The candidate SHALL build a dedicated verified backend transport for each client
 - **THEN** it SHALL validate the server name and chain using system roots and current environment anchors
 - **AND** wait for the configured client certificate material and matching leaf fingerprint before activating a changed snapshot
 - **AND** isolate connections by snapshot trust and client identity
-- **AND** refuse to use pools whose configured anchor or identity has expired
+- **AND** drop each environment anchor when its own `notAfter` passes, on the instance clock, and keep every other anchor in the trust set
+- **AND** refuse to use a pool whose client identity has expired, for the routes presenting that identity only
+
+#### Scenario: A backend TLS exception relaxes verification as Bun does
+
+- **GIVEN** a route whose backend `tls` mode is `pin`, `skip-hostname` or `insecure` with an `expiresAt`
+- **WHEN** a request is sent to that backend
+- **THEN** the chain SHALL be verified against the trust set before a pin is compared or a name check relaxed
+- **AND** `pin` SHALL accept only a leaf whose SHA-256 fingerprint is the pinned thumbprint, with no name check
+- **AND** `skip-hostname` SHALL check the chain and no name
+- **AND** `insecure` SHALL verify no chain and no name, and SHALL still check the handshake's own signature
+- **AND** the exception SHALL be read on every request, so the route verifies again from the first request at or after `expiresAt`, without waiting for a configuration poll
+- **AND** the client identity SHALL be presented in every mode
+- **AND** a `pin`, `skip-hostname` or `insecure` mode without `expiresAt`, a `pin` without a valid thumbprint, or an unknown mode SHALL refuse the route
+- **AND** a backend `tls` on a route with no HTTPS origin SHALL change nothing
+
+#### Scenario: The trust set without the platform roots
+
+- **GIVEN** `TRUST_SYSTEM_ROOTS=0`
+- **WHEN** the trust set is composed at activation
+- **THEN** only the live anchors SHALL be trusted, and with no live anchor the platform roots SHALL still apply, as Bun's unset `ca` falls back to the platform default
+- **AND** a document holding an anchor that is not exactly one certificate matching its thumbprint SHALL be refused whole
 
 #### Scenario: Origin and control-plane connections use the key-exchange policy
 
@@ -755,12 +776,14 @@ SHALL bound all attempts.
 
 #### Scenario: An origin fails before an idempotent response is delivered
 
-- **WHEN** an eligible bodyless request reaches an origin that fails in a configured retryable way
+- **WHEN** an eligible request reaches an origin that fails in a configured retryable way
 - **THEN** the gateway SHALL try an eligible peer within the configured attempt count
+- **AND** an eligible request is one whose method is idempotent (GET, HEAD, OPTIONS, TRACE, PUT or
+  DELETE) and whose body is absent or already held in memory, which is sent again byte for byte
 - **AND** once every origin in the order has been tried, the last one SHALL be tried once more if
   attempts remain, so a single-origin route clears a transient failure exactly as the reference
   gateway does
-- **AND** a write SHALL NOT be replayed
+- **AND** a write SHALL NOT be replayed, nor a body that streamed upstream
 - **AND** an abandoned half-open probe SHALL release its slot
 
 #### Scenario: A pooled origin accepts the request and never answers

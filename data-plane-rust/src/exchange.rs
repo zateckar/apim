@@ -622,7 +622,10 @@ impl Exchange {
             // A 5xx the gateway wrote carries its reason here whatever the capture window says: the
             // reason is the gateway's own sentence, not the caller's data (data-plane-gateway).
             let gateway_5xx = self.gateway.is_some() && self.status.is_server_error();
-            if let Some(sentence) = gateway_5xx.then(|| self.transport.as_ref().or(self.gateway.as_ref())).flatten() {
+            if let Some(sentence) = gateway_5xx
+                .then(|| self.transport.as_ref().or(self.gateway.as_ref()))
+                .flatten()
+            {
                 values.insert("responseBody".into(), json!(sentence));
                 values.insert("responseBodyTruncated".into(), json!(false));
             } else if let Some(excerpt) = excerpt {

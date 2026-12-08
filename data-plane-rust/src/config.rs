@@ -1,7 +1,10 @@
 use crate::{
     Body, Client,
     backend_auth::{BackendAuth, TokenClients, http_date},
-    backend_tls::{Material, SecureBackend, SecureClient, Trust, WireAnchor, WireIdentity},
+    backend_tls::{
+        Material, SecureBackend, SecureClient, TlsPolicy, Trust, WireAnchor, WireIdentity,
+        system_roots_enabled,
+    },
     bearer::{Introspection, JwksCache, Jwt},
     cache::{Cache, CacheRule},
     client_mtls::ClientMtls,
@@ -364,9 +367,14 @@ struct Endpoint {
     weight: Option<usize>,
 }
 
+/// `ConfigBackendTls`. The exception fields are read only by `TlsPolicy::from_wire`, which refuses
+/// what it cannot honour.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Tls {
     mode: String,
+    pin_thumbprint: Option<String>,
+    expires_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -844,6 +852,9 @@ pub struct RouteRules {
     pub transform: Option<SoapTransform>,
     pub kafka_cluster: Option<String>,
     pub secure: Option<Arc<SecureBackend>>,
+    /// The route's backend TLS policy, present when an origin is HTTPS. The pool in `secure` is built
+    /// from it.
+    pub backend_tls: Option<TlsPolicy>,
     operations: Vec<Operation>,
     operation_index: OperationIndex,
 }
@@ -1017,6 +1028,7 @@ struct Prerequisites {
     cache: Option<CacheRule>,
     transform: Option<SoapTransform>,
     kafka_cluster: Option<String>,
+    tls: Option<TlsPolicy>,
 }
 
 #[derive(Deserialize)]
@@ -1177,9 +1189,6 @@ impl WireRoute {
         }
         let rotation = (backend.pool.len() > 1 && backend.rule.as_deref() == Some("round-robin"))
             .then(|| Rotation::new(backend.pool.iter().map(|peer| peer.weight.unwrap_or(1))));
-        if backend.tls.mode != "verify" {
-            return Err("unsupported backend TLS settings");
-        }
         let mut origins = Vec::with_capacity(backend.pool.len());
         let mut subscriber_limits = SubscriberLimits::default();
         let mut streams = None;
@@ -1198,6 +1207,20 @@ impl WireRoute {
             }
             origins.push(Origin { uri, breaker: None });
         }
+        // Backend TLS is read only where a connection is made with TLS. An exception on a route with
+        // no HTTPS origin changes nothing, and Bun ignores it there as well.
+        let tls = if origins
+            .iter()
+            .any(|origin| origin.uri.scheme_str() == Some("https"))
+        {
+            Some(TlsPolicy::from_wire(
+                &backend.tls.mode,
+                backend.tls.pin_thumbprint.as_deref(),
+                backend.tls.expires_at.as_deref(),
+            )?)
+        } else {
+            None
+        };
         let mut validate = None;
         let mut request = Headers::default();
         let mut response = Headers::default();
@@ -1402,6 +1425,7 @@ impl WireRoute {
             cache,
             transform,
             kafka_cluster,
+            tls,
         })
     }
 
@@ -1586,6 +1610,7 @@ impl WireRoute {
             rewrite_query: pre.rewrite_query,
             subscription_key: pre.subscription_key,
             secure: None,
+            backend_tls: pre.tls,
             operations,
             operation_index,
         })
@@ -1930,11 +1955,13 @@ impl PollStatus {
             .and_then(|after| *after)
             .unwrap_or(Duration::from_secs(10));
         let stale = last.is_none_or(|at| {
-            time::OffsetDateTime::now_utc() - at > time::Duration::try_from(stale_after).unwrap_or(time::Duration::MAX)
+            time::OffsetDateTime::now_utc() - at
+                > time::Duration::try_from(stale_after).unwrap_or(time::Duration::MAX)
         });
         PollView {
             last_poll_at: last.and_then(|at| {
-                at.format(&time::format_description::well_known::Rfc3339).ok()
+                at.format(&time::format_description::well_known::Rfc3339)
+                    .ok()
             }),
             stale,
             decommissioned: self.decommissioned.load(Relaxed),
@@ -2073,9 +2100,10 @@ impl Control {
         }
     }
 
-    /// The poll outcome, shared with the request side before the control loop takes this value.
-    pub fn status(&self) -> Arc<PollStatus> {
-        self.status.clone()
+    /// Records this control loop's outcome in a status the request side already holds.
+    pub fn with_status(mut self, status: Arc<PollStatus>) -> Self {
+        self.status = status;
+        self
     }
 
     /// Whether a trusted proxy or a direct-TLS client CA verifies client certificates here; the
@@ -2406,7 +2434,7 @@ impl Control {
         let mut routes = HashMap::<String, HashMap<String, Route>>::new();
         let mut used = HashMap::<String, Arc<ArtifactEntry>>::new();
         let mut tls_trust = None;
-        let mut secure_clients = HashMap::<&str, Arc<SecureBackend>>::new();
+        let mut secure_clients = HashMap::<(&str, TlsPolicy), Arc<SecureBackend>>::new();
         let mut tokens = TokenClients::new();
         let mut jwks = JwksCache::default();
         let mut reasons = BTreeMap::<&'static str, usize>::new();
@@ -2539,12 +2567,21 @@ impl Control {
                     .any(|origin| origin.uri.scheme_str() == Some("https"))
             {
                 let id = route.client_identity().unwrap_or_default();
-                if let Some(pool) = secure_clients.get(id) {
+                // A pool is shared only by routes that present the same identity and relax the same
+                // way until the same instant; each exception has its own expiry.
+                let policy = rules
+                    .backend_tls
+                    .clone()
+                    .ok_or_else(|| ControlError::retry("missing backend TLS policy"))?;
+                let key = (id, policy.clone());
+                if let Some(pool) = secure_clients.get(&key) {
                     rules.secure = Some(pool.clone());
                 } else {
                     if tls_trust.is_none() {
-                        tls_trust =
-                            Some(Trust::new(&doc.trust_anchors).map_err(ControlError::retry)?);
+                        tls_trust = Some(
+                            Trust::new(&doc.trust_anchors, system_roots_enabled())
+                                .map_err(ControlError::retry)?,
+                        );
                     }
                     let identity = if id.is_empty() {
                         None
@@ -2565,10 +2602,10 @@ impl Control {
                         tls_trust
                             .as_ref()
                             .unwrap()
-                            .backend(identity)
+                            .backend(&policy, identity)
                             .map_err(ControlError::retry)?,
                     );
-                    secure_clients.insert(id, pool.clone());
+                    secure_clients.insert(key, pool.clone());
                     rules.secure = Some(pool);
                 }
             }
@@ -2735,5 +2772,137 @@ mod response_tests {
         assert!(!default.headers.check_response(&headers, true));
         headers.insert("x-error", HeaderValue::from_static("missing"));
         assert!(default.headers.check_response(&headers, true));
+    }
+}
+
+/// What `/healthz` reports about the poll: an unreachable control plane is `lastError` and never
+/// an `activationBlocked`; only a document the gateway refused is a block the next poll carries.
+#[cfg(test)]
+mod poll_status {
+    use super::*;
+
+    #[test]
+    fn an_outcome_is_recorded_as_the_bun_gateway_records_it() {
+        let status = PollStatus::default();
+        status.set_interval(Duration::from_secs(5));
+        let view = status.view();
+        assert!(view.stale && view.last_poll_at.is_none());
+
+        // No answer: the error is reported, the control plane is not "answered", nothing is blocked.
+        status.unreachable("connection refused");
+        let view = status.view();
+        assert_eq!(view.last_error.as_deref(), Some("connection refused"));
+        assert!(view.last_poll_at.is_none() && view.refusal.is_none());
+
+        // An HTTP status is the control plane answering, so it stamps the poll but blocks nothing.
+        status.unreachable("503 Service Unavailable");
+        assert!(status.view().last_poll_at.is_some());
+        assert!(status.refusal().is_none());
+
+        // A document the gateway refused is reported as `activationBlocked` until a poll settles.
+        status.refused("gateway document refused: digest mismatch");
+        assert_eq!(
+            status.refusal().as_deref(),
+            Some("gateway document refused: digest mismatch")
+        );
+        status.settled();
+        let view = status.view();
+        assert!(view.refusal.is_none() && view.last_error.is_none() && !view.stale);
+
+        // A revoked token is decommissioning, not a block.
+        status.revoked();
+        let view = status.view();
+        assert!(view.decommissioned && view.refusal.is_none());
+        assert_eq!(view.last_error.as_deref(), Some("instance token rejected"));
+    }
+
+    #[test]
+    fn a_delta_refused_is_an_error_to_report_not_a_block() {
+        let status = PollStatus::default();
+        status.delta_refused("config delta refused: digest mismatch");
+        assert!(status.refusal().is_none());
+        assert_eq!(
+            status.view().last_error.as_deref(),
+            Some("config delta refused: digest mismatch")
+        );
+    }
+}
+
+/// Backend TLS at activation: the exceptions a route may carry, and which are refused. A refused
+/// route is left uncovered (`prerequisites`), so these are the refusals the gateway still makes.
+#[cfg(test)]
+mod backend_tls_routes {
+    use super::*;
+    use crate::tests::sealed;
+
+    /// Whether a one-origin route to `url`, carrying backend `tls`, compiles.
+    fn compiles(url: &str, tls: Value) -> Result<(), &'static str> {
+        let config = sealed(json!({"configVersion":7,
+            "settings":{"maxBodyBytes":1024,"blockingBufferBudgetBytes":2048,"maxConcurrentRequests":16},
+            "limits":{"xml":{"maxBytes":1024,"maxElements":16,"maxDepth":8},"validation":{"maxBodyBytes":1024}},
+            "routes":[{"kind":"rest","host":"*","basePath":"/test","lifecycle":"active",
+                "policy":{"validate":{"request":"disabled","response":"disabled","body":true,
+                    "always":{"maxBodyBytes":512,"maxDepth":8,"contentType":["application/json"],
+                        "json":{"duplicateKeys":"reject","maxArrayLength":16},"xml":{"maxElements":16}}}},
+                "backend":{"pool":[{"url":url}],"tls":tls},
+                "operations":[],"artifacts":[]}]}));
+        let doc: Document = serde_json::from_value(config).unwrap();
+        doc.routes[0]
+            .prerequisites(
+                &doc,
+                false,
+                &mut TokenClients::new(),
+                &mut JwksCache::default(),
+            )
+            .map(|_| ())
+    }
+
+    #[test]
+    fn an_https_origin_takes_each_mode_the_control_plane_writes() {
+        let https = "https://127.0.0.1:9443";
+        let until = "2099-01-01T00:00:00Z";
+        let pin = "AB".repeat(32);
+        assert_eq!(compiles(https, json!({"mode":"verify"})), Ok(()));
+        assert!(
+            compiles(
+                https,
+                json!({"mode":"pin","pinThumbprint":pin,"expiresAt":until})
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            compiles(https, json!({"mode":"skip-hostname","expiresAt":until})),
+            Ok(())
+        );
+        assert_eq!(
+            compiles(https, json!({"mode":"insecure","expiresAt":until})),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn an_https_origin_refuses_an_exception_that_is_undated_unpinned_or_unknown() {
+        let https = "https://127.0.0.1:9443";
+        let until = "2099-01-01T00:00:00Z";
+        assert_eq!(
+            compiles(https, json!({"mode":"insecure"})),
+            Err("backend TLS exception has no expiry")
+        );
+        assert_eq!(
+            compiles(https, json!({"mode":"pin","expiresAt":until})),
+            Err("invalid backend TLS pin thumbprint")
+        );
+        assert_eq!(
+            compiles(https, json!({"mode":"sometimes","expiresAt":until})),
+            Err("unsupported backend TLS settings")
+        );
+    }
+
+    #[test]
+    fn an_exception_on_a_route_with_no_https_origin_changes_nothing_and_is_not_refused() {
+        assert_eq!(
+            compiles("http://127.0.0.1:9080", json!({"mode":"insecure"})),
+            Ok(())
+        );
     }
 }

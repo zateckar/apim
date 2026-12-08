@@ -70,6 +70,15 @@ the estate rather than about an API.
 - AND the reason SHALL be that fail-static configuration must not keep a dead CA alive through a
   control-plane outage
 
+#### Scenario: A registration is not exactly one certificate authority
+
+- GIVEN a PEM holding more than one certificate, a certificate that is not a CA, an expired authority,
+  or a private key
+- WHEN it is previewed or registered
+- THEN it SHALL be refused naming why, before anything is stored
+- AND the reason SHALL be that a gateway refuses a whole configuration document holding an anchor that
+  is not one certificate matching its thumbprint, so the control plane must never write one
+
 #### Scenario: An anchor is previewed before it is registered
 
 - GIVEN an uploaded PEM
@@ -105,6 +114,8 @@ the estate rather than about an API.
 - GIVEN `TRUST_SYSTEM_ROOTS=0` on a gateway
 - WHEN its trust set is composed at activation
 - THEN only the environment's registered anchors SHALL be trusted
+- AND with no live anchor the platform roots SHALL still apply, because a gateway with no trust set
+  falls back to its platform default rather than to nothing
 
 ### Requirement: A TLS exception is its own object, dated and administrator-owned
 

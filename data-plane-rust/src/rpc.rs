@@ -1,6 +1,7 @@
 use crate::{
-    Body, problem, problem_detail, response, soap_fault,
+    Body,
     exchange::{ValidationDetail, mark_gateway_error},
+    problem, problem_detail, response, soap_fault,
     validation::{Issues, SoapVersion},
 };
 use hyper::{
@@ -191,11 +192,7 @@ impl Errors<'_> {
         if !matches!(self.format, ErrorFormat::JsonRpc) {
             return self.detail(status, message);
         }
-        mark_gateway_error(
-            self.rpc_reply(status, code, message, None),
-            status,
-            message,
-        )
+        mark_gateway_error(self.rpc_reply(status, code, message, None), status, message)
     }
 
     fn rpc_reply(

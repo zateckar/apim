@@ -755,12 +755,14 @@ SHALL bound all attempts.
 
 #### Scenario: An origin fails before an idempotent response is delivered
 
-- **WHEN** an eligible bodyless request reaches an origin that fails in a configured retryable way
+- **WHEN** an eligible request reaches an origin that fails in a configured retryable way
 - **THEN** the gateway SHALL try an eligible peer within the configured attempt count
+- **AND** an eligible request is one whose method is idempotent (GET, HEAD, OPTIONS, TRACE, PUT or
+  DELETE) and whose body is absent or already held in memory, which is sent again byte for byte
 - **AND** once every origin in the order has been tried, the last one SHALL be tried once more if
   attempts remain, so a single-origin route clears a transient failure exactly as the reference
   gateway does
-- **AND** a write SHALL NOT be replayed
+- **AND** a write SHALL NOT be replayed, nor a body that streamed upstream
 - **AND** an abandoned half-open probe SHALL release its slot
 
 #### Scenario: A pooled origin accepts the request and never answers

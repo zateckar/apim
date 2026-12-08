@@ -1074,7 +1074,7 @@ names it and the setting that replaced it.
 | `BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS` | `30` | how long a backend's resolved address is reused. Read by the runtime, not by the gateway: it bounds how long traffic follows an address a backend has moved off. Each activation warms the new document's backend hostnames, so the lookup is normally off the request path |
 | `TRUSTED_PROXY_CIDRS` | *(none)* | who may set forwarding headers. Deliberately not a central setting: whether a header counts as an identity is a fact about the network in front of one container, and getting it wrong fleet-wide is an authorization bypass |
 | `TRUSTED_PROXY_CLIENT_CERT_HEADERS` | *(none)* | the headers a terminating proxy presents a client certificate in |
-| `TRUST_SYSTEM_ROOTS` | `1` | `0` trusts only the environment's anchors |
+| `TRUST_SYSTEM_ROOTS` | `1` | `0` trusts only the environment's live anchors; with none, the platform roots apply. Read by both gateways |
 | `DP_ACCESS_LOG_PATH` | *(none)* | empty writes to stdout, for the container's log driver. A path makes this process append to it and rotate it itself, for a shipper — Logstash, Filebeat — that tails the file. **One path per instance**, which is why it is not a fleet setting |
 | `DP_REUSE_PORT` | `0` | |
 

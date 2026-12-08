@@ -563,6 +563,15 @@ the backend reads is the gateway's.
 - GIVEN `TRUST_SYSTEM_ROOTS=0`
 - WHEN the trust set is composed at activation
 - THEN only the environment's registered anchors SHALL be trusted
+- AND with no live anchor the platform roots SHALL still apply
+
+#### Scenario: An exception stops on the request that follows its expiry
+
+- GIVEN a route with an active `pin`, `skip-hostname` or `insecure` exception
+- WHEN a request reaches its backend at or after `expiresAt` on the instance clock
+- THEN that request SHALL verify the backend as `verify` does
+- AND the reason SHALL be that an exception must end at its date whether or not a configuration poll
+  has happened since
 
 ### Requirement: Announce deprecation and CORS on every response, including refusals
 

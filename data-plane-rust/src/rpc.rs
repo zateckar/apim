@@ -1,7 +1,7 @@
 use crate::{
     Body,
     exchange::{ValidationDetail, mark_gateway_error},
-    problem, problem_detail, response, soap_fault,
+    problem, problem_with, response, soap_fault, status_title,
     validation::{Issues, SoapVersion},
 };
 use hyper::{
@@ -136,7 +136,6 @@ impl Errors<'_> {
         } else {
             detail
         };
-        let title = status.canonical_reason().unwrap_or("Denied");
         // The findings for the access line's `validation.failed` record (exchange.rs). A 502 is the
         // backend's response being checked; anything else is the caller's request.
         let finding = ValidationDetail {
@@ -153,37 +152,33 @@ impl Errors<'_> {
                 .collect(),
             truncated: issues.truncated,
         };
+        let extra = json!({"errors": issues.items});
         let reply = match self.format {
-            ErrorFormat::JsonRpc => self.rpc_reply(status, code(status), &detail, Some(issues)),
+            ErrorFormat::JsonRpc => self.rpc_reply(status, code(status), &detail, extra),
             ErrorFormat::Soap(soap) => soap_fault(status, soap, &detail, self.request_id),
-            ErrorFormat::Problem => response(
-                status,
-                "application/problem+json; charset=utf-8",
-                json!({"type": "about:blank", "title": title, "status": status.as_u16(),
-                    "detail": detail, "requestId": self.request_id, "errors": issues.items})
-                .to_string()
-                .into(),
-            ),
+            ErrorFormat::Problem => problem_with(status, &detail, self.request_id, extra),
         };
         let mut reply = mark_gateway_error(reply, status, &detail);
         reply.extensions_mut().insert(finding);
         reply
     }
 
-    pub fn problem(&self, status: Status, message: &'static str) -> Response<Body> {
-        let response = match self.format {
-            ErrorFormat::JsonRpc => self.rpc(status, code(status), message),
-            ErrorFormat::Soap(soap) => soap_fault(status, soap, message, self.request_id),
-            ErrorFormat::Problem => problem(status, message),
-        };
-        mark_gateway_error(response, status, message)
+    /// A problem in this route's error format, with `message` as its `detail` (Bun's `gatewayError`).
+    pub fn problem(&self, status: Status, message: &str) -> Response<Body> {
+        self.detail(status, message)
     }
 
     pub fn detail(&self, status: Status, message: &str) -> Response<Body> {
+        self.detail_with(status, message, Value::Null)
+    }
+
+    /// `detail`, with the fields a refusal adds (Bun's `extra`). In the JSON-RPC shape the extras go
+    /// under `error.data`, beside `status`, `requestId` and `title`, as Bun's `rpcErrorBody` puts them.
+    pub fn detail_with(&self, status: Status, message: &str, extra: Value) -> Response<Body> {
         let response = match self.format {
-            ErrorFormat::JsonRpc => self.rpc(status, code(status), message),
+            ErrorFormat::JsonRpc => self.rpc_reply(status, code(status), message, extra),
             ErrorFormat::Soap(soap) => soap_fault(status, soap, message, self.request_id),
-            ErrorFormat::Problem => problem_detail(status, message),
+            ErrorFormat::Problem => problem_with(status, message, self.request_id, extra),
         };
         mark_gateway_error(response, status, message)
     }
@@ -192,22 +187,20 @@ impl Errors<'_> {
         if !matches!(self.format, ErrorFormat::JsonRpc) {
             return self.detail(status, message);
         }
-        mark_gateway_error(self.rpc_reply(status, code, message, None), status, message)
+        mark_gateway_error(
+            self.rpc_reply(status, code, message, Value::Null),
+            status,
+            message,
+        )
     }
 
-    fn rpc_reply(
-        &self,
-        status: Status,
-        code: i32,
-        message: &str,
-        issues: Option<Issues>,
-    ) -> Response<Body> {
+    fn rpc_reply(&self, status: Status, code: i32, message: &str, extra: Value) -> Response<Body> {
         let mut data = json!({
             "status": status.as_u16(), "requestId": self.request_id,
-            "title": status.canonical_reason().unwrap_or("Error")
+            "title": status_title(status)
         });
-        if let Some(issues) = issues {
-            data["errors"] = json!(issues.items);
+        if let (Value::Object(data), Value::Object(extra)) = (&mut data, extra) {
+            data.extend(extra);
         }
         response(
             status,
@@ -253,6 +246,7 @@ impl AgentCard {
         base: &str,
         credential: Option<&str>,
         trusted_peer: bool,
+        request_id: &str,
     ) -> Response<Body> {
         let authority = request
             .headers()
@@ -263,7 +257,11 @@ impl AgentCard {
             })
             .or_else(|| request.uri().authority().map(|host| host.as_str()));
         let Some(authority) = authority else {
-            return problem(Status::BAD_REQUEST, "Invalid host for agent card");
+            return problem(
+                Status::BAD_REQUEST,
+                "Invalid host for agent card",
+                request_id,
+            );
         };
         let mut card = serde_json::Map::new();
         for field in [

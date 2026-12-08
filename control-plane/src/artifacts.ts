@@ -54,6 +54,7 @@ export function buildOperationIndex(
     ...(op.soapAction !== undefined ? { soapAction: op.soapAction } : {}),
     ...(op.selector ? { selector: op.selector } : {}),
     ...(op.summary ? { summary: op.summary } : {}),
+    ...(op.rest ? { rest: op.rest } : {}),
     schemaState: states[op.operationId]?.state ?? "no-schema",
   }));
 }

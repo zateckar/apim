@@ -163,6 +163,9 @@ export function operationsFromManifest(binding: McpBinding): ApiOperation[] {
         required: true,
         content: { "application/json": toolCallSchema(tool) },
       },
+      // A generated tool carries the REST request its call becomes (mcp-from-rest); the gateway reads
+      // it from the operation index, so the call's shape is fixed once and never re-derived per call.
+      ...(tool.rest ? { rest: tool.rest } : {}),
     });
   }
 

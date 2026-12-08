@@ -56,6 +56,7 @@ import {
   assertName,
   environmentOf,
   etagOf,
+  generatedFromOf,
   getResource,
   nextCursor,
   pageOf,
@@ -64,8 +65,9 @@ import {
   touch,
   type ResourceRow,
 } from "./common.ts";
+import { regenerateGenerated } from "./generated-mcp.ts";
 
-function resourceView(ctx: Ctx, row: ResourceRow) {
+export function resourceView(ctx: Ctx, row: ResourceRow) {
   return {
     id: row.id,
     kind: row.kind,
@@ -87,6 +89,8 @@ function resourceView(ctx: Ctx, row: ResourceRow) {
     icon: row.icon,
     visibility: row.visibility,
     discoveryUrl: row.discovery_url,
+    // Where a generated MCP server came from (mcp-from-rest); `null` on everything else.
+    generatedFrom: generatedFromOf(row),
     // The taxonomy, which is also the first segment of the published path (schema-007).
     domain: row.domain,
     subdomain: row.subdomain,
@@ -166,7 +170,7 @@ async function fetchSpec(ctx: Ctx, specUrl: string): Promise<string> {
   return readBounded(response, max, "the spec URL", `the spec is larger than MAX_SPEC_BYTES (${max})`);
 }
 
-interface RevisionSource {
+export interface RevisionSource {
   raw: string;
   model: ApiModel;
   format: OriginalFormat;
@@ -474,6 +478,20 @@ export function writeRevision(
   source: RevisionSource,
   action: "revision.create" | "revision.regenerate",
 ): Response {
+  const { status, body } = storeRevision(ctx, row, source, action);
+  return json(body, { status });
+}
+
+/**
+ * The write itself, answered as data: a revision's answer is also the body of a generated server's
+ * creation (mcp-from-rest), so the two share one path rather than one calling the other's HTTP response.
+ */
+export function storeRevision(
+  ctx: Ctx,
+  row: ResourceRow,
+  source: RevisionSource,
+  action: "revision.create" | "revision.regenerate",
+): { status: 200 | 201; body: Record<string, unknown> } {
   const user = requireUser(ctx);
   const versionDigest = digestOf(source.model);
 
@@ -496,10 +514,10 @@ export function writeRevision(
   // a reformatted upload is the same document). For `regenerate` this is the common case, and
   // saying so is the point: "nothing changed" is the answer an operator wants.
   if (latest && latest.version_digest === versionDigest) {
-    return json(
-      { id: latest.id, rev: latest.rev, versionDigest, unchanged: true, model: source.model },
-      { status: 200 },
-    );
+    return {
+      status: 200,
+      body: { id: latest.id, rev: latest.rev, versionDigest, unchanged: true, model: source.model },
+    };
   }
 
   // Compiled here rather than at release (plan `[R3-01]`): attaching `validate` to an API that
@@ -554,8 +572,9 @@ export function writeRevision(
       ...(source.discoveredFrom ? { discoveredFrom: source.discoveredFrom } : {}),
     },
   });
-  return json(
-    {
+  return {
+    status: 201,
+    body: {
       id,
       rev,
       versionDigest,
@@ -568,7 +587,20 @@ export function writeRevision(
       validationNotes: compiled.notes,
       ...(source.discoveredFrom ? { discoveredFrom: source.discoveredFrom } : {}),
     },
-    { status: 201 },
+  };
+}
+
+/**
+ * A generated MCP server's definition is derived from its REST API and cannot be written by hand
+ * (mcp-from-rest). Every route that would write one calls this first, so the refusal names the
+ * source to change instead of reporting that a file was the wrong shape.
+ */
+export function assertNotGenerated(row: ResourceRow, what: string): void {
+  const source = generatedFromOf(row);
+  if (!source) return;
+  throw conflict(
+    `${what}: this MCP server is generated from its REST API, so its definition is derived from ` +
+      `that API's operations. Change the REST API and regenerate this server instead.`,
   );
 }
 
@@ -1125,6 +1157,8 @@ export function registerResourceRoutes(router: Router): void {
   router.add("POST", "/api/resources/:id/versions", owner("create a version of this resource", resourceOwner), async (ctx) => {
     const user = ctx.user;
     const row = getResource(ctx, ctx.params.id!);
+    // A version would copy the derived definition into a server nobody can regenerate (mcp-from-rest).
+    assertNotGenerated(row, "a version cannot be copied");
 
     const body = await readJson<{
       apiVersion?: string;
@@ -1277,6 +1311,7 @@ export function registerResourceRoutes(router: Router): void {
 
   router.add("POST", "/api/resources/:id/revisions", owner("add a revision to this resource", resourceOwner), async (ctx) => {
     const row = getResource(ctx, ctx.params.id!);
+    assertNotGenerated(row, "a definition cannot be uploaded");
 
     const body = await readJson<{ specUrl?: string; spec?: unknown; discoverUrl?: string }>(
       ctx,
@@ -1296,6 +1331,8 @@ export function registerResourceRoutes(router: Router): void {
    */
   router.add("POST", "/api/resources/:id/regenerate", owner("regenerate this resource's contract", resourceOwner), async (ctx) => {
     const row = getResource(ctx, ctx.params.id!);
+    // Derived from the REST API it fronts, not discovered from a live endpoint (mcp-from-rest).
+    if (generatedFromOf(row)) return regenerateGenerated(ctx, row);
     if (!row.discovery_url) {
       throw badRequest(
         `${row.name} was not published from a live endpoint, so there is nothing to re-discover. ` +
@@ -1410,6 +1447,7 @@ export function registerResourceRoutes(router: Router): void {
     // The owning application or an admin, like every other write on a resource (review `[P2-08]`) —
     // declared above as `owner(revisionOwner)`, which reads the same resource this row names.
     const row = getResource(ctx, revision.resource_id);
+    assertNotGenerated(row, "a generated definition cannot be corrected");
 
     /** Why this revision can no longer be corrected, if it cannot. Asked twice; see the write. */
     const refuseIfFixed = (current: NonNullable<ReturnType<typeof read>>) => {

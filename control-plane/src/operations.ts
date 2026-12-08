@@ -27,7 +27,7 @@ import {
   resourceOwner,
   type ResourceRow,
 } from "./api/common.ts";
-import { revisionSource, writeRevision } from "./api/resources.ts";
+import { assertNotGenerated, revisionSource, writeRevision } from "./api/resources.ts";
 import { newId, nowIso, retryAt, type DB } from "./db.ts";
 import { validateDocument, type PolicyDocument } from "../../shared/policy.ts";
 import { effectiveDocument, globalOverrideRefusal, globalUnitChanges, inheritedUnits } from "./globals.ts";
@@ -776,6 +776,11 @@ export async function configureResource(
         `This API's backend is the shared Kafka proxy and its certificate is the topic's. Change ` +
           `the certificate on the Kafka topic ${row.kafka_topic}.`,
       );
+  }
+  // A generated server's definition follows its REST API (mcp-from-rest). Its backend, policy and
+  // gateways are still the publisher's to configure, so only a new definition is refused here.
+  if (body.spec !== undefined || body.specUrl || body.discoverUrl) {
+    assertNotGenerated(row, "a generated definition cannot be replaced");
   }
   const previous = currentSnapshot(ctx, row.id, environment);
   if (!previous)

@@ -950,13 +950,7 @@ impl Gateway {
         if path == "/healthz" || path == "/readyz" {
             return self.status(snapshot.as_deref(), path == "/readyz");
         }
-        if self.unix_ingress && matches!(peer, IngressPeer::Tcp(_)) {
-            return problem(
-                Status::NOT_FOUND,
-                "Gateway API is served on the Unix socket",
-            );
-        }
-        self.requests_total.fetch_add(1, Relaxed);
+        // Before the Unix-socket refusal below, because every problem body carries the request id.
         let id = request
             .headers()
             .get(&REQUEST_ID)
@@ -967,6 +961,14 @@ impl Gateway {
                 HeaderValue::from_str(&format!("{}-{index:x}", self.run_id))
                     .expect("generated request ID")
             });
+        if self.unix_ingress && matches!(peer, IngressPeer::Tcp(_)) {
+            return problem(
+                Status::NOT_FOUND,
+                "Gateway API is served on the Unix socket",
+                id.to_str().unwrap_or_default(),
+            );
+        }
+        self.requests_total.fetch_add(1, Relaxed);
         let settings = snapshot.as_ref().map(|cfg| &cfg.settings);
         let telemetry = settings.is_none_or(|settings| settings.telemetry).then(|| {
             (
@@ -980,6 +982,7 @@ impl Gateway {
             telemetry,
             settings.is_some_and(|settings| settings.server_timing),
         );
+        observed.trace(request.headers());
         if settings.is_none_or(|settings| settings.access_log)
             && let Some(log) = &self.log
             && let Some(permit) = log.reserve().await
@@ -1057,9 +1060,16 @@ impl Gateway {
         policy_headers: &mut HeaderMap,
         observed: &mut Exchange,
     ) -> Response<Body> {
+        let request_id = id.to_str().unwrap_or_default();
         let Some(config) = config else {
+            // No document: either this instance was decommissioned (its token revoked, which clears the
+            // snapshot) or it has never had one. Bun answers the two differently (`server.ts`, `serve`).
+            if self.poll.view().decommissioned {
+                observed.outcome("decommissioned");
+                return problem(Status::SERVICE_UNAVAILABLE, REVOKED_DETAIL, request_id);
+            }
             observed.outcome("no-config");
-            return problem(Status::SERVICE_UNAVAILABLE, "Gateway is not ready");
+            return problem(Status::SERVICE_UNAVAILABLE, NO_CONFIG_DETAIL, request_id);
         };
         let ingress_uri = request.uri().clone();
         let trusted_peer = peer.trusted(&self.trusted_proxies);
@@ -1079,7 +1089,7 @@ impl Gateway {
                             .any(|dot| segment.eq_ignore_ascii_case(dot)))
             })
         {
-            return problem(Status::BAD_REQUEST, "Unsupported path encoding");
+            return problem(Status::BAD_REQUEST, "Unsupported path encoding", request_id);
         }
         let authority = request
             .headers()
@@ -1093,14 +1103,23 @@ impl Gateway {
             .to_ascii_lowercase();
         let Some(route) = config.route(&host, path) else {
             observed.outcome("no-route");
-            return problem(Status::NOT_FOUND, "Route not found");
+            return problem(
+                Status::NOT_FOUND,
+                "no published route matches this host and path",
+                request_id,
+            );
         };
         observed.route(&route.log);
         observed.redact_key(&ingress_uri, route.log.query_key.as_deref());
         let Some(flight) = Charge::new(&self.in_flight, 1, config.settings.max_concurrent_requests)
         else {
             observed.outcome("instance-saturated");
-            return problem(Status::SERVICE_UNAVAILABLE, "Gateway request limit");
+            return problem_with(
+                Status::SERVICE_UNAVAILABLE,
+                "this gateway instance is at its concurrent-request ceiling; the request was shed rather than queued",
+                request_id,
+                json!({"maxInFlight": config.settings.max_concurrent_requests, "scope": "instance"}),
+            );
         };
         // `/healthz`'s peakInFlight: the high-water mark, read where a request takes its slot.
         self.peak_in_flight
@@ -1136,7 +1155,10 @@ impl Gateway {
         }
         if !admission.allow.is_empty() && !policies::in_networks(client_ip, &admission.allow) {
             observed.outcome("ip-denied");
-            return errors.detail(Status::FORBIDDEN, "This client address is not allowed");
+            return errors.detail(
+                Status::FORBIDDEN,
+                "this client address is not allowed to call this API",
+            );
         }
         if let Some(response) = admission
             .cors
@@ -1155,6 +1177,7 @@ impl Gateway {
                     .as_ref()
                     .and_then(config::SubscriptionKey::header_name),
                 trusted_peer,
+                request_id,
             )
         };
         if let Some(card) = agent_card.filter(|card| card.card_public) {
@@ -1169,13 +1192,9 @@ impl Gateway {
                 observed.subscriber(&subscription.id, subscription.application_id.as_deref());
                 Some(subscription)
             }
-            Some(Err((status, title))) => {
-                observed.outcome(match title {
-                    "Subscription key required" => "no-key",
-                    _ if status == Status::FORBIDDEN => "not-in-product",
-                    _ => "bad-key",
-                });
-                return errors.problem(status, title);
+            Some(Err(refusal)) => {
+                observed.outcome(refusal.outcome);
+                return errors.detail(refusal.status, &refusal.detail);
             }
             None => None,
         };
@@ -1218,7 +1237,7 @@ impl Gateway {
             return card_reply(card);
         }
         if let Some(subscription) = subscription
-            && let Err((status, detail)) = self.counters.check(
+            && let Err(refusal) = self.counters.check(
                 &rules.subscriber_limits,
                 subscription,
                 &rules.resource_id,
@@ -1226,12 +1245,12 @@ impl Gateway {
                 policy_headers,
             )
         {
-            observed.outcome(if status == Status::FORBIDDEN {
+            observed.outcome(if refusal.status == Status::FORBIDDEN {
                 "quota-exceeded"
             } else {
                 "rate-limited"
             });
-            return errors.detail(status, detail);
+            return errors.detail_with(refusal.status, &refusal.detail, refusal.extra);
         }
         let trace_id = request
             .headers()
@@ -1330,10 +1349,8 @@ impl Gateway {
                 }
                 let length = input_length(original, 0);
                 if length.is_some_and(|n| n > rules.cap) {
-                    return errors.problem(
-                        Status::PAYLOAD_TOO_LARGE,
-                        "Request body exceeds route limit",
-                    );
+                    return errors
+                        .problem(Status::PAYLOAD_TOO_LARGE, &too_large_declared(rules.cap));
                 }
                 let body_deadline = Instant::now() + Duration::from_secs(240);
                 let Some(charge) = self
@@ -1362,7 +1379,7 @@ impl Gateway {
                     Ok(Err(ReadError::Size)) => {
                         return errors.problem(
                             Status::PAYLOAD_TOO_LARGE,
-                            "Request body exceeds route limit",
+                            &too_large_while_streaming(rules.cap),
                         );
                     }
                     Ok(Err(ReadError::Peer | ReadError::Budget)) => {
@@ -1435,10 +1452,7 @@ impl Gateway {
                 return errors.problem(Status::BAD_REQUEST, "Unsupported request content encoding");
             }
             if input_length(original, 0).is_some_and(|n| n > rules.cap) {
-                return errors.problem(
-                    Status::PAYLOAD_TOO_LARGE,
-                    "Request body exceeds route limit",
-                );
+                return errors.problem(Status::PAYLOAD_TOO_LARGE, &too_large_declared(rules.cap));
             }
             let element = match timeout(
                 Duration::from_secs(240),
@@ -1453,7 +1467,7 @@ impl Gateway {
                 Ok(Err(ReadError::Size)) => {
                     return errors.problem(
                         Status::PAYLOAD_TOO_LARGE,
-                        "Request body exceeds route limit",
+                        &too_large_while_streaming(rules.cap),
                     );
                 }
                 Ok(Err(ReadError::Peer | ReadError::Budget)) => {
@@ -1501,7 +1515,7 @@ impl Gateway {
             );
         };
         if let Some(subscription) = subscription
-            && let Err((status, detail)) = self.counters.check(
+            && let Err(refusal) = self.counters.check(
                 &operation.subscriber_limits,
                 subscription,
                 &rules.resource_id,
@@ -1509,12 +1523,12 @@ impl Gateway {
                 policy_headers,
             )
         {
-            observed.outcome(if status == Status::FORBIDDEN {
+            observed.outcome(if refusal.status == Status::FORBIDDEN {
                 "quota-exceeded"
             } else {
                 "rate-limited"
             });
-            return errors.detail(status, detail);
+            return errors.detail_with(refusal.status, &refusal.detail, refusal.extra);
         }
         if !operation
             .parameters
@@ -1644,9 +1658,13 @@ impl Gateway {
         let route_flight = if let Some(gate) = &admission.concurrency {
             let Some(charge) = Charge::new(&gate.counter, 1, gate.limit) else {
                 observed.outcome("route-saturated");
-                let mut reply = errors.detail(
+                let mut reply = errors.detail_with(
                     Status::SERVICE_UNAVAILABLE,
-                    "Route concurrency limit reached",
+                    &format!(
+                        "this route already has {} requests in flight to its backends on this instance; the request was shed rather than queued",
+                        gate.limit
+                    ),
+                    json!({"maxInFlight": gate.limit, "scope": "route"}),
                 );
                 reply
                     .headers_mut()
@@ -1755,10 +1773,7 @@ impl Gateway {
             let length = input_length(original, prefix.len());
             let large_request = length.is_some_and(|size| size >= 8 * 1024 * 1024);
             if length.is_some_and(|n| n > rules.cap) {
-                return errors.problem(
-                    Status::PAYLOAD_TOO_LARGE,
-                    "Request body exceeds validation limit",
-                );
+                return errors.problem(Status::PAYLOAD_TOO_LARGE, &too_large_declared(rules.cap));
             }
             let body_deadline = Instant::now() + Duration::from_secs(240);
             let budget_refusal = |errors: &rpc::Errors, observed: &mut Exchange| {
@@ -1840,7 +1855,7 @@ impl Gateway {
                 Ok(Err(ReadError::Size)) => {
                     return errors.problem(
                         Status::PAYLOAD_TOO_LARGE,
-                        "Request body exceeds validation limit",
+                        &too_large_while_streaming(rules.cap),
                     );
                 }
                 Ok(Err(ReadError::Peer)) => {
@@ -1903,10 +1918,7 @@ impl Gateway {
             request.map(|_| full(body))
         } else if operation.stream_request && has_body {
             if input_length(original, prefix.len()).is_some_and(|n| n > rules.cap) {
-                return errors.problem(
-                    Status::PAYLOAD_TOO_LARGE,
-                    "Request body exceeds route limit",
-                );
+                return errors.problem(Status::PAYLOAD_TOO_LARGE, &too_large_declared(rules.cap));
             }
             let over_limit = Arc::new(AtomicBool::new(false));
             exceeded = Some(over_limit.clone());
@@ -2199,7 +2211,7 @@ impl Gateway {
                 observed.failure(cause.label());
                 self.failures[cause as usize].fetch_add(1, Relaxed);
                 if matches!(cause, Failure::Timeout) {
-                    return errors.problem(Status::GATEWAY_TIMEOUT, "Gateway Timeout");
+                    return timed_out(&errors, observed, op.timeout);
                 }
                 if matches!(cause, Failure::Pool) {
                     observed.outcome("pool-open");
@@ -2209,7 +2221,7 @@ impl Gateway {
                 if exceeded.is_some_and(|limit| limit.load(Relaxed)) {
                     return errors.problem(
                         Status::PAYLOAD_TOO_LARGE,
-                        "Request body exceeds route limit",
+                        &too_large_while_streaming(rules.cap),
                     );
                 }
                 if matches!(cause, Failure::Budget) {
@@ -2223,12 +2235,17 @@ impl Gateway {
                     observed.outcome("validation-rejected");
                     return errors.validation(Status::BAD_GATEWAY, response_issues);
                 }
-                errors.problem(Status::BAD_GATEWAY, "Bad Gateway")
+                // Bun's words for a transport failure: the reason the transport gave, when there is one.
+                let detail = observed.transport_text().map_or_else(
+                    || "could not reach the backend".to_owned(),
+                    |reason| format!("could not reach the backend: {reason}"),
+                );
+                errors.detail_with(Status::BAD_GATEWAY, &detail, observed.backend_extra())
             }
             Err(_) => {
                 observed.failure(Failure::Timeout.label());
                 self.failures[Failure::Timeout as usize].fetch_add(1, Relaxed);
-                errors.problem(Status::GATEWAY_TIMEOUT, "Gateway Timeout")
+                timed_out(&errors, observed, op.timeout)
             }
         }
     }
@@ -2973,29 +2990,85 @@ fn response(code: Status, media: &'static str, bytes: Bytes) -> Response<Body> {
     response
 }
 
-fn problem(code: Status, title: &'static str) -> Response<Body> {
-    mark_gateway_error(
-        response(
-            code,
-            "application/problem+json",
-            json!({"status":code.as_u16(),"title":title})
-                .to_string()
-                .into(),
-        ),
-        code,
-        title,
-    )
+/// The `title` of every problem the gateway writes: Bun's table (`data-plane/src/respond.ts`,
+/// `STATUS_TITLES`), so a consumer reads the same words from either gateway. A status Bun does not name
+/// takes the standard reason, which Bun would have called "Error".
+pub(crate) fn status_title(code: Status) -> &'static str {
+    match code.as_u16() {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
+        499 => "Client Closed Request",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => code.canonical_reason().unwrap_or("Error"),
+    }
 }
 
-fn problem_detail(code: Status, detail: &str) -> Response<Body> {
+/// The answer the revoked instance gives (`data-plane/src/server.ts`, `serve`).
+const REVOKED_DETAIL: &str =
+    "this gateway instance's token was revoked by the control plane; it is not serving traffic";
+/// The answer an instance with no document and no cache gives (`data-plane/src/server.ts`, `serve`).
+const NO_CONFIG_DETAIL: &str = "no gateway configuration yet: the control plane has not been reached and there is no cached config";
+
+/// One problem body, shaped as Bun's `gatewayError` writes it: `type`, `title`, `status`, `detail` and
+/// `requestId`. API consumers read these bodies, so every gateway-written problem carries all five.
+pub(crate) fn problem(code: Status, detail: &str, request_id: &str) -> Response<Body> {
+    problem_with(code, detail, request_id, Value::Null)
+}
+
+/// `problem`, with the fields a refusal adds on top (Bun's `extra`: a rate limit's `limit`, a backend's
+/// `backend` origin). Extra fields follow the five, as they do in Bun's spread.
+pub(crate) fn problem_with(
+    code: Status,
+    detail: &str,
+    request_id: &str,
+    extra: Value,
+) -> Response<Body> {
+    let mut body = json!({
+        "type": "about:blank", "title": status_title(code), "status": code.as_u16(),
+        "detail": detail, "requestId": request_id,
+    });
+    if let (Value::Object(body), Value::Object(extra)) = (&mut body, extra) {
+        body.extend(extra);
+    }
     mark_gateway_error(
         response(
             code,
-            "application/problem+json",
-            json!({"type":"about:blank","status":code.as_u16(),"title":code.canonical_reason().unwrap_or("Denied"),"detail":detail}).to_string().into(),
+            "application/problem+json; charset=utf-8",
+            body.to_string().into(),
         ),
         code,
         detail,
+    )
+}
+
+/// Bun's words for a body that overran its cap while it was being read (`pipeline/exchange.ts`,
+/// `tooLarge`). The chunked case is the one a declared length cannot catch.
+pub(crate) fn too_large_while_streaming(cap: usize) -> String {
+    format!("body larger than {cap} bytes (enforced while streaming)")
+}
+
+/// A body whose declared length is over the cap, refused before it is read (`pipeline/inbound.ts`, step 3).
+pub(crate) fn too_large_declared(cap: usize) -> String {
+    format!("body larger than {cap} bytes (declared Content-Length)")
+}
+
+/// The 504 for a backend that did not answer within the operation's budget (`pipeline/proxy.ts`). The
+/// budget is named, so a caller learns whether the time it was given was the problem.
+fn timed_out(errors: &rpc::Errors<'_>, observed: &Exchange, after: Duration) -> Response<Body> {
+    errors.detail_with(
+        Status::GATEWAY_TIMEOUT,
+        &format!("the backend did not respond within {}ms", after.as_millis()),
+        observed.backend_extra(),
     )
 }
 

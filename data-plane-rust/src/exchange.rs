@@ -129,7 +129,6 @@ struct LogContext {
     values: Value,
     max_bytes: usize,
     keep: usize,
-    trace: Option<Trace>,
 }
 
 pub struct LogIdentity<'a> {
@@ -147,6 +146,9 @@ struct Trace {
     flags: String,
 }
 
+/// W3C Trace Context on the one hop this gateway is, as `data-plane/src/trace.ts` does it. Made for
+/// every request, logged or not: the backend is always handed a `traceparent` naming this hop, so the
+/// access line's ids are the ones the backend saw.
 impl Trace {
     fn new(headers: &HeaderMap) -> Option<Self> {
         let incoming = headers
@@ -199,6 +201,8 @@ pub struct Exchange {
     started: Instant,
     input: Option<Arc<Input>>,
     log: Option<LogContext>,
+    /// This hop's trace context: continued from the caller's `traceparent` or started here.
+    trace: Option<Trace>,
     telemetry: Option<(Arc<Telemetry>, usize, usize)>,
     route: Option<Arc<RouteLog>>,
     capture: bool,
@@ -232,6 +236,7 @@ impl Exchange {
             started,
             input: None,
             log: None,
+            trace: None,
             telemetry,
             route: None,
             capture: false,
@@ -254,6 +259,12 @@ impl Exchange {
         }
     }
 
+    /// Continues the caller's trace or starts one, for this request. Called once, before anything that
+    /// forwards or logs, so the backend and the access line see the same ids.
+    pub fn trace(&mut self, headers: &HeaderMap) {
+        self.trace = Trace::new(headers);
+    }
+
     pub fn enable_log(
         &mut self,
         log: &access_log::Log,
@@ -262,11 +273,14 @@ impl Exchange {
         id: LogIdentity<'_>,
         limits: (usize, usize),
     ) {
-        let trace = Trace::new(request.headers());
+        let (trace_id, span_id, parent_span_id) =
+            self.trace.as_ref().map_or((None, None, None), |t| {
+                (Some(t.id.clone()), Some(t.span.clone()), t.parent.clone())
+            });
         let uri = request.uri();
         let mut values = json!({
-            "requestId": id.request.to_str().ok(), "traceId": trace.as_ref().map(|t| &t.id),
-            "spanId": trace.as_ref().map(|t| &t.span), "parentSpanId": trace.as_ref().and_then(|t| t.parent.as_ref()),
+            "requestId": id.request.to_str().ok(), "traceId": trace_id,
+            "spanId": span_id, "parentSpanId": parent_span_id,
             "environment": id.environment, "gateway": id.gateway, "instance": id.instance,
             "method": request.method().as_str(), "path": uri.path(), "query": access_log::redact_query(uri.query(), None),
             "host": request.headers().get(header::HOST).and_then(|host| host.to_str().ok()), "clientIp": id.client,
@@ -284,7 +298,6 @@ impl Exchange {
             values,
             max_bytes: limits.0,
             keep: limits.1,
-            trace,
         });
     }
 
@@ -292,6 +305,19 @@ impl Exchange {
     /// became. The last attempt's words stand, as they do in the Bun gateway.
     pub fn transport_reason(&mut self, text: String) {
         self.transport = Some(text);
+    }
+
+    /// What the last failed backend attempt said, in words, if it said anything.
+    pub fn transport_text(&self) -> Option<&str> {
+        self.transport.as_deref()
+    }
+
+    /// The `backend` field Bun adds to a 502 or 504 it writes once a backend was tried
+    /// (`data-plane/src/pipeline/proxy.ts`). Null when no backend was reached.
+    pub fn backend_extra(&self) -> Value {
+        self.origin
+            .as_ref()
+            .map_or(Value::Null, |origin| json!({ "backend": origin }))
     }
 
     /// A backend that did not answer within `after`, in the words a transport failure uses.
@@ -355,7 +381,9 @@ impl Exchange {
                 HeaderValue::from_static("identity"),
             );
         }
-        if let Some(trace) = self.log.as_ref().and_then(|log| log.trace.as_ref()) {
+        // Bun always sets this, and deletes a `tracestate` it would not carry; the caller's
+        // `traceparent` is replaced, never forwarded, because its parent id names the caller's hop.
+        if let Some(trace) = &self.trace {
             let value = format!("00-{}-{}-{}", trace.id, trace.span, trace.flags);
             headers.insert(
                 "traceparent",
@@ -413,18 +441,14 @@ impl Exchange {
     }
 
     pub fn upstream_attempt(&mut self, uri: &Uri) {
-        if self.telemetry.is_none() && self.log.is_none() && !self.server_timing {
-            return;
-        }
         self.backend
             .get_or_insert_with(|| (Instant::now(), None, None));
-        if self.log.is_some() {
-            // The origin as Bun writes it (`scheme://authority`), so the two gateways' lines agree.
-            self.origin = match (uri.scheme_str(), uri.authority()) {
-                (Some(scheme), Some(authority)) => Some(format!("{scheme}://{authority}")),
-                (_, authority) => authority.map(|value| value.to_string()),
-            };
-        }
+        // The origin as Bun writes it (`scheme://authority`), so the two gateways' lines agree, and so
+        // a 502 or 504 body can name the backend whether or not the access log is on.
+        self.origin = match (uri.scheme_str(), uri.authority()) {
+            (Some(scheme), Some(authority)) => Some(format!("{scheme}://{authority}")),
+            (_, authority) => authority.map(|value| value.to_string()),
+        };
     }
 
     pub fn upstream_status(&mut self, status: Status) {

@@ -259,6 +259,10 @@ struct WireSubscriptionKey {
 
 pub struct SubscriptionKey {
     source: KeySource,
+    /// The parameter's name as the control plane wrote it. The header form is lowercased inside
+    /// `HeaderName`, but the refusal names it the way the operator did, as Bun's does
+    /// (`data-plane/src/pipeline/inbound.ts`, "a subscription key is required in the X-Api-Key header").
+    name: String,
     pub forward: bool,
     products: Vec<String>,
 }
@@ -266,6 +270,14 @@ pub struct SubscriptionKey {
 enum KeySource {
     Header(HeaderName),
     Query(String),
+}
+
+/// Why a subscription key was refused: the status, the access-log outcome (`access_log`'s vocabulary)
+/// and the sentence the problem body carries as its `detail`.
+pub struct KeyRefusal {
+    pub status: StatusCode,
+    pub outcome: &'static str,
+    pub detail: String,
 }
 
 impl SubscriptionKey {
@@ -281,7 +293,7 @@ impl SubscriptionKey {
         headers: &HeaderMap,
         query: Option<&str>,
         config: &'a Snapshot,
-    ) -> Result<&'a ActiveSubscription, (StatusCode, &'static str)> {
+    ) -> Result<&'a ActiveSubscription, KeyRefusal> {
         let key = match &self.source {
             KeySource::Header(header) => {
                 let mut keys = headers.get_all(header).iter();
@@ -294,17 +306,30 @@ impl SubscriptionKey {
                 .find_map(|(key, value)| (key == name.as_str()).then_some(value)),
         }
         .filter(|key| !key.is_empty())
-        .ok_or((StatusCode::UNAUTHORIZED, "A subscription key is required"))?;
+        .ok_or_else(|| KeyRefusal {
+            status: StatusCode::UNAUTHORIZED,
+            outcome: "no-key",
+            detail: format!(
+                "a subscription key is required in the {} {}",
+                self.name,
+                match self.source {
+                    KeySource::Header(_) => "header",
+                    KeySource::Query(_) => "query",
+                }
+            ),
+        })?;
         let hash = format!("sha256:{:x}", Sha256::digest(key.as_bytes()));
-        let subscription = config.subscriptions.get(&hash).ok_or((
-            StatusCode::UNAUTHORIZED,
-            "Unknown or revoked subscription key",
-        ))?;
+        let subscription = config.subscriptions.get(&hash).ok_or_else(|| KeyRefusal {
+            status: StatusCode::UNAUTHORIZED,
+            outcome: "bad-key",
+            detail: "unknown or revoked subscription key".into(),
+        })?;
         if !self.products.contains(&subscription.product_id) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "Subscription does not grant access to this API",
-            ));
+            return Err(KeyRefusal {
+                status: StatusCode::FORBIDDEN,
+                outcome: "not-in-product",
+                detail: "this subscription's product does not contain this API".into(),
+            });
         }
         Ok(subscription)
     }
@@ -1312,6 +1337,7 @@ impl WireRoute {
                 "auth.subscriptionKey" => {
                     let wire: WireSubscriptionKey = serde_json::from_value(raw.clone())
                         .map_err(|_| "invalid subscription policy")?;
+                    let name = wire.name.clone();
                     let source = match wire.location.as_str() {
                         "header" => KeySource::Header(parse_header(&wire.name)?),
                         "query" if !wire.name.is_empty() => KeySource::Query(wire.name),
@@ -1319,6 +1345,7 @@ impl WireRoute {
                     };
                     subscription_key = Some(SubscriptionKey {
                         source,
+                        name,
                         forward: wire.forward_credentials,
                         products: self.product_ids.clone(),
                     });

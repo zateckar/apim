@@ -1,11 +1,30 @@
 use crate::config::ActiveSubscription;
 use hyper::{HeaderMap, StatusCode, header::HeaderValue};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Mutex};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const QUOTA_CAP: usize = 2_000;
+
+/// A subscriber limit's refusal: the status, the sentence Bun writes as `detail`, and the fields Bun adds
+/// to the body (`limit`, `periodSec`, `resetSec`, `scope`), which the caller puts beside the five.
+#[derive(Debug)]
+pub struct Refusal {
+    pub status: StatusCode,
+    pub detail: String,
+    pub extra: Value,
+}
+
+impl Refusal {
+    fn plain(status: StatusCode, detail: &str) -> Self {
+        Self {
+            status,
+            detail: detail.to_owned(),
+            extra: Value::Null,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -111,12 +130,12 @@ impl Counters {
         route: &str,
         operation: Option<&str>,
         headers: &mut HeaderMap,
-    ) -> Result<(), (StatusCode, &'static str)> {
+    ) -> Result<(), Refusal> {
         if limits.rate.is_none() && limits.quota.is_none() {
             return Ok(());
         }
         if subscription.id.is_empty() || route.is_empty() {
-            return Err((
+            return Err(Refusal::plain(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Subscriber limit identity is unavailable",
             ));
@@ -166,10 +185,27 @@ impl Counters {
             }
             if used > rate.calls {
                 headers.insert("retry-after", HeaderValue::from(start + period - now));
-                return Err((
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "Subscriber rate limit exceeded",
-                ));
+                // Bun's sentence and fields for the same refusal (`pipeline/inbound.ts` and `operation.ts`).
+                let refusal = if operation.is_some() {
+                    Refusal {
+                        status: StatusCode::TOO_MANY_REQUESTS,
+                        detail: format!(
+                            "rate limit of {} calls per {}s exceeded for this operation",
+                            rate.calls, rate.period_sec
+                        ),
+                        extra: json!({"limit": rate.calls, "scope": "operation"}),
+                    }
+                } else {
+                    Refusal {
+                        status: StatusCode::TOO_MANY_REQUESTS,
+                        detail: format!(
+                            "rate limit of {} calls per {}s exceeded for this subscription",
+                            rate.calls, rate.period_sec
+                        ),
+                        extra: json!({"limit": rate.calls, "periodSec": rate.period_sec}),
+                    }
+                };
+                return Err(refusal);
             }
         }
         if let Some(quota) = &limits.quota {
@@ -185,7 +221,7 @@ impl Counters {
                 },
                 now,
             ) else {
-                return Err((
+                return Err(Refusal::plain(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "Subscriber quota state is at capacity",
                 ));
@@ -203,7 +239,24 @@ impl Counters {
                 headers.insert("x-quota-reset", HeaderValue::from(start + period - now));
             }
             if !allowed {
-                return Err((StatusCode::FORBIDDEN, "Subscriber fleet quota exhausted"));
+                let reset = start + period - now;
+                let refusal = if operation.is_some() {
+                    Refusal {
+                        status: StatusCode::FORBIDDEN,
+                        detail: "the fleet quota for this operation is exhausted".into(),
+                        extra: json!({"limit": quota.calls, "resetSec": reset}),
+                    }
+                } else {
+                    Refusal {
+                        status: StatusCode::FORBIDDEN,
+                        detail: format!(
+                            "the fleet quota of {} calls per {}s is exhausted for this subscription",
+                            quota.calls, quota.period_sec
+                        ),
+                        extra: json!({"limit": quota.calls, "periodSec": quota.period_sec, "resetSec": reset}),
+                    }
+                };
+                return Err(refusal);
             }
         }
         Ok(())
@@ -376,7 +429,7 @@ mod tests {
         assert_eq!(
             a.check(&rule, &subscriber, "route", None, &mut headers)
                 .unwrap_err()
-                .0,
+                .status,
             StatusCode::FORBIDDEN
         );
         assert_eq!(headers["x-quota-remaining"], "0");

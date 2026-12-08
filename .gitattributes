@@ -15,6 +15,10 @@ Dockerfile    text eol=lf
 
 *.ps1         text eol=crlf
 
+# Control-plane output the Rust tests read with include_str! and the bun suite compares byte for byte;
+# a CRLF checkout would make the comparison fail on Windows and the digests disagree.
+data-plane-rust/src/testdata/** text eol=lf
+
 # Binary: never normalised, never diffed as text. `v1-seeded.sqlite` is the migration test's
 # fixture — a real v1 database, so the upgrade path is tested against one that existed rather than
 # one written to pass.

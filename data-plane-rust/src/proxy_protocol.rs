@@ -57,7 +57,9 @@ enum Step {
 /// Reads a PROXY header if the connection starts with one. `Ok((None, _))` is either no header
 /// or a v2 LOCAL command (the proxy's own health check); the bytes read past the header are
 /// replayed by the returned stream.
-pub async fn accept<T: AsyncRead + Unpin>(mut socket: T) -> io::Result<(Option<Header>, Prefixed<T>)> {
+pub async fn accept<T: AsyncRead + Unpin>(
+    mut socket: T,
+) -> io::Result<(Option<Header>, Prefixed<T>)> {
     let mut buffer = BytesMut::with_capacity(512);
     loop {
         match classify(&buffer)? {
@@ -121,8 +123,12 @@ fn parse_v1(line: &[u8]) -> io::Result<Header> {
     let source = match fields.get(1).copied() {
         Some("UNKNOWN") => None,
         Some(family @ ("TCP4" | "TCP6")) if fields.len() == 6 => {
-            let source: IpAddr = fields[2].parse().map_err(|_| invalid("PROXY source address"))?;
-            fields[4].parse::<u16>().map_err(|_| invalid("PROXY source port"))?;
+            let source: IpAddr = fields[2]
+                .parse()
+                .map_err(|_| invalid("PROXY source address"))?;
+            fields[4]
+                .parse::<u16>()
+                .map_err(|_| invalid("PROXY source port"))?;
             if source.is_ipv4() != (family == "TCP4") {
                 return Err(invalid("PROXY address family"));
             }
@@ -148,17 +154,33 @@ fn parse_v2(block: &[u8]) -> io::Result<Option<Header>> {
     let (source, addresses) = match block[13] >> 4 {
         0 => (None, 0),
         1 => {
-            let address = body.get(..4).ok_or_else(|| invalid("PROXY address block"))?;
-            (Some(IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(address).unwrap()))), 12)
+            let address = body
+                .get(..4)
+                .ok_or_else(|| invalid("PROXY address block"))?;
+            (
+                Some(IpAddr::V4(Ipv4Addr::from(
+                    <[u8; 4]>::try_from(address).unwrap(),
+                ))),
+                12,
+            )
         }
         2 => {
-            let address = body.get(..16).ok_or_else(|| invalid("PROXY address block"))?;
-            (Some(IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(address).unwrap()))), 36)
+            let address = body
+                .get(..16)
+                .ok_or_else(|| invalid("PROXY address block"))?;
+            (
+                Some(IpAddr::V6(Ipv6Addr::from(
+                    <[u8; 16]>::try_from(address).unwrap(),
+                ))),
+                36,
+            )
         }
         3 => (None, 216),
         _ => return Err(invalid("unsupported PROXY address family")),
     };
-    let mut tlvs = body.get(addresses..).ok_or_else(|| invalid("PROXY address block"))?;
+    let mut tlvs = body
+        .get(addresses..)
+        .ok_or_else(|| invalid("PROXY address block"))?;
     let mut header = Header {
         source,
         tls: true,
@@ -170,7 +192,9 @@ fn parse_v2(block: &[u8]) -> io::Result<Option<Header>> {
         }
         let kind = tlvs[0];
         let length = usize::from(u16::from_be_bytes([tlvs[1], tlvs[2]]));
-        let value = tlvs.get(3..3 + length).ok_or_else(|| invalid("PROXY TLV"))?;
+        let value = tlvs
+            .get(3..3 + length)
+            .ok_or_else(|| invalid("PROXY TLV"))?;
         tlvs = &tlvs[3 + length..];
         if kind == PP2_TYPE_SSL {
             if value.len() < 5 {
@@ -311,7 +335,10 @@ mod tests {
         let header = header.unwrap().unwrap();
         assert_eq!(header.source, Some("203.0.113.7".parse().unwrap()));
         assert!(header.tls && header.verified);
-        assert_eq!(header.certificate[0].as_deref(), Some("CN=Alice\\, QA,O=Lab"));
+        assert_eq!(
+            header.certificate[0].as_deref(),
+            Some("CN=Alice\\, QA,O=Lab")
+        );
         assert_eq!(header.certificate[1].as_deref(), Some("CN=CA"));
         assert_eq!(header.certificate[2].as_deref(), Some("AB12"));
         assert_eq!(header.certificate[3], None);
@@ -320,24 +347,30 @@ mod tests {
 
     #[tokio::test]
     async fn a_certificate_that_failed_verification_or_was_not_presented_is_not_verified() {
-        for (client, verify) in [(PP2_CLIENT_SSL | PP2_CLIENT_CERT_CONN, 20u32), (PP2_CLIENT_SSL, 0)] {
+        for (client, verify) in [
+            (PP2_CLIENT_SSL | PP2_CLIENT_CERT_CONN, 20u32),
+            (PP2_CLIENT_SSL, 0),
+        ] {
             let mut ssl = vec![client];
             ssl.extend_from_slice(&verify.to_be_bytes());
             let input = v2(1, 0x11, &tcp4([10, 0, 0, 1]), &[(PP2_TYPE_SSL, ssl)]);
             let header = read_all(&input).await.0.unwrap().unwrap();
             assert!(header.tls && !header.verified);
         }
-        let input = v2(1, 0x11, &tcp4([10, 0, 0, 1]), &[(PP2_TYPE_SSL, vec![0, 0, 0, 0, 0])]);
+        let input = v2(
+            1,
+            0x11,
+            &tcp4([10, 0, 0, 1]),
+            &[(PP2_TYPE_SSL, vec![0, 0, 0, 0, 0])],
+        );
         let header = read_all(&input).await.0.unwrap().unwrap();
         assert!(!header.tls && !header.verified);
     }
 
     #[tokio::test]
     async fn v1_ipv6_local_and_absent_headers() {
-        let (header, rest) = read_all(
-            b"PROXY TCP6 2001:db8::5 ::1 50000 443\r\nGET / HTTP/1.1\r\n",
-        )
-        .await;
+        let (header, rest) =
+            read_all(b"PROXY TCP6 2001:db8::5 ::1 50000 443\r\nGET / HTTP/1.1\r\n").await;
         let header = header.unwrap().unwrap();
         assert_eq!(header.source, Some("2001:db8::5".parse().unwrap()));
         assert!(header.tls && !header.verified);
@@ -354,7 +387,10 @@ mod tests {
 
         // A health probe without a header reaches HTTP intact; the HTTP/2 preface shares a "PR"
         // with v1 and must still be replayed whole.
-        for probe in [&b"GET /healthz HTTP/1.1\r\n\r\n"[..], b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"] {
+        for probe in [
+            &b"GET /healthz HTTP/1.1\r\n\r\n"[..],
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+        ] {
             let (header, rest) = read_all(probe).await;
             assert_eq!(header.unwrap(), None);
             assert_eq!(rest, probe);

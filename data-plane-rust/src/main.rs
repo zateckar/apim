@@ -634,7 +634,12 @@ impl Proxied {
     /// place that reads them. Without a header nothing is asserted: the request is the loopback
     /// peer's own.
     fn rewrite(&self, headers: &mut HeaderMap, certificates: &CertificateHeaders) {
-        for name in ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"] {
+        for name in [
+            "forwarded",
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+        ] {
             headers.remove(name);
         }
         certificates.strip(headers);
@@ -1625,11 +1630,7 @@ impl Gateway {
                 }
                 None => None,
             };
-            let initial = if on_arrival {
-                Some(0)
-            } else {
-                length
-            };
+            let initial = if on_arrival { Some(0) } else { length };
             let Some(mut charge) = self
                 .bytes
                 .admit(
@@ -2225,7 +2226,11 @@ impl Gateway {
                     ),
                     None => None,
                 };
-                let initial = if on_arrival { 0 } else { length.unwrap_or(rules.cap) };
+                let initial = if on_arrival {
+                    0
+                } else {
+                    length.unwrap_or(rules.cap)
+                };
                 let mut wire = self
                     .bytes
                     .admit(initial, budget, body_admission::Priority::Response)
@@ -2971,7 +2976,9 @@ async fn serve() -> Result<(), BoxError> {
         );
     }
     let proxy_protocol = env::var("APIM_RUST_PROXY_PROTOCOL").as_deref() == Ok("1");
-    if proxy_protocol && (!address.is_loopback() || trusted_proxies.is_empty() || edge_tls.is_some()) {
+    if proxy_protocol
+        && (!address.is_loopback() || trusted_proxies.is_empty() || edge_tls.is_some())
+    {
         return Err(
             "APIM_RUST_PROXY_PROTOCOL requires a trusted proxy on the clear loopback TCP listener"
                 .into(),

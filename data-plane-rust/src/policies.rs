@@ -562,11 +562,7 @@ mod tests {
             client
         );
         assert_eq!(
-            forwarded_client_ip(
-                peer,
-                &forwarded("[2001:db8::1]:443, 10.0.0.2"),
-                &trusted()
-            ),
+            forwarded_client_ip(peer, &forwarded("[2001:db8::1]:443, 10.0.0.2"), &trusted()),
             "2001:db8::1".parse::<IpAddr>().unwrap()
         );
     }

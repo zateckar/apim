@@ -582,7 +582,6 @@ mod tests {
         assert_eq!(budget.used(), 0);
     }
 
-
     #[tokio::test]
     async fn a_waiter_acquires_only_after_release_and_cancellation_leaves_the_queue() {
         let budget = Budget::new(Duration::from_secs(1));
@@ -652,7 +651,11 @@ mod tests {
         drop(second);
         assert!(poll_once(small.as_mut()).await.is_pending());
         // A new arrival cannot overtake the queue either.
-        assert!(poll_once(std::pin::pin!(budget.admit(1, 10, Priority::Request))).await.is_pending());
+        assert!(
+            poll_once(std::pin::pin!(budget.admit(1, 10, Priority::Request)))
+                .await
+                .is_pending()
+        );
         drop(first);
         let large = large.await.unwrap();
         assert!(poll_once(small.as_mut()).await.is_pending());
@@ -690,7 +693,12 @@ mod tests {
     #[tokio::test]
     async fn large_bodies_share_half_the_budget_and_shrinking_releases_waiters() {
         let budget = Budget::new(Duration::from_secs(1));
-        assert!(budget.commit_large(6, 10, Priority::Request).await.is_none());
+        assert!(
+            budget
+                .commit_large(6, 10, Priority::Request)
+                .await
+                .is_none()
+        );
         let first = budget.commit_large(3, 10, Priority::Request).await.unwrap();
         let mut second = std::pin::pin!(budget.commit_large(3, 10, Priority::Request));
         assert!(poll_once(second.as_mut()).await.is_pending());

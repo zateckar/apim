@@ -129,7 +129,11 @@ impl Mapped {
         }
         // SAFETY: bounds checked above; the source cannot overlap a private mapping we own.
         unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.as_ptr().add(self.len), data.len());
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                self.ptr.as_ptr().add(self.len),
+                data.len(),
+            );
         }
         self.len += data.len();
         true

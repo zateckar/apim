@@ -206,7 +206,10 @@ fn a_proxy_protocol_connection_replaces_what_the_client_wrote() {
     let mut headers = spoofed();
     Proxied(None).rewrite(&mut headers, &certificates);
     assert_eq!(headers.len(), 0);
-    assert_eq!(peer.client_ip(&headers, &proxies), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(
+        peer.client_ip(&headers, &proxies),
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    );
     assert!(certificates.template_certificate(&headers).is_none());
 
     // With one, only the front's assertions survive, under the configured header names.
@@ -215,14 +218,28 @@ fn a_proxy_protocol_connection_replaces_what_the_client_wrote() {
         source: Some("203.0.113.7".parse().unwrap()),
         tls: true,
         verified: true,
-        certificate: [Some("CN=Alice,O=Lab".into()), Some("CN=CA".into()), Some("AB12".into()), None],
+        certificate: [
+            Some("CN=Alice,O=Lab".into()),
+            Some("CN=CA".into()),
+            Some("AB12".into()),
+            None,
+        ],
     };
     Proxied(Some(Arc::new(header))).rewrite(&mut headers, &certificates);
-    assert_eq!(peer.client_ip(&headers, &proxies), "203.0.113.7".parse::<IpAddr>().unwrap());
+    assert_eq!(
+        peer.client_ip(&headers, &proxies),
+        "203.0.113.7".parse::<IpAddr>().unwrap()
+    );
     assert_eq!(headers["x-forwarded-proto"], "https");
     assert!(!headers.contains_key("forwarded"));
     assert!(certificates.matches_verified(&headers, &["CN=CA".into()], &["Alice".into()], &[]));
-    assert_eq!(certificates.template_certificate(&headers).unwrap().thumbprint, "AB12");
+    assert_eq!(
+        certificates
+            .template_certificate(&headers)
+            .unwrap()
+            .thumbprint,
+        "AB12"
+    );
 
     // A certificate the front could not verify is passed on, but not as verified.
     let mut headers = spoofed();
@@ -260,17 +277,18 @@ fn deflate_validates_the_checksum_and_bounds_the_decoded_body() {
 
 #[tokio::test]
 async fn a_deflate_response_is_charged_as_it_decodes_and_waits_for_room() {
-    let payload = (0..5_000_000u32).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+    let payload = (0..5_000_000u32)
+        .map(|n| (n % 251) as u8)
+        .collect::<Vec<_>>();
     let mut writer = ZlibEncoder::new(Vec::new(), Compression::fast());
     writer.write_all(&payload).unwrap();
     let wire = Bytes::from(writer.finish().unwrap());
     let coding = ContentEncoding::Deflate;
 
     let pool = Arc::<body_admission::Budget>::default();
-    let (decoded, charge) =
-        compressed_body::decode(coding, wire.clone(), 8 << 20, &pool, 64 << 20)
-            .await
-            .unwrap();
+    let (decoded, charge) = compressed_body::decode(coding, wire.clone(), 8 << 20, &pool, 64 << 20)
+        .await
+        .unwrap();
     assert_eq!(decoded.as_ref(), payload);
     assert_eq!(charge.amount, payload.len().next_multiple_of(4096));
     assert_eq!(pool.used(), charge.amount);
@@ -910,7 +928,7 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
         bytes: Arc::default(),
         body_buffers: Some(Arc::default()),
         gzip_direct_output: false,
-                write_stall: Duration::from_secs(30),
+        write_stall: Duration::from_secs(30),
         in_flight: Arc::default(),
         requests_total: AtomicUsize::new(0),
         id: AtomicUsize::new(0),

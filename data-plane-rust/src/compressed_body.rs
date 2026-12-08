@@ -158,7 +158,9 @@ pub async fn decode(
         .try_charge(0, budget)
         .ok_or_else(|| pool.reject(Reservation::OtherResponse))?;
     pool.track(&mut charge, Phase::ResponseInspect);
-    let mut reader = coding.reader(wire.reader()).map_err(|_| Failure::Encoding)?;
+    let mut reader = coding
+        .reader(wire.reader())
+        .map_err(|_| Failure::Encoding)?;
     let mut output = crate::body_buffer::Mapped::new(cap.max(1)).ok_or(Failure::Buffer)?;
     let mut block = vec![0; crate::DECODE_BLOCK];
     let ceiling = cap.next_multiple_of(4096);
@@ -166,7 +168,10 @@ pub async fn decode(
         let ahead = output.len().saturating_add(block.len());
         if ahead > charge.amount {
             let target = ahead.next_multiple_of(GROWTH_STEP).min(ceiling.max(ahead));
-            if !pool.grow(&mut charge, target, budget, Patience::Response).await {
+            if !pool
+                .grow(&mut charge, target, budget, Patience::Response)
+                .await
+            {
                 return Err(pool.reject(Reservation::OtherResponse));
             }
         }

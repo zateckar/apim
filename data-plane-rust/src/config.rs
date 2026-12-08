@@ -1603,7 +1603,7 @@ impl WireRoute {
                     warn_parameters: false,
                     request_required: false,
                     stream_request: true,
-                })
+                });
             }
             _ => return Err("unsupported operation metadata"),
         }

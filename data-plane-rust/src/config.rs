@@ -1967,6 +1967,10 @@ impl Snapshot {
     }
 }
 
+/// The wire version this build speaks, in the poll body. The control plane refuses any other with a
+/// `400` naming the version it speaks (`wire_mismatch`).
+pub const WIRE_VERSION: u64 = 7;
+
 #[derive(Debug)]
 pub enum ControlError {
     Revoked,
@@ -1974,6 +1978,10 @@ pub enum ControlError {
     /// A delta that did not reproduce its digest. Nothing serving changed; the next poll goes out
     /// at once and asks for the whole document (incremental-config).
     Resync(String),
+    /// The control plane speaks another wire version. Nothing it answers can activate until this
+    /// build is upgraded, so what is serving is kept and the reason is reported on every poll and on
+    /// `/healthz`. Same as Bun's `ConfigClient` (plan §10, `[P1-07]`).
+    Skew(String),
 }
 
 impl ControlError {
@@ -1982,11 +1990,29 @@ impl ControlError {
     }
 }
 
+/// The control plane's refusal of a poll whose `wireVersion` it does not speak: a `400` whose JSON
+/// body names what it speaks as `expected`. Any other `400` is not a version skew and returns
+/// `None`, so it stays an ordinary refusal.
+fn wire_mismatch(content_type: &str, body: &[u8]) -> Option<String> {
+    if !content_type.contains("json") {
+        return None;
+    }
+    let problem: Value = serde_json::from_slice(body).ok()?;
+    let expected = problem.get("expected")?.as_u64()?;
+    // Bun's reading requires both numbers too: a body that names only one is not this refusal.
+    problem.get("received").and_then(Value::as_u64)?;
+    Some(format!(
+        "wire version {WIRE_VERSION} is not supported by the control plane, which speaks \
+         {expected}. This instance keeps serving the config it has; nothing new will be \
+         activated until this build is upgraded"
+    ))
+}
+
 // The control plane refused the poll before applying it: revoked, or an HTTP error status. A
 // timeout or a dropped connection is not one of these, because the deltas may already be applied.
 fn refused_before_apply(error: &ControlError) -> bool {
     match error {
-        ControlError::Revoked => true,
+        ControlError::Revoked | ControlError::Skew(_) => true,
         ControlError::Resync(_) => false,
         ControlError::Retry(reason) => reason
             .split(' ')
@@ -2284,6 +2310,21 @@ impl Control {
                     return Err(ControlError::Revoked);
                 }
                 StatusCode::OK => {}
+                StatusCode::BAD_REQUEST => {
+                    let content_type = response
+                        .headers()
+                        .get(CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let body = collect(&mut response.into_body(), 4096, true).await.ok();
+                    return Err(
+                        match body.and_then(|body| wire_mismatch(&content_type, &body)) {
+                            Some(reason) => ControlError::Skew(reason),
+                            None => ControlError::retry(StatusCode::BAD_REQUEST),
+                        },
+                    );
+                }
                 status => return Err(ControlError::retry(status)),
             }
             collect(&mut response.into_body(), cap, true)
@@ -2394,6 +2435,9 @@ impl Control {
             Ok(_) => self.status.settled(),
             Err(ControlError::Revoked) => self.status.revoked(),
             Err(ControlError::Resync(reason)) => self.status.delta_refused(reason),
+            // Another wire version: nothing this build could activate, so a block carried on every
+            // poll until a side is upgraded, naming both versions.
+            Err(ControlError::Skew(reason)) => self.status.refused(reason),
             Err(ControlError::Retry(reason)) if self.answered => self.status.refused(reason),
             Err(ControlError::Retry(reason)) => self.status.unreachable(reason),
         }
@@ -2409,7 +2453,7 @@ impl Control {
         // A delta only while the document `activeDigest` names is the one held to apply it to.
         let accepts_delta =
             !self.want_full && self.held.as_ref().is_some_and(|held| held.digest == digest);
-        let mut body = json!({"wireVersion":7, "instance":{
+        let mut body = json!({"wireVersion":WIRE_VERSION, "instance":{
             "name":self.name, "runId":self.run_id, "activeDigest":digest, "process":process_stats(),
             "startedAt":self.started_at, "requestsTotal":requests_total, "activationBlocked":blocked,
             "acceptsDelta":accepts_delta

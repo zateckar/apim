@@ -768,8 +768,9 @@ impl Gateway {
             let active = self.active.load_full();
             let digest = active.as_ref().map_or("", |cfg| &cfg.digest);
             let coverage = self.coverage_block(active.as_deref());
-            // Only coverage is a block the gateway chooses; a refused document and an unreachable
-            // control plane are reported through the poll itself (`config::PollStatus`).
+            // Only coverage is a block the gateway chooses; a refused document, a wire-version skew
+            // and an unreachable control plane are reported through the poll itself
+            // (`config::PollStatus`).
             match control
                 .poll(
                     digest,
@@ -813,20 +814,41 @@ impl Gateway {
                     reported = Some(reason);
                     if can_restore {
                         can_restore = false;
-                        match control.restore().await {
-                            Ok(Some(snapshot)) => self.activate(snapshot, true),
-                            Ok(None) => {}
-                            Err(ControlError::Retry(reason) | ControlError::Resync(reason)) => {
-                                eprintln!("could not restore the gateway snapshot: {reason}")
-                            }
-                            Err(ControlError::Revoked) => {
-                                unreachable!("snapshot restoration uses local assets")
-                            }
-                        }
+                        self.restore(&mut control).await;
+                    }
+                }
+                Err(ControlError::Skew(reason)) => {
+                    // The control plane speaks another wire version. Nothing it answers can be
+                    // activated by this build, so what is serving is kept, and the reason goes out
+                    // on every poll and on /healthz until the build is upgraded (Bun's
+                    // `activationBlocked`). The next poll goes out at the interval, as for any
+                    // refusal: the answer does not change until someone upgrades a side.
+                    if reported.as_ref() != Some(&reason) {
+                        eprintln!("control plane poll: {reason}");
+                    }
+                    reported = Some(reason);
+                    if can_restore {
+                        can_restore = false;
+                        self.restore(&mut control).await;
                     }
                 }
             }
             tokio::time::sleep(next).await;
+        }
+    }
+
+    /// The snapshot the control plane could not give this instance, restored from disk when a poll
+    /// fails before anything is activated.
+    async fn restore(&self, control: &mut Control) {
+        match control.restore().await {
+            Ok(Some(snapshot)) => self.activate(snapshot, true),
+            Ok(None) => {}
+            Err(ControlError::Retry(reason) | ControlError::Resync(reason)) => {
+                eprintln!("could not restore the gateway snapshot: {reason}")
+            }
+            Err(ControlError::Skew(_) | ControlError::Revoked) => {
+                unreachable!("snapshot restoration uses local assets")
+            }
         }
     }
 

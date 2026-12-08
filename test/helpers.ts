@@ -26,6 +26,8 @@ export const ORIGIN = "http://localhost:8080";
 
 export interface CallOptions {
   body?: unknown;
+  /** A body sent as exactly these bytes, for a request recorded by another implementation. */
+  rawBody?: string;
   cookie?: string;
   headers?: Record<string, string>;
   origin?: string | null;
@@ -74,7 +76,9 @@ export function makeCp(overrides: Record<string, unknown> = {}): TestCp {
 
   const call = async (method: string, path: string, options: CallOptions = {}) => {
     const headers = new Headers(options.headers ?? {});
-    if (options.body !== undefined) headers.set("content-type", "application/json");
+    if (options.body !== undefined || options.rawBody !== undefined) {
+      headers.set("content-type", "application/json");
+    }
     if (options.cookie) headers.set("cookie", options.cookie);
     if (options.origin !== null && !headers.has("origin")) {
       headers.set("origin", options.origin ?? ORIGIN);
@@ -85,7 +89,8 @@ export function makeCp(overrides: Record<string, unknown> = {}): TestCp {
       new Request(`${ORIGIN}${path}`, {
         method,
         headers,
-        body: options.body === undefined ? undefined : JSON.stringify(options.body),
+        body:
+          options.rawBody ?? (options.body === undefined ? undefined : JSON.stringify(options.body)),
       }),
     );
   };
@@ -182,28 +187,31 @@ export interface PollOptions {
   activationBlocked?: string | null;
   /** Ask for a delta against `activeDigest` (incremental-config). */
   acceptsDelta?: boolean;
+  /** The poll body as these bytes, instead of the one built from the options above (a recorded poll). */
+  rawBody?: string;
 }
 
 /** The instance protocol as a test helper: one bidirectional round trip (deviation D11). */
 export async function poll(cp: TestCp, options: PollOptions = {}) {
+  const body = {
+    wireVersion: options.wireVersion ?? CONFIG_VERSION,
+    instance: {
+      name: options.name ?? "test-1",
+      runId: options.runId ?? "run_test",
+      startedAt: new Date().toISOString(),
+      activeDigest: options.activeDigest ?? null,
+      process: { rssBytes: 1, cpuUserMs: 1, cpuSystemMs: 1, uptimeSec: 1 },
+      requestsTotal: options.requestsTotal ?? 0,
+      ...(options.activationBlocked === undefined
+        ? {}
+        : { activationBlocked: options.activationBlocked }),
+      ...(options.acceptsDelta ? { acceptsDelta: true } : {}),
+    },
+    telemetry: options.telemetry ?? { droppedSeries: 0, droppedWindows: 0, windows: [] },
+  };
   const response = await cp.call("POST", "/api/gateway/poll", {
     headers: { authorization: `Bearer ${options.token ?? cp.token}` },
-    body: {
-      wireVersion: options.wireVersion ?? CONFIG_VERSION,
-      instance: {
-        name: options.name ?? "test-1",
-        runId: options.runId ?? "run_test",
-        startedAt: new Date().toISOString(),
-        activeDigest: options.activeDigest ?? null,
-        process: { rssBytes: 1, cpuUserMs: 1, cpuSystemMs: 1, uptimeSec: 1 },
-        requestsTotal: options.requestsTotal ?? 0,
-        ...(options.activationBlocked === undefined
-          ? {}
-          : { activationBlocked: options.activationBlocked }),
-        ...(options.acceptsDelta ? { acceptsDelta: true } : {}),
-      },
-      telemetry: options.telemetry ?? { droppedSeries: 0, droppedWindows: 0, windows: [] },
-    },
+    ...(options.rawBody === undefined ? { body } : { rawBody: options.rawBody }),
   });
   const payload =
     response.status === 200 ? ((await response.json()) as PollResponse) : null;

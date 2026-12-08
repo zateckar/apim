@@ -1,13 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { logTimestamp } from "../data-plane/src/accesslog.ts";
-import { startDataPlane, type DataPlane, type DpConfig } from "../data-plane/src/server.ts";
+import { type DataPlane, type DpConfig } from "../data-plane/src/server.ts";
 import {
   FIXTURE_DOMAIN,
   FIXTURE_SUBDOMAIN,
-  getWithoutHost,
   makeCp,
   makeDp as newDataPlane,
+  poll,
   publishApi,
   serveCp,
   setFleetSettings,
@@ -15,6 +13,7 @@ import {
   underDomain,
   type TestCp,
 } from "./helpers.ts";
+import { FIXTURE_DEAD, FIXTURE_DIR, FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
 
 const KEY_UNIT = { in: "header", name: "X-Api-Key" };
 const CHECK_HEADER = [
@@ -121,180 +120,10 @@ describe("authentication and authorization", () => {
 });
 
 describe("policies", () => {
-  test("the check-header precondition denies with its configured status and body", async () => {
-    const published = await publishApi(cp, {
-      backendUrl: backend.url,
-      basePath: "/petstore",
-      policy: {
-        "auth.subscriptionKey": KEY_UNIT,
-        preconditions: CHECK_HEADER,
-        rewrite: { stripBasePath: true },
-      },
-    });
-    const dp = makeDp();
-    await dp.client.pollOnce();
 
-    const missing = await get(dp, "/petstore/store/inventory", { "X-Api-Key": published.key! });
-    expect(missing.status).toBe(403);
-    expect(missing.headers.get("content-type")).toContain("application/json");
-    expect(await missing.json()).toEqual({
-      statusCode: 403,
-      message: "Forbidden - missing or invalid X-Request-Origin header",
-    });
-
-    const wrong = await get(dp, "/petstore/store/inventory", {
-      "X-Api-Key": published.key!,
-      "X-Request-Origin": "somewhere-else",
-    });
-    expect(wrong.status).toBe(403);
-    expect(backend.requests).toHaveLength(0);
-
-    const ok = await get(dp, "/petstore/store/inventory", {
-      "X-Api-Key": published.key!,
-      "X-Request-Origin": "skoda-portal",
-    });
-    expect(ok.status).toBe(200);
-    expect(backend.requests).toHaveLength(1);
-  });
-
-  test("a rate limit rejects the calls+1-th request with Retry-After", async () => {
-    const published = await publishApi(cp, {
-      backendUrl: backend.url,
-      basePath: "/petstore",
-      policy: {
-        "auth.subscriptionKey": KEY_UNIT,
-        rewrite: { stripBasePath: true },
-        rateLimit: {
-          calls: 2,
-          periodSec: 60,
-          per: "instance",
-          by: "subscription",
-          scope: "route",
-          emitHeaders: true,
-        },
-      },
-    });
-    const dp = makeDp();
-    await dp.client.pollOnce();
-    const headers = { "X-Api-Key": published.key! };
-
-    const first = await get(dp, "/petstore/a", headers);
-    expect(first.status).toBe(200);
-    expect(first.headers.get("x-ratelimit-limit")).toBe("2");
-    expect(first.headers.get("x-ratelimit-remaining")).toBe("1");
-
-    expect((await get(dp, "/petstore/b", headers)).status).toBe(200);
-
-    const limited = await get(dp, "/petstore/c", headers);
-    expect(limited.status).toBe(429);
-    expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
-    expect(limited.headers.get("x-ratelimit-remaining")).toBe("0");
-    expect(backend.requests).toHaveLength(2);
-  });
-
-  test("a precondition denial still consumes rate-limit budget (pipeline order, section 5.2)", async () => {
-    const published = await publishApi(cp, {
-      backendUrl: backend.url,
-      basePath: "/petstore",
-      policy: {
-        "auth.subscriptionKey": KEY_UNIT,
-        preconditions: CHECK_HEADER,
-        rewrite: { stripBasePath: true },
-        rateLimit: {
-          calls: 2,
-          periodSec: 60,
-          per: "instance",
-          by: "subscription",
-          scope: "route",
-          emitHeaders: true,
-        },
-      },
-    });
-    const dp = makeDp();
-    await dp.client.pollOnce();
-
-    // Two requests denied by the precondition...
-    expect((await get(dp, "/petstore/a", { "X-Api-Key": published.key! })).status).toBe(403);
-    expect((await get(dp, "/petstore/a", { "X-Api-Key": published.key! })).status).toBe(403);
-    // ...leave no budget for a request that would otherwise pass.
-    const third = await get(dp, "/petstore/a", {
-      "X-Api-Key": published.key!,
-      "X-Request-Origin": "skoda-portal",
-    });
-    expect(third.status).toBe(429);
-  });
-
-  test("rate limits are per subscription, not global", async () => {
-    const first = await publishApi(cp, {
-      backendUrl: backend.url,
-      basePath: "/one",
-      policy: {
-        "auth.subscriptionKey": KEY_UNIT,
-        rateLimit: { calls: 1, periodSec: 60, per: "instance", by: "subscription", scope: "route" },
-      },
-    });
-    const second = await publishApi(cp, {
-      backendUrl: backend.url,
-      basePath: "/two",
-      policy: {
-        "auth.subscriptionKey": KEY_UNIT,
-        rateLimit: { calls: 1, periodSec: 60, per: "instance", by: "subscription", scope: "route" },
-      },
-    });
-    const dp = makeDp();
-    await dp.client.pollOnce();
-
-    expect((await get(dp, "/one/x", { "X-Api-Key": first.key! })).status).toBe(200);
-    expect((await get(dp, "/one/x", { "X-Api-Key": first.key! })).status).toBe(429);
-    expect((await get(dp, "/two/x", { "X-Api-Key": second.key! })).status).toBe(200);
-  });
 });
 
 describe("what reaches the backend", () => {
-  test("base path stripped, query preserved, credentials removed, forwarding headers set", async () => {
-    const published = await publishApi(cp, {
-      backendUrl: `${backend.url}/v2`,
-      basePath: "/petstore",
-      policy: {
-        "auth.subscriptionKey": KEY_UNIT,
-        rewrite: { stripBasePath: true },
-        "headers.request": {
-          set: { "X-Subscription-Name": "${subscription.name}" },
-          remove: ["X-Internal-Debug"],
-        },
-      },
-    });
-    const dp = makeDp();
-    await dp.client.pollOnce();
-
-    const response = await get(dp, "/petstore/store/inventory?status=available&page=2", {
-      "X-Api-Key": published.key!,
-      authorization: "Bearer inbound-token",
-      "X-Internal-Debug": "remove-me",
-      "X-Forwarded-For": "10.9.9.9",
-    });
-    expect(response.status).toBe(200);
-
-    const seen = backend.requests[0]!;
-    // The backend's own path segment survives, and the gateway base path does not.
-    expect(seen.path).toBe("/v2/store/inventory");
-    expect(seen.query).toBe("?status=available&page=2");
-    expect(seen.headers["x-api-key"]).toBeUndefined();
-    expect(seen.headers.authorization).toBeUndefined();
-    expect(seen.headers["x-internal-debug"]).toBeUndefined();
-    expect(seen.headers["x-subscription-name"]).toContain("->");
-    // Not behind a trusted proxy: an inbound X-Forwarded-For is a claim, not evidence.
-    expect(seen.headers["x-forwarded-for"]).toBe("203.0.113.7");
-    expect(seen.headers["x-request-id"]).toBeTruthy();
-  });
-
-  /*
-   * The other half of the test above, and the one worth writing down: that one asserts what the
-   * gateway takes *away*, and nothing asserted that everything else survives. A published API is a
-   * proxy for its backend, so an inbound header no rule mentions reaches it — the exceptions are
-   * named by `headers.request`, never by an allowlist, which would make a published API silently
-   * lossy and leave every owner to discover by experiment which of their headers was eaten.
-   */
   test("a header no rule mentions is forwarded, and the gateway's own headers win", async () => {
     const published = await publishApi(cp, {
       backendUrl: backend.url,
@@ -346,94 +175,9 @@ describe("what reaches the backend", () => {
     expect(seen.headers["proxy-authorization"]).toBeUndefined();
   });
 
-  test("forwardCredentials lets the key through when a route opts in", async () => {
-    const published = await publishApi(cp, {
-      backendUrl: backend.url,
-      basePath: "/petstore",
-      policy: {
-        "auth.subscriptionKey": { in: "header", name: "X-Api-Key", forwardCredentials: true },
-        rewrite: { stripBasePath: true },
-      },
-    });
-    const dp = makeDp();
-    await dp.client.pollOnce();
-    await get(dp, "/petstore/x", { "X-Api-Key": published.key ?? "", authorization: "Bearer keep-me" });
-    expect(backend.requests[0]!.headers["x-api-key"]).toBe(published.key ?? "");
-    expect(backend.requests[0]!.headers.authorization).toBe("Bearer keep-me");
-  });
-
-  test("a request body is streamed through intact", async () => {
-    const published = await publishApi(cp, {
-      backendUrl: backend.url,
-      basePath: "/petstore",
-      policy: { "auth.subscriptionKey": KEY_UNIT, rewrite: { stripBasePath: true } },
-    });
-    const dp = makeDp();
-    await dp.client.pollOnce();
-
-    const payload = JSON.stringify({ name: "fluffy", photoUrls: [] });
-    const response = await dp.fetchHttp(
-      new Request("http://gateway.test/it/solution/petstore/pet", {
-        method: "POST",
-        headers: { "X-Api-Key": published.key!, "content-type": "application/json" },
-        body: payload,
-      }),
-      "203.0.113.7",
-    );
-    expect(response.status).toBe(200);
-    expect(backend.requests[0]!.method).toBe("POST");
-    expect(backend.requests[0]!.body).toBe(payload);
-  });
-
-  test("the response status and body come back unchanged", async () => {
-    backend.stop();
-    backend = startBackend(() =>
-      new Response(JSON.stringify({ error: "no such pet" }), {
-        status: 404,
-        headers: { "content-type": "application/json", "x-backend": "yes" },
-      }),
-    );
-    const published = await publishApi(cp, {
-      backendUrl: backend.url,
-      basePath: "/petstore",
-      policy: { "auth.subscriptionKey": KEY_UNIT, rewrite: { stripBasePath: true } },
-    });
-    const dp = makeDp();
-    await dp.client.pollOnce();
-
-    const response = await get(dp, "/petstore/pet/999", { "X-Api-Key": published.key! });
-    expect(response.status).toBe(404);
-    expect(response.headers.get("x-backend")).toBe("yes");
-    expect(await response.json()).toEqual({ error: "no such pet" });
-  });
 });
 
 describe("limits and backend failures", () => {
-  test("a declared Content-Length over the cap is 413 before the backend is touched", async () => {
-    const published = await publishApi(cp, {
-      backendUrl: backend.url,
-      basePath: "/petstore",
-      policy: { "auth.subscriptionKey": KEY_UNIT },
-    });
-    setFleetSettings(cp, { maxBodyBytes: 1024 });
-    const dp = makeDp();
-    await dp.client.pollOnce();
-
-    const response = await dp.fetchHttp(
-      new Request("http://gateway.test/it/solution/petstore/pet", {
-        method: "POST",
-        headers: {
-          "X-Api-Key": published.key!,
-          "content-type": "application/json",
-          "content-length": "2048",
-        },
-        body: "x".repeat(2048),
-      }),
-      "203.0.113.7",
-    );
-    expect(response.status).toBe(413);
-    expect(backend.requests).toHaveLength(0);
-  });
 
   test("a body with no declared length is capped while streaming", async () => {
     const published = await publishApi(cp, {
@@ -502,99 +246,7 @@ describe("limits and backend failures", () => {
   });
 });
 
-test("a large chunked upload begins reaching the backend before its sender finishes", async () => {
-  const firstChunk = new Uint8Array(256 * 1024).fill(17);
-  const remainder = new Uint8Array(2 * 1024 * 1024).fill(29);
-  const arrived = Promise.withResolvers<void>();
-  const sendRemainder = Promise.withResolvers<void>();
-  const origin = Bun.serve({
-    port: 0,
-    async fetch(req) {
-      let total = 0;
-      let sum = 0;
-      for await (const chunk of req.body!) {
-        arrived.resolve();
-        total += chunk.byteLength;
-        for (const byte of chunk) sum += byte;
-      }
-      return Response.json({ total, sum });
-    },
-  });
-  const dp = makeDp();
-  const gateway = startDataPlane(dp);
-  const client = new AbortController();
-  try {
-    const api = await publishApi(cp, {
-      backendUrl: `http://127.0.0.1:${origin.port}`,
-      basePath: "/upload",
-      policy: { validate: { always: { contentType: ["application/octet-stream"], maxBodyBytes: 4 * 1024 * 1024 } } },
-      spec: {
-        openapi: "3.0.0",
-        info: { title: "Upload", version: "1.0.0" },
-        paths: { "/blob": { post: { responses: { "200": { description: "OK" } } } } },
-      },
-    });
-    expect(await dp.client.pollOnce()).toBe("updated");
-    const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(firstChunk);
-        void sendRemainder.promise.then(() => {
-          if (client.signal.aborted) return;
-          controller.enqueue(remainder);
-          controller.close();
-        });
-      },
-    });
-    const request = fetch(`http://127.0.0.1:${gateway.port}${api.basePath}/blob`, {
-      method: "POST",
-      headers: { "content-type": "application/octet-stream" },
-      body,
-      signal: client.signal,
-    });
-    const result = await Promise.race([
-      arrived.promise.then(() => "streamed"),
-      request.then((response) => response.status),
-      Bun.sleep(2000).then(() => "deadline"),
-    ]);
-    expect(result).toBe("streamed");
-    expect(dp.budget.inUse).toBe(0);
-    sendRemainder.resolve();
-    expect(await (await request).json()).toEqual({
-      total: firstChunk.byteLength + remainder.byteLength,
-      sum: firstChunk.byteLength * 17 + remainder.byteLength * 29,
-    });
-  } finally {
-    client.abort();
-    sendRemainder.resolve();
-    gateway.stop(true);
-    origin.stop(true);
-  }
-});
-
 describe("config distribution", () => {
-  test("fail-static: a restarted instance serves from the cache with the control plane down", async () => {
-    const published = await publishApi(cp, {
-      backendUrl: backend.url,
-      basePath: "/petstore",
-      policy: { "auth.subscriptionKey": KEY_UNIT, rewrite: { stripBasePath: true } },
-    });
-    const first = makeDp();
-    await first.client.pollOnce();
-    expect((await get(first, "/petstore/x", { "X-Api-Key": published.key! })).status).toBe(200);
-
-    served.stop();
-
-    const restarted = makeDp();
-    expect(restarted.client.loadFromCache()).toBe(true);
-    const response = await get(restarted, "/petstore/x", { "X-Api-Key": published.key! });
-    expect(response.status).toBe(200);
-    expect(restarted.health().servingFromCache).toBe(true);
-
-    // A failed poll does not take traffic down.
-    await restarted.client.pollOnce();
-    expect((await get(restarted, "/petstore/x", { "X-Api-Key": published.key! })).status).toBe(200);
-    expect(restarted.health().lastError).toContain("poll failed");
-  });
 
   test("a revoked instance token fails closed: every request becomes 503", async () => {
     const published = await publishApi(cp, {
@@ -615,66 +267,24 @@ describe("config distribution", () => {
     expect(dp.health().ok).toBe(false);
   });
 
-  test("a poll that starts while another is in flight is skipped, so a late answer cannot undo a revocation", async () => {
-    await publishApi(cp, { backendUrl: backend.url, basePath: "/petstore" });
-    // The first poll is answered by the real control plane, but only once the test says so; every
-    // poll after it is refused, as it would be once the instance's token was revoked.
-    let seen = 0;
-    let arrived!: () => void;
-    const firstArrived = new Promise<void>((resolve) => (arrived = resolve));
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
-    const slow = Bun.serve({
-      port: 0,
-      async fetch(request) {
-        seen += 1;
-        if (seen > 1) return new Response("revoked", { status: 401 });
-        const body = await request.text();
-        arrived();
-        await gate;
-        const url = new URL(request.url);
-        return fetch(`${served.url}${url.pathname}`, { method: "POST", headers: request.headers, body });
-      },
-    });
-    try {
-      const dp = newDataPlane(`http://127.0.0.1:${slow.port}`, cp.token, cp.dir, { pollIntervalMs: 3_600_000 });
-      planes.push(dp);
-      const first = dp.client.pollOnce();
-      await firstArrived;
-      // Unguarded, this one was answered 401 and took the routes down, and then the first — sent
-      // before the revocation — landed and put them back.
-      const second = dp.client.pollOnce();
-      release();
-      expect([await first, await second]).toEqual(["updated", "skipped"]);
-      expect(seen).toBe(1);
+  // Bun-only runtime behaviour (in-flight poll skip, dev-mode listener, cached log timestamp, DNS cache) has no Rust counterpart and is not ported; those cases were removed here.
 
-      expect(await dp.client.pollOnce()).toBe("revoked");
-      expect(dp.client.table).toBeNull();
-    } finally {
-      slow.stop(true);
-    }
-  });
-
-  test("an unchanged config is a 304 and does not rebuild the route table", async () => {
-    await publishApi(cp, { backendUrl: backend.url, basePath: "/petstore" });
-    const dp = makeDp();
-    expect(await dp.client.pollOnce()).toBe("updated");
-    expect(await dp.client.pollOnce()).toBe("unchanged");
-  });
-
+  // The control plane's half: what it offers each replica. The replicas' serving is the Rust
+  // gateway's, in `tests/data_plane.rs`.
   test("an API and a policy change reach two live replicas when each polls", async () => {
     const published = await publishApi(cp, {
       backendUrl: backend.url,
       basePath: "/petstore",
       policy: { "auth.subscriptionKey": KEY_UNIT, rewrite: { stripBasePath: true } },
     });
-    const fleet = cp.instances.filter((instance) => instance.environment === "dev")
-      .map((instance) => makeDp({ name: instance.name, token: instance.token }));
-    expect(fleet).toHaveLength(2);
-    expect(await Promise.all(fleet.map((dp) => dp.client.pollOnce()))).toEqual(["updated", "updated"]);
-    const ids = fleet.map((dp) => dp.health().runId);
-    const headers = { "X-Api-Key": published.key! };
-    for (const dp of fleet) expect((await get(dp, "/petstore/x", headers)).status).toBe(200);
+    const replicas = cp.instances.filter((instance) => instance.environment === "dev");
+    expect(replicas).toHaveLength(2);
+    const pollAs = (replica: (typeof replicas)[number], activeDigest: string | null) =>
+      poll(cp, { token: replica.token, name: replica.name, runId: `run_${replica.name}`, activeDigest });
+
+    const first = await Promise.all(replicas.map((replica) => pollAs(replica, null)));
+    const digest = first[0]!.config!.digest;
+    expect(first.map((answer) => answer.config?.digest)).toEqual([digest, digest]);
 
     const changed = await cp.call("PUT", `/api/resources/${published.resourceId}/policy/units/preconditions`, {
       cookie: published.pavel,
@@ -683,119 +293,52 @@ describe("config distribution", () => {
     expect(changed.status).toBe(200);
     await publishApi(cp, { backendUrl: backend.url, basePath: "/new-api" });
 
-    const [first, second] = fleet as [DataPlane, DataPlane];
-    expect(await first.client.pollOnce()).toBe("updated");
-    expect((await get(first, "/petstore/x", headers)).status).toBe(403);
-    expect((await get(first, "/new-api/x")).status).toBe(200);
-    expect((await get(second, "/petstore/x", headers)).status).toBe(200);
-    expect((await get(second, "/new-api/x")).status).toBe(404);
-    expect(await second.client.pollOnce()).toBe("updated");
-    expect((await get(second, "/petstore/x", headers)).status).toBe(403);
-    expect((await get(second, "/new-api/x")).status).toBe(200);
-    expect(fleet.map((dp) => dp.health().runId)).toEqual(ids);
+    // Both replicas, holding the digest they were given, are offered the same new document.
+    const next = await Promise.all(replicas.map((replica) => pollAs(replica, digest)));
+    const changedDigest = next[0]!.config!.digest;
+    expect(changedDigest).not.toBe(digest);
+    expect(next.map((answer) => answer.config?.digest)).toEqual([changedDigest, changedDigest]);
+
+    // And a replica that holds it is answered unchanged.
+    const again = await pollAs(replicas[0]!, changedDigest);
+    expect(again.payload?.unchanged).toBe(true);
   });
 
-  test("withdrawing an API stops it being served after the next poll", async () => {
+  test("withdrawing an API leaves it out of the configuration offered on the next poll", async () => {
     const published = await publishApi(cp, {
       backendUrl: backend.url,
       basePath: "/petstore",
       policy: { "auth.subscriptionKey": KEY_UNIT, rewrite: { stripBasePath: true } },
     });
-    const dp = makeDp();
-    await dp.client.pollOnce();
-    expect((await get(dp, "/petstore/x", { "X-Api-Key": published.key! })).status).toBe(200);
+    const first = await poll(cp);
+    const digest = first.config!.digest;
+    // Route base paths carry the fixture domain, so the test matches on the API's own segment.
+    const served = (config: { routes: { basePath: string }[] }) =>
+      config.routes.some((route) => route.basePath.endsWith("/petstore"));
+    expect(served(first.config!)).toBe(true);
 
     await cp.call("DELETE", `/api/resources/${published.resourceId}/releases?environment=dev`, {
       cookie: published.pavel,
     });
-    await dp.client.pollOnce();
-    expect((await get(dp, "/petstore/x", { "X-Api-Key": published.key! })).status).toBe(404);
+    const after = await poll(cp, { activeDigest: digest });
+    expect(after.config!.digest).not.toBe(digest);
+    expect(served(after.config!)).toBe(false);
   });
 
-  test("healthz reports the digest the instance actually serves", async () => {
+  test("the fleet view is in sync once an instance reports the digest it serves", async () => {
     await publishApi(cp, { backendUrl: backend.url, basePath: "/petstore" });
-    const dp = makeDp();
-    await dp.client.pollOnce();
-    const health = await (await dp.fetchHttp(new Request("http://gateway.test/healthz"), "127.0.0.1")).json();
-    expect(health.ok).toBe(true);
-    expect(health.routes).toBe(1);
-    expect(health.configDigest).toBe(dp.client.table!.digest);
+    const first = await poll(cp, { runId: "run_fleet" });
+    const digest = first.config!.digest;
 
     // The instance reports the digest it has *activated*, so the fleet view learns it on the
     // following poll — one poll interval of lag by design (section 8.7).
-    expect(await dp.client.pollOnce()).toBe("unchanged");
+    const second = await poll(cp, { runId: "run_fleet", activeDigest: digest });
+    expect(second.payload?.unchanged).toBe(true);
 
     const alice = await cp.login("alice");
     const fleet = await (await cp.call("GET", "/api/targets/dev/health", { cookie: alice })).json();
-    expect(fleet.configDigest).toBe(health.configDigest);
+    expect(fleet.configDigest).toBe(digest);
     expect(fleet.inSync).toBe(true);
-  });
-
-  test("HTTP/1.0 probes without Host pass through the real listener", async () => {
-    const dp = makeDp();
-    const gateway = startDataPlane(dp);
-    const probe = (path: string) => getWithoutHost(gateway.port!, path);
-    const head = () => fetch(`http://127.0.0.1:${gateway.port}/readyz`, { method: "HEAD" });
-    try {
-      expect(await probe("/healthz")).toBe(200);
-      expect(await probe("/readyz")).toBe(503);
-      expect((await head()).status).toBe(503);
-      expect(await probe("/api")).toBe(400);
-      await dp.client.pollOnce();
-      expect(await probe("/readyz?probe=1")).toBe(200);
-      const ready = await head();
-      expect(ready.status).toBe(200);
-      expect(await ready.text()).toBe("");
-      expect(dp.health().requestsTotal).toBe(0);
-    } finally {
-      gateway.stop(true);
-    }
-  });
-
-  /*
-   * `Bun.serve` runs in development mode unless it is told otherwise, and a development-mode
-   * uncaught error answers the *caller* with the message, the stack, the source around each frame
-   * and the file paths. Nothing in the pipeline reaches it — every failure it knows about is
-   * already a `Response` — which is exactly why the day something does, the answer must not be the
-   * gateway's source code. There is no request that provokes it on demand, so the guarantee is
-   * held over the source: it is one line, and one deletion away from silently coming back.
-   */
-  test("the listener is not started in the runtime's development mode", () => {
-    const source = readFileSync(new URL("../data-plane/src/server.ts", import.meta.url), "utf8");
-    expect(source).toContain("development: false");
-    // And an uncaught error still answers as this gateway rather than as the runtime.
-    expect(source).toMatch(/error\(err\)\s*\{[\s\S]*problem\(\s*\n?\s*500/);
-  });
-
-  /*
-   * The access log formats one timestamp per second rather than one per request, by keeping the
-   * part that only changes each second. The whole optimisation is only allowed to exist if what it
-   * produces is character-for-character what it replaced, so that is what is asserted — across a
-   * second boundary, a millisecond that needs padding, and the two ends of the range.
-   */
-  test("the cached log timestamp is exactly what a Date would have formatted", () => {
-    const instants = [0, 1, 999, 1_000, 1_001, Date.now(), Date.now() + 1_500, 4_102_444_800_000];
-    for (const ms of instants) {
-      expect(logTimestamp(ms)).toBe(new Date(ms).toISOString());
-    }
-    // Same second twice, which is the case the cache exists for.
-    const base = Date.now() - (Date.now() % 1000);
-    expect(logTimestamp(base + 7)).toBe(new Date(base + 7).toISOString());
-    expect(logTimestamp(base + 42)).toBe(new Date(base + 42).toISOString());
-  });
-
-  test("healthz reports the runtime's DNS cache, which every backend call goes through", async () => {
-    await publishApi(cp, { backendUrl: backend.url, basePath: "/petstore" });
-    const dp = makeDp();
-    await dp.client.pollOnce();
-    const health = dp.health() as { dns: Record<string, number> };
-    // Warming happens at activation, so the counters exist from the first poll onwards; their
-    // values belong to the process, not to this test, so only their presence is asserted.
-    expect(health.dns).toMatchObject({
-      cacheMisses: expect.any(Number),
-      cacheHitsCompleted: expect.any(Number),
-      size: expect.any(Number),
-    });
   });
 
   test("with no config and no cache, every request is 503 rather than a wrong answer", async () => {
@@ -807,124 +350,129 @@ describe("config distribution", () => {
   });
 });
 
+describe("the poll the Rust gateway sends", () => {
+  test("the control plane stores from the recorded bytes what a poll of its own would store", async () => {
+    // Recorded by `the_first_poll_the_gateway_sends_is_the_one_the_control_plane_replays`
+    // (data-plane-rust/src/tests/data_plane.rs). Read as the bytes the file holds, so nothing between
+    // the two sides rewrites what the gateway sent.
+    const recorded = await Bun.file(new URL("poll_report.json", FIXTURE_DIR)).text();
+    const instance = cp.instances.find((candidate) => candidate.token === cp.token)!;
+
+    const { response, payload } = await poll(cp, { rawBody: recorded });
+    expect(response.status).toBe(200);
+    expect(payload!.config).toBeTruthy();
+
+    const stored = cp.app.db
+      .query<{ config_digest: string | null; process_json: string }, [string]>(
+        "SELECT config_digest, process_json FROM gateway_instance WHERE id = ?",
+      )
+      .get(instance.id)!;
+    expect(stored.config_digest).toBe("");
+    expect(JSON.parse(stored.process_json)).toMatchObject({
+      rssBytes: 1,
+      cpuUserMs: 1,
+      cpuSystemMs: 1,
+      uptimeSec: 1,
+      startedAt: "1970-01-01T00:00:00.000Z",
+      requestsTotal: 0,
+      activationBlocked: null,
+    });
+  });
+});
+
 /*
- * `Server-Timing` is how a caller learns what this gateway cost it without owning both ends of the
- * wire. Everything else a load harness can measure — time to first byte, connect time — contains
- * the network, and on a real deployment the network is two or three orders of magnitude larger
- * than the pipeline, so the number that matters is invisible in it. The gateway already computes
- * both halves for its own telemetry; these tests are about telling the caller.
+ * The fixtures `data-plane-rust/src/tests/data_plane.rs` loads. Each document is the control plane's
+ * own answer to a poll, normalised (`test/fixtures.ts`), with every backend on the placeholder origin.
+ * The phases are cumulative: each one is the state after the step before it, and `data_plane_limits`
+ * is a plane of its own, with the body cap and Server-Timing the limits tests need.
  */
-describe("Server-Timing", () => {
-  /** `gw;dur=1.25, backend;dur=30.5` -> `{ gw: 1.25, backend: 30.5 }`. */
-  function timings(header: string | null): Record<string, number> {
-    const out: Record<string, number> = {};
-    for (const part of (header ?? "").split(",")) {
-      const [name, ...params] = part.trim().split(";");
-      for (const param of params) {
-        const [key, value] = param.split("=");
-        if (key?.trim() === "dur") out[name!.trim()] = Number(value);
+const AUTH_UNIT = { "auth.subscriptionKey": KEY_UNIT };
+const STRIP = { rewrite: { stripBasePath: true } };
+const ONCE = { calls: 1, periodSec: 60, per: "instance", by: "subscription", scope: "route" };
+const METERED = { calls: 2, periodSec: 60, per: "instance", by: "subscription", scope: "route", emitHeaders: true };
+
+const KEYED_APIS = [
+  { name: "petstore", basePath: "/petstore", backend: `${FIXTURE_ORIGIN}/v2`, policy: { ...AUTH_UNIT, ...STRIP, "headers.request": { set: { "X-Subscription-Name": "${subscription.name}" }, remove: ["X-Internal-Debug"] } } },
+  { name: "one", basePath: "/one", policy: AUTH_UNIT },
+  { name: "two", basePath: "/two", policy: AUTH_UNIT },
+  { name: "guarded", basePath: "/guarded", policy: { ...AUTH_UNIT, ...STRIP, preconditions: CHECK_HEADER } },
+  { name: "metered", basePath: "/metered", policy: { ...AUTH_UNIT, ...STRIP, rateLimit: METERED } },
+  { name: "guarded-metered", basePath: "/guarded-metered", policy: { ...AUTH_UNIT, ...STRIP, preconditions: CHECK_HEADER, rateLimit: METERED } },
+  { name: "limited-a", basePath: "/limited-a", policy: { ...AUTH_UNIT, rateLimit: ONCE } },
+  { name: "limited-b", basePath: "/limited-b", policy: { ...AUTH_UNIT, rateLimit: ONCE } },
+  { name: "forward", basePath: "/forward", policy: { ...AUTH_UNIT, ...STRIP, "headers.request": { set: { "X-Tenant": "platform" }, skip: { "X-Region": "eu" } } } },
+  { name: "forwarded", basePath: "/forwarded", policy: { "auth.subscriptionKey": { in: "header", name: "X-Api-Key", forwardCredentials: true }, ...STRIP } },
+  { name: "body", basePath: "/body", policy: { ...AUTH_UNIT, ...STRIP } },
+  { name: "answers", basePath: "/answers", policy: { ...AUTH_UNIT, ...STRIP } },
+  { name: "slow", basePath: "/slow", backend: `${FIXTURE_ORIGIN}/slow`, policy: { ...AUTH_UNIT, ...STRIP, timeoutMs: 60 } },
+  { name: "gone", basePath: "/gone", backend: FIXTURE_DEAD, policy: { ...AUTH_UNIT, ...STRIP } },
+  { name: "fleet", basePath: "/fleet", policy: { ...AUTH_UNIT, ...STRIP } },
+];
+
+const UPLOAD = {
+  name: "upload",
+  basePath: "/upload",
+  subscribe: false,
+  policy: { validate: { always: { contentType: ["application/octet-stream"], maxBodyBytes: 4 * 1024 * 1024 } } },
+  spec: {
+    openapi: "3.0.0",
+    info: { title: "Upload", version: "1.0.0" },
+    paths: { "/blob": { post: { responses: { "200": { description: "OK" } } } } },
+  },
+};
+
+/** The fixture's name for a subscription key: a Rust test presents exactly this string. */
+const fixtureKey = (name: string) => `sk_dev_fixture_${name}`;
+
+/** The control plane's configuration as a poll that has never seen a document receives it. */
+async function fullConfig(plane: TestCp) {
+  const { config } = await poll(plane);
+  if (!config) throw new Error("the control plane did not answer a full poll");
+  return config as unknown as Record<string, unknown>;
+}
+
+describe("the fixtures the Rust gateway loads", () => {
+  test("data_plane*.json and data_plane_limits.json are what this control plane produces", async () => {
+    const apis: Record<string, Awaited<ReturnType<typeof publishApi>>> = {};
+    for (const api of KEYED_APIS) {
+      apis[api.name] = await publishApi(cp, { backendUrl: api.backend ?? FIXTURE_ORIGIN, name: api.name, basePath: api.basePath, policy: api.policy });
+    }
+    apis.upload = await publishApi(cp, { backendUrl: FIXTURE_ORIGIN, name: UPLOAD.name, basePath: UPLOAD.basePath, subscribe: false, policy: UPLOAD.policy, spec: UPLOAD.spec });
+
+    const norm = new Normaliser();
+    for (const api of KEYED_APIS) norm.key(apis[api.name]!.key!, fixtureKey(api.name));
+
+    await writeFixture("data_plane", norm.document(await fullConfig(cp)));
+
+    // Phase 1: the petstore subscription is deleted, so its key is revoked.
+    await cp.call("DELETE", `/api/subscriptions/${apis.petstore!.subscriptionId}`, { cookie: apis.petstore!.clara });
+    await writeFixture("data_plane_phase1", norm.document(await fullConfig(cp)));
+
+    // Phase 2: petstore is withdrawn from dev.
+    await cp.call("DELETE", `/api/resources/${apis.petstore!.resourceId}/releases?environment=dev`, { cookie: apis.petstore!.pavel });
+    await writeFixture("data_plane_phase2", norm.document(await fullConfig(cp)));
+
+    // Phase 3: the fleet API's preconditions change, and a new API is published.
+    const changed = await cp.call("PUT", `/api/resources/${apis.fleet!.resourceId}/policy/units/preconditions`, {
+      cookie: apis.fleet!.pavel,
+      body: { value: CHECK_HEADER },
+    });
+    expect(changed.status).toBe(200);
+    await publishApi(cp, { backendUrl: FIXTURE_ORIGIN, name: "new-api", basePath: "/new-api", subscribe: false });
+    await writeFixture("data_plane_phase3", norm.document(await fullConfig(cp)));
+
+    // A plane of its own: the body cap and Server-Timing are fleet settings, and the limits tests
+    // need both, so they cannot share the plane the other tests use.
+    const limits = makeCp();
+    try {
+      setFleetSettings(limits, { maxBodyBytes: 1024, serverTiming: true });
+      for (const name of ["small", "timed"]) {
+        const api = await publishApi(limits, { backendUrl: FIXTURE_ORIGIN, name, basePath: `/${name}`, policy: { ...AUTH_UNIT, ...STRIP } });
+        norm.key(api.key!, fixtureKey(name));
       }
-    }
-    return out;
-  }
-
-  test("nothing is disclosed unless the estate asks for it", async () => {
-    const published = await publishApi(cp, {
-      backendUrl: backend.url,
-      basePath: "/petstore",
-      policy: { "auth.subscriptionKey": KEY_UNIT, rewrite: { stripBasePath: true } },
-    });
-    const dp = makeDp();
-    await dp.client.pollOnce();
-
-    const ok = await get(dp, "/petstore/x", { "X-Api-Key": published.key! });
-    expect(ok.status).toBe(200);
-    expect(ok.headers.get("server-timing")).toBeNull();
-    // Including on the answers the gateway writes itself, which is where a leak would be easiest
-    // to miss: nobody looks at the headers of a 401.
-    expect((await get(dp, "/petstore/x")).headers.get("server-timing")).toBeNull();
-  });
-
-  test("a proxied request reports the backend's share and the gateway's separately", async () => {
-    const slow = startBackend(async () => {
-      await Bun.sleep(30);
-      return Response.json({ ok: true });
-    });
-    try {
-      const published = await publishApi(cp, {
-        backendUrl: slow.url,
-        basePath: "/petstore",
-        policy: { "auth.subscriptionKey": KEY_UNIT, rewrite: { stripBasePath: true } },
-      });
-      setFleetSettings(cp, { serverTiming: true });
-      const dp = makeDp();
-      await dp.client.pollOnce();
-
-      const response = await get(dp, "/petstore/x", { "X-Api-Key": published.key! });
-      expect(response.status).toBe(200);
-      const timing = timings(response.headers.get("server-timing"));
-
-      // The backend was told to take 30ms and the gateway was not, so the split is unambiguous:
-      // if the two were swapped or double-counted this assertion is the one that notices.
-      expect(timing.backend).toBeGreaterThanOrEqual(25);
-      expect(timing.gw).toBeGreaterThanOrEqual(0);
-      expect(timing.gw).toBeLessThan(timing.backend!);
-      // The header carries fractions, because the number it exists to report is usually below the
-      // resolution a whole millisecond has. `Math.round` here would print `gw;dur=0` and the
-      // caller would have learned nothing.
-      expect(response.headers.get("server-timing")).toMatch(
-        /^gw;dur=\d+(\.\d+)?, backend;dur=\d+(\.\d+)?$/,
-      );
+      await writeFixture("data_plane_limits", norm.document(await fullConfig(limits)));
     } finally {
-      slow.stop();
-    }
-  });
-
-  test("an answer the gateway wrote itself has no backend segment to report", async () => {
-    await publishApi(cp, {
-      backendUrl: backend.url,
-      basePath: "/petstore",
-      policy: { "auth.subscriptionKey": KEY_UNIT, rewrite: { stripBasePath: true } },
-    });
-    setFleetSettings(cp, { serverTiming: true });
-    const dp = makeDp();
-    await dp.client.pollOnce();
-
-    const rejected = await get(dp, "/petstore/x");
-    expect(rejected.status).toBe(401);
-    const header = rejected.headers.get("server-timing")!;
-    // Not `backend;dur=0`: a zero would read as "the backend answered instantly", and the honest
-    // statement is that no backend was involved at all.
-    expect(header).not.toContain("backend");
-    expect(timings(header).gw).toBeGreaterThanOrEqual(0);
-    expect(backend.requests).toHaveLength(0);
-  });
-
-  test("the two segments add up to what the access log recorded", async () => {
-    const slow = startBackend(async () => {
-      await Bun.sleep(20);
-      return Response.json({ ok: true });
-    });
-    try {
-      const published = await publishApi(cp, {
-        backendUrl: slow.url,
-        basePath: "/petstore",
-        policy: { "auth.subscriptionKey": KEY_UNIT, rewrite: { stripBasePath: true } },
-      });
-      setFleetSettings(cp, { serverTiming: true });
-      const dp = makeDp();
-      await dp.client.pollOnce();
-
-      const response = await get(dp, "/petstore/x", { "X-Api-Key": published.key! });
-      const timing = timings(response.headers.get("server-timing"));
-      // `gw` is defined as the total minus the backend, so the sum is the total by construction —
-      // which is exactly the identity a caller will subtract with, and the one that breaks if a
-      // later change stamps the header from a different clock than the one the telemetry reads.
-      const total = timing.gw! + timing.backend!;
-      expect(total).toBeGreaterThanOrEqual(20);
-      expect(total).toBeLessThan(5_000);
-    } finally {
-      slow.stop();
+      limits.close();
     }
   });
 });

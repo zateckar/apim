@@ -50,6 +50,17 @@ Proved: the serving document is always one an answer carried *whole* or rebuilt 
 mix (`newest_document_serves`, whose last clause now reads "every answer processed since left the
 serving document alone"), and a delta cannot bring back a revoked instance (`revoked_stays_down`,
 unchanged: a delta finds no base on an empty table).
+
+## Wire-version skew
+
+A control plane that speaks another wire version refuses the poll with a `400` whose body names
+the version it speaks (`expected`, plan §10, `[P1-07]`). That answer is a `keep`: it activates
+nothing and clears nothing the table holds, so the instance goes on serving what it has. It is
+the same answer on every poll until one side is upgraded, and the reason is reported as
+`activationBlocked` (not modelled, as above). The Rust gateway (`data-plane-rust/src/config.rs`,
+`ControlError::Skew`) takes the same branch: the table is left alone, and its poll loop only
+restores the snapshot from disk when nothing has been activated yet. A `400` that does not name
+both versions is an ordinary refusal and is not modelled as a skew.
 -/
 
 namespace ConfigClient

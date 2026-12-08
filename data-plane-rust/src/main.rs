@@ -987,6 +987,11 @@ impl Gateway {
         };
         let ingress_uri = request.uri().clone();
         let trusted_peer = peer.trusted(&self.trusted_proxies);
+        // A direct-TLS connection's certificate headers were written by `Proxied::rewrite` from the
+        // gateway's own handshake, so they are read as a trusted proxy's are. The peer is still not
+        // a trusted proxy: `client_ip` and the forwarded scheme keep using `trusted_peer` alone.
+        let certificate_trusted =
+            trusted_peer || request.extensions().get::<edge_tls::DirectTls>().is_some();
         let public_scheme = rpc::public_scheme(&request, trusted_peer);
         let path = ingress_uri.path();
         if path.contains("//")
@@ -1126,7 +1131,7 @@ impl Gateway {
         };
         if let Some(mtls) = &admission.mtls
             && let Err((status, detail)) =
-                mtls.authorize(request.headers(), &self.cert_headers, trusted_peer)
+                mtls.authorize(request.headers(), &self.cert_headers, certificate_trusted)
         {
             return errors.detail(status, detail);
         }
@@ -1187,7 +1192,7 @@ impl Gateway {
                     .or_else(|| claims.map(|identity| &identity.claims))
             },
             jwt: claims.is_some(),
-            certificate: trusted_peer
+            certificate: certificate_trusted
                 .then(|| self.cert_headers.template_certificate(request.headers()))
                 .flatten(),
             now: time::OffsetDateTime::now_utc(),
@@ -1195,7 +1200,7 @@ impl Gateway {
         if let Some(response) = admission.preconditions.iter().find_map(|rule| {
             rule.rejection(
                 &request,
-                trusted_peer.then_some(&self.cert_headers),
+                certificate_trusted.then_some(&self.cert_headers),
                 &errors,
                 &template_context,
             )
@@ -2983,6 +2988,9 @@ async fn serve() -> Result<(), BoxError> {
     // policy, and an unknown value stops the gateway here rather than at the first handshake.
     key_exchange::activate(key_exchange::from_env()?);
     let edge_tls = edge_tls::from_env()?;
+    // `edge_tls::from_env` refuses a client CA without the certificate and key it serves with, so
+    // a CA with a listener means the listener verifies client certificates at the handshake.
+    let direct_client_ca = edge_tls.is_some() && env::var_os("DP_TLS_CLIENT_CA_FILE").is_some();
     let token = if let Ok(path) = env::var("GATEWAY_TOKEN_FILE") {
         fs::read_to_string(&path)
             .map_err(|error| format!("cannot read GATEWAY_TOKEN_FILE {path}: {error}"))?
@@ -3137,7 +3145,9 @@ async fn serve() -> Result<(), BoxError> {
             .map(Into::into),
     )?;
     let control = Control::new(url, token, name.clone(), run_id.clone(), transport)
-        .with_trusted_proxy(!trusted_proxies.is_empty() || unix_path.is_some())
+        .with_client_certificates(
+            !trusted_proxies.is_empty() || unix_path.is_some() || direct_client_ca,
+        )
         .with_counters(counters.clone())
         .with_telemetry(telemetry.clone(), warnings.clone())
         .with_cache(cache);
@@ -3226,7 +3236,11 @@ async fn serve() -> Result<(), BoxError> {
                                     let group = stream.get_ref().1.negotiated_key_exchange_group().map(|group| group.name());
                                     gateway.key_exchange.record(group);
                                     let label = key_exchange::label(group);
-                                    serve_peer(gateway, stream, peer, shutdown, IngressProtocol::Tls(http2_windows, label), None).await;
+                                    // The certificate this handshake verified, asserted through the same
+                                    // rewrite a PROXY front goes through. Every direct-TLS connection gets
+                                    // one, even without a certificate, so a client cannot supply the headers.
+                                    let proxied = Proxied(Some(Arc::new(edge_tls::presented_certificate(stream.get_ref().1))));
+                                    serve_peer(gateway, stream, peer, shutdown, IngressProtocol::Tls(http2_windows, label), Some(proxied)).await;
                                 }
                                 // Every handshake that did not complete counts, whatever the cause: no
                                 // shared group, a bad certificate, plaintext on the port, or the ten

@@ -160,9 +160,12 @@ pub struct ClientMtls {
 }
 
 impl ClientMtls {
-    pub fn compile(value: &Value, trusted_proxy_configured: bool) -> Result<Self, &'static str> {
-        if !trusted_proxy_configured {
-            return Err("client mTLS requires trusted proxy networks");
+    /// `certificate_source` is true when something verifies the client certificate for this
+    /// gateway: a trusted proxy that asserts it, or direct TLS with a client CA, where the
+    /// gateway's own handshake did the verifying (see `edge_tls`).
+    pub fn compile(value: &Value, certificate_source: bool) -> Result<Self, &'static str> {
+        if !certificate_source {
+            return Err("client mTLS requires a trusted proxy or a direct TLS client CA");
         }
         let policy: Self =
             serde_json::from_value(value.clone()).map_err(|_| "invalid client mTLS policy")?;

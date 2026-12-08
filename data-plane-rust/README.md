@@ -18,7 +18,16 @@ For an NGINX process on the same host, set `DP_BIND_IP=127.0.0.1` when both proc
 
 To use a Unix socket on the same host, set `DP_UNIX_SOCKET=/run/apim-ingress/gateway.sock`. Create the parent directory with mode `2750`, owned by the gateway user and the NGINX worker group. Mount it read-write in the gateway and read-only in NGINX. Point the NGINX upstream at `server unix:/run/apim-ingress/gateway.sock;` and retain the HTTP/1.1 upstream configuration. Have NGINX overwrite forwarded client addresses and schemes, and strip or overwrite certificate headers with values it verifies. Keep using the loopback TCP listener for health checks. Use one socket directory or path per instance, and keep the adjacent lock file in place while instances use that path.
 
-To terminate TLS in Rust, set `DP_TLS_CERT_FILE` and `DP_TLS_KEY_FILE` to the server's PEM chain and private key. The listener serves TLS 1.3 with HTTP/2 and HTTP/1.1. `APIM_RUST_TLS_KEY_EXCHANGE` chooses the key-exchange groups for this listener, for origin connections and for the control plane: `hybrid-preferred` (the default) offers X25519MLKEM768 first and the classical groups after it, `classical` offers no ML-KEM, and `hybrid-only` offers X25519MLKEM768 alone and refuses classical peers. Any other value stops the gateway at startup. The gateway reports the group each direct-TLS handshake used in `tls.kxGroup` on its access lines and in `tlsKeyExchange` on `/healthz`. Set `DP_TLS_CLIENT_CA_FILE` to a PEM CA bundle to require trusted client certificates at the handshake for the entire listener. Per-route client-certificate policies use a trusted terminating proxy to supply verified certificate attributes. TLS files are read at startup. Rotate certificates with a rolling restart.
+To terminate TLS in Rust, set `DP_TLS_CERT_FILE` and `DP_TLS_KEY_FILE` to the server's PEM chain and private key. The listener serves TLS 1.3 with HTTP/2 and HTTP/1.1. `APIM_RUST_TLS_KEY_EXCHANGE` chooses the key-exchange groups for this listener, for origin connections and for the control plane: `hybrid-preferred` (the default) offers X25519MLKEM768 first and the classical groups after it, `classical` offers no ML-KEM, and `hybrid-only` offers X25519MLKEM768 alone and refuses classical peers. Any other value stops the gateway at startup. The gateway reports the group each direct-TLS handshake used in `tls.kxGroup` on its access lines and in `tlsKeyExchange` on `/healthz`. Set `DP_TLS_CLIENT_CA_FILE` to a PEM CA bundle to verify client certificates at the handshake. `DP_TLS_CLIENT_CERT` decides whether the listener needs one: `required` (the default) refuses a connection without a certificate for the whole listener, and `optional` accepts it, so subscription-key routes and `auth.mtls` routes can share one listener. A certificate that is presented must chain to the CA in either mode, or the handshake fails. `DP_TLS_CLIENT_CERT` set without `DP_TLS_CLIENT_CA_FILE` stops the gateway at startup, as does any value other than `required` or `optional`.
+
+On a direct-TLS connection the gateway asserts the verified certificate into the headers a trusted proxy writes (`x-client-cert-subject-dn`, `-issuer-dn`, `-verify`, `-fingerprint` and `-san`), through the same rewrite a PROXY-protocol front uses, so every `auth.mtls` check reads it the same way. Every direct-TLS request has those headers and every forwarded header stripped and replaced first, with or without a certificate, so a client cannot supply them. The values are rendered as follows:
+
+- The subject and issuer DNs use the form NGINX writes for `$ssl_client_s_dn` and `$ssl_client_i_dn`, which is OpenSSL's RFC 2253 output: the most specific RDN first, RDNs joined with `,`, attributes within one RDN joined with `+`, the short names OpenSSL prints for the common attributes (`CN`, `SN`, `GN`, `serialNumber`, `C`, `L`, `ST`, `street`, `O`, `OU`, `title`, `dnQualifier`, `pseudonym`, `DC`, `UID` and `emailAddress`), the dotted OID for any other, and values escaped per RFC 2253 section 2.4 with every non-ASCII byte written as `\XX`. An `allowedIssuers` string written for an NGINX front therefore matches here too.
+- The fingerprint is the upper-case hex SHA-256 of the certificate, the form the control plane uses for every thumbprint.
+- The SANs are DNS names, rfc822 names, URIs and IP addresses, comma-separated. An entry that contains a comma is left out, so a constraint on it fails closed.
+- A certificate with an empty subject DN is not asserted, so an `auth.mtls` route refuses it.
+
+TLS files are read at startup. Rotate certificates with a rolling restart.
 
 ## Production exposure: capacity and settings
 
@@ -30,7 +39,7 @@ own. Details are in [the capacity report](../reports/gateway-capacity.md).
 
 | Topology | Zero-loss limit | Gateway CPU | Proxy CPU | Budget | Client certificates per route |
 |---|---|---|---|---|---|
-| Gateway terminates TLS itself | **1,150/s** | 3.3 | — | 384 MiB | listener-wide CA only |
+| Gateway terminates TLS itself | **1,150/s** | 3.3 | — | 384 MiB | yes, with `DP_TLS_CLIENT_CERT=optional` (not measured) |
 | NGINX `stream`, TLS only, PROXY v1 | **1,050/s** | 2.7 | 1.3 | 512 MiB | no |
 | NGINX `http`, settings below | **950/s** | 1.9 | 1.5 | 512 MiB | yes, through headers |
 
@@ -199,20 +208,17 @@ What it would need:
 4. **A minimum upload rate.** A client that sends a body very slowly holds a request slot, and on a
    blocking route budget bytes, until the 240 s deadline. It needs a read-side counterpart of
    `APIM_RUST_WRITE_STALL_MS`.
-5. **Per-route client certificates.** `DP_TLS_CLIENT_CA_FILE` applies to the whole listener.
-   Routes with client-certificate policies need a trusted proxy today; the verified peer
-   certificate from rustls would have to reach the same checks.
-6. **Certificate operations.** Certificates are read at startup. The listener has no reload on
+5. **Certificate operations.** Certificates are read at startup. The listener has no reload on
    rotation, no ACME, no OCSP stapling and a single certificate (no SNI selection). Add TLS 1.2 if
    older clients must connect.
-7. **Edge protection in front anyway.** Volumetric and layer-3/4 attacks have to be absorbed by
+6. **Edge protection in front anyway.** Volumetric and layer-3/4 attacks have to be absorbed by
    the network: a cloud load balancer in TCP pass-through mode or a scrubbing service. Bind 443
    through the container's port mapping.
-8. **A security test of the listener.** Fuzzing and an external penetration test against the TLS,
+7. **A security test of the listener.** Fuzzing and an external penetration test against the TLS,
    HTTP/1.1 and HTTP/2 surfaces before it takes public traffic.
 
-Until items 1–5 exist, put NGINX `stream` in front. It costs 100/s of capacity (1,050 against
-1,150) and 1.3 vCPU of its own. It also covers items 1, 3 and 6 with `limit_conn`, `proxy_timeout`
+Until items 1–4 exist, put NGINX `stream` in front. It costs 100/s of capacity (1,050 against
+1,150) and 1.3 vCPU of its own. It also covers items 1, 3 and 5 with `limit_conn`, `proxy_timeout`
 and NGINX's certificate handling.
 
 For fleet access logs, set `DP_ACCESS_LOG_PATH` to a file in a private writable directory when using a file-based shipper. The default sink is standard output. The gateway reads capture and telemetry settings from the control plane. Monitor `accessLog.lines`, `accessLog.errors` and `upstreamFailures.budget` on `/healthz`.

@@ -1118,7 +1118,7 @@ impl WireRoute {
     fn prerequisites(
         &self,
         doc: &Document,
-        trusted_proxy_configured: bool,
+        client_certificates_configured: bool,
         tokens: &mut TokenClients,
         jwks: &mut JwksCache,
     ) -> Result<Prerequisites, &'static str> {
@@ -1257,7 +1257,7 @@ impl WireRoute {
                     )?))
                 }
                 "auth.mtls" => {
-                    admission.mtls = Some(ClientMtls::compile(raw, trusted_proxy_configured)?)
+                    admission.mtls = Some(ClientMtls::compile(raw, client_certificates_configured)?)
                 }
                 "cache" => cache = Some(CacheRule::compile(raw)?),
                 "passthrough" => streams = Some(StreamRule::compile(raw)?),
@@ -1830,7 +1830,7 @@ pub struct Control {
     route_concurrency: HashMap<String, Arc<AtomicUsize>>,
     route_streams: HashMap<String, Weak<AtomicUsize>>,
     breakers: HashMap<(String, Uri), Arc<Breaker>>,
-    trusted_proxy_configured: bool,
+    client_certificates_configured: bool,
     counters: Arc<Counters>,
     cache: Option<SnapshotCache>,
     telemetry: Option<(Arc<Telemetry>, Arc<Warnings>)>,
@@ -1869,7 +1869,7 @@ impl Control {
             route_concurrency: HashMap::new(),
             route_streams: HashMap::new(),
             breakers: HashMap::new(),
-            trusted_proxy_configured: false,
+            client_certificates_configured: false,
             counters: Arc::default(),
             cache: None,
             telemetry: None,
@@ -1878,8 +1878,10 @@ impl Control {
         }
     }
 
-    pub fn with_trusted_proxy(mut self, configured: bool) -> Self {
-        self.trusted_proxy_configured = configured;
+    /// Whether a trusted proxy or a direct-TLS client CA verifies client certificates here; the
+    /// `auth.mtls` unit is refused without one.
+    pub fn with_client_certificates(mut self, configured: bool) -> Self {
+        self.client_certificates_configured = configured;
         self
     }
 
@@ -2165,7 +2167,12 @@ impl Control {
         }
         for route in &doc.routes {
             let mut rules = match (
-                route.prerequisites(&doc, self.trusted_proxy_configured, &mut tokens, &mut jwks),
+                route.prerequisites(
+                    &doc,
+                    self.client_certificates_configured,
+                    &mut tokens,
+                    &mut jwks,
+                ),
                 route.artifacts.as_slice(),
             ) {
                 (Ok(pre), [reference]) => {

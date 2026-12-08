@@ -16,7 +16,7 @@ The Rust gateway SHALL offer direct TLS when supplied local server credentials a
 - **GIVEN** the operator supplies a local certificate chain and its private key
 - **WHEN** a client connects to that listener
 - **THEN** the gateway SHALL negotiate TLS 1.3 and serve HTTP/2 or HTTP/1.1
-- **AND** if the operator supplies a client CA bundle the gateway SHALL require a certificate verified against that bundle at the handshake
+- **AND** if the operator supplies a client CA bundle the gateway SHALL verify a presented certificate against that bundle at the handshake and SHALL refuse a connection without one, unless `DP_TLS_CLIENT_CERT` is `optional`
 - **AND** verified socket provenance SHALL determine the HTTPS scheme and client address without trusting forwarded assertions
 
 #### Scenario: TLS is terminated by NGINX
@@ -668,14 +668,68 @@ parameter and a configured Kafka REST Proxy origin.
 ### Requirement: Authenticate proxy-verified client certificates
 
 The gateway SHALL activate forwarded client-certificate policies only when a trusted proxy network
-is configured. It SHALL accept the configured certificate headers only from the immediate proxy
-peer, require an explicit successful verification result and enforce each configured issuer, common
-name and SAN constraint before reaching the origin.
+is configured or a direct TLS client CA is configured. It SHALL accept the configured certificate
+headers only from the immediate proxy peer, or from the gateway's own direct-TLS handshake, require
+an explicit successful verification result and enforce each configured issuer, common name and SAN
+constraint before reaching the origin.
 
 #### Scenario: An untrusted client sends certificate headers
 
 - **WHEN** an immediate peer outside the configured proxy networks sends a certificate assertion
 - **THEN** the gateway SHALL reject it before proxying
+
+### Requirement: Assert the verified direct-TLS client certificate to auth.mtls
+
+The gateway SHALL take the client certificate that its own direct-TLS handshake verified as the
+certificate assertion for `auth.mtls` and any certificate precondition, and SHALL NOT let a client
+supply one. The gateway SHALL NOT treat the direct-TLS peer as a trusted proxy for forwarded
+addresses or schemes.
+
+#### Scenario: A verified certificate reaches auth.mtls
+
+- **GIVEN** `DP_TLS_CLIENT_CA_FILE` names the CA and `DP_TLS_CLIENT_CERT` is `optional` or unset
+- **WHEN** a client presents a certificate that chains to that CA and the route's `auth.mtls` policy allows its issuer, subject common name and SANs
+- **THEN** the gateway SHALL assert the subject DN, issuer DN, upper-case hex SHA-256 fingerprint and SANs, with verify `SUCCESS`, through the same rewrite as a PROXY-protocol front
+- **AND** it SHALL serve the request
+- **AND** the subject and issuer DNs SHALL be rendered as OpenSSL's RFC 2253 output, most specific RDN first and comma-separated, so an `allowedIssuers` string written for an NGINX front matches
+
+#### Scenario: A verified certificate the policy does not allow is refused
+
+- **GIVEN** a route whose `auth.mtls` policy names issuers, subject common names or SANs
+- **WHEN** a certificate chains to the CA but its issuer, subject common name or SANs are not allowed
+- **THEN** the gateway SHALL respond 403 before proxying
+
+#### Scenario: A connection without a certificate reaches an auth.mtls route
+
+- **GIVEN** `DP_TLS_CLIENT_CERT` is `optional`
+- **WHEN** a client connects without a certificate and calls an `auth.mtls` route
+- **THEN** the gateway SHALL respond 401 before proxying
+- **AND** a route without `auth.mtls` SHALL serve the request whether or not a certificate was presented
+
+#### Scenario: A certificate that does not chain to the CA is refused at the handshake
+
+- **WHEN** a client presents a certificate that does not chain to `DP_TLS_CLIENT_CA_FILE`, in either mode
+- **THEN** the handshake SHALL fail and the connection SHALL NOT be served
+
+#### Scenario: A direct-TLS client writes certificate or forwarded headers
+
+- **WHEN** a client on a direct-TLS connection sends `X-Client-Cert-*`, `Forwarded` or `X-Forwarded-*` headers, with or without a certificate
+- **THEN** the gateway SHALL remove them and assert only what the handshake verified
+- **AND** the client address SHALL be the TCP peer
+
+#### Scenario: A certificate without a usable subject is not asserted
+
+- **WHEN** the verified certificate has an empty subject DN
+- **THEN** the gateway SHALL assert no certificate fields, so an `auth.mtls` route SHALL refuse it with 401
+
+#### Scenario: The client-certificate settings are inconsistent
+
+- **GIVEN** `DP_TLS_CLIENT_CERT` is set without `DP_TLS_CLIENT_CA_FILE`, or to a value other than `required` or `optional`
+- **WHEN** the gateway starts
+- **THEN** startup SHALL fail with a message that names `DP_TLS_CLIENT_CERT`
+- **GIVEN** neither a trusted proxy nor a direct-TLS client CA is configured
+- **WHEN** a route carries `auth.mtls`
+- **THEN** the gateway SHALL refuse that unit, and under full coverage the replica SHALL report not ready
 
 ### Requirement: Fail over eligible idempotent backend requests
 

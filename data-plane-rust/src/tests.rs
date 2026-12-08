@@ -541,7 +541,7 @@ async fn check_rejected_upload(snapshot: Snapshot) {
     server.await.unwrap().unwrap();
 }
 
-async fn local_http<F, Fut>(handler: F) -> (SocketAddr, tokio::task::JoinHandle<()>)
+pub(crate) async fn local_http<F, Fut>(handler: F) -> (SocketAddr, tokio::task::JoinHandle<()>)
 where
     F: Fn(Request<Incoming>, SocketAddr) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Response<Body>> + Send + 'static,

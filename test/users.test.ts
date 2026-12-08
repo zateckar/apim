@@ -880,7 +880,7 @@ describe("what the audit log keeps", () => {
         .query<{ action: string; actor: string; subject: string; detail: string }, []>(
           // `auth.login` is written by `cp.login` and is alice's too; this is about what she did
           // to somebody else's account.
-          "SELECT action, actor, subject, detail FROM audit WHERE actor = 'alice' AND action LIKE 'user.%' ORDER BY at",
+          "SELECT action, actor, subject, detail FROM audit WHERE actor = 'alice' AND action LIKE 'user.%' ORDER BY at, rowid",
         )
         .all();
       expect(rows.map((r) => r.action)).toEqual(["user.create", "user.update", "user.application-grant"]);

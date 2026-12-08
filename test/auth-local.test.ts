@@ -56,7 +56,7 @@ async function refusalOf(cp: TestCp, username: string, password: string) {
 function auditFor(cp: TestCp, action: string): Array<{ subject: string; detail: string | null }> {
   return cp.app.db
     .query<{ subject: string; detail: string | null }, [string]>(
-      "SELECT subject, detail FROM audit WHERE action = ? ORDER BY at",
+      "SELECT subject, detail FROM audit WHERE action = ? ORDER BY at, rowid",
     )
     .all(action);
 }

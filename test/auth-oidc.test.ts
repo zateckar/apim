@@ -688,7 +688,7 @@ describe("who is allowed to arrive", () => {
     // sometimes faster than the directory's, so it is recorded as a refusal rather than a slip.
     const audit = cp.app.db
       .query<{ detail: string }, []>(
-        "SELECT detail FROM audit WHERE action = 'auth.login-failed' ORDER BY at DESC",
+        "SELECT detail FROM audit WHERE action = 'auth.login-failed' ORDER BY at DESC, rowid DESC",
       )
       .get()!;
     expect(JSON.parse(audit.detail).why).toBe("account disabled here");

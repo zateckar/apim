@@ -96,8 +96,11 @@ export function registerAdminRoutes(router: Router): void {
     if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
       throw badRequest("limit: expected an integer between 1 and 500");
     }
+    // rowid, not id, breaks a tie: ids are random, so two actions in one millisecond — a user
+    // created and then granted an application — listed in either order. rowid is insertion order;
+    // nothing deletes from or vacuums this table, which is what would renumber it.
     const items = ctx.app.db
-      .query<{ actor: string }, [number]>("SELECT * FROM audit ORDER BY at DESC, id DESC LIMIT ?")
+      .query<{ actor: string }, [number]>("SELECT * FROM audit ORDER BY at DESC, rowid DESC LIMIT ?")
       .all(limit);
     // An id stopped being readable the moment a principal was not called `alice` `[P2-03]`. One
     // query for the page, and anything unresolved comes back as itself — an id whose principal is

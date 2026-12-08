@@ -331,7 +331,7 @@ describe("the administrator's screen", () => {
 
     const audit = cp.app.db
       .query<{ action: string; detail: string }, []>(
-        "SELECT action, detail FROM audit WHERE action LIKE 'egress-deny-rule.%' ORDER BY at",
+        "SELECT action, detail FROM audit WHERE action LIKE 'egress-deny-rule.%' ORDER BY at, rowid",
       )
       .all();
     expect(audit.map((row) => row.action)).toEqual([

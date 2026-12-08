@@ -316,7 +316,7 @@ describe("distribution to the environment", () => {
 
     const rows = cp.app.db
       .query<{ action: string; detail: string | null }, []>(
-        "SELECT action, detail FROM audit WHERE action LIKE 'trust-anchor%' ORDER BY at",
+        "SELECT action, detail FROM audit WHERE action LIKE 'trust-anchor%' ORDER BY at, rowid",
       )
       .all();
     expect(rows.map((row) => row.action)).toEqual(["trust-anchor.register", "trust-anchor.remove"]);

@@ -466,6 +466,14 @@ struct StreamUpload {
 
 struct StreamDownload(Incoming);
 
+/// What the client's request says about the response it can take: none of the body for `HEAD`,
+/// and a validated body paced out to an HTTP/2 client rather than written at once.
+#[derive(Clone, Copy)]
+struct Reply {
+    head: bool,
+    paced: bool,
+}
+
 enum Delivery {
     Http,
     Sse(streaming::StreamRule, streaming::Slots),
@@ -1921,8 +1929,7 @@ impl Gateway {
                         rules,
                         None,
                         &config.settings,
-                        head,
-                        false,
+                        Reply { head, paced: false },
                         &mut response_issues,
                     )
                     .await?;
@@ -1941,8 +1948,7 @@ impl Gateway {
                     rules,
                     Some(operation),
                     &config.settings,
-                    head,
-                    paced,
+                    Reply { head, paced },
                     &mut response_issues,
                 )
                 .await?;
@@ -2141,8 +2147,7 @@ impl Gateway {
         rules: &RouteRules,
         operation: Option<&OperationRules>,
         settings: &Settings,
-        head: bool,
-        paced: bool,
+        Reply { head, paced }: Reply,
         issues: &mut Issues,
     ) -> Result<Response<Body>, Failure> {
         let (mut parts, mut original) = input.into_parts();

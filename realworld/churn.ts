@@ -1,0 +1,296 @@
+/**
+ * Lifecycle under load: what owners and consumers do to a live estate, through the management API,
+ * while realworld/load.ts sends traffic at it.
+ *
+ * Each action is a real change with an observable effect at the gateway, and is measured twice: how
+ * long the management call took, and how long until the gateway answered *only* the new way
+ * (propagation). An API being changed is "in flux" from the first call until propagation is seen, so
+ * the load driver can tell "the old answer, while the change travelled" from "a wrong answer".
+ *
+ *   policy      a response header is added to a live API, then removed
+ *   revision    a new revision adds an operation; it 404s until released, then serves
+ *   backend     a round-robin pool is narrowed to one member, then restored
+ *   promote     an API is configured and released to test and then prod, through the dry-run plan
+ *   version     v2 is created beside v1, bound, released and added to the product; v1 is deprecated
+ *   rotate      the consumer rotates a key; the old one stops working, the new one starts
+ *   retire      an API is withdrawn from dev and deleted; it then 404s
+ *   settings    an administrator turns Server-Timing on for dev, sees it, turns it off
+ */
+import { readFileSync } from "node:fs";
+import { Client } from "./client.ts";
+import { admin, context, ENVIRONMENTS, person, release, saveState, setUnits, subscribeOne, type EstateApi, type State } from "./estate.ts";
+import { KEY_HEADER, PROFILES, PUBLISHER_APP, restSpec } from "./profiles.ts";
+
+const GATEWAY = process.env.RW_GATEWAY_URL ?? "https://localhost/dev";
+/** Where test and prod are called: `<base>/<environment>`. */
+const GATEWAY_BASE = process.env.RW_GATEWAY_BASE ?? GATEWAY.replace(/\/[a-z]+$/, "");
+const CA = process.env.RW_CA_FILE ? readFileSync(process.env.RW_CA_FILE, "utf8") : undefined;
+const INTERVAL = Number(process.env.RW_CHURN_INTERVAL_MS ?? 4000);
+const PROPAGATION_TIMEOUT = Number(process.env.RW_PROPAGATION_TIMEOUT_MS ?? 90_000);
+
+export interface Flux {
+  enter(apiId: string): void;
+  leave(apiId: string): void;
+  inFlux(apiId: string): boolean;
+}
+
+/** In flux from `enter` until `leave`, plus a short tail for exchanges already on the wire. */
+export class FluxWindow implements Flux {
+  private readonly until = new Map<string, number>();
+  enter(apiId: string) {
+    this.until.set(apiId, Number.POSITIVE_INFINITY);
+  }
+  leave(apiId: string) {
+    this.until.set(apiId, Date.now() + 3000);
+  }
+  inFlux(apiId: string) {
+    return (this.until.get(apiId) ?? 0) > Date.now();
+  }
+}
+
+interface ActionResult {
+  action: string;
+  api?: string;
+  ok: boolean;
+  apiMs: number;
+  propagationMs?: number;
+  error?: string;
+}
+
+const call = (url: string, init: RequestInit = {}) =>
+  fetch(url, { ...init, signal: AbortSignal.timeout(20_000), // @ts-ignore Bun's fetch extension
+    tls: CA ? { ca: CA } : undefined });
+
+/** Poll the gateway until `accept` holds `stable` times in a row: the change is the only answer. */
+async function propagated(what: string, probe: () => Promise<Response>, accept: (r: Response, body: string) => boolean, stable = 4): Promise<number> {
+  const started = Date.now();
+  let streak = 0;
+  let last = "";
+  while (Date.now() - started < PROPAGATION_TIMEOUT) {
+    try {
+      const response = await probe();
+      const body = await response.text();
+      last = `${response.status} ${body.slice(0, 120)}`;
+      streak = accept(response, body) ? streak + 1 : 0;
+      if (streak >= stable) return Date.now() - started;
+    } catch (err) {
+      last = String(err);
+      streak = 0;
+    }
+    await Bun.sleep(250);
+  }
+  throw new Error(`${what} did not propagate in ${PROPAGATION_TIMEOUT} ms; last answer ${last}`);
+}
+
+export async function runChurn(state: State, flux: Flux, stop: { stopped: boolean }, refresh: () => void) {
+  const publisher = await person(state, "rw-publisher");
+  const consumer = await person(state, "rw-consumer");
+  const root = await admin();
+  const results: ActionResult[] = [];
+  const keyOf = (api: EstateApi, environment = "dev") => state.keys[api.productId!]?.[environment]?.primaryKey ?? "";
+  const pick = (profile: string, predicate: (a: EstateApi) => boolean = () => true) => {
+    const candidates = state.apis.filter((a) => a.profile === profile && !a.gone && a.productId && predicate(a));
+    return candidates[Math.floor(Math.random() * candidates.length)];
+  };
+  const gw = (api: EstateApi, path: string, environment = "dev", headers: Record<string, string> = {}) =>
+    call(`${environment === "dev" ? GATEWAY : `${GATEWAY_BASE}/${environment}`}${api.basePath}${path}`, {
+      headers: { [KEY_HEADER]: keyOf(api, environment), "x-rw-id": `churn-${Date.now()}-${Math.random()}`, ...headers },
+    });
+
+  let n = 0;
+  const actions: Record<string, () => Promise<Omit<ActionResult, "action" | "ok" | "apiMs"> & { apiMs: number }>> = {
+    async policy() {
+      const api = pick("rest-plain")!;
+      const marker = `churn-${++n}`;
+      flux.enter(api.id);
+      try {
+        const t0 = Date.now();
+        await setUnits(publisher, api.id, "dev", { "headers.response": { set: { "x-rw-churn": marker } } });
+        await publisher.post(`/api/resources/${api.id}/releases`, { revision: api.released.dev, environment: "dev" }).catch(() => {});
+        const apiMs = Date.now() - t0;
+        const propagationMs = await propagated(`header ${marker} on ${api.name}`, () => gw(api, "/fast"), (r) => r.headers.get("x-rw-churn") === marker);
+        return { api: api.name, apiMs, propagationMs };
+      } finally {
+        flux.leave(api.id);
+      }
+    },
+    async revision() {
+      const api = pick("rest-plain")!;
+      flux.enter(api.id);
+      try {
+        const t0 = Date.now();
+        const spec = restSpec("Real-world enterprise REST", api.operations) as { paths: Record<string, unknown> };
+        spec.paths[`/fast/churn-${++n}`] = { get: { operationId: `churn${n}`, responses: { "200": { description: "OK" } } } };
+        const revision = await publisher.post<{ rev: number }>(`/api/resources/${api.id}/revisions`, { spec });
+        // Not yet released: the new operation must not be served.
+        const before = await gw(api, `/fast/churn-${n}`);
+        await before.arrayBuffer();
+        await release(publisher, api.id, revision.rev, "dev");
+        api.released.dev = revision.rev;
+        const apiMs = Date.now() - t0;
+        if (before.status === 200) throw new Error(`r${revision.rev}'s operation was served before its release`);
+        const propagationMs = await propagated(`r${revision.rev} of ${api.name}`, () => gw(api, `/fast/churn-${n}`), (r) => r.status === 200);
+        return { api: api.name, apiMs, propagationMs };
+      } finally {
+        flux.leave(api.id);
+      }
+    },
+    async backend() {
+      const api = pick("rest-roundrobin")!;
+      const profile = PROFILES.find((p) => p.name === api.profile)!;
+      flux.enter(api.id);
+      try {
+        const t0 = Date.now();
+        await publisher.put(`/api/resources/${api.id}/binding`, { environment: "dev", urls: [process.env.RW_ORIGIN_B ?? "http://rw-origin-b:19083"] });
+        await publisher.post(`/api/resources/${api.id}/releases`, { revision: api.released.dev, environment: "dev" }).catch(() => {});
+        const apiMs = Date.now() - t0;
+        const propagationMs = await propagated(`${api.name} narrowed to b`, () => gw(api, "/fast"), (r) => r.headers.get("x-rw-origin") === "rw-origin-b", 8);
+        await publisher.put(`/api/resources/${api.id}/binding`, { environment: "dev", ...profile.binding(context(state, "dev")) });
+        await publisher.post(`/api/resources/${api.id}/releases`, { revision: api.released.dev, environment: "dev" }).catch(() => {});
+        await propagated(`${api.name} restored`, () => gw(api, "/fast"), () => true, 1);
+        return { api: api.name, apiMs, propagationMs };
+      } finally {
+        flux.leave(api.id);
+      }
+    },
+    async promote() {
+      const api = pick("rest-plain", (a) => !a.released.prod)!;
+      const profile = PROFILES.find((p) => p.name === api.profile)!;
+      const t0 = Date.now();
+      let propagationMs = 0;
+      // Subscribing waits for the approval and for the environment's fleet to carry the key, which
+      // is propagation rather than an API call's latency; round 1 folded it into apiMs (39 s).
+      let subscribeMs = 0;
+      for (const environment of ENVIRONMENTS.slice(1)) {
+        await publisher.put(`/api/resources/${api.id}/routes`, { environment, host: "*", basePath: api.basePath });
+        await publisher.put(`/api/resources/${api.id}/binding`, { environment, ...profile.binding(context(state, environment)) });
+        await setUnits(publisher, api.id, environment, { "auth.subscriptionKey": { in: "header", name: KEY_HEADER }, ...profile.policy(context(state, environment)) });
+        await release(publisher, api.id, api.released.dev!, environment);
+        api.released[environment] = api.released.dev!;
+        if (!state.keys[api.productId!]?.[environment]) {
+          const s0 = Date.now();
+          state.keys[api.productId!] = { ...state.keys[api.productId!], [environment]: await subscribeOne(publisher, consumer, api.productId!, environment) };
+          subscribeMs += Date.now() - s0;
+        }
+        propagationMs += await propagated(`${api.name} in ${environment}`, () => gw(api, "/fast", environment), (r) => r.status === 200);
+      }
+      saveState(state);
+      return { api: api.name, apiMs: Date.now() - t0 - propagationMs - subscribeMs, propagationMs: propagationMs + subscribeMs };
+    },
+    async version() {
+      // Not a v2, and not a v1 that already has one: the control plane refuses a second v2 (409).
+      const versioned = new Set(state.apis.filter((a) => a.name.endsWith("-v2")).map((a) => a.name.slice(0, -3)));
+      const api = pick("rest-plain", (a) => !a.name.endsWith("-v2") && !versioned.has(a.name))!;
+      const profile = PROFILES.find((p) => p.name === api.profile)!;
+      const t0 = Date.now();
+      const v2 = await publisher.post<{ id: string }>(`/api/resources/${api.id}/versions`, { apiVersion: "v2", createRoutes: true, copyPolicyFrom: "dev" });
+      await publisher.put(`/api/resources/${v2.id}/binding`, { environment: "dev", ...profile.binding(context(state, "dev")) });
+      await release(publisher, v2.id, 1, "dev");
+      const product = state.products.find((p) => p.id === api.productId)!;
+      // Round 1 sent a member `retire` had deleted, and the control plane rightly answered 404.
+      const gone = new Set(state.apis.filter((a) => a.gone).map((a) => a.id));
+      product.apis = [...product.apis.filter((id) => !gone.has(id)), v2.id];
+      await publisher.put(`/api/products/${product.id}/members`, { resourceIds: product.apis });
+      const routes = await publisher.get<{ items: Array<{ environment: string; basePath: string }> }>(`/api/resources/${v2.id}/routes`);
+      const basePath = routes.items.find((r) => r.environment === "dev")!.basePath;
+      const sunset = new Date(Date.now() + 90 * 86_400_000).toISOString();
+      const current = await publisher.request("GET", `/api/resources/${api.id}`);
+      await publisher.ok("PATCH", `/api/resources/${api.id}`, { lifecycle: "deprecated", sunsetAt: sunset }, [200], { "if-match": current.headers.get("etag") ?? "" });
+      const apiMs = Date.now() - t0;
+      const v2Api: EstateApi = { ...api, index: -1, id: v2.id, name: `${api.name}-v2`, basePath, released: { dev: 1 } };
+      const propagationMs = await propagated(`${v2Api.name} served, v1 deprecated`, async () => {
+        const [a, b] = await Promise.all([gw(v2Api, "/fast"), gw(api, "/fast")]);
+        await a.arrayBuffer();
+        return new Response(null, { status: a.status === 200 && b.headers.get("deprecation") === "true" ? 200 : 503 });
+      }, (r) => r.status === 200);
+      state.apis.push(v2Api);
+      saveState(state);
+      refresh();
+      return { api: api.name, apiMs, propagationMs };
+    },
+    async rotate() {
+      const product = state.products[Math.floor(Math.random() * state.products.length)]!;
+      const keys = state.keys[product.id]?.dev;
+      const api = state.apis.find((a) => a.productId === product.id && !a.gone && a.profile !== "rest-dead");
+      if (!keys || !api) return { apiMs: 0 };
+      const members = state.apis.filter((a) => a.productId === product.id);
+      for (const m of members) flux.enter(m.id);
+      try {
+        const t0 = Date.now();
+        const old = keys.primaryKey;
+        const rotated = await consumer.post<{ primaryKey: string; secondaryKey: string }>(`/api/subscriptions/${keys.subscriptionId}/rotate`, { which: "primary" });
+        const fresh = rotated.primaryKey ?? (await consumer.post<{ primaryKey: string }>(`/api/subscriptions/${keys.subscriptionId}/reveal`)).primaryKey;
+        state.keys[product.id]!.dev = { ...keys, primaryKey: fresh, secondaryKey: rotated.secondaryKey ?? keys.secondaryKey };
+        saveState(state);
+        const apiMs = Date.now() - t0;
+        const probe = (key: string) => call(`${GATEWAY}${api.basePath}`, { headers: { [KEY_HEADER]: key } });
+        const propagationMs = await propagated(`rotation on ${product.name}`, async () => {
+          const [o, f] = await Promise.all([probe(old), probe(fresh)]);
+          return new Response(null, { status: o.status === 401 && f.status !== 401 ? 200 : 503 });
+        }, (r) => r.status === 200);
+        return { api: product.name, apiMs, propagationMs };
+      } finally {
+        for (const m of members) flux.leave(m.id);
+      }
+    },
+    async retire() {
+      const api = pick("rest-plain", (a) => !a.released.test)!;
+      api.gone = true;
+      refresh();
+      await Bun.sleep(2000);
+      const t0 = Date.now();
+      await publisher.request("DELETE", `/api/resources/${api.id}/releases?environment=dev`);
+      const apiMs = Date.now() - t0;
+      const propagationMs = await propagated(`${api.name} withdrawn`, () => gw(api, "/fast"), (r) => r.status === 404);
+      const deleted = await publisher.request("DELETE", `/api/resources/${api.id}`);
+      if (deleted.status >= 300) throw new Error(`DELETE ${api.name} → ${deleted.status} ${deleted.text.slice(0, 200)}`);
+      saveState(state);
+      return { api: api.name, apiMs, propagationMs };
+    },
+    async settings() {
+      const api = pick("rest-plain")!;
+      const t0 = Date.now();
+      await root.patch("/api/gateway-settings", { scope: "environment", scopeId: "dev", values: { serverTiming: true } });
+      const apiMs = Date.now() - t0;
+      try {
+        const propagationMs = await propagated("Server-Timing on", () => gw(api, "/fast"), (r) => r.headers.has("server-timing"));
+        return { api: api.name, apiMs, propagationMs };
+      } finally {
+        await root.patch("/api/gateway-settings", { scope: "environment", scopeId: "dev", values: { serverTiming: false } });
+      }
+    },
+  };
+
+  const order = (process.env.RW_CHURN_ACTIONS ?? "policy,revision,backend,rotate,settings,promote,version,retire").split(",");
+  let i = 0;
+  while (!stop.stopped) {
+    const action = order[i++ % order.length]!;
+    const t0 = Date.now();
+    try {
+      const outcome = await actions[action]!();
+      results.push({ action, ok: true, ...outcome });
+    } catch (err) {
+      results.push({ action, ok: false, apiMs: Date.now() - t0, error: (err as Error).message.slice(0, 400) });
+    }
+    const wait = INTERVAL - (Date.now() - t0);
+    if (wait > 0) await Bun.sleep(wait);
+  }
+  const by: Record<string, { n: number; failed: number; apiMsMax: number; propagationMsP50: number; propagationMsMax: number; errors: string[] }> = {};
+  for (const r of results) {
+    const entry = (by[r.action] ??= { n: 0, failed: 0, apiMsMax: 0, propagationMsP50: 0, propagationMsMax: 0, errors: [] });
+    entry.n++;
+    if (!r.ok) {
+      entry.failed++;
+      if (entry.errors.length < 4) entry.errors.push(`${r.api ?? ""} ${r.error}`);
+    }
+    entry.apiMsMax = Math.max(entry.apiMsMax, r.apiMs);
+    if (r.propagationMs !== undefined) entry.propagationMsMax = Math.max(entry.propagationMsMax, r.propagationMs);
+  }
+  for (const [action, entry] of Object.entries(by)) {
+    const values = results.filter((r) => r.action === action && r.propagationMs !== undefined).map((r) => r.propagationMs!).sort((a, b) => a - b);
+    entry.propagationMsP50 = values[Math.floor(values.length / 2)] ?? 0;
+  }
+  void PUBLISHER_APP;
+  void Client;
+  return by;
+}

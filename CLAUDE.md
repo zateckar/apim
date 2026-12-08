@@ -68,6 +68,8 @@ test/           bun test — control plane, data plane, shared
 ui/test/        bun test — the parts of the interface that are decisions rather than markup
 lifecycle/       bun test in a container — every lifecycle step through the management API, on the
                 Rust gateway behind NGINX (`bash scripts/lifecycle.sh`)
+realworld/      the 1000-API estate on a test VM — deploy, publish, subscribe, verifying load, churn and
+                gateway-management checks, all through the management API (`realworld/deploy-estate.sh`)
 e2e/            Playwright — read-only smoke tests against a running stack
 formal/         Lean 4 — the lifecycle state machines, modelled and proved (`lake build`)
 reports/        gateway-capacity.md, the one kept measurement; anything else here is ignored

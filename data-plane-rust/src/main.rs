@@ -9,6 +9,7 @@ mod cache;
 mod client_mtls;
 mod compressed_body;
 mod config;
+mod config_delta;
 mod edge_tls;
 mod exchange;
 mod json_schema;
@@ -797,6 +798,14 @@ impl Gateway {
                     control.invalidate_cache().await;
                     last_error = None;
                 }
+                Err(ControlError::Resync(reason)) => {
+                    // Not an outage and not a reason to restore from disk: what is serving is the
+                    // last document that verified. The whole document is one poll away, so that
+                    // poll goes out at once (incremental-config).
+                    eprintln!("control plane poll: {reason}");
+                    last_error = Some(reason);
+                    next = acknowledge;
+                }
                 Err(ControlError::Retry(reason)) => {
                     if last_error.as_ref() != Some(&reason) {
                         eprintln!("control plane poll: {reason}");
@@ -807,7 +816,7 @@ impl Gateway {
                         match control.restore().await {
                             Ok(Some(snapshot)) => self.activate(snapshot, true),
                             Ok(None) => {}
-                            Err(ControlError::Retry(reason)) => {
+                            Err(ControlError::Retry(reason) | ControlError::Resync(reason)) => {
                                 eprintln!("could not restore the gateway snapshot: {reason}")
                             }
                             Err(ControlError::Revoked) => {

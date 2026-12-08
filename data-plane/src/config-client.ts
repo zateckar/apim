@@ -1,6 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { ArtifactRef } from "../../shared/artifact.ts";
+import { digestOf } from "../../shared/canonical.ts";
+import { applyConfigDelta, type ConfigDelta } from "../../shared/config-delta.ts";
 import { CONFIG_VERSION, type GatewayConfig } from "../../shared/config-doc.ts";
 import { defaultGatewaySettings, type GatewaySettings } from "../../shared/gateway-settings.ts";
 import { ipv4ToInt } from "../../shared/net.ts";
@@ -98,6 +100,17 @@ export class ConfigClient {
   private servingRefusal: string | null = null;
   /** Set while a poll is between send and activation; see `pollOnce`. */
   private inFlight = false;
+  /**
+   * The document `table` was built from — what a delta is applied to (incremental-config). Held
+   * beside the table rather than read back out of it, because the table is a compiled form.
+   */
+  private active: GatewayConfig | null = null;
+  /**
+   * The last delta did not reproduce its digest, so the next poll asks for the whole document. Set
+   * by a refusal, cleared by the next activation; never a reason to stop asking for good, because a
+   * refusal is the rare case of a control plane restarted mid-conversation, not a property of it.
+   */
+  private wantFull = false;
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly startCpu = process.cpuUsage();
   /** What this build speaks. One place, so the poll body and every check cannot disagree. */
@@ -118,6 +131,9 @@ export class ConfigClient {
       // unchanged. Filling the gap from this build's defaults is what "the block is complete, so
       // the gateway holds no default of its own" means on the fail-static path too — without it a
       // missing key reads as `undefined`, which is a third state neither plane has a meaning for.
+      // The document as it was received is the delta base; the completed settings below are this
+      // build's reading of it, and folding them into the base would make it hash to something else.
+      this.active = { ...config };
       config.settings = { ...defaultGatewaySettings(), ...config.settings };
       this.table = this.tableFor(config);
       /**
@@ -172,6 +188,8 @@ export class ConfigClient {
         },
         requestsTotal: this.options.telemetry.requestsTotal,
         activationBlocked: this.activationBlocked,
+        // Only while the document `activeDigest` names is the one held to apply a delta to.
+        ...(this.active && !this.wantFull && this.active.digest === this.table?.digest ? { acceptsDelta: true } : {}),
       },
       telemetry: report,
       // Taken here rather than after a successful response: the deltas have to be *in* the body
@@ -239,6 +257,7 @@ export class ConfigClient {
       }
       this.decommissioned = true;
       this.table = null;
+      this.active = null;
       this.lastError = `instance token rejected (${response.status})`;
       // Nothing may outlive a revoked instance, including streams opened before it was revoked.
       this.options.streams?.closeAll("revoked");
@@ -303,7 +322,33 @@ export class ConfigClient {
       return "unchanged";
     }
 
-    const config = payload.config as GatewayConfig | undefined;
+    let config = payload.config as GatewayConfig | undefined;
+    if (payload.delta !== undefined) {
+      // The document as a difference from the one serving. Rebuilt and digest-checked before it is
+      // anything more than bytes: a delta that does not reproduce its digest is dropped, and the next
+      // poll asks for the whole document (incremental-config). Nothing serving changes meanwhile.
+      const applied = this.active
+        ? applyConfigDelta(this.active, payload.delta as ConfigDelta)
+        : { refused: "a delta arrived but no document is held to apply it to" };
+      if ("refused" in applied) {
+        this.wantFull = true;
+        this.lastError = `config delta refused: ${applied.refused}; asking for the whole document`;
+        console.warn(`[dp] ${this.lastError}`);
+        return "error";
+      }
+      config = applied.config;
+    } else if (config) {
+      // A whole document is held to the same rule: it activates only if its members hash to the
+      // digest it states, so what serves is what the control plane built however it arrived.
+      const { digest: stated, generatedAt: _generatedAt, ...body } = config;
+      const computed = digestOf(body);
+      if (computed !== stated) {
+        this.lastError = `config refused: its members hash to ${computed}, not the stated ${stated}`;
+        this.activationBlocked = this.lastError;
+        console.error(`[dp] ${this.lastError}; keeping the previous config`);
+        return "blocked";
+      }
+    }
     if (!config || config.configVersion !== this.wireVersion) {
       this.lastError = `config version ${config?.configVersion} is not supported (this build speaks ${this.wireVersion})`;
       this.activationBlocked = this.lastError;
@@ -331,6 +376,8 @@ export class ConfigClient {
 
     this.fromCache = false;
     this.table = this.tableFor(config);
+    this.active = config;
+    this.wantFull = false;
     this.persist(config);
     this.afterActivation(config);
     this.options.onChange?.(this.table);

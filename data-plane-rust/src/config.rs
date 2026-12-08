@@ -44,6 +44,9 @@ struct Envelope<'a> {
     unchanged: bool,
     #[serde(borrow)]
     config: Option<&'a RawValue>,
+    /// In place of `config`: the document as a difference from the held one (incremental-config).
+    #[serde(borrow)]
+    delta: Option<&'a RawValue>,
     #[serde(default)]
     quota_aggregates: Vec<WireQuota>,
     #[serde(default)]
@@ -1798,6 +1801,9 @@ impl Snapshot {
 pub enum ControlError {
     Revoked,
     Retry(String),
+    /// A delta that did not reproduce its digest. Nothing serving changed; the next poll goes out
+    /// at once and asks for the whole document (incremental-config).
+    Resync(String),
 }
 
 impl ControlError {
@@ -1811,6 +1817,7 @@ impl ControlError {
 fn refused_before_apply(error: &ControlError) -> bool {
     match error {
         ControlError::Revoked => true,
+        ControlError::Resync(_) => false,
         ControlError::Retry(reason) => reason
             .split(' ')
             .next()
@@ -1836,6 +1843,15 @@ pub struct Control {
     telemetry: Option<(Arc<Telemetry>, Arc<Warnings>)>,
     report_bytes: usize,
     report_windows: usize,
+    /// The canonical text of the active document, verified — what a delta is applied to.
+    held: Option<Held>,
+    /// The last delta was refused: ask for the whole document until one activates.
+    want_full: bool,
+}
+
+struct Held {
+    digest: String,
+    text: Box<RawValue>,
 }
 
 struct ArtifactEntry {
@@ -1875,6 +1891,8 @@ impl Control {
             telemetry: None,
             report_bytes: 768 << 10,
             report_windows: default_telemetry_windows(),
+            held: None,
+            want_full: false,
         }
     }
 
@@ -1908,16 +1926,26 @@ impl Control {
             return Ok(None);
         };
         let saved = SnapshotCache::decode(&raw).map_err(ControlError::retry)?;
+        // The saved file is authenticated, but it is a document like any other: what it says must
+        // hash to what it states before it serves, or becomes the base a delta is applied to.
+        let digest = crate::config_delta::verify(saved.config.get()).map_err(|reason| {
+            ControlError::retry(format!("saved gateway configuration refused: {reason}"))
+        })?;
         let (snapshot, _) = self.compile(saved.config, Some(&saved)).await?;
         if !snapshot.complete() {
             return Err(ControlError::retry(
                 "saved gateway configuration lacks full coverage",
             ));
         }
+        self.held = Some(Held {
+            digest,
+            text: saved.config.to_owned(),
+        });
         Ok(Some(snapshot))
     }
 
-    pub async fn invalidate_cache(&self) {
+    pub async fn invalidate_cache(&mut self) {
+        self.held = None;
         if let Some(cache) = &self.cache
             && let Err(error) = cache.invalidate().await
         {
@@ -2057,9 +2085,13 @@ impl Control {
         requests_total: usize,
         blocked: Option<&str>,
     ) -> Result<Option<Snapshot>, ControlError> {
+        // A delta only while the document `activeDigest` names is the one held to apply it to.
+        let accepts_delta =
+            !self.want_full && self.held.as_ref().is_some_and(|held| held.digest == digest);
         let mut body = json!({"wireVersion":7, "instance":{
             "name":self.name, "runId":self.run_id, "activeDigest":digest, "process":process_stats(),
-            "startedAt":self.started_at, "requestsTotal":requests_total, "activationBlocked":blocked
+            "startedAt":self.started_at, "requestsTotal":requests_total, "activationBlocked":blocked,
+            "acceptsDelta":accepts_delta
         }});
         let deltas = self.counters.take_deltas();
         if !deltas.is_empty() {
@@ -2105,9 +2137,33 @@ impl Control {
         if envelope.unchanged && !digest.is_empty() {
             return Ok(None);
         }
-        let raw = envelope
-            .config
-            .ok_or_else(|| ControlError::retry("missing v6 gateway document"))?;
+        let rebuilt;
+        let raw = match (envelope.delta, envelope.config) {
+            (Some(delta), _) => {
+                // Rebuilt from the held text and digest-checked there; refused, it changes nothing
+                // serving and the next poll asks for the whole document (incremental-config).
+                let applied = match self.held.as_ref().filter(|held| held.digest == digest) {
+                    Some(held) => crate::config_delta::apply(held.text.get(), &held.digest, delta),
+                    None => Err("no document is held to apply it to".to_owned()),
+                };
+                let text = match applied {
+                    Ok(text) => text,
+                    Err(reason) => {
+                        self.want_full = true;
+                        return Err(ControlError::Resync(format!(
+                            "config delta refused: {reason}; asking for the whole document"
+                        )));
+                    }
+                };
+                rebuilt = RawValue::from_string(text).map_err(ControlError::retry)?;
+                &*rebuilt
+            }
+            (None, Some(config)) => config,
+            (None, None) => return Err(ControlError::retry("missing v6 gateway document")),
+        };
+        // Whichever way it arrived, the document activates only if it hashes to its own digest.
+        let verified = crate::config_delta::verify(raw.get())
+            .map_err(|reason| ControlError::retry(format!("gateway document refused: {reason}")))?;
         let (snapshot, assets) = self.compile(raw, None).await?;
         if let Some(cache) = &self.cache
             && snapshot.complete()
@@ -2115,6 +2171,11 @@ impl Control {
         {
             eprintln!("could not persist the gateway snapshot: {error}");
         }
+        self.held = Some(Held {
+            digest: verified,
+            text: raw.to_owned(),
+        });
+        self.want_full = false;
         Ok(Some(snapshot))
     }
 

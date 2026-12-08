@@ -171,6 +171,11 @@ services:
       # than a preference. Consolidate with a `*.suffix` pattern before raising it.
       MAX_EGRESS_DENY_RULES: ${MAX_EGRESS_DENY_RULES:-}
       DASHBOARD_DEFAULT_SINCE_MIN: ${DASHBOARD_DEFAULT_SINCE_MIN:-}
+      # How often the incremental gateway document is compared with a build from scratch
+      # (incremental-config). A difference is logged, counted on /readyz and served from the full
+      # build; `periodic` every CONFIG_VERIFY_INTERVAL_SEC is the production setting.
+      CONFIG_VERIFY: ${CONFIG_VERIFY:-}
+      CONFIG_VERIFY_INTERVAL_SEC: ${CONFIG_VERIFY_INTERVAL_SEC:-}
       # Telemetry and usage. The flush interval is also the quota RPO, because a lost flush is what
       # quota can be behind by.
       TELEMETRY_FLUSH_INTERVAL_SEC: ${TELEMETRY_FLUSH_INTERVAL_SEC:-}

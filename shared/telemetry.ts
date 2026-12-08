@@ -310,6 +310,12 @@ export interface PollRequest {
      * leaving an instance silently one digest behind (design section 8.7, plan `[R1-21]`).
      */
     activationBlocked?: string | null;
+    /**
+     * This instance can rebuild a document from `activeDigest` and a `ConfigDelta`, and verifies the
+     * result's digest before activating it (incremental-config). Absent or false: always the whole
+     * document. An instance sends it only while it holds the document `activeDigest` names.
+     */
+    acceptsDelta?: boolean;
   };
   telemetry: TelemetryReport;
   /**
@@ -326,6 +332,12 @@ export interface PollResponse {
   /** Closed windows the control plane took responsibility for; the instance clears exactly these. */
   acceptedWindows: string[];
   config?: unknown;
+  /**
+   * In place of `config`, never beside it: the document `digest` names, as a difference from the
+   * one the instance reported active. Only to an instance that sent `acceptsDelta`
+   * (`shared/config-delta.ts`).
+   */
+  delta?: unknown;
   /** The fleet's quota counts as of this poll, for the subscriptions this environment carries. */
   quotaAggregates?: QuotaAggregate[];
 }

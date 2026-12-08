@@ -1,4 +1,5 @@
-import { digestOf, sha256Hex } from "../../shared/canonical.ts";
+import { sha256Hex } from "../../shared/canonical.ts";
+import { documentDigest } from "./config-text.ts";
 import type { ArtifactRef } from "../../shared/artifact.ts";
 import { readBackendPool } from "../../shared/backend.ts";
 import { matchingDenyRule, type DenyRule } from "./egress.ts";
@@ -314,10 +315,39 @@ export function buildRoutes(
   // that row, and a thousand-route environment no longer builds a thousand to find one.
   resourceId?: string,
 ): { routes: ConfigRoute[]; errors: GatewayConfig["errors"] } {
-  const params = [environment, ...(targetId ? [targetId] : []), ...(resourceId ? [resourceId] : [])];
-  const rows = db
-    .query<RouteRow, string[]>(
-      `SELECT r.id          AS resource_id,
+  const rows = routeRows(db, environment, { targetId, resourceIds: resourceId ? [resourceId] : undefined });
+  const now = at.toISOString();
+  const routes: ConfigRoute[] = [];
+  const errors: GatewayConfig["errors"] = [];
+  for (const row of rows) {
+    const rendered = renderRow(db, row, environment, limits, denyRules, now);
+    if ("route" in rendered) routes.push(rendered.route);
+    else errors.push(rendered.error);
+  }
+  return { routes, errors };
+}
+
+/**
+ * What one released route becomes in a document: a route, or the reason it is left out. Exactly
+ * one of the two, and a function of the row, its resource's rows, its environment's global policy,
+ * the deny rules and the clock — which is what lets the incremental build keep it until one of
+ * those moves (`gateway-config-cache.ts`, `schema-022.sql`).
+ */
+export type RouteRender = { route: ConfigRoute } | { error: GatewayConfig["errors"][number] };
+
+/**
+ * The released routes of an environment, in document order. One statement for every caller, so the
+ * full build, the incremental build's membership list and its re-renders cannot disagree about
+ * which routes exist or in what order they travel.
+ *
+ * `columns: "ids"` reads only the resource ids — the incremental build's question "which routes,
+ * in which order" — and skips the models and operation indexes that make the full read expensive.
+ */
+function routeRowsSql(columns: "all" | "ids", targetId: boolean, resourceIds: boolean): string {
+  const selected =
+    columns === "ids"
+      ? "r.id AS resource_id"
+      : `r.id          AS resource_id,
               r.name        AS resource_name,
               r.api_version,
               r.kind,
@@ -332,7 +362,8 @@ export function buildRoutes(
               rt.host,
               rt.base_path,
               b.backend_json,
-              r.generated_from
+              r.generated_from`;
+  return `SELECT ${selected}
          FROM release rel
          JOIN resource r   ON r.id   = rel.resource_id
          JOIN revision rev ON rev.id  = rel.revision_id
@@ -347,16 +378,62 @@ export function buildRoutes(
                                 AND rg.target_id   = ?)`
               : ""
           }
-          ${resourceId ? "AND r.id = ?" : ""}
-        ORDER BY rt.base_path, rt.host`,
-    )
+          ${resourceIds ? "AND r.id IN (SELECT value FROM json_each(?))" : ""}
+        ORDER BY rt.base_path, rt.host`;
+}
+
+function routeRows(
+  db: DB,
+  environment: string,
+  scope: { targetId?: string; resourceIds?: string[] },
+): RouteRow[] {
+  const params = [
+    environment,
+    ...(scope.targetId ? [scope.targetId] : []),
+    ...(scope.resourceIds ? [JSON.stringify(scope.resourceIds)] : []),
+  ];
+  return db
+    .query<RouteRow, string[]>(routeRowsSql("all", Boolean(scope.targetId), Boolean(scope.resourceIds)))
     .all(...params);
+}
 
+/** The resource ids of the routes a document carries, in the order it carries them. */
+export function routeMembers(db: DB, environment: string, targetId?: string): string[] {
+  return db
+    .query<{ resource_id: string }, string[]>(routeRowsSql("ids", Boolean(targetId), false))
+    .all(environment, ...(targetId ? [targetId] : []))
+    .map((row) => row.resource_id);
+}
+
+/**
+ * Render the named routes of an environment — every released one when `resourceIds` is omitted —
+ * keyed by resource id. A resource that is not released there has no entry.
+ */
+export function renderRoutes(
+  db: DB,
+  environment: string,
+  limits: ConfigLimits,
+  denyRules: DenyRule[],
+  at: Date,
+  resourceIds?: string[],
+): Map<string, RouteRender> {
   const now = at.toISOString();
-  const routes: ConfigRoute[] = [];
-  const errors: GatewayConfig["errors"] = [];
+  const out = new Map<string, RouteRender>();
+  for (const row of routeRows(db, environment, { resourceIds })) {
+    out.set(row.resource_id, renderRow(db, row, environment, limits, denyRules, now));
+  }
+  return out;
+}
 
-  for (const row of rows) {
+function renderRow(
+  db: DB,
+  row: RouteRow,
+  environment: string,
+  limits: ConfigLimits,
+  denyRules: DenyRule[],
+  now: string,
+): RouteRender {
+  {
     // Only a variant whose request path reads the model loads it: a REST model is tens of
     // kilobytes and the operation index it needs is already denormalized onto the revision.
     const model = row.model ? (JSON.parse(row.model) as ApiModel) : null;
@@ -371,12 +448,13 @@ export function buildRoutes(
     // answering under a document nobody validated is not (plan `[R4-02]`).
     const problems = validateDocument(policy as Record<string, unknown>, { kind: row.kind });
     if (problems.length > 0) {
-      errors.push({
-        resourceId: row.resource_id,
-        resourceName: `${row.resource_name} ${row.api_version}`,
-        detail: `effective policy is invalid, so this route is not being served: ${problems.join("; ")}`,
-      });
-      continue;
+      return {
+        error: {
+          resourceId: row.resource_id,
+          resourceName: `${row.resource_name} ${row.api_version}`,
+          detail: `effective policy is invalid, so this route is not being served: ${problems.join("; ")}`,
+        },
+      };
     }
 
     const operations: ConfigOperation[] = row.index_json
@@ -399,19 +477,20 @@ export function buildRoutes(
       .map((entry) => ({ entry, rule: matchingDenyRule(entry.url, denyRules, environment) }))
       .find((candidate) => candidate.rule !== null);
     if (blocked?.rule) {
-      errors.push({
-        resourceId: row.resource_id,
-        resourceName: `${row.resource_name} ${row.api_version}`,
-        detail:
-          `backend ${blocked.entry.url} is blocked by the deny rule "${blocked.rule.hostPattern}", ` +
-          `so this route is not being served: ${blocked.rule.reason}`,
-      });
-      continue;
+      return {
+        error: {
+          resourceId: row.resource_id,
+          resourceName: `${row.resource_name} ${row.api_version}`,
+          detail:
+            `backend ${blocked.entry.url} is blocked by the deny rule "${blocked.rule.hostPattern}", ` +
+            `so this route is not being served: ${blocked.rule.reason}`,
+        },
+      };
     }
 
     const logBodiesUntil = logBodiesUntilFor(db, row.resource_id, environment, now);
 
-    routes.push({
+    return { route: {
       resourceId: row.resource_id,
       resourceName: row.resource_name,
       apiVersion: row.api_version,
@@ -471,9 +550,29 @@ export function buildRoutes(
             },
           }
         : {}),
-    });
+    } };
   }
-  return { routes, errors };
+}
+
+/**
+ * `hashKey(decrypt(enc, kek))`, remembered. Every document build used to decrypt every key in its
+ * environment, and with the routes no longer rebuilt that is most of what a build does. Exact: a
+ * ciphertext is authenticated under one KEK, so one `enc` can only ever decrypt to one key, and a
+ * rotated key is a new `enc`. Bounded, because a ciphertext that left the table stays here otherwise.
+ */
+const keyHashes = new WeakMap<Buffer, Map<string, string>>();
+const MAX_REMEMBERED_KEY_HASHES = 100_000;
+
+function keyHashOf(enc: string, kek: Buffer): string {
+  let known = keyHashes.get(kek);
+  if (!known) keyHashes.set(kek, (known = new Map()));
+  let hash = known.get(enc);
+  if (hash === undefined) {
+    if (known.size >= MAX_REMEMBERED_KEY_HASHES) known.clear();
+    hash = hashKey(decrypt(enc, kek));
+    known.set(enc, hash);
+  }
+  return hash;
 }
 
 export function buildSubscriptions(db: DB, kek: Buffer, environment: string): ConfigSubscription[] {
@@ -508,7 +607,7 @@ export function buildSubscriptions(db: DB, kek: Buffer, environment: string): Co
       row.secondary_key_expired_at === null ? row.secondary_key_enc : null,
     ]
       .filter((v): v is string => typeof v === "string" && v.length > 0)
-      .map((enc) => hashKey(decrypt(enc, kek))),
+      .map((enc) => keyHashOf(enc, kek)),
     productId: row.product_id,
     productName: row.product_name,
     applicationId: row.application_id,
@@ -736,17 +835,24 @@ export function buildConfig(
   targetId?: string,
   at = new Date(),
   secretForRef?: (ref: string) => string | null,
+  /**
+   * Where the routes come from. Omitted, they are rendered from scratch, which is the definition of
+   * the document; the cache passes its incremental renderer, whose answer must be identical and is
+   * compared against this one (`gateway-config-cache.ts`). Everything after the routes is the same
+   * code either way, so the two can only differ in the routes.
+   */
+  routesFor?: (limits: ConfigLimits, denyRules: DenyRule[]) => { routes: ConfigRoute[]; errors: GatewayConfig["errors"] },
 ): GatewayConfig {
   const { integrations } = config;
   const limits = limitsFor(integrations);
-  const { routes, errors } = buildRoutes(
-    db,
-    environment,
-    limits,
-    denyRulesFor(db, config.publicUrl, true),
-    targetId,
-    at,
-  );
+  const denyRules = denyRulesFor(db, config.publicUrl, true);
+  const rendered = routesFor
+    ? routesFor(limits, denyRules)
+    : buildRoutes(db, environment, limits, denyRules, targetId, at);
+  // A copy of the errors: the reference check below appends to it, and the incremental renderer's
+  // list must not grow on every build that reuses it.
+  const { routes } = rendered;
+  const errors = [...rendered.errors];
   const subscriptions = buildSubscriptions(db, kek, environment);
   const certificates = buildCertificates(db, environment, routes);
 
@@ -803,7 +909,8 @@ export function buildConfig(
   };
   return {
     ...body,
-    digest: digestOf(body),
+    // `digestOf(body)`, made from the parts so the routes' texts are taken once (`config-text.ts`).
+    digest: documentDigest(body),
     generatedAt: at.toISOString(),
   };
 }

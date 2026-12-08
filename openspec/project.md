@@ -145,6 +145,7 @@ Modules named by more than one capability spec:
 | `frontend-visual-system` | Tokens, tone vocabulary, and the rules `ui/test/hygiene.test.ts` enforces |
 | `control-plane-surface` | Durable operations, the reconciler, jobs, artifacts, retention |
 | `data-plane-gateway` | The poll, fail-static, the pipeline order, limits, rate limit, quota, cache |
+| `incremental-config` | Re-rendering only the routes a write touched, the delta a gateway is sent instead of the whole document, and the digest checks that keep both exact |
 | `rust-gateway-qualification` | The production gateway: its contract, bounded body validation, PROXY protocol ingress |
 | `api-lifecycle-qualification` | The end-to-end suite: every lifecycle step through the management API, on Rust behind NGINX |
 | `gateway-settings` | The fleet's operational bounds, set centrally in three layers and applied without a restart |
@@ -730,13 +731,20 @@ GatewayConfig = { configVersion, environment, digest, generatedAt, limits, setti
 
 ```
 PollRequest  = { wireVersion, instance: { name, runId, startedAt, activeDigest, process,
-                                          requestsTotal, activationBlocked? },
+                                          requestsTotal, activationBlocked?, acceptsDelta? },
                  telemetry, quota?: { deltas[] } }
-PollResponse = { wireVersion, unchanged, digest, acceptedWindows[], config?, quotaAggregates? }
+PollResponse = { wireVersion, unchanged, digest, acceptedWindows[], config? | delta?,
+                 quotaAggregates? }
+ConfigDelta  = { base, digest, generatedAt, set{}, unset[],
+                 routes: { order[], upsert[] }, subscriptions: { order[], upsert[] } }
 ```
 
 - `runId` is fresh per process, so a restart writes new rows instead of replacing.
 - `activeDigest` is what the instance has **activated**, not what it is asking about.
+- `delta` replaces `config` only for an instance that sent `acceptsDelta`, and only against a
+  document this process served it. The instance rebuilds the whole document and activates it only if
+  it hashes to `digest`; a whole document is held to the same check (`incremental-config`). The
+  digest covers every member except `digest` and `generatedAt`.
 - `acceptedWindows` are the closed telemetry windows the control plane took responsibility for;
   the instance clears exactly those and no others.
 - Quota deltas are **best-effort**: a lost report under-counts and is never retried, because a
@@ -998,6 +1006,8 @@ variable, never a silent downgrade.
 | `MAX_TRUST_ANCHORS` | `16` | at least 1 |
 | `MAX_EGRESS_DENY_RULES` | `64` | at least 1; every rule is evaluated on every write and build |
 | `DASHBOARD_DEFAULT_SINCE_MIN` | `1440` | at least 1 |
+| `CONFIG_VERIFY` | `periodic` | `always`, `periodic` or `off`: how often the incremental gateway document is compared with a build from scratch (`incremental-config`); tests run `always` |
+| `CONFIG_VERIFY_INTERVAL_SEC` | `600` | at least 1; the `periodic` interval |
 | `LOGS_PROVIDER` | `mock` | `elk` or `mock`; **no fallback** from `elk` to `mock` |
 | `ELK_URL` | *(none)* | required with `elk`, and must not resolve into a denied range |
 | `ELK_API_KEY` *or* `ELK_USERNAME`/`ELK_PASSWORD` | *(none)* | one is required with `elk` |

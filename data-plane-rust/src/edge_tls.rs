@@ -809,7 +809,7 @@ mod tests {
         })
         .await;
         let backend = format!("http://{origin}/backend");
-        let document = serde_json::json!({"config": {"configVersion": 7, "digest": "mtls-routes",
+        let document = serde_json::json!({"config": crate::tests::sealed(serde_json::json!({"configVersion": 7,
             "settings": {"maxBodyBytes": 1024, "blockingBufferBudgetBytes": 4096, "maxConcurrentRequests": 16},
             "limits": {"xml": {"maxBytes": 1024, "maxElements": 16, "maxDepth": 8}, "validation": {"maxBodyBytes": 1024}},
             "routes": [
@@ -826,7 +826,7 @@ mod tests {
                                                     "json": {"duplicateKeys": "reject", "maxArrayLength": 16}, "xml": {"maxElements": 16}}}},
                  "backend": {"pool": [{"url": backend}], "tls": {"mode": "verify"}},
                  "operations": [{"id": "read", "method": "GET", "template": "/item", "schemaState": "no-schema"}]}
-            ]}})
+            ]}))})
         .to_string();
         let (control, _control) =
             crate::tests::local_http(move |_, _| {

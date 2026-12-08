@@ -80,7 +80,10 @@ export function createApp(config: CpConfig): App {
   const kek = loadOrCreateKek(config.kekPath);
   const telemetry = new TelemetryAggregator(db, config.maxRunsPerInstanceWindow);
   const quota = new QuotaService(db, config.maxQuotaEntries);
-  const gatewayConfig = new GatewayConfigCache(db, kek, config);
+  const gatewayConfig = new GatewayConfigCache(db, kek, config, {
+    verify: config.configVerify,
+    verifyIntervalMs: config.configVerifyIntervalSec * 1000,
+  });
   const app: App = { db, config, kek, gatewayConfig, telemetry, quota };
   syncTargets(app);
   // The directory has to exist before anything can sign in, and both of these are idempotent and

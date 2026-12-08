@@ -42,8 +42,10 @@ where that line is drawn and why. Its own bounds arrive in the document like eve
 - THEN the request SHALL carry its name, a per-process `runId`, `startedAt`, the digest it has
   **activated**, its process stats, its total request count, its telemetry report and any quota
   deltas
-- AND the response SHALL carry either `unchanged: true` or a configuration document, plus the
+- AND the response SHALL carry either `unchanged: true` or a configuration document — whole, or as a
+  delta against the one the instance holds when it asked for one (`incremental-config`) — plus the
   telemetry windows the control plane accepted and the fleet's quota aggregates
+- AND the instance SHALL activate a document only if its members hash to its stated digest
 
 #### Scenario: An instance polls without a configuration change
 

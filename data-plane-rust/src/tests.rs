@@ -6,6 +6,39 @@ use flate2::{
 use hyper::server::conn::http1;
 use std::io::Write;
 
+/// Keys sorted the way the control plane's canonical JSON sorts them, all the way down.
+fn canonical(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut members: Vec<(String, Value)> = map.into_iter().collect();
+            members.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+            Value::Object(
+                members
+                    .into_iter()
+                    .map(|(k, v)| (k, canonical(v)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(canonical).collect()),
+        other => other,
+    }
+}
+
+/// A document as a control plane would serve it: canonical, with the digest its content hashes
+/// to. The gateway refuses any other since incremental-config, so a fake control plane needs this.
+pub(crate) fn sealed(document: Value) -> Value {
+    use sha2::{Digest, Sha256};
+    let mut document = document;
+    let members = document.as_object_mut().unwrap();
+    members.remove("digest");
+    members.remove("generatedAt");
+    let body = canonical(document);
+    let digest = format!("sha256:{:x}", Sha256::digest(body.to_string().as_bytes()));
+    let mut document = body;
+    document["digest"] = json!(digest);
+    canonical(document)
+}
+
 fn gzip(bytes: &[u8]) -> Vec<u8> {
     let mut writer = GzEncoder::new(Vec::new(), Compression::fast());
     writer.write_all(bytes).unwrap();
@@ -347,7 +380,7 @@ async fn control_requires_verified_artifacts_and_reuses_them_after_activation() 
     let artifact = json!({"kind":"json-schema","defs":{"schema":{"type":["string"]}},
         "operations":{"write":{"state":"ok","request":{"required":true,"content":{"application/json":"schema"}}}}}).to_string();
     let hash = format!("sha256:{:x}", Sha256::digest(artifact.as_bytes()));
-    let document = json!({"config":{"configVersion":7,"digest":"test-snapshot",
+    let config = sealed(json!({"configVersion":7,
         "settings":{"maxBodyBytes":1024,"blockingBufferBudgetBytes":2048,"maxConcurrentRequests":16},
         "limits":{"xml":{"maxBytes":1024,"maxElements":16,"maxDepth":8},"validation":{"maxBodyBytes":1024}},
         "routes":[{"kind":"rest","host":"*","basePath":"/test","lifecycle":"active",
@@ -356,7 +389,9 @@ async fn control_requires_verified_artifacts_and_reuses_them_after_activation() 
                     "json":{"duplicateKeys":"reject","maxArrayLength":16},"xml":{"maxElements":16}}}},
             "backend":{"pool":[{"url":"http://127.0.0.1:1234"}],"tls":{"mode":"verify"}},
             "operations":[{"id":"write","method":"POST","template":"/write"}],
-            "artifacts":[{"kind":"json-schema","digest":hash}]}]}}).to_string();
+            "artifacts":[{"kind":"json-schema","digest":hash}]}]}));
+    let sealed_digest = config["digest"].as_str().unwrap().to_owned();
+    let document = json!({"config": config}).to_string();
     let socket = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .unwrap();
@@ -373,12 +408,14 @@ async fn control_requires_verified_artifacts_and_reuses_them_after_activation() 
                 let downloads = downloads.clone();
                 let artifact = artifact.clone();
                 let document = document.clone();
+                let sealed_digest = sealed_digest.clone();
                 tokio::spawn(async move {
                     let service = hyper::service::service_fn(|request: Request<Incoming>| {
                         let scenario = &scenario;
                         let downloads = &downloads;
                         let artifact = &artifact;
                         let document = &document;
+                        let sealed_digest = &sealed_digest;
                         async move {
                             assert_eq!(request.headers()[AUTHORIZATION], "Bearer local-test-token");
                             let reply = if request.uri().path() == "/api/gateway/poll" {
@@ -394,7 +431,7 @@ async fn control_requires_verified_artifacts_and_reuses_them_after_activation() 
                                     2 => {
                                         assert_eq!(
                                             poll["instance"]["activeDigest"],
-                                            "test-snapshot"
+                                            sealed_digest.as_str()
                                         );
                                         response(
                                             Status::OK,
@@ -855,45 +892,11 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
                 {"id":"read","method":"GET","template":"/slow"},
                 {"id":"head","method":"HEAD","template":"/slow"}],
             "artifacts":[{"kind":"json-schema","digest":hash}]}]});
-    let versions = Arc::new(AtomicUsize::new(0));
-    let reported_block = Arc::new(Notify::new());
-    let (control, control_server) = local_http({
-        let versions = versions.clone();
-        let reported_block = reported_block.clone();
-        move |request, _| {
-            assert_eq!(request.headers()["authorization"], "Bearer test-control");
-            let versions = versions.clone();
-            let reported_block = reported_block.clone();
-            let mut document = document.clone();
-            let artifact = artifact.clone();
-            async move {
-                if request.uri().path() != "/api/gateway/poll" {
-                    return response(Status::OK, "application/json", artifact.into());
-                }
-                let phase = versions.load(Relaxed);
-                let digest = format!("phase-{phase}");
-                let raw = collect(&mut request.into_body(), 4096, true).await.unwrap();
-                let poll: Value = serde_json::from_slice(&raw).unwrap();
-                assert!(
-                    poll["instance"]["startedAt"]
-                        .as_str()
-                        .is_some_and(|s| s.ends_with('Z'))
-                );
-                if phase == 1
-                    && poll["instance"]["activationBlocked"]
-                        == "Rust coverage: 0 unsupported routes, 1 unsupported operations"
-                {
-                    assert!(poll["instance"]["requestsTotal"].as_u64().unwrap() >= 8);
-                    reported_block.notify_one();
-                }
-                if poll["instance"]["activeDigest"] == digest {
-                    return response(
-                        Status::OK,
-                        "application/json",
-                        r#"{"unchanged":true}"#.into(),
-                    );
-                }
-                document["digest"] = json!(digest);
+    // One sealed document per phase, so each carries the digest its content hashes to.
+    let phases: Arc<Vec<Value>> = Arc::new(
+        (0..3)
+            .map(|phase| {
+                let mut document = document.clone();
                 if phase > 0 {
                     document["routes"][0]["policy"]["headers.response"]["set"]["X-Policy"] =
                         json!("updated");
@@ -914,6 +917,54 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
                 }
                 if phase == 2 {
                     document["subscriptions"][0]["keyHashes"] = json!([]);
+                }
+                sealed(document)
+            })
+            .collect(),
+    );
+    let digests: Vec<String> = phases
+        .iter()
+        .map(|document| document["digest"].as_str().unwrap().to_owned())
+        .collect();
+    let versions = Arc::new(AtomicUsize::new(0));
+    let reported_block = Arc::new(Notify::new());
+    let (control, control_server) = local_http({
+        let versions = versions.clone();
+        let reported_block = reported_block.clone();
+        let phases = phases.clone();
+        move |request, _| {
+            assert_eq!(request.headers()["authorization"], "Bearer test-control");
+            let versions = versions.clone();
+            let reported_block = reported_block.clone();
+            let phases = phases.clone();
+            let artifact = artifact.clone();
+            async move {
+                if request.uri().path() != "/api/gateway/poll" {
+                    return response(Status::OK, "application/json", artifact.into());
+                }
+                let phase = versions.load(Relaxed);
+                let document = phases[phase].clone();
+                let digest = document["digest"].as_str().unwrap().to_owned();
+                let raw = collect(&mut request.into_body(), 4096, true).await.unwrap();
+                let poll: Value = serde_json::from_slice(&raw).unwrap();
+                assert!(
+                    poll["instance"]["startedAt"]
+                        .as_str()
+                        .is_some_and(|s| s.ends_with('Z'))
+                );
+                if phase == 1
+                    && poll["instance"]["activationBlocked"]
+                        == "Rust coverage: 0 unsupported routes, 1 unsupported operations"
+                {
+                    assert!(poll["instance"]["requestsTotal"].as_u64().unwrap() >= 8);
+                    reported_block.notify_one();
+                }
+                if poll["instance"]["activeDigest"] == digest {
+                    return response(
+                        Status::OK,
+                        "application/json",
+                        r#"{"unchanged":true}"#.into(),
+                    );
                 }
                 response(
                     Status::OK,
@@ -980,6 +1031,7 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
     let requester = client();
     let wait = |phase: usize| {
         let requester = requester.clone();
+        let expected = digests[phase].clone();
         async move {
             timeout(Duration::from_secs(3), async {
                 loop {
@@ -987,7 +1039,7 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
                     let status = reply.status();
                     let body = collect(reply.body_mut(), 4096, true).await.unwrap();
                     let health: Value = serde_json::from_slice(&body).unwrap();
-                    if health["configDigest"] == format!("phase-{phase}") {
+                    if health["configDigest"] == expected.as_str() {
                         assert_eq!(health["runId"], "live-policies");
                         break (status, health);
                     }

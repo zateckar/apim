@@ -31,6 +31,25 @@ and an older document is activated over a newer one (`older_document_wins`).
 
 Not modelled: `activationBlocked`. It is a report, not a state anything reads to decide what to
 serve; `test/artifacts.test.ts` holds that an `unchanged` answer clears it.
+
+## Deltas (incremental-config)
+
+An answer may carry the document as a difference from one the instance already holds
+(`shared/config-delta.ts`): `delta b` says "the document of send `k`, as a difference from the one
+send `b` delivered". The instance rebuilds the whole document and activates it only if its digest
+reproduces — which, digests being collision-free, is exactly "the table holds `b`'s document". So
+`apply (.delta b) k t` is `some k` when `t = some b`, and `t` otherwise: a refused delta is an
+answer that leaves the table alone, and the next poll asks for the whole document. A whole document
+whose members do not hash to its stated digest is refused the same way, and is a `keep` here.
+
+The model identifies a document with the send that delivered it, which is stricter than the code:
+the code also applies a delta on top of an identical document delivered by another send. That case
+activates the same bytes, so nothing proved here is lost by it.
+
+Proved: the serving document is always one an answer carried *whole* or rebuilt exactly — never a
+mix (`newest_document_serves`, whose last clause now reads "every answer processed since left the
+serving document alone"), and a delta cannot bring back a revoked instance (`revoked_stays_down`,
+unchanged: a delta finds no base on an empty table).
 -/
 
 namespace ConfigClient
@@ -39,7 +58,11 @@ namespace ConfigClient
 inductive Answer where
   /-- A 200 with a document that activates. -/
   | doc
-  /-- `unchanged`, `blocked`, a transport error or a 413: the table stays as it is. -/
+  /-- A 200 with the document as a delta against send `base`'s: it activates only on top of that
+  document, and is refused — leaving the table alone — on top of anything else. -/
+  | delta (base : Nat)
+  /-- `unchanged`, `blocked`, a transport error, a 413, or a document that does not hash to its own
+  digest: the table stays as it is. -/
   | keep
   /-- A 401 or 403: the table is dropped and every request is a 503. -/
   | revoked
@@ -61,8 +84,16 @@ def init : Sys := ⟨0, [], [], none⟩
 def apply (a : Answer) (k : Nat) (t : Option Nat) : Option Nat :=
   match a with
   | .doc => some k
+  | .delta b => if t = some b then some k else t
   | .keep => t
   | .revoked => none
+
+/-- The answer carried a whole document: in full, or as a delta that rebuilds one. -/
+def Carries : Answer → Prop
+  | .doc => True
+  | .delta _ => True
+  | .keep => False
+  | .revoked => False
 
 inductive Step (ans : Nat → Answer) (guard : Bool) : Sys → Sys → Prop
   | send (s : Sys) (h : guard = true → s.inflight = []) :
@@ -142,7 +173,7 @@ theorem applied_in_send_order {ans : Nat → Answer} {s : Sys} (h : Reachable an
   · exact ⟨_, hp⟩
 
 theorem serving_down {ans : Nat → Answer} : ∀ {n v : Nat}, serving ans (down n) = some v →
-    v < n ∧ ans v = .doc ∧ ∀ j, v < j → j < n → ans j = .keep
+    v < n ∧ Carries (ans v) ∧ ∀ j, v < j → j < n → apply (ans j) j (some v) = some v
   | 0, v, h => by simp [down, serving] at h
   | n + 1, v, h => by
     simp only [down, serving] at h
@@ -150,24 +181,41 @@ theorem serving_down {ans : Nat → Answer} : ∀ {n v : Nat}, serving ans (down
     | doc =>
       rw [hn] at h
       simp only [apply, Option.some.injEq] at h
-      exact ⟨by omega, by rw [← h]; exact hn, fun j h1 h2 => by omega⟩
+      exact ⟨by omega, by rw [← h, hn]; trivial, fun j h1 h2 => by omega⟩
+    | delta b =>
+      rw [hn] at h
+      simp only [apply] at h
+      by_cases hb : serving ans (down n) = some b
+      · simp only [hb, ↓reduceIte, Option.some.injEq] at h
+        exact ⟨by omega, by rw [← h, hn]; trivial, fun j h1 h2 => by omega⟩
+      · simp only [hb, ↓reduceIte] at h
+        obtain ⟨h1, h2, h3⟩ := serving_down h
+        refine ⟨by omega, h2, fun j hj1 hj2 => ?_⟩
+        by_cases hjn : j = n
+        · have hvb : ¬ some v = some b := by rw [← h]; exact hb
+          rw [hjn, hn]
+          simp only [apply, hvb, ↓reduceIte]
+        · exact h3 j hj1 (by omega)
     | keep =>
       rw [hn] at h
       simp only [apply] at h
       obtain ⟨h1, h2, h3⟩ := serving_down h
       refine ⟨by omega, h2, fun j hj1 hj2 => ?_⟩
       by_cases hjn : j = n
-      · rw [hjn]; exact hn
+      · rw [hjn, hn]; rfl
       · exact h3 j hj1 (by omega)
     | revoked =>
       rw [hn] at h
       simp [apply] at h
 
-/-- The serving document is the newest one answered: every send processed after it was answered
-"leave it alone". An older document can never be activated over a newer one. -/
+/-- The serving document is the newest one that took effect: it was carried whole, in full or as a
+delta that rebuilt it, and every send processed after it left it alone — a `keep`, or a delta whose
+base was not what was serving. An older document can never be activated over a newer one, and no
+document is ever a mix of two. -/
 theorem newest_document_serves {ans : Nat → Answer} {s : Sys} {v : Nat}
     (h : Reachable ans true s) (hv : s.table = some v) :
-    ans v = .doc ∧ v ∈ s.processed ∧ ∀ j ∈ s.processed, v < j → ans j = .keep := by
+    Carries (ans v) ∧ v ∈ s.processed ∧
+      ∀ j ∈ s.processed, v < j → apply (ans j) j (some v) = some v := by
   obtain ⟨n, hp⟩ := applied_in_send_order h
   rw [table_follows_processing h, hp] at hv
   obtain ⟨h1, h2, h3⟩ := serving_down hv

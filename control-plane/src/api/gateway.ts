@@ -3,6 +3,7 @@ import { CONFIG_VERSION } from "../../../shared/config-doc.ts";
 import type { PollRequest, PollResponse } from "../../../shared/telemetry.ts";
 import { readArtifact } from "../artifacts.ts";
 import { buildConfig } from "../config-build.ts";
+import { canonicalDeltaText, canonicalDocumentText } from "../config-text.ts";
 import { decrypt } from "../crypto.ts";
 import { nowIso } from "../db.ts";
 import { assertEnvironment } from "./common.ts";
@@ -66,7 +67,12 @@ async function readReport(ctx: Ctx): Promise<PollRequest> {
  */
 const canonicalConfig = new WeakMap<object, string>();
 
-/** `canonicalJson(response)`, byte for byte, with the config's text reused. */
+/**
+ * `canonicalJson(response)`, byte for byte, with the config's text reused. The document's text is
+ * assembled from its parts' memoised texts (`config-text.ts`), and a delta's carried routes are the
+ * same texts — so the bytes of a route inside a delta are exactly the bytes it has inside the whole
+ * document, which is what lets an instance rebuild the document's text without re-serialising it.
+ */
 export function pollBody(response: PollResponse): string {
   const members = response as unknown as Record<string, unknown>;
   const parts: string[] = [];
@@ -75,8 +81,10 @@ export function pollBody(response: PollResponse): string {
     if (value === undefined) continue;
     let text: string;
     if (key === "config" && value !== null && typeof value === "object") {
-      text = canonicalConfig.get(value) ?? canonicalJson(value);
+      text = canonicalConfig.get(value) ?? canonicalDocumentText(value);
       canonicalConfig.set(value, text);
+    } else if (key === "delta" && value !== null && typeof value === "object") {
+      text = canonicalDeltaText(value);
     } else {
       text = canonicalJson(value);
     }
@@ -201,20 +209,40 @@ export function registerGatewayRoutes(router: Router): void {
     // an API says which of them it is published on, so handing a replica the whole environment
     // would have the on-premise gateway answering for routes nobody put there (v8).
     const config = ctx.app.gatewayConfig.forTarget(environment, instance.targetId);
-    const unchanged = body.instance?.activeDigest === config.digest;
+    const activeDigest = body.instance?.activeDigest;
+    const unchanged = activeDigest === config.digest;
+    // A delta only to an instance that asked for one and holds a document this process served it;
+    // the instance verifies the rebuilt digest, so the worst a delta can do is be refused
+    // (incremental-config). The current document is remembered as a base for the next one — also on
+    // an unchanged answer, because an instance that restored it from its own cache, or got it from
+    // a control plane since restarted, holds it without this process ever having served it.
+    const delta =
+      !unchanged && body.instance?.acceptsDelta === true && typeof activeDigest === "string"
+        ? ctx.app.gatewayConfig.deltaFor(environment, instance.targetId, activeDigest, config)
+        : null;
+    ctx.app.gatewayConfig.remember(environment, instance.targetId, config);
     const quotaAggregates = ctx.app.quota.aggregatesFor(environment);
     const response: PollResponse = {
       wireVersion: CONFIG_VERSION,
       unchanged,
       digest: config.digest,
       acceptedWindows: accepted,
-      ...(unchanged ? {} : { config }),
+      ...(unchanged ? {} : delta ? { delta } : { config }),
       // Sent even when nothing changed: an idle instance still needs the fleet's counts, because
       // the other instances have been counting.
       ...(quotaAggregates.length > 0 ? { quotaAggregates } : {}),
     };
     // Canonical body, so the bytes served and the digest inside them always agree.
-    return new Response(pollBody(response), {
+    const text = pollBody(response);
+    const { delivery } = ctx.app.gatewayConfig;
+    if (delta) {
+      delivery.delta += 1;
+      delivery.deltaBytes += text.length;
+    } else if (!unchanged) {
+      delivery.full += 1;
+      delivery.fullBytes += text.length;
+    }
+    return new Response(text, {
       headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
     });
   });
@@ -321,6 +349,16 @@ export function registerGatewayRoutes(router: Router): void {
     const version = ctx.app.db
       .query<{ v: number }, []>("SELECT MAX(version) AS v FROM schema_version")
       .get();
-    return json({ ok: true, schemaVersion: version?.v ?? 0, wireVersion: CONFIG_VERSION });
+    // The incremental build's comparisons with the full one (incremental-config): a mismatch is a
+    // defect that has already been corrected for, and this is where an operator sees it happened.
+    // Counts only: this endpoint is public, and the detail names resources; it is in the log.
+    const { mode, checks, mismatches, lastMismatchAt } = ctx.app.gatewayConfig.verification;
+    return json({
+      ok: true,
+      schemaVersion: version?.v ?? 0,
+      wireVersion: CONFIG_VERSION,
+      configVerification: { mode, checks, mismatches, lastMismatchAt },
+      configDelivery: ctx.app.gatewayConfig.delivery,
+    });
   });
 }

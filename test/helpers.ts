@@ -60,6 +60,10 @@ export function makeCp(overrides: Record<string, unknown> = {}): TestCp {
     // below drives. A test that wants the local or OIDC provider overrides this.
     authProviders: ["dev"],
     port: 0,
+    // Every incremental gateway document is compared with a build from scratch, and a difference
+    // fails the test that caused it — so the whole suite holds the two to the same answer
+    // (incremental-config).
+    configVerify: "always",
     ...overrides,
   });
   // Reassigned by `restart()`, so everything below reads the *current* process rather than
@@ -176,6 +180,8 @@ export interface PollOptions {
   /** An older gateway build, for the version-skew half of plan §10. Defaults to this build's. */
   wireVersion?: number;
   activationBlocked?: string | null;
+  /** Ask for a delta against `activeDigest` (incremental-config). */
+  acceptsDelta?: boolean;
 }
 
 /** The instance protocol as a test helper: one bidirectional round trip (deviation D11). */
@@ -194,6 +200,7 @@ export async function poll(cp: TestCp, options: PollOptions = {}) {
         ...(options.activationBlocked === undefined
           ? {}
           : { activationBlocked: options.activationBlocked }),
+        ...(options.acceptsDelta ? { acceptsDelta: true } : {}),
       },
       telemetry: options.telemetry ?? { droppedSeries: 0, droppedWindows: 0, windows: [] },
     },

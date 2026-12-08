@@ -243,6 +243,21 @@ export interface CpConfig {
   dashboardDefaultSinceMin: number;
   /** Where per-request access logs are read from. The control plane never stores them. */
   logs: LogsConfig;
+  /**
+   * How often the incremental gateway document is compared with a build from scratch
+   * (incremental-config, `gateway-config-cache.ts`). `periodic` compares the first build of every
+   * `configVerifyIntervalSec`; `always` compares every build and is what the tests run; `off` is for
+   * a benchmark and nothing else.
+   */
+  configVerify: "always" | "periodic" | "off";
+  configVerifyIntervalSec: number;
+}
+
+function verifyModeFromEnv(): CpConfig["configVerify"] {
+  // Empty is unset, as it is for the integers: compose passes every variable, set or not.
+  const raw = (process.env.CONFIG_VERIFY || "periodic").trim();
+  if (raw === "always" || raw === "periodic" || raw === "off") return raw;
+  throw new Error(`CONFIG_VERIFY: expected "always", "periodic" or "off", got "${raw}"`);
 }
 
 /**
@@ -584,6 +599,8 @@ export function loadConfig(overrides: Partial<CpConfig> = {}): CpConfig {
     maxEgressDenyRules: intFromEnv("MAX_EGRESS_DENY_RULES", DEFAULT_MAX_DENY_RULES),
     dashboardDefaultSinceMin: intFromEnv("DASHBOARD_DEFAULT_SINCE_MIN", 1440),
     logs: readLogs(),
+    configVerify: verifyModeFromEnv(),
+    configVerifyIntervalSec: intFromEnv("CONFIG_VERIFY_INTERVAL_SEC", 600),
     ...overrides,
   };
 
@@ -597,6 +614,10 @@ export function loadConfig(overrides: Partial<CpConfig> = {}): CpConfig {
   // locked out of the control, with nothing saying why.
   if (config.maxEgressDenyRules < 1) throw new Error("MAX_EGRESS_DENY_RULES: expected at least 1");
   if (config.dashboardDefaultSinceMin < 1) throw new Error("DASHBOARD_DEFAULT_SINCE_MIN: expected at least 1");
+  // Zero would compare on every build — `always` by another name, at a full build's cost per poll.
+  if (config.configVerifyIntervalSec < 1) {
+    throw new Error('CONFIG_VERIFY_INTERVAL_SEC: expected at least 1; use CONFIG_VERIFY=always to compare every build');
+  }
   if (config.promotionChain.length === 0) throw new Error("PROMOTION_CHAIN: expected at least one environment");
   const chainSet = new Set(config.promotionChain);
   if (chainSet.size !== config.promotionChain.length) {

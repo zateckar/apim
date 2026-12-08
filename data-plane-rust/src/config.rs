@@ -1583,8 +1583,30 @@ impl WireRoute {
         let op = artifact
             .operations
             .get(&binding.id)
-            .filter(|op| matches!(op.state.as_str(), "ok" | "no-schema"))
             .ok_or("unsupported operation metadata")?;
+        // An operation the compiler could not validate — no schema, or a schema it refused, such as
+        // a `$ref` that resolves nowhere — is served unvalidated, as the Bun gateway serves it
+        // (data-plane-gateway spec, "An operation has no schema"). Refusing it instead held back
+        // the whole estate under APIM_RUST_REQUIRE_FULL_COVERAGE: one petstore operation with an
+        // unresolvable error schema kept alpha's Rust gateway from ever activating (2026-12-08).
+        match op.state.as_str() {
+            "ok" => {}
+            "no-schema" | "unsupported-schema" => {
+                return Ok(OperationRules {
+                    subscriber_limits,
+                    cache,
+                    parameters: Parameters::default(),
+                    validate_request: None,
+                    response: None,
+                    warn_request: None,
+                    request_sampling: None,
+                    warn_parameters: false,
+                    request_required: false,
+                    stream_request: true,
+                })
+            }
+            _ => return Err("unsupported operation metadata"),
+        }
         if self.kind == "soap" && artifact.kind == "xsd-set" {
             let xsd = artifact.xsd.as_ref().ok_or("missing XSD bundle")?;
             let input = op

@@ -802,7 +802,9 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
             "template":{"state":"no-schema"},
             "literal":{"state":"ok","request":{"required":true,"content":{"application/json":"text"}}},
             "read":{"state":"no-schema"},
-            "head":{"state":"no-schema"}
+            "head":{"state":"no-schema"},
+            "lenient":{"state":"unsupported-schema",
+                "reason":"application/json: \"$ref\" is not supported — \"#/components/schemas/Error1\" does not resolve inside the document"}
         }
     }).to_string();
     let hash = format!("sha256:{:x}", Sha256::digest(artifact.as_bytes()));
@@ -822,6 +824,7 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
                 "headers.response":{"set":{"X-Policy":"original"}},
                 "timeoutMs":1000,
                 "operations[\"literal\"].validate":{"request":"blocking"},
+                "operations[\"lenient\"].validate":{"request":"blocking","response":"blocking"},
                 "operations[\"head\"].timeoutMs":10,
                 "validate":{"request":"disabled","response":"disabled","body":true,
                     "always":{"maxBodyBytes":512,"maxDepth":8,"contentType":["application/json"],
@@ -829,6 +832,7 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
             "backend":{"pool":[{"url":format!("http://{origin}/backend")}],"tls":{"mode":"verify"}},
             "operations":[{"id":"template","method":"POST","template":"/{value}"},
                 {"id":"literal","method":"POST","template":"/literal"},
+                {"id":"lenient","method":"POST","template":"/lenient"},
                 {"id":"read","method":"GET","template":"/slow"},
                 {"id":"head","method":"HEAD","template":"/slow"}],
             "artifacts":[{"kind":"json-schema","digest":hash}]}]});
@@ -999,6 +1003,22 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
         );
     }
     assert_eq!(calls.load(Relaxed), 0);
+    // An operation the control plane could not compile a schema for is served unvalidated, and
+    // does not count against full coverage: phase 0 above was ready with it in the estate.
+    let mut lenient = send(
+        &requester,
+        address,
+        "POST",
+        "/rest/lenient",
+        Some("good+key"),
+        r#"{"name":42}"#,
+    )
+    .await;
+    assert_eq!(lenient.status(), Status::OK);
+    assert_eq!(
+        collect(lenient.body_mut(), 4096, true).await.unwrap(),
+        "/backend/rest/lenient"
+    );
     assert_eq!(
         send(
             &requester,
@@ -1117,7 +1137,7 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
         .status(),
         Status::UNAUTHORIZED
     );
-    assert_eq!(calls.load(Relaxed), 6);
+    assert_eq!(calls.load(Relaxed), 7);
     polls.abort();
     gateway_server.abort();
     control_server.abort();

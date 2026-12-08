@@ -292,6 +292,17 @@ The gateway SHALL activate supported REST, SOAP 1.1 and 1.2 document/literal, MC
 - **THEN** the gateway SHALL admit the declared operations and apply their configured policies and structural limits
 - **AND** an absent artifact for an operation requiring a schema SHALL remain a coverage failure
 
+#### Scenario: The control plane could not compile an operation's schema
+
+- **GIVEN** a schema artifact that marks an operation `unsupported-schema` or `no-schema`, for example
+  because a `$ref` in its contract resolves nowhere
+- **WHEN** a `validate` unit applies to that operation, at route or operation scope
+- **THEN** the gateway SHALL serve the operation without schema validation, as the data-plane
+  gateway's "An operation has no schema" requires, and with its other policies applied
+- **AND** the operation SHALL NOT count as unsupported, so it never holds back activation of an
+  estate under full coverage
+- **AND** an operation state the gateway does not recognise SHALL remain a coverage failure
+
 #### Scenario: An operation uses a supported contract
 
 - **GIVEN** a REST operation with open or closed JSON objects, typed additional properties, nullable typed values, arrays with item count bounds, or numeric bounds and multiples

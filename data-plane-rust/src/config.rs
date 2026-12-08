@@ -33,7 +33,10 @@ use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{Arc, Weak, atomic::AtomicUsize},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
@@ -103,6 +106,32 @@ pub struct Settings {
     pub access_log_keep: usize,
     #[serde(default)]
     pub server_timing: bool,
+}
+
+impl Settings {
+    /// The settings this gateway enforces, under the names the fleet gives them
+    /// (`shared/gateway-settings.ts`), for `/healthz`. A setting this build does not enforce is
+    /// left out rather than reported as in force: `validateQueueDepth` and `artifactCacheMaxBytes`
+    /// have no Rust counterpart yet (openspec data-plane-gateway, Gateway settings in force).
+    pub fn in_force(&self) -> Value {
+        json!({
+            "maxConcurrentRequests": self.max_concurrent_requests,
+            "maxConcurrentUpgrades": self.max_concurrent_upgrades,
+            "maxBodyBytes": self.max_body_bytes,
+            "blockingBufferBudgetBytes": self.blocking_buffer_budget_bytes,
+            "validatePoolSize": self.validate_pool_size,
+            "responseCacheMaxEntries": self.response_cache_max_entries,
+            "responseCacheMaxBytes": self.response_cache_max_bytes,
+            "jwksMinRefetchSec": self.jwks_min_refetch_sec,
+            "telemetry": self.telemetry,
+            "telemetryMaxSeries": self.telemetry_max_series,
+            "telemetryMaxWindowsPerReport": self.telemetry_max_windows_per_report,
+            "accessLog": self.access_log,
+            "accessLogMaxBytes": self.access_log_max_bytes,
+            "accessLogKeep": self.access_log_keep,
+            "serverTiming": self.server_timing,
+        })
+    }
 }
 
 fn default_telemetry_series() -> usize {
@@ -1763,6 +1792,36 @@ impl Snapshot {
         self.total == self.supported && self.unsupported_operations == 0
     }
 
+    /// The number of subscriptions this document grants, for `/healthz`.
+    pub fn subscription_count(&self) -> usize {
+        self.subscription_ids().len()
+    }
+
+    /// The breakers of this document's origins that are not closed, for `/healthz`: the same list
+    /// the Bun gateway reports (`shared/backend.ts`, `CircuitBreaker.snapshot`). A breaker shared by
+    /// several routes is listed once.
+    pub fn open_breakers(&self) -> Vec<Value> {
+        let mut seen = HashSet::new();
+        let mut open = Vec::new();
+        for route in self.routes.values().flat_map(HashMap::values) {
+            let Ok(rules) = &route.rules else {
+                continue;
+            };
+            for origin in &rules.origins {
+                let Some(breaker) = &origin.breaker else {
+                    continue;
+                };
+                if !seen.insert(Arc::as_ptr(breaker)) {
+                    continue;
+                }
+                if let Some(state) = breaker.open_state() {
+                    open.push(json!({"key": origin.uri.to_string(), "state": state}));
+                }
+            }
+        }
+        open
+    }
+
     pub fn route(&self, host: &str, path: &str) -> Option<&Route> {
         let exact = self.routes.get(host);
         let wildcard = self.routes.get("*");
@@ -1826,6 +1885,117 @@ fn refused_before_apply(error: &ControlError) -> bool {
     }
 }
 
+/// What the control loop has learned, read by `/healthz` on the request side. The Bun gateway keeps
+/// the same facts on its config client (`lastPollAt`, `lastError`, `activationBlocked`,
+/// `decommissioned`), and the split is the same one: a control plane that cannot be reached is an
+/// error to report, and only a document this gateway refused is a block the poll carries.
+#[derive(Default)]
+pub struct PollStatus {
+    last_poll_at: Mutex<Option<time::OffsetDateTime>>,
+    last_error: Mutex<Option<String>>,
+    refusal: Mutex<Option<String>>,
+    decommissioned: AtomicBool,
+    stale_after: Mutex<Option<Duration>>,
+}
+
+/// The fields `/healthz` reads from a [`PollStatus`], taken together.
+pub struct PollView {
+    pub last_poll_at: Option<String>,
+    pub stale: bool,
+    pub decommissioned: bool,
+    pub last_error: Option<String>,
+    pub refusal: Option<String>,
+}
+
+impl PollStatus {
+    /// The poll interval, from which "stale" is judged: three intervals, and at least ten seconds,
+    /// as the Bun gateway judges it (`data-plane/src/server.ts`, `health`).
+    pub fn set_interval(&self, interval: Duration) {
+        if let Ok(mut stale_after) = self.stale_after.lock() {
+            *stale_after = Some((interval * 3).max(Duration::from_secs(10)));
+        }
+    }
+
+    /// The document this gateway refused, which the next poll reports as `activationBlocked`.
+    pub fn refusal(&self) -> Option<String> {
+        self.refusal.lock().ok()?.clone()
+    }
+
+    pub fn view(&self) -> PollView {
+        let last = self.last_poll_at.lock().ok().and_then(|at| *at);
+        let stale_after = self
+            .stale_after
+            .lock()
+            .ok()
+            .and_then(|after| *after)
+            .unwrap_or(Duration::from_secs(10));
+        let stale = last.is_none_or(|at| {
+            time::OffsetDateTime::now_utc() - at > time::Duration::try_from(stale_after).unwrap_or(time::Duration::MAX)
+        });
+        PollView {
+            last_poll_at: last.and_then(|at| {
+                at.format(&time::format_description::well_known::Rfc3339).ok()
+            }),
+            stale,
+            decommissioned: self.decommissioned.load(Relaxed),
+            last_error: self.last_error.lock().ok().and_then(|error| error.clone()),
+            refusal: self.refusal(),
+        }
+    }
+
+    /// A poll the control plane answered with a document, or with nothing to change.
+    fn settled(&self) {
+        self.answered();
+        self.decommissioned.store(false, Relaxed);
+        self.set(&self.last_error, None);
+        self.set(&self.refusal, None);
+    }
+
+    /// The control plane revoked this instance's token.
+    fn revoked(&self) {
+        self.answered();
+        self.decommissioned.store(true, Relaxed);
+        self.set(&self.last_error, Some("instance token rejected".to_owned()));
+    }
+
+    /// A delta this gateway could not reproduce: not a block, the whole document is asked for.
+    fn delta_refused(&self, reason: &str) {
+        self.answered();
+        self.set(&self.last_error, Some(reason.to_owned()));
+    }
+
+    /// A document this gateway refused. It keeps serving what it had, and says why on every poll.
+    fn refused(&self, reason: &str) {
+        self.answered();
+        self.set(&self.last_error, Some(reason.to_owned()));
+        self.set(&self.refusal, Some(reason.to_owned()));
+    }
+
+    /// The control plane could not be reached, or answered with an HTTP error. An HTTP status is
+    /// the control plane answering, so it counts as a poll; a transport failure does not.
+    fn unreachable(&self, reason: &str) {
+        let answered = reason
+            .split(' ')
+            .next()
+            .and_then(|code| code.parse::<u16>().ok())
+            .is_some_and(|code| (100..600).contains(&code));
+        if answered {
+            self.answered();
+        }
+        self.set(&self.last_error, Some(reason.to_owned()));
+    }
+
+    fn answered(&self) {
+        self.set(&self.last_poll_at, Some(time::OffsetDateTime::now_utc()));
+    }
+
+    fn set<T>(&self, slot: &Mutex<T>, value: T) {
+        if let Ok(mut slot) = slot.lock() {
+            *slot = value;
+        }
+    }
+}
+
 pub struct Control {
     pub url: String,
     pub token: HeaderValue,
@@ -1833,6 +2003,11 @@ pub struct Control {
     pub run_id: String,
     client: ControlClient,
     started_at: String,
+    /// Shared with the request side (`/healthz`); see [`PollStatus`].
+    status: Arc<PollStatus>,
+    /// Set once the control plane has answered a poll with a body, so a failure after that point is
+    /// a document refused, and a failure before it is only the control plane being unreachable.
+    answered: bool,
     artifacts: HashMap<String, Arc<ArtifactEntry>>,
     route_concurrency: HashMap<String, Arc<AtomicUsize>>,
     route_streams: HashMap<String, Weak<AtomicUsize>>,
@@ -1893,7 +2068,14 @@ impl Control {
             report_windows: default_telemetry_windows(),
             held: None,
             want_full: false,
+            status: Arc::default(),
+            answered: false,
         }
+    }
+
+    /// The poll outcome, shared with the request side before the control loop takes this value.
+    pub fn status(&self) -> Arc<PollStatus> {
+        self.status.clone()
     }
 
     /// Whether a trusted proxy or a direct-TLS client CA verifies client certificates here; the
@@ -2079,7 +2261,32 @@ impl Control {
         Ok(material)
     }
 
+    /// One poll. The outcome is recorded on the [`PollStatus`] that `/healthz` reads. Only a
+    /// document this gateway refused, or the coverage it lacks, is reported back as
+    /// `activationBlocked`; an unreachable control plane is an error, not a block (`lastError`).
     pub async fn poll(
+        &mut self,
+        digest: &str,
+        requests_total: usize,
+        blocked: Option<&str>,
+    ) -> Result<Option<Snapshot>, ControlError> {
+        self.answered = false;
+        let refusal = self.status.refusal();
+        let blocked = blocked.map(str::to_owned).or(refusal);
+        let outcome = self
+            .poll_document(digest, requests_total, blocked.as_deref())
+            .await;
+        match &outcome {
+            Ok(_) => self.status.settled(),
+            Err(ControlError::Revoked) => self.status.revoked(),
+            Err(ControlError::Resync(reason)) => self.status.delta_refused(reason),
+            Err(ControlError::Retry(reason)) if self.answered => self.status.refused(reason),
+            Err(ControlError::Retry(reason)) => self.status.unreachable(reason),
+        }
+        outcome
+    }
+
+    async fn poll_document(
         &mut self,
         digest: &str,
         requests_total: usize,
@@ -2129,6 +2336,8 @@ impl Control {
             self.counters.restore_deltas(&deltas);
         }
         let bytes = fetched?;
+        // The control plane answered with a body: from here on a failure is a document refused.
+        self.answered = true;
         let envelope: Envelope<'_> = serde_json::from_slice(&bytes).map_err(ControlError::retry)?;
         if let (Some((telemetry, _)), Some(report)) = (&self.telemetry, report) {
             telemetry.acknowledge(report, &envelope.accepted_windows);

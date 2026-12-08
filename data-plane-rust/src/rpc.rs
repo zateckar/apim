@@ -1,5 +1,6 @@
 use crate::{
     Body, problem, problem_detail, response, soap_fault,
+    exchange::{ValidationDetail, mark_gateway_error},
     validation::{Issues, SoapVersion},
 };
 use hyper::{
@@ -135,7 +136,23 @@ impl Errors<'_> {
             detail
         };
         let title = status.canonical_reason().unwrap_or("Denied");
-        match self.format {
+        // The findings for the access line's `validation.failed` record (exchange.rs). A 502 is the
+        // backend's response being checked; anything else is the caller's request.
+        let finding = ValidationDetail {
+            schema: if status == Status::BAD_GATEWAY {
+                "response"
+            } else {
+                "request"
+            },
+            issues: issues
+                .items
+                .iter()
+                .take(5)
+                .filter_map(|item| serde_json::to_value(item).ok())
+                .collect(),
+            truncated: issues.truncated,
+        };
+        let reply = match self.format {
             ErrorFormat::JsonRpc => self.rpc_reply(status, code(status), &detail, Some(issues)),
             ErrorFormat::Soap(soap) => soap_fault(status, soap, &detail, self.request_id),
             ErrorFormat::Problem => response(
@@ -146,30 +163,39 @@ impl Errors<'_> {
                 .to_string()
                 .into(),
             ),
-        }
+        };
+        let mut reply = mark_gateway_error(reply, status, &detail);
+        reply.extensions_mut().insert(finding);
+        reply
     }
 
     pub fn problem(&self, status: Status, message: &'static str) -> Response<Body> {
-        match self.format {
+        let response = match self.format {
             ErrorFormat::JsonRpc => self.rpc(status, code(status), message),
             ErrorFormat::Soap(soap) => soap_fault(status, soap, message, self.request_id),
             ErrorFormat::Problem => problem(status, message),
-        }
+        };
+        mark_gateway_error(response, status, message)
     }
 
     pub fn detail(&self, status: Status, message: &str) -> Response<Body> {
-        match self.format {
+        let response = match self.format {
             ErrorFormat::JsonRpc => self.rpc(status, code(status), message),
             ErrorFormat::Soap(soap) => soap_fault(status, soap, message, self.request_id),
             ErrorFormat::Problem => problem_detail(status, message),
-        }
+        };
+        mark_gateway_error(response, status, message)
     }
 
     pub fn rpc(&self, status: Status, code: i32, message: &str) -> Response<Body> {
         if !matches!(self.format, ErrorFormat::JsonRpc) {
             return self.detail(status, message);
         }
-        self.rpc_reply(status, code, message, None)
+        mark_gateway_error(
+            self.rpc_reply(status, code, message, None),
+            status,
+            message,
+        )
     }
 
     fn rpc_reply(

@@ -76,8 +76,56 @@ impl HttpBody for RequestBody {
     }
 }
 
+/// The sentence the gateway wrote for a response it produced itself. Carried to the access log in
+/// a response extension, because the error writers are not given the exchange; `observe` reads it
+/// (`rpc::Errors` and the gateway's own problem responses set it for every 5xx they write).
+#[derive(Clone)]
+pub struct GatewayDetail(pub String);
+
+/// The findings behind a rejection the gateway answered, for the `validation.failed` line. Set by
+/// the error writer that rejected, for the same reason as `GatewayDetail`.
+#[derive(Clone)]
+pub struct ValidationDetail {
+    pub schema: &'static str,
+    pub issues: Vec<Value>,
+    pub truncated: bool,
+}
+
+/// Marks a 5xx the gateway wrote itself with the sentence it wrote, so the access line can say
+/// why. A 4xx is the caller's and is not marked.
+pub fn mark_gateway_error(
+    mut response: hyper::Response<Body>,
+    status: Status,
+    message: &str,
+) -> hyper::Response<Body> {
+    if status.is_server_error() {
+        response
+            .extensions_mut()
+            .insert(GatewayDetail(message.to_owned()));
+    }
+    response
+}
+
+/// A transport error and its causes, in words, for the access line's `error`: the same shape the
+/// Bun gateway writes (`data-plane/src/pipeline/proxy.ts`), with the backend origin appended by the
+/// caller. A TLS failure usually arrives as a wrapper whose `source` is the reason.
+pub fn error_text(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        text.push_str(": ");
+        text.push_str(&next.to_string());
+        cause = next.source();
+    }
+    text
+}
+
 struct LogContext {
     permit: mpsc::OwnedPermit<Line>,
+    /// The same queue, for the lines a request writes besides its own (`validation.failed`).
+    sender: mpsc::Sender<Line>,
+    errors: Arc<AtomicUsize>,
+    environment: String,
     values: Value,
     max_bytes: usize,
     keep: usize,
@@ -162,6 +210,10 @@ pub struct Exchange {
     backend: Option<(Instant, Option<Duration>, Option<Status>)>,
     origin: Option<String>,
     failure: Option<&'static str>,
+    /// What the last failed backend attempt, or the timeout, says in words (`error_text`).
+    transport: Option<String>,
+    /// The sentence of the 5xx the gateway wrote for this request, if it wrote one.
+    gateway: Option<String>,
     duration: Duration,
     stream_note: Option<&'static str>,
     event_end: Option<Arc<OnceLock<&'static str>>>,
@@ -191,6 +243,8 @@ impl Exchange {
             backend: None,
             origin: None,
             failure: None,
+            transport: None,
+            gateway: None,
             duration: Duration::ZERO,
             stream_note: None,
             event_end: None,
@@ -202,6 +256,7 @@ impl Exchange {
 
     pub fn enable_log(
         &mut self,
+        log: &access_log::Log,
         permit: mpsc::OwnedPermit<Line>,
         request: &hyper::Request<Incoming>,
         id: LogIdentity<'_>,
@@ -223,11 +278,29 @@ impl Exchange {
         }
         self.log = Some(LogContext {
             permit,
+            sender: log.sender(),
+            errors: log.errors.clone(),
+            environment: id.environment.to_owned(),
             values,
             max_bytes: limits.0,
             keep: limits.1,
             trace,
         });
+    }
+
+    /// What a failed backend attempt says, in words, for `error` and for the body of a 5xx it
+    /// became. The last attempt's words stand, as they do in the Bun gateway.
+    pub fn transport_reason(&mut self, text: String) {
+        self.transport = Some(text);
+    }
+
+    /// A backend that did not answer within `after`, in the words a transport failure uses.
+    pub fn backend_timeout(&mut self, after: Duration) {
+        let origin = self.origin.as_deref().unwrap_or("unknown");
+        self.transport = Some(format!(
+            "the backend did not respond within {}ms (backend {origin})",
+            after.as_millis()
+        ));
     }
 
     pub fn request_body(&mut self, body: Incoming) -> RequestBody {
@@ -346,7 +419,11 @@ impl Exchange {
         self.backend
             .get_or_insert_with(|| (Instant::now(), None, None));
         if self.log.is_some() {
-            self.origin = uri.authority().map(|value| value.to_string());
+            // The origin as Bun writes it (`scheme://authority`), so the two gateways' lines agree.
+            self.origin = match (uri.scheme_str(), uri.authority()) {
+                (Some(scheme), Some(authority)) => Some(format!("{scheme}://{authority}")),
+                (_, authority) => authority.map(|value| value.to_string()),
+            };
         }
     }
 
@@ -368,6 +445,12 @@ impl Exchange {
             && elapsed.is_none()
         {
             *elapsed = Some(start.elapsed());
+        }
+        if let Some(detail) = response.extensions().get::<GatewayDetail>() {
+            self.gateway = Some(detail.0.clone());
+        }
+        if let Some(detail) = response.extensions().get::<ValidationDetail>() {
+            self.validation_line(detail);
         }
         if self.server_timing {
             let backend = self.backend.and_then(|(_, elapsed, _)| elapsed);
@@ -426,6 +509,36 @@ fn ms(duration: Duration) -> f64 {
 }
 
 impl Exchange {
+    /// One `validation.failed` line for a rejection the gateway answered (design section 5.1). It
+    /// is written beside the request's own line, not instead of it, and the payload is not in it:
+    /// a request body routinely carries personal data, and the findings name where it was wrong.
+    /// Sent without waiting; a full queue counts the line as a sink error and the request goes on.
+    fn validation_line(&self, detail: &ValidationDetail) {
+        let Some(log) = self.log.as_ref() else {
+            return;
+        };
+        let route = self.route.as_deref();
+        let value = json!({
+            "ts": telemetry::timestamp(OffsetDateTime::now_utc()), "event": "validation.failed",
+            "requestId": log.values["requestId"].clone(), "mode": "blocking", "outcome": "rejected",
+            "schema": detail.schema, "resourceId": route.map(|route| &route.id),
+            "resourceName": route.and_then(|route| route.name.as_deref()),
+            "apiVersion": route.and_then(|route| route.version.as_deref()),
+            "rev": route.and_then(|route| route.rev), "revisionId": Value::Null,
+            "environment": log.environment, "operationId": self.operation,
+            "subscriptionId": (!self.subscription.is_empty()).then_some(&self.subscription),
+            "applicationId": self.application, "errors": detail.issues, "truncated": detail.truncated,
+        });
+        let line = Line {
+            value,
+            max_bytes: log.max_bytes,
+            keep: log.keep,
+        };
+        if log.sender.try_send(line).is_err() {
+            log.errors.fetch_add(1, Relaxed);
+        }
+    }
+
     fn finish(
         &mut self,
         completed: bool,
@@ -479,12 +592,24 @@ impl Exchange {
             .saturating_add(stream_input);
         if let Some(mut log) = self.log.take() {
             let values = log.values.as_object_mut().expect("log object");
+            // Why the request failed, in words. Only for a failed request: a retry that succeeded
+            // must not leave the first attempt's error on a 200 line.
+            let failed = self.status.is_server_error()
+                || (!self.status.is_success() && self.failure.is_some());
+            let reason = failed
+                .then(|| {
+                    self.transport
+                        .clone()
+                        .or_else(|| self.gateway.clone())
+                        .or_else(|| self.failure.map(str::to_owned))
+                })
+                .flatten();
             let extra = json!({ "ts": telemetry::timestamp(at), "status": self.status.as_u16(), "backendStatus": backend_status,
                 "outcome": outcome, "resourceId": route.map(|route| &route.id), "resourceName": route.and_then(|route| route.name.as_deref()),
                 "apiVersion": route.and_then(|route| route.version.as_deref()), "rev": route.and_then(|route| route.rev),
                 "operationId": self.operation, "subscriptionId": (!self.subscription.is_empty()).then_some(&self.subscription), "applicationId": self.application,
                 "durationMs": ms(self.duration), "backendMs": backend.map(ms), "note": self.stream_note.or(error.then_some("response body interrupted")),
-                "error": self.failure.map(|cause| json!({"name":"GatewayFailure", "message":cause, "cause":cause, "backend":self.origin})),
+                "error": reason,
             });
             if let Value::Object(extra) = extra {
                 values.extend(extra);
@@ -494,7 +619,13 @@ impl Exchange {
                 values.insert("requestBody".into(), json!(body));
                 values.insert("requestBodyTruncated".into(), json!(truncated));
             }
-            if let Some(excerpt) = excerpt {
+            // A 5xx the gateway wrote carries its reason here whatever the capture window says: the
+            // reason is the gateway's own sentence, not the caller's data (data-plane-gateway).
+            let gateway_5xx = self.gateway.is_some() && self.status.is_server_error();
+            if let Some(sentence) = gateway_5xx.then(|| self.transport.as_ref().or(self.gateway.as_ref())).flatten() {
+                values.insert("responseBody".into(), json!(sentence));
+                values.insert("responseBodyTruncated".into(), json!(false));
+            } else if let Some(excerpt) = excerpt {
                 let (body, truncated) = excerpt.logged();
                 values.insert("responseBody".into(), json!(body));
                 values.insert("responseBodyTruncated".into(), json!(truncated));

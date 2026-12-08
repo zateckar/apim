@@ -852,6 +852,8 @@ mod tests {
             gzip_direct_output: false,
             write_stall: std::time::Duration::from_secs(30),
             in_flight: Arc::default(),
+            peak_in_flight: AtomicUsize::new(0),
+            poll: Arc::default(),
             requests_total: AtomicUsize::new(0),
             id: AtomicUsize::new(0),
             run_id: "mtls".into(),

@@ -71,6 +71,13 @@ impl Log {
         ))
     }
 
+    /// A second way into the queue, for lines a request writes besides its own: the
+    /// `validation.failed` records (`exchange::Exchange::observe`). Those are sent without
+    /// waiting, and a full queue counts them as sink errors rather than delaying the request.
+    pub fn sender(&self) -> mpsc::Sender<Line> {
+        self.sender.clone()
+    }
+
     /// Reserves a queue slot for one line. A stalled sink (a full disk, a blocked stdout pipe)
     /// must not park every request ahead of the instance concurrency limit, so a full queue waits
     /// briefly and then drops the line, counting it as a sink error.

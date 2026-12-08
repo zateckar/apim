@@ -217,6 +217,20 @@ impl Cache {
         self.max_entries > 0 && self.max_bytes > 0
     }
 
+    /// The occupancy `/healthz` reports under `responseCache`. Hits and misses are not counted
+    /// here, so the Rust body omits the Bun gateway's `hits` and `misses`.
+    pub fn stats(&self) -> serde_json::Value {
+        let (entries, bytes) = self
+            .entries
+            .lock()
+            .map(|entries| (entries.data.len(), entries.bytes))
+            .unwrap_or_default();
+        serde_json::json!({
+            "entries": entries, "bytes": bytes,
+            "maxEntries": self.max_entries, "maxBytes": self.max_bytes,
+        })
+    }
+
     pub fn get(&self, key: &CacheKey) -> Option<Response<Body>> {
         let mut entries = self.entries.lock().ok()?;
         let entry = entries.remove(key)?;

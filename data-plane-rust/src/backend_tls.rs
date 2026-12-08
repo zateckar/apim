@@ -164,16 +164,23 @@ pub(crate) struct SecureBackend {
 }
 
 impl SecureBackend {
-    pub async fn request(&self, req: Request<Body>) -> Result<Response<Incoming>, Failure> {
+    /// `detail` receives what the failure says, in words, for the access log: the TLS or
+    /// connection error and its causes (`exchange::error_text`). The caller adds the origin.
+    pub async fn request(
+        &self,
+        req: Request<Body>,
+        detail: &mut Option<String>,
+    ) -> Result<Response<Incoming>, Failure> {
         if self
             .expires
             .is_some_and(|expiry| OffsetDateTime::now_utc() >= expiry)
         {
+            *detail = Some("the backend client certificate has expired".into());
             return Err(Failure::Transport);
         }
-        self.client
-            .request(req)
-            .await
-            .map_err(|_| Failure::Transport)
+        self.client.request(req).await.map_err(|error| {
+            *detail = Some(crate::exchange::error_text(&error));
+            Failure::Transport
+        })
     }
 }

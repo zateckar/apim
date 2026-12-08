@@ -41,7 +41,7 @@ use client_mtls::CertificateHeaders;
 use config::{
     Control, ControlClient, ControlError, OperationRules, RouteRules, Settings, Snapshot,
 };
-use exchange::{Exchange, LogIdentity, RequestBody};
+use exchange::{Exchange, LogIdentity, RequestBody, mark_gateway_error};
 use flate2::bufread::{MultiGzDecoder, ZlibDecoder};
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use hyper::{
@@ -63,7 +63,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{
             AtomicBool, AtomicUsize,
             Ordering::{Relaxed, SeqCst},
@@ -74,7 +74,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::TcpListener,
+    net::{TcpListener, TcpSocket},
     signal::unix::{SignalKind, signal},
     sync::watch,
     task::JoinSet,
@@ -581,10 +581,14 @@ struct Gateway {
     /// `APIM_RUST_WRITE_STALL_MS`: how long a client may accept no response byte.
     write_stall: Duration,
     in_flight: Arc<AtomicUsize>,
+    peak_in_flight: AtomicUsize,
     requests_total: AtomicUsize,
     id: AtomicUsize,
     run_id: String,
     name: String,
+    /// The control loop's outcome for `/healthz` (`lastPollAt`, `lastError`, ...); see
+    /// [`config::PollStatus`]. Shared with the poll task, which writes it.
+    poll: Arc<config::PollStatus>,
     log: Option<access_log::Log>,
     telemetry: Arc<telemetry::Telemetry>,
     client: Client,
@@ -751,7 +755,8 @@ impl Gateway {
     }
 
     async fn poll(&self, mut control: Control, interval: Duration) {
-        let mut last_error = None;
+        self.poll.set_interval(interval);
+        let mut reported: Option<String> = None;
         let mut can_restore = true;
         // The control plane learns of an activation only from the digest the next poll reports,
         // and operations and subscriptions waiting on the fleet wait for that report. So the poll
@@ -762,30 +767,22 @@ impl Gateway {
             let mut next = interval;
             let active = self.active.load_full();
             let digest = active.as_ref().map_or("", |cfg| &cfg.digest);
-            let coverage = active
-                .as_ref()
-                .filter(|cfg| self.require_full_coverage && !cfg.complete())
-                .map(|cfg| {
-                    format!(
-                        "Rust coverage: {} unsupported routes, {} unsupported operations",
-                        cfg.total - cfg.supported,
-                        cfg.unsupported_operations
-                    )
-                });
-            let blocked = last_error.as_deref().or(coverage.as_deref());
+            let coverage = self.coverage_block(active.as_deref());
+            // Only coverage is a block the gateway chooses; a refused document and an unreachable
+            // control plane are reported through the poll itself (`config::PollStatus`).
             match control
-                .poll(digest, self.requests_total.load(Relaxed), blocked)
+                .poll(digest, self.requests_total.load(Relaxed), coverage.as_deref())
                 .await
             {
                 Ok(Some(snapshot)) => {
                     self.activate(snapshot, false);
                     can_restore = false;
-                    last_error = None;
+                    reported = None;
                     next = acknowledge;
                 }
                 Ok(None) => {
                     self.serving_from_cache.store(false, Relaxed);
-                    last_error = None;
+                    reported = None;
                 }
                 Err(ControlError::Revoked) => {
                     can_restore = false;
@@ -796,21 +793,20 @@ impl Gateway {
                         access.ready = false;
                     });
                     control.invalidate_cache().await;
-                    last_error = None;
+                    reported = None;
                 }
                 Err(ControlError::Resync(reason)) => {
                     // Not an outage and not a reason to restore from disk: what is serving is the
                     // last document that verified. The whole document is one poll away, so that
                     // poll goes out at once (incremental-config).
                     eprintln!("control plane poll: {reason}");
-                    last_error = Some(reason);
                     next = acknowledge;
                 }
                 Err(ControlError::Retry(reason)) => {
-                    if last_error.as_ref() != Some(&reason) {
+                    if reported.as_ref() != Some(&reason) {
                         eprintln!("control plane poll: {reason}");
                     }
-                    last_error = Some(reason);
+                    reported = Some(reason);
                     if can_restore {
                         can_restore = false;
                         match control.restore().await {
@@ -830,11 +826,47 @@ impl Gateway {
         }
     }
 
+    /// Why this gateway will not activate the document it holds, when that reason is coverage:
+    /// the Rust gateway lacks routes or operations the document has (`APIM_RUST_REQUIRE_FULL_COVERAGE`).
+    fn coverage_block(&self, snapshot: Option<&Snapshot>) -> Option<String> {
+        snapshot
+            .filter(|cfg| self.require_full_coverage && !cfg.complete())
+            .map(|cfg| {
+                format!(
+                    "Rust coverage: {} unsupported routes, {} unsupported operations",
+                    cfg.total - cfg.supported,
+                    cfg.unsupported_operations
+                )
+            })
+    }
+
     fn status(&self, snapshot: Option<&Snapshot>, ready: bool) -> Response<Body> {
         let eligible = snapshot.is_some_and(|cfg| !self.require_full_coverage || cfg.complete());
-        let mut result = json!({"ok":eligible,"routes":0,"configDigest":null,"process":process_stats(),
-            "link":{"runId":self.run_id},"runId":self.run_id,"requestsTotal":self.requests_total.load(Relaxed),
+        let poll = self.poll.view();
+        // The fields the Bun gateway's `/healthz` carries that a consumer relies on: the control
+        // plane's poll state, what this instance enforces, and the counters an operator reads first.
+        // Bun-runtime-only fields (heap, DNS cache) and Rust-absent ones (concurrency gauge, artifact
+        // cache) are not reported; see openspec/specs/data-plane-gateway/spec.md, "Health body".
+        let blocked = self.coverage_block(snapshot).or(poll.refusal);
+        let mut result = json!({"ok":eligible,"service":"data-plane","name":self.name,
+            "routes":0,"configDigest":null,"environment":snapshot.map(|cfg| cfg.environment.as_str()),
+            "subscriptions":snapshot.map_or(0, |cfg| cfg.subscription_count()),
+            "lastPollAt":poll.last_poll_at,"stale":poll.stale,"decommissioned":poll.decommissioned,
+            "lastError":poll.last_error,"activationBlocked":blocked,
+            "settings":snapshot.map(|cfg| cfg.settings.in_force()),
+            "telemetry":{"enabled":snapshot.is_none_or(|cfg| cfg.settings.telemetry)},
+            "streams":{"open":self.streams.load(Relaxed),
+                "maxTotal":snapshot.map(|cfg| cfg.settings.max_concurrent_upgrades)},
+            "quotaKeys":self.counters.quota_keys(),
+            "breakers":snapshot.map_or_else(Vec::new, |cfg| cfg.open_breakers()),
+            "responseCache":snapshot.map_or(Value::Null, |cfg| cfg.cache.stats()),
+            "runId":self.run_id,"link":{"runId":self.run_id},"requestsTotal":self.requests_total.load(Relaxed),
             "servingFromCache":self.serving_from_cache.load(Relaxed)});
+        let mut process = process_stats();
+        process["inFlight"] = json!(self.in_flight.load(Relaxed));
+        process["peakInFlight"] = json!(self.peak_in_flight.load(Relaxed));
+        process["served"] = json!(self.requests_total.load(Relaxed));
+        result["process"] = process;
         if let Some(config) = snapshot {
             result["routes"] = json!(config.total);
             result["supportedRoutes"] = json!(config.supported);
@@ -927,6 +959,7 @@ impl Gateway {
         {
             let ip = peer.client_ip(request.headers(), &self.trusted_proxies);
             observed.enable_log(
+                log,
                 permit,
                 &request,
                 LogIdentity {
@@ -1042,6 +1075,9 @@ impl Gateway {
             observed.outcome("instance-saturated");
             return problem(Status::SERVICE_UNAVAILABLE, "Gateway request limit");
         };
+        // `/healthz`'s peakInFlight: the high-water mark, read where a request takes its slot.
+        self.peak_in_flight
+            .fetch_max(self.in_flight.load(Relaxed), Relaxed);
         if route.deprecated {
             policy_headers.insert("deprecation", HeaderValue::from_static("true"));
             if let Some(sunset) = &route.sunset {
@@ -1999,7 +2035,15 @@ impl Gateway {
             let request = Request::from_parts(parts, body);
             observed.upstream_attempt(request.uri());
             let result = self
-                .proxy_origins(rules, request, upstream_path, query, has_body, deadline)
+                .proxy_origins(
+                    rules,
+                    request,
+                    upstream_path,
+                    query,
+                    has_body,
+                    deadline,
+                    observed,
+                )
                 .await?;
             observed.upstream_status(result.status());
             if let (Some(oauth), Some(grant)) = (oauth, grant) {
@@ -2161,6 +2205,7 @@ impl Gateway {
         query: Option<&str>,
         has_body: bool,
         deadline: Instant,
+        observed: &mut Exchange,
     ) -> Result<Response<Incoming>, Failure> {
         let can_retry = rules
             .retries
@@ -2171,7 +2216,7 @@ impl Gateway {
         // route was silently inert here while the reference gateway retried it (real-world run,
         // 2026-12-08: every transient 503 reached the caller).
         if rules.origins.len() == 1 && rules.origins[0].breaker.is_none() && can_retry.is_none() {
-            return self.send_upstream(rules, request).await;
+            return self.send_upstream(rules, request, observed).await;
         }
         let mut remaining = can_retry.map_or(1, |retry| retry.attempts + 1);
         let (parts, body) = request.into_parts();
@@ -2197,8 +2242,10 @@ impl Gateway {
             };
             let mut outbound = parts.clone();
             if index != 0 {
-                outbound.uri =
-                    upstream(&origin.uri, path, query).map_err(|_| Failure::Transport)?;
+                outbound.uri = upstream(&origin.uri, path, query).map_err(|_| {
+                    observed.transport_reason("the backend URI could not be formed".into());
+                    Failure::Transport
+                })?;
             }
             let request = Request::from_parts(
                 outbound,
@@ -2207,9 +2254,19 @@ impl Gateway {
             // Bound each attempt by the exchange deadline here, so a backend that accepts the
             // connection and never answers still counts as a breaker failure instead of being
             // dropped unsettled by the outer timeout.
-            let result = tokio::time::timeout_at(deadline, self.send_upstream(rules, request))
-                .await
-                .unwrap_or(Err(Failure::Timeout));
+            let attempt_started = Instant::now();
+            let attempted = tokio::time::timeout_at(
+                deadline,
+                self.send_upstream(rules, request, observed),
+            )
+            .await;
+            let result = match attempted {
+                Ok(result) => result,
+                Err(_) => {
+                    observed.backend_timeout(attempt_started.elapsed());
+                    Err(Failure::Timeout)
+                }
+            };
             let failed = match &result {
                 Ok(response) => rules
                     .retries
@@ -2235,23 +2292,31 @@ impl Gateway {
         last
     }
 
+    /// One attempt at one origin. The transport error, in words, goes to the exchange so the
+    /// access line can say why the backend failed (`error` on the line, `exchange::error_text`).
     async fn send_upstream(
         &self,
         rules: &RouteRules,
         request: Request<Body>,
+        observed: &mut Exchange,
     ) -> Result<Response<Incoming>, Failure> {
         if request.uri().scheme_str() == Some("https") {
-            return rules
+            let mut detail = None;
+            let result = rules
                 .secure
                 .as_ref()
                 .ok_or(Failure::Transport)?
-                .request(request)
+                .request(request, &mut detail)
                 .await;
+            if let Some(text) = detail {
+                observed.transport_reason(text);
+            }
+            return result;
         }
-        self.client
-            .request(request)
-            .await
-            .map_err(|_| Failure::Transport)
+        self.client.request(request).await.map_err(|error| {
+            observed.transport_reason(exchange::error_text(&error));
+            Failure::Transport
+        })
     }
 
     async fn finish(
@@ -2859,20 +2924,28 @@ fn response(code: Status, media: &'static str, bytes: Bytes) -> Response<Body> {
 }
 
 fn problem(code: Status, title: &'static str) -> Response<Body> {
-    response(
+    mark_gateway_error(
+        response(
+            code,
+            "application/problem+json",
+            json!({"status":code.as_u16(),"title":title})
+                .to_string()
+                .into(),
+        ),
         code,
-        "application/problem+json",
-        json!({"status":code.as_u16(),"title":title})
-            .to_string()
-            .into(),
+        title,
     )
 }
 
 fn problem_detail(code: Status, detail: &str) -> Response<Body> {
-    response(
+    mark_gateway_error(
+        response(
+            code,
+            "application/problem+json",
+            json!({"type":"about:blank","status":code.as_u16(),"title":code.canonical_reason().unwrap_or("Denied"),"detail":detail}).to_string().into(),
+        ),
         code,
-        "application/problem+json",
-        json!({"type":"about:blank","status":code.as_u16(),"title":code.canonical_reason().unwrap_or("Denied"),"detail":detail}).to_string().into(),
+        detail,
     )
 }
 
@@ -2989,10 +3062,75 @@ fn process_stats() -> Value {
         .unwrap_or(0);
     // POSIX sysconf requires no pointers or mutable process state.
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0);
-    json!({"cpuUserMs":user,"cpuSystemMs":system,"rssBytes":resident * page_size})
+    json!({"pid":std::process::id(),"cpuUserMs":user,"cpuSystemMs":system,"rssBytes":resident * page_size,
+        "uptimeSec":STARTED.elapsed().as_secs()})
+}
+
+/// When this process started, forced in `main` so `uptimeSec` counts from startup, not from the
+/// first health check. The Bun gateway reports `process.uptime()` in the same way.
+static STARTED: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+
+/// The settings the Bun gateway retired to the control plane (`shared/gateway-settings.ts`), with
+/// the variable each was read from. The document carries them now, so a variable still set here
+/// would look like a limit this gateway enforces when it does not.
+const RETIRED_SETTINGS: &[(&str, &str)] = &[
+    ("maxConcurrentRequests", "MAX_CONCURRENT_REQUESTS"),
+    ("maxConcurrentUpgrades", "MAX_CONCURRENT_UPGRADES"),
+    ("maxBodyBytes", "MAX_BODY_BYTES"),
+    ("blockingBufferBudgetBytes", "BLOCKING_BUFFER_BUDGET_BYTES"),
+    ("validatePoolSize", "VALIDATE_POOL_SIZE"),
+    ("validateQueueDepth", "VALIDATE_QUEUE_DEPTH"),
+    ("responseCacheMaxEntries", "RESPONSE_CACHE_MAX_ENTRIES"),
+    ("responseCacheMaxBytes", "RESPONSE_CACHE_MAX_BYTES"),
+    ("artifactCacheMaxBytes", "ARTIFACT_CACHE_MAX_BYTES"),
+    ("jwksMinRefetchSec", "JWKS_MIN_REFETCH_SEC"),
+    ("telemetry", "DP_TELEMETRY"),
+    ("telemetryMaxSeries", "TELEMETRY_MAX_SERIES"),
+    ("telemetryMaxWindowsPerReport", "TELEMETRY_MAX_WINDOWS_PER_REPORT"),
+    ("accessLog", "DP_ACCESS_LOG"),
+    ("accessLogMaxBytes", "DP_ACCESS_LOG_MAX_BYTES"),
+    ("accessLogKeep", "DP_ACCESS_LOG_KEEP"),
+    ("serverTiming", "DP_SERVER_TIMING"),
+];
+
+/// The Bun gateway's `assertNoRetiredSettings`: a retired variable that is set refuses the start,
+/// naming the variable and the setting that replaced it, so a fleet never serves with a limit its
+/// own compose file appears to set and does not.
+fn assert_no_retired_settings(variable: impl Fn(&str) -> Option<String>) -> Result<(), BoxError> {
+    let found: Vec<String> = RETIRED_SETTINGS
+        .iter()
+        .filter(|(_, name)| variable(name).is_some_and(|value| !value.is_empty()))
+        .map(|(key, name)| format!("{name} is now the \"{key}\" gateway setting"))
+        .collect();
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} retired environment variable(s) are set on this gateway:\n  {}\nThese are decided by the control plane now and travel in the configuration document, so every gateway in a fleet has one value and it is visible in one place. Set them on the portal's gateway settings — fleet-wide, per environment, or on this gateway alone — and remove them from this container's environment. Until then this gateway refuses to start rather than serve with a limit its own compose file appears to set and does not.",
+        found.len(),
+        found.join("\n  ")
+    )
+    .into())
+}
+
+/// The listener. `DP_REUSE_PORT=1` lets several instances share the port, the kernel spreading
+/// connections across them, as the Bun gateway's `reusePort` does.
+fn bind_listener(address: SocketAddr, reuse_port: bool) -> std::io::Result<TcpListener> {
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(true)?;
+    if reuse_port {
+        socket.set_reuseport(true)?;
+    }
+    socket.bind(address)?;
+    socket.listen(1024)
 }
 
 fn main() -> Result<(), BoxError> {
+    LazyLock::force(&STARTED);
     let workers = env::var("TOKIO_WORKER_THREADS")
         .unwrap_or_else(|_| "2".into())
         .parse::<usize>()?;
@@ -3007,6 +3145,7 @@ fn main() -> Result<(), BoxError> {
 }
 
 async fn serve() -> Result<(), BoxError> {
+    assert_no_retired_settings(|variable| env::var(variable).ok())?;
     // Before any TLS leg is built: the ingress, origin and control-plane configs all read the
     // policy, and an unknown value stops the gateway here rather than at the first handshake.
     key_exchange::activate(key_exchange::from_env()?);
@@ -3074,7 +3213,14 @@ async fn serve() -> Result<(), BoxError> {
     let run_id = fs::read_to_string("/proc/sys/kernel/random/uuid")?
         .trim()
         .to_owned();
-    let name = env::var("DP_NAME").unwrap_or_else(|_| "rust-gateway".into());
+    // The Bun gateway's documented default (openspec/project.md, "Data Plane"); the Rust compose
+    // file passes its own value, so this only matters for a bare binary.
+    let name = env::var("DP_NAME").unwrap_or_else(|_| "dev-1".into());
+    if env::var_os("GATEWAY_ARTIFACT_CACHE").is_some_and(|path| !path.is_empty()) {
+        eprintln!(
+            "GATEWAY_ARTIFACT_CACHE is accepted and ignored: the Rust gateway keeps each document's artifacts in its configuration cache (GATEWAY_CONFIG_CACHE)"
+        );
+    }
     let proxy_config = env::var("TRUSTED_PROXY_CIDRS").unwrap_or_default();
     let trusted_proxies: Vec<_> = proxy_config
         .split(',')
@@ -3135,10 +3281,17 @@ async fn serve() -> Result<(), BoxError> {
         );
     }
     let counters = Arc::new(subscription_limits::Counters::default());
-    let cache = env::var_os("GATEWAY_CONFIG_CACHE")
+    // The configuration cache is on by default at the Bun gateway's path, so a restart while the
+    // control plane is down still serves the last document that verified.
+    let cache_path = env::var_os("GATEWAY_CONFIG_CACHE")
         .filter(|path| !path.is_empty())
-        .map(|path| snapshot_cache::SnapshotCache::new(path.into(), &url, &name, token.as_bytes()))
-        .transpose()?;
+        .unwrap_or_else(|| format!(".data/dp-{name}-config.json").into());
+    let cache = Some(snapshot_cache::SnapshotCache::new(
+        cache_path.into(),
+        &url,
+        &name,
+        token.as_bytes(),
+    )?);
     let telemetry = Arc::new(telemetry::Telemetry::default());
     let warnings = Arc::new(Warnings::default());
     // Waiting is the default: a full budget is transient whenever admitted exchanges are making
@@ -3174,6 +3327,7 @@ async fn serve() -> Result<(), BoxError> {
         .with_counters(counters.clone())
         .with_telemetry(telemetry.clone(), warnings.clone())
         .with_cache(cache);
+    let poll_status = control.status();
     let gateway = Arc::new(Gateway {
         active: ArcSwapOption::empty(),
         bytes: Arc::new(
@@ -3185,10 +3339,12 @@ async fn serve() -> Result<(), BoxError> {
         gzip_direct_output: env::var("APIM_RUST_GZIP_DIRECT_OUTPUT").as_deref() == Ok("1"),
         write_stall: Duration::from_millis(write_stall),
         in_flight: Arc::default(),
+        peak_in_flight: AtomicUsize::new(0),
         requests_total: AtomicUsize::new(0),
         id: AtomicUsize::new(0),
         run_id,
         name,
+        poll: poll_status,
         log: Some(log),
         telemetry,
         client: client(),
@@ -3206,7 +3362,8 @@ async fn serve() -> Result<(), BoxError> {
         warning: warnings,
         key_exchange: key_exchange::Handshakes::new(),
     });
-    let listener = TcpListener::bind(SocketAddr::new(address, port)).await?;
+    let reuse_port = env::var("DP_REUSE_PORT").as_deref() == Ok("1");
+    let listener = bind_listener(SocketAddr::new(address, port), reuse_port)?;
     let unix = if let Some(path) = unix_path {
         Some(unix_ingress::UnixIngress::bind(path.into()).await?)
     } else {

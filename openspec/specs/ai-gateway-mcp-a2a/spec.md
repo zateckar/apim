@@ -187,3 +187,16 @@ variant uses and letting the rest of the spine work unchanged.
 - AND a body that does not parse SHALL simply not be an RPC error
 - AND the response SHALL be passed through either way, with whether it matches the contract left to
   response validation, which has its own state and its own counters
+
+### Requirement: An MCP server may be generated from a REST API instead of discovered
+
+#### Scenario: A generated MCP server is published
+
+- GIVEN an MCP server whose tools are the operations of a published REST API (`mcp-from-rest`)
+- WHEN its definition is established
+- THEN it SHALL NOT be discovered or uploaded, and its tools SHALL be derived from the REST revision
+  as `mcp-from-rest` specifies
+- AND its operations SHALL be indexed and resolved by this capability's rules, so `tools/call:<name>`
+  selects a tool exactly as it selects one on a discovered server
+- AND the gateway SHALL answer `initialize`, `ping`, `tools/list` and the notifications itself, and
+  make the one REST request a `tools/call` stands for

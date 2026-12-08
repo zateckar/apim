@@ -99,6 +99,11 @@ pub struct Counters {
 }
 
 impl Counters {
+    /// The number of quota windows held, reported on `/healthz` as `quotaKeys`.
+    pub fn quota_keys(&self) -> usize {
+        self.quota.lock().map_or(0, |quota| quota.len())
+    }
+
     pub fn check(
         &self,
         limits: &Limits,

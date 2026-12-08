@@ -525,6 +525,8 @@ async fn check_rejected_upload(snapshot: Snapshot) {
                 gzip_direct_output: false,
                 write_stall: Duration::from_secs(30),
                 in_flight: Arc::default(),
+                peak_in_flight: AtomicUsize::new(0),
+                poll: Arc::default(),
                 requests_total: AtomicUsize::new(0),
                 id: AtomicUsize::new(0),
                 run_id: "upload-regression".into(),
@@ -982,6 +984,8 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
         gzip_direct_output: false,
         write_stall: Duration::from_secs(30),
         in_flight: Arc::default(),
+        peak_in_flight: AtomicUsize::new(0),
+        poll: Arc::default(),
         requests_total: AtomicUsize::new(0),
         id: AtomicUsize::new(0),
         run_id: "live-policies".into(),
@@ -1014,7 +1018,8 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
                         "test".into(),
                         gateway.run_id.clone(),
                         ControlClient::Http(client()),
-                    ),
+                    )
+                    .with_status(gateway.poll.clone()),
                     Duration::from_millis(10),
                 )
                 .await;
@@ -1320,6 +1325,8 @@ async fn gateway_serving(settings: Value, mut route: Value) -> SocketAddr {
         gzip_direct_output: false,
         write_stall: Duration::from_secs(30),
         in_flight: Arc::default(),
+        peak_in_flight: AtomicUsize::new(0),
+        poll: Arc::default(),
         requests_total: AtomicUsize::new(0),
         id: AtomicUsize::new(0),
         run_id: "retry-policy".into(),
@@ -1352,7 +1359,8 @@ async fn gateway_serving(settings: Value, mut route: Value) -> SocketAddr {
                         "test".into(),
                         gateway.run_id.clone(),
                         ControlClient::Http(client()),
-                    ),
+                    )
+                    .with_status(gateway.poll.clone()),
                     Duration::from_millis(10),
                 )
                 .await;
@@ -1381,6 +1389,59 @@ async fn gateway_serving(settings: Value, mut route: Value) -> SocketAddr {
     .await
     .unwrap();
     address
+}
+
+#[test]
+fn a_retired_setting_in_the_environment_refuses_to_start() {
+    let refused = crate::assert_no_retired_settings(|name| {
+        (name == "VALIDATE_QUEUE_DEPTH").then(|| "4".to_owned())
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        refused.contains("VALIDATE_QUEUE_DEPTH is now the \"validateQueueDepth\" gateway setting"),
+        "{refused}"
+    );
+    assert!(crate::assert_no_retired_settings(|_| Some(String::new())).is_ok());
+    assert!(crate::assert_no_retired_settings(|_| None).is_ok());
+}
+
+#[test]
+fn the_process_block_reports_uptime_from_startup() {
+    assert!(crate::process_stats()["uptimeSec"].is_u64());
+}
+
+#[tokio::test]
+async fn healthz_reports_the_poll_and_the_process_the_bun_gateway_reports() {
+    let (origin, _seen) = flaky_origin(0).await;
+    let address = gateway_serving(
+        json_settings(1024),
+        retry_route(
+            origin,
+            json!({"timeoutMs":1000}),
+            json!([{"id":"get","method":"GET","template":"/item"}]),
+        ),
+    )
+    .await;
+    let mut reply = send(&client(), address, "GET", "/healthz", None, "").await;
+    assert_eq!(reply.status(), Status::OK);
+    let body = collect(reply.body_mut(), 65536, true).await.unwrap();
+    let health: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(health["service"], "data-plane");
+    assert!(health["lastPollAt"].is_string(), "{health}");
+    assert_eq!(health["stale"], false);
+    assert_eq!(health["decommissioned"], false);
+    assert!(health["lastError"].is_null(), "{health}");
+    assert_eq!(health["streams"]["open"], 0);
+    assert!(health["breakers"].is_array());
+    assert!(health["responseCache"]["maxEntries"].is_number());
+    assert!(health["trustSystemRoots"].is_boolean());
+    assert!(health["settings"]["maxConcurrentRequests"].is_number());
+    let process = &health["process"];
+    assert!(process["uptimeSec"].is_u64());
+    assert!(process["inFlight"].is_u64());
+    assert!(process["peakInFlight"].is_u64());
+    assert!(process["served"].is_u64());
 }
 
 fn json_settings(max_body_bytes: usize) -> Value {

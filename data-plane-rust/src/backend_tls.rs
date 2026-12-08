@@ -459,8 +459,14 @@ pub(crate) struct SecureBackend {
 }
 
 impl SecureBackend {
-    pub async fn request(&self, req: Request<Body>) -> Result<Response<Incoming>, Failure> {
-        self.send(req, OffsetDateTime::now_utc()).await
+    /// `detail` receives what the failure says, in words, for the access log: the TLS or
+    /// connection error and its causes (`exchange::error_text`). The caller adds the origin.
+    pub async fn request(
+        &self,
+        req: Request<Body>,
+        detail: &mut Option<String>,
+    ) -> Result<Response<Incoming>, Failure> {
+        self.send(req, OffsetDateTime::now_utc(), detail).await
     }
 
     /// The request as of `now`. The policy is re-read on every request, so a backend stops being
@@ -469,21 +475,31 @@ impl SecureBackend {
         &self,
         req: Request<Body>,
         now: OffsetDateTime,
+        detail: &mut Option<String>,
     ) -> Result<Response<Incoming>, Failure> {
-        let client = self.client_at(now)?;
-        client.request(req).await.map_err(|_| Failure::Transport)
+        let client = match self.client_at(now) {
+            Ok(client) => client,
+            Err(reason) => {
+                *detail = Some(reason.into());
+                return Err(Failure::Transport);
+            }
+        };
+        client.request(req).await.map_err(|error| {
+            *detail = Some(crate::exchange::error_text(&error));
+            Failure::Transport
+        })
     }
 
-    fn client_at(&self, now: OffsetDateTime) -> Result<SecureClient, Failure> {
+    fn client_at(&self, now: OffsetDateTime) -> Result<SecureClient, &'static str> {
         if self.identity_expires.is_some_and(|expiry| now >= expiry) {
-            return Err(Failure::Transport);
+            return Err("the backend client certificate has expired");
         }
         let current = self.current.load();
         if current.until.is_none_or(|until| now < until) {
             return Ok(current.client.clone());
         }
         let epoch = compose(&self.inputs, &self.policy, self.identity.as_ref(), now)
-            .map_err(|_| Failure::Transport)?;
+            .map_err(|_| "the backend TLS configuration could not be composed")?;
         let client = epoch.client.clone();
         self.current.store(Arc::new(epoch));
         Ok(client)
@@ -609,7 +625,7 @@ mod tests {
             .body(full(Bytes::new()))
             .unwrap();
         backend
-            .send(request, now)
+            .send(request, now, &mut None)
             .await
             .ok()
             .map(|response| response.status().as_u16())

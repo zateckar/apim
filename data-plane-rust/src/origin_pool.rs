@@ -152,6 +152,17 @@ impl Breaker {
         }
     }
 
+    /// `open` or `half-open` while the breaker refuses or probes the origin; `None` when closed.
+    /// Read by `/healthz`, which lists only the breakers that are not closed, as the Bun gateway
+    /// does (`shared/backend.ts`, `CircuitBreaker.snapshot`).
+    pub fn open_state(&self) -> Option<&'static str> {
+        match self.state.lock().ok()?.mode {
+            Mode::Closed => None,
+            Mode::Open(_) => Some("open"),
+            Mode::HalfOpen => Some("half-open"),
+        }
+    }
+
     pub fn admit(&self) -> Option<Attempt<'_>> {
         let mut state = self.state.lock().ok()?;
         let now = Instant::now();

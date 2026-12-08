@@ -45,6 +45,15 @@ export async function resolveOperation(
   const refuse = (message: string, status: number, outcome: Outcome = "validation-rejected", rpcCode?: number) =>
     ex.deny(status, message, outcome, {}, ex.rateHeaders, rpcCode);
 
+  // A generated MCP server (mcp-from-rest) answers `tools/call` by making the REST request its
+  // operation carries, and only the Rust gateway implements that. This gateway refuses it by name,
+  // before the body is buffered, rather than forwarding a JSON-RPC call to a REST backend, which would
+  // be a wrong answer that looks like a right one. The wording is the Rust gateway's own, so an operator
+  // sees the same refusal from either.
+  if (route.mcp?.generated) {
+    return refuse("Route requires a different gateway", 503, "no-route");
+  }
+
   if (route.kind === "soap" && route.soap && body.stream) {
     const taken = await takePrefix(body.stream, limits.xml.maxPrefixBytes);
     if (!taken.ok) return ex.failedRequestBody();

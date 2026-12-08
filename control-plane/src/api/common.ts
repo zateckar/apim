@@ -31,6 +31,22 @@ export interface ResourceRow {
   kafka_topic: string | null;
   /** `kafka-proxy` on the platform's shared proxy (schema-016). `null` on everything else. */
   platform_role: string | null;
+  /** The source of a generated MCP server (schema-021), as JSON. `null` on everything else. */
+  generated_from: string | null;
+}
+
+/** What a generated MCP server was derived from (schema-021). */
+export interface GeneratedFrom {
+  from: "rest";
+  resourceId: string;
+  /** The REST revision number the server was last derived from. */
+  revision: number;
+  /** The operations it exposes, or `null` for every operation the REST API declares. */
+  operationIds: string[] | null;
+}
+
+export function generatedFromOf(row: ResourceRow): GeneratedFrom | null {
+  return row.generated_from ? (JSON.parse(row.generated_from) as GeneratedFrom) : null;
 }
 
 export function getResource(ctx: Ctx, id: string): ResourceRow {

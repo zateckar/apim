@@ -157,6 +157,7 @@ Modules named by more than one capability spec:
 | `api-testing-playground` | Calling a published API from the portal |
 | `request-logs` | Per-request access logs, from ELK or the mock, and the hour-long body capture window |
 | `ai-gateway-mcp-a2a` | The two RPC variants and the rewritten agent card |
+| `mcp-from-rest` | An MCP server generated from a published REST API: its tools, their arguments, regeneration, and the Rust gateway's answer to `tools/call` |
 | `backend-integration-surface` | The backend pool, the breaker, named backend-auth schemes |
 | `egress-governance` | What the platform may reach: the denied ranges, and the admin's deny rules |
 | `app-certificates` | The client identity the estate presents, and rotation in place |
@@ -306,6 +307,7 @@ Auth column: `pub` = public, `ses` = session cookie, `inst` = gateway instance t
 | POST | `/api/resources/:id/configure` | ses |
 | POST | `/api/resources/:id/owner` | ses |
 | POST | `/api/resources/:id/regenerate` | ses |
+| POST | `/api/resources/:restId/mcp-servers` | ses |
 | GET · PUT | `/api/resources/:id/routes` | ses |
 | GET · PUT | `/api/resources/:id/binding` | ses |
 | GET · POST | `/api/resources/:id/revisions` | ses |
@@ -691,7 +693,9 @@ control plane validates on write; the data plane interprets.
 
 ### The Configuration Document
 
-`shared/config-doc.ts` is the only contract between the planes. `CONFIG_VERSION = 6`. The control
+`shared/config-doc.ts` is the only contract between the planes. `CONFIG_VERSION = 7`, raised for
+`mcp-from-rest`: a route may carry `mcp.generated`, and an older gateway that ignored it would serve the
+generated server as a passthrough, a wrong answer rather than a refusal. The control
 plane owns desired state; the document is the projection the data plane serves from.
 
 ```

@@ -36,6 +36,7 @@ import { registerPlaygroundRoutes } from "./api/playground.ts";
 import { registerPolicyRoutes } from "./api/policy.ts";
 import { registerPromotionRoutes } from "./api/promotion.ts";
 import { registerResourceRoutes } from "./api/resources.ts";
+import { registerGeneratedMcpRoutes } from "./api/generated-mcp.ts";
 import { registerSettingsRoutes } from "./api/settings.ts";
 import { registerTelemetryRoutes } from "./api/telemetry.ts";
 import { registerTrustRoutes } from "./api/trust.ts";
@@ -55,6 +56,7 @@ export function createRouter(): Router {
   registerSettingsRoutes(router);
   registerTelemetryRoutes(router);
   registerResourceRoutes(router);
+  registerGeneratedMcpRoutes(router);
   registerPromotionRoutes(router);
   registerCatalogRoutes(router);
   registerMarketRoutes(router);

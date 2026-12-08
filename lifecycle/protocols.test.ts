@@ -9,7 +9,24 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { freePort, Proc, REPO, upstream, waitFor } from "./harness.ts";
-import { applied, type Key, op, publish, type RestApi, SAMPLE_OPENAPI, startWorld, subscribe, until, type World } from "./api.ts";
+import {
+  applied,
+  DOMAIN,
+  type Key,
+  op,
+  PREFIX,
+  PUBLISHER_APP,
+  publish,
+  release,
+  type RestApi,
+  SAMPLE_OPENAPI,
+  setUnit,
+  startWorld,
+  subscribe,
+  SUBDOMAIN,
+  until,
+  type World,
+} from "./api.ts";
 
 let world: World;
 let petstore: { url: string; proc: Proc };
@@ -371,5 +388,131 @@ describe("MCP passthrough", () => {
       5_000,
     );
     expect(after.response.status).toBe(404);
+  });
+});
+
+/**
+ * mcp-from-rest on the production gateway: a REST API is published with its real backend, an MCP
+ * server is generated from it, and that server is routed, released and subscribed like any other.
+ * The gateway answers the protocol itself; every tool call becomes exactly one request to the
+ * backend, and an argument that cannot become that request never reaches the backend at all.
+ */
+describe("MCP generated from a REST API", () => {
+  const PET = { type: "object", required: ["name"], properties: { name: { type: "string" }, status: { type: "string" } } };
+  const basePath = `${PREFIX}/pets-tools`;
+  let key: Key;
+  let nextId = 1;
+
+  const rpc = (method: string, params?: unknown, notification = false) =>
+    fetch(`${world.entry("dev")}${basePath}`, {
+      method: "POST",
+      headers: {
+        "x-api-key": key.primaryKey,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", ...(notification ? {} : { id: nextId++ }), method, ...(params ? { params } : {}) }),
+    });
+  const callTool = async (name: string, args: unknown) => (await (await rpc("tools/call", { name, arguments: args })).json());
+
+  test("a generated server publishes, routes and releases like any MCP server", async () => {
+    const rest = await publish(world, {
+      name: "pets-rest",
+      spec: SAMPLE_OPENAPI("pets", {
+        "/pet/{petId}": {
+          get: op("getPet", { parameters: [{ name: "petId", in: "path", required: true, schema: { type: "integer" } }] }),
+        },
+        "/pet": {
+          post: op("addPet", { requestBody: { required: true, content: { "application/json": { schema: PET } } } }),
+        },
+        "/pet/findByStatus": {
+          get: op("findByStatus", { parameters: [{ name: "status", in: "query", required: true, schema: { type: "string" } }] }),
+        },
+      }),
+      binding: { urls: [`${petstore.url}/v2`] },
+    });
+
+    const { publisher } = world;
+    // Only the three operations the server should expose; `publish` above already gave the REST API its own route.
+    const server = await publisher.post<{ id: string; revision: { rev: number } }>(
+      `/api/resources/${rest.resourceId}/mcp-servers`,
+      { name: "pets-tools", domain: DOMAIN, subdomain: SUBDOMAIN, operationIds: ["getPet", "addPet", "findByStatus"] },
+    );
+    await publisher.put(`/api/resources/${server.id}/routes`, { environment: "dev", host: "*", basePath });
+    await publisher.put(`/api/resources/${server.id}/binding`, { environment: "dev", urls: [`${petstore.url}/v2`] });
+    await setUnit(world, server.id, "auth.subscriptionKey", { in: "header", name: "X-Api-Key" });
+    await setUnit(world, server.id, "errorFormat", { shape: "jsonrpc" });
+    const product = await publisher.post<{ id: string }>("/api/products", {
+      name: "pets-tools-product",
+      applicationId: PUBLISHER_APP,
+      resourceIds: [server.id],
+    });
+    await release(world, server.id, server.revision.rev, "dev");
+    key = await subscribe(world, product.id);
+    await applied(world);
+    expect((await world.gateways.dev![0]!.health()).unsupportedRoutes).toBe(0);
+  });
+
+  test("the gateway answers initialize, the notification and tools/list itself", async () => {
+    const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "lifecycle", version: "1" } });
+    expect(init.status).toBe(200);
+    expect(init.headers.get("mcp-session-id")).toBeNull();
+    expect((await init.json()).result.serverInfo).toBeTruthy();
+
+    expect((await rpc("notifications/initialized", undefined, true)).status).toBe(202);
+
+    const list = await (await rpc("tools/list")).json();
+    expect(list.result.tools.map((tool: { name: string }) => tool.name).sort()).toEqual(["addPet", "findByStatus", "getPet"]);
+
+    // Stateless: there is no stream to open and no session to end, and the gateway says so.
+    const get = await fetch(`${world.entry("dev")}${basePath}`, {
+      headers: { "x-api-key": key.primaryKey, accept: "text/event-stream" },
+    });
+    expect(get.status).toBe(405);
+    expect(get.headers.get("allow")).toBe("POST");
+  });
+
+  test("a tool call is one REST request, and its answer is the tool's result", async () => {
+    const got = await callTool("getPet", { petId: 1 });
+    expect(got.result.isError).toBe(false);
+    expect(got.result.structuredContent.id).toBe(1);
+
+    // A 404 from the backend is a tool error the model can read, not a JSON-RPC failure.
+    const missing = await callTool("getPet", { petId: 999 });
+    expect(missing.result.isError).toBe(true);
+    expect(missing.result.content[0].text).toContain("Pet not found");
+
+    const added = await callTool("addPet", { body: { name: "Rex", status: "available" } });
+    expect(added.result.isError).toBe(false);
+    expect(added.result.structuredContent.name).toBe("Rex");
+
+    // An array answer has no object to carry as structuredContent, so it is carried as text.
+    const sold = await callTool("findByStatus", { status: "sold" });
+    expect(sold.result.isError).toBe(false);
+    expect(sold.result.content[0].text).toContain("birdie");
+  });
+
+  test("an argument that cannot become the request is refused before the backend is called", async () => {
+    const before = (await (await fetch(`${petstore.url}/__stats`)).json()).requests ?? 0;
+
+    const wrongType = await (await rpc("tools/call", { name: "getPet", arguments: { petId: "one" } })).json();
+    expect(wrongType.error).toBeTruthy();
+
+    const extra = await (await rpc("tools/call", { name: "getPet", arguments: { petId: 1, extra: true } })).json();
+    expect(extra.error).toBeTruthy();
+
+    const unknown = await (await rpc("tools/call", { name: "dropTables", arguments: {} })).json();
+    expect(unknown.error.code).toBe(-32601);
+
+    // The stats endpoint counts itself, so one request — the probe — is the whole difference.
+    const after = (await (await fetch(`${petstore.url}/__stats`)).json()).requests ?? 0;
+    expect(after - before).toBe(1);
+  });
+
+  test("a query argument cannot add a parameter the operation does not declare", async () => {
+    // The value is one encoded parameter: it matches no pet, and nothing is added to the request.
+    const sneaky = await callTool("findByStatus", { status: "sold&id=1" });
+    expect(sneaky.result.isError).toBe(false);
+    expect(sneaky.result.content[0].text).toBe("[]");
   });
 });

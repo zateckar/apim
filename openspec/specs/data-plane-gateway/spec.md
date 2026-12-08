@@ -186,6 +186,15 @@ A configuration SHALL NOT be activated unless everything it needs is already hel
   `activationBlocked`
 - AND a mixed-version fleet SHALL keep serving and say so
 
+#### Scenario: A route this instance cannot answer is refused, not forwarded
+
+- GIVEN a route carrying `mcp.generated` (`mcp-from-rest`) on an instance that does not answer
+  generated servers itself, which is the Bun data plane
+- WHEN a request arrives for it
+- THEN the instance SHALL refuse it `503` as a route that requires a different gateway
+- AND it SHALL NOT forward the JSON-RPC call to the backend, because the backend would answer a
+  different question from the one the client asked
+
 #### Scenario: The blocked document is no longer the one offered
 
 - GIVEN an instance reporting `activationBlocked` for a document it could not activate

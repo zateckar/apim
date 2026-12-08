@@ -59,6 +59,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 18, name: "a stage's own policy is the policy written there", file: "schema-018.sql" },
   { version: 19, name: "what nothing reads is not kept", file: "schema-019.sql" },
   { version: 20, name: "track changes to gateway configuration", file: "schema-020.sql" },
+  { version: 21, name: "an MCP server is generated from a REST API", file: "schema-021.sql" },
 ];
 
 /**

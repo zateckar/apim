@@ -183,6 +183,9 @@ struct WireRoute {
     backend: Option<Backend>,
     soap: Option<Soap>,
     a2a: Option<crate::rpc::AgentCard>,
+    /// A generated MCP server's identity and tools (mcp-from-rest). Absent on everything else.
+    #[serde(default)]
+    mcp: Option<crate::mcp_rest::WireMcp>,
     #[serde(default)]
     product_ids: Vec<String>,
 }
@@ -309,6 +312,9 @@ struct Binding {
     element: Option<String>,
     selector: Option<String>,
     schema_state: Option<String>,
+    /// The REST request a generated tool's call becomes (mcp-from-rest). Absent on everything else.
+    #[serde(default)]
+    rest: Option<crate::mcp_rest::WireRest>,
 }
 
 #[derive(Deserialize)]
@@ -560,6 +566,8 @@ pub struct Operation {
     pub topic_segment: Option<usize>,
     pub timeout: Duration,
     pub rules: Result<OperationRules, &'static str>,
+    /// The REST request a generated tool's call becomes. `None` on every other operation.
+    pub rest: Option<crate::mcp_rest::RestCall>,
 }
 
 impl Operation {
@@ -796,6 +804,8 @@ pub struct RouteRules {
     pub subscription_key: Option<SubscriptionKey>,
     pub json_scan: Option<Validation>,
     pub rpc: Option<crate::rpc::Kind>,
+    /// A generated MCP server's identity and tool list (mcp-from-rest). `None` on a passthrough server.
+    pub generated: Option<crate::mcp_rest::Generated>,
     pub rpc_session: Option<Operation>,
     pub soap_prefix: Option<(usize, usize, usize)>,
     pub cache: Option<CacheRule>,
@@ -1424,6 +1434,15 @@ impl WireRoute {
                 } else {
                     rules
                 };
+                // A generated tool's REST request. One that cannot be compiled makes only its own tool
+                // unavailable: the other tools of the server keep answering.
+                let (rest, rules) = match binding.rest.clone() {
+                    None => (None, rules),
+                    Some(wire) => match crate::mcp_rest::RestCall::compile(wire) {
+                        Ok(call) => (Some(call), rules),
+                        Err(reason) => (None, Err(reason)),
+                    },
+                };
                 Operation {
                     id: binding.id.clone(),
                     method_template: format!(
@@ -1439,6 +1458,7 @@ impl WireRoute {
                     topic_segment,
                     timeout: timeout.unwrap_or(pre.timeout),
                     rules,
+                    rest,
                 }
             })
             .collect();
@@ -1454,6 +1474,15 @@ impl WireRoute {
         if rpc.is_some() && operation_index.rpc.len() != operations.len() {
             return Err("duplicate RPC operation selector");
         }
+        // A generated server (mcp-from-rest) is an MCP route and nothing else; a generated block on any
+        // other kind would be a contract this gateway does not know how to answer.
+        let generated = match self.mcp.as_ref().and_then(|mcp| mcp.generated.clone()) {
+            None => None,
+            Some(wire) if rpc == Some(crate::rpc::Kind::Mcp) => {
+                Some(crate::mcp_rest::Generated::compile(wire)?)
+            }
+            Some(_) => return Err("generated MCP server on a route that is not MCP"),
+        };
         let rpc_session = (rpc == Some(crate::rpc::Kind::Mcp)
             && pre.streams.is_some_and(|stream| stream.sse))
         .then(|| Operation {
@@ -1466,6 +1495,7 @@ impl WireRoute {
             element: None,
             topic_segment: None,
             timeout: pre.timeout,
+            rest: None,
             rules: Ok(OperationRules {
                 subscriber_limits: SubscriberLimits::default(),
                 cache: None,
@@ -1503,6 +1533,7 @@ impl WireRoute {
                 })
                 .transpose()?,
             rpc,
+            generated,
             rpc_session,
             media: pre.policy.always.content_type,
             cache: pre.cache,
@@ -2024,7 +2055,7 @@ impl Control {
         requests_total: usize,
         blocked: Option<&str>,
     ) -> Result<Option<Snapshot>, ControlError> {
-        let mut body = json!({"wireVersion":6, "instance":{
+        let mut body = json!({"wireVersion":7, "instance":{
             "name":self.name, "runId":self.run_id, "activeDigest":digest, "process":process_stats(),
             "startedAt":self.started_at, "requestsTotal":requests_total, "activationBlocked":blocked
         }});
@@ -2091,7 +2122,7 @@ impl Control {
         saved: Option<&Saved<'_>>,
     ) -> Result<(Snapshot, Assets), ControlError> {
         let mut doc: Document = serde_json::from_str(raw.get()).map_err(ControlError::retry)?;
-        if doc.config_version != 6
+        if doc.config_version != 7
             || doc.digest.is_empty()
             || doc.settings.max_body_bytes == 0
             || doc.settings.blocking_buffer_budget_bytes == 0

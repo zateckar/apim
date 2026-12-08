@@ -60,6 +60,7 @@ interface RouteRow {
   host: string;
   base_path: string;
   backend_json: string;
+  generated_from: string | null;
 }
 
 interface SubscriptionRow {
@@ -325,7 +326,8 @@ export function buildRoutes(
               rev.artifact_digest,
               rt.host,
               rt.base_path,
-              b.backend_json
+              b.backend_json,
+              r.generated_from
          FROM release rel
          JOIN resource r   ON r.id   = rel.resource_id
          JOIN revision rev ON rev.id  = rel.revision_id
@@ -431,7 +433,26 @@ export function buildRoutes(
       artifacts: artifactsFor(db, row.artifact_digest, row.kind),
       soap: soapIndexFor(model),
       ...(row.kind === "mcp" && model?.mcp
-        ? { mcp: { protocolVersion: model.mcp.protocolVersion } }
+        ? {
+            mcp: {
+              protocolVersion: model.mcp.protocolVersion,
+              // A generated server (mcp-from-rest) is answered by the gateway from its own identity and
+              // tool list, so both travel. The schemas are the same ones its operations validate with.
+              ...(row.generated_from
+                ? {
+                    generated: {
+                      serverInfo: model.mcp.serverInfo,
+                      tools: model.mcp.tools.map((tool) => ({
+                        name: tool.name,
+                        ...(tool.title ? { title: tool.title } : {}),
+                        ...(tool.description ? { description: tool.description } : {}),
+                        inputSchema: tool.inputSchema ?? { type: "object" },
+                      })),
+                    },
+                  }
+                : {}),
+            },
+          }
         : {}),
       ...(row.kind === "a2a" && model?.a2a
         ? {

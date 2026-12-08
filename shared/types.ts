@@ -186,6 +186,39 @@ export interface McpTool {
   /** JSON Schema for `params.arguments` of `tools/call`. */
   inputSchema?: Record<string, unknown>;
   outputSchema?: Record<string, unknown>;
+  /**
+   * Present only on a tool a generated MCP server derived from a REST operation (mcp-from-rest): the
+   * HTTP request its arguments become. A passthrough server forwards `tools/call` and has none.
+   */
+  rest?: RestCall;
+}
+
+/**
+ * The HTTP request one generated tool call makes (mcp-from-rest, "a tool call is one REST call").
+ * Derived from the REST operation once, when the MCP server's revision is written, so the gateway
+ * never has to interpret an OpenAPI document to answer a call.
+ */
+export interface RestCall {
+  /** Upper-case HTTP method of the operation. */
+  method: string;
+  /** The operation's path template, relative to the backend URL, e.g. `/pet/{petId}`. */
+  path: string;
+  /** Every argument that is sent, and where it goes. Anything not listed is refused by the schema. */
+  arguments: RestArgument[];
+  /** Whether the `body` argument is the JSON request body (`body` is the argument's name). */
+  body: boolean;
+}
+
+export interface RestArgument {
+  /**
+   * The key the value is read from: a top-level argument for `path` and `query`, a key of the
+   * `headers` object for `header`.
+   */
+  argument: string;
+  in: "path" | "query" | "header";
+  /** The name on the wire. Equal to `argument` for path and query parameters. */
+  name: string;
+  required: boolean;
 }
 
 export interface A2aBinding {
@@ -237,6 +270,11 @@ export interface ApiOperation {
    * a single-endpoint variant. `tools/call:search` reads as "the method, then what it names".
    */
   selector?: string;
+  /**
+   * Present only on an operation a generated MCP server exposes as a tool (mcp-from-rest). The
+   * gateway turns a `tools/call` into this request; nothing else carries it.
+   */
+  rest?: RestCall;
   /** Raw schemas as written in the source document; compiled in `artifacts.ts`. */
   requestBody?: ApiRequestBody;
   /** Keyed by status code, or `default`. */

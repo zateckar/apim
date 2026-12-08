@@ -347,7 +347,7 @@ async fn control_requires_verified_artifacts_and_reuses_them_after_activation() 
     let artifact = json!({"kind":"json-schema","defs":{"schema":{"type":["string"]}},
         "operations":{"write":{"state":"ok","request":{"required":true,"content":{"application/json":"schema"}}}}}).to_string();
     let hash = format!("sha256:{:x}", Sha256::digest(artifact.as_bytes()));
-    let document = json!({"config":{"configVersion":6,"digest":"test-snapshot",
+    let document = json!({"config":{"configVersion":7,"digest":"test-snapshot",
         "settings":{"maxBodyBytes":1024,"blockingBufferBudgetBytes":2048,"maxConcurrentRequests":16},
         "limits":{"xml":{"maxBytes":1024,"maxElements":16,"maxDepth":8},"validation":{"maxBodyBytes":1024}},
         "routes":[{"kind":"rest","host":"*","basePath":"/test","lifecycle":"active",
@@ -386,7 +386,7 @@ async fn control_requires_verified_artifacts_and_reuses_them_after_activation() 
                                 let raw =
                                     collect(&mut request.into_body(), 4096, true).await.unwrap();
                                 let poll: Value = serde_json::from_slice(&raw).unwrap();
-                                assert_eq!(poll["wireVersion"], 6);
+                                assert_eq!(poll["wireVersion"], 7);
                                 match state {
                                     3 => {
                                         response(Status::FORBIDDEN, "application/json", "{}".into())
@@ -828,7 +828,7 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
     }).to_string();
     let hash = format!("sha256:{:x}", Sha256::digest(artifact.as_bytes()));
     let json_key = |key: &str| format!("sha256:{:x}", Sha256::digest(key.as_bytes()));
-    let document = json!({"configVersion":6,
+    let document = json!({"configVersion":7,
         "settings":{"maxBodyBytes":1024,"blockingBufferBudgetBytes":4096,"maxConcurrentRequests":16},
         "limits":{"xml":{"maxBytes":1024,"maxElements":16,"maxDepth":8},"validation":{"maxBodyBytes":1024}},
         "subscriptions":[{"productId":"allowed","keyHashes":[json_key("good+key")]},

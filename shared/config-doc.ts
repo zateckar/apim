@@ -7,7 +7,15 @@
 import type { ArtifactRef } from "./artifact.ts";
 import type { GatewaySettings } from "./gateway-settings.ts";
 import type { PolicyDocument } from "./policy.ts";
-import type { A2aBinding, Lifecycle, ResourceKind } from "./types.ts";
+import type { A2aBinding, Lifecycle, ResourceKind, RestCall } from "./types.ts";
+
+/** A tool a generated MCP server advertises: what `tools/list` answers, exactly. */
+export interface ConfigTool {
+  name: string;
+  title?: string;
+  description?: string;
+  inputSchema: Record<string, unknown>;
+}
 
 /**
  * v3 added: the effective policy document (the environment's global tier merged under the
@@ -30,8 +38,14 @@ import type { A2aBinding, Lifecycle, ResourceKind } from "./types.ts";
  * drift between them invisible; the argument for moving them is exactly the one v5 makes above,
  * applied to capacity rather than to body capture. `limits` stays a separate block because it comes
  * from `INTEGRATIONS_FILE` rather than from the database; the two should converge.
+ *
+ * v7 adds the generated MCP server (mcp-from-rest): `ConfigOperation.rest`, the HTTP request a tool
+ * call becomes, and `ConfigRoute.mcp.generated`, the server's identity and tool list, which the gateway
+ * answers `initialize` and `tools/list` from. An instance that spoke 6 would serve such a route as a
+ * passthrough — forwarding the JSON-RPC call to the REST backend — which is a wrong answer rather than
+ * a refusal, so the change cannot be made compatibly and the version has to move.
  */
-export const CONFIG_VERSION = 6;
+export const CONFIG_VERSION = 7;
 
 /**
  * The most of any one body that reaches an access-log line, while `logBodiesUntil` is open.
@@ -70,6 +84,11 @@ export interface ConfigOperation {
   /** MCP tool or A2A method — the selector for a single-endpoint variant. */
   selector?: string;
   summary?: string;
+  /**
+   * A generated MCP tool's REST request (mcp-from-rest). Present only on a tool call of a generated
+   * server; the gateway sends the arguments here, and no other operation carries it.
+   */
+  rest?: RestCall;
   /** Why this operation is or is not validated (plan `[R1-14]`, `[R1-15]`). */
   schemaState: "ok" | "no-schema" | "unsupported-schema";
 }
@@ -133,7 +152,18 @@ export interface ConfigRoute {
    */
   logBodiesUntil?: string;
   soap?: { version: "1.1" | "1.2"; operations: ConfigSoapOperation[] };
-  mcp?: { protocolVersion: string };
+  mcp?: {
+    protocolVersion: string;
+    /**
+     * Present on a generated MCP server (mcp-from-rest). The gateway answers `initialize` and
+     * `tools/list` itself from this, and turns each `tools/call` into the REST request its operation
+     * carries. A passthrough server has no such block: its manifest is the upstream's to answer.
+     */
+    generated?: {
+      serverInfo: { name: string; version?: string };
+      tools: ConfigTool[];
+    };
+  };
   a2a?: { cardPath: string; cardPublic: boolean; card: A2aBinding };
 }
 

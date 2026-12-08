@@ -18,6 +18,7 @@ mod parameters;
 mod policies;
 mod proxy_protocol;
 mod rpc;
+mod scan;
 mod snapshot_cache;
 mod streaming;
 mod subscription_limits;

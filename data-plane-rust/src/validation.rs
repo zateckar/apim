@@ -1,3 +1,4 @@
+use crate::scan;
 use memchr::{memchr2, memmem};
 use quick_xml::{NsReader, events::Event, name::ResolveResult};
 use serde::Deserialize;
@@ -821,36 +822,41 @@ impl<'a> JsonInput<'a> {
     fn string(&mut self) -> Result<Cow<'a, str>> {
         let raw = self.tail();
         let text = raw.strip_prefix(b"\"").ok_or("expected JSON string")?;
-        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        // SAFETY: this branch is compiled only when the target enables SSE2.
-        if self.optimized
-            && let Some(end) = unsafe { ascii_string_end(text) }
-        {
-            self.remaining = &text[end + 1..];
-            // SAFETY: the scan proved every byte before the quote is ASCII.
-            let value = unsafe { str::from_utf8_unchecked(&text[..end]) };
-            return Ok(Cow::Borrowed(value));
-        }
         let next = if self.optimized {
-            memchr2(b'"', b'\\', text)
-        } else {
-            text.iter().position(|&b| matches!(b, b'"' | b'\\'))
-        }
-        .ok_or("unterminated JSON string")?;
-        if text[next] == b'"' {
-            let body = &text[..next];
-            let valid = if self.optimized {
-                no_ascii_control(body)
-            } else {
-                body.iter().all(|&b| b >= 0x20)
-            };
-            if !valid {
-                return Err("unescaped JSON control character");
+            // One pass finds the end and says whether the body needs UTF-8 validation at all;
+            // a non-ASCII byte no longer sends the string back to a second and third scan.
+            let (stop, ascii) = scan::json_string_stop(text).ok_or("unterminated JSON string")?;
+            match text[stop] {
+                b'"' => {
+                    let body = &text[..stop];
+                    let value = if ascii {
+                        // SAFETY: the scan proved every byte before the quote is ASCII.
+                        unsafe { str::from_utf8_unchecked(body) }
+                    } else {
+                        scan::utf8(body).ok_or("invalid JSON UTF-8")?
+                    };
+                    self.remaining = &text[stop + 1..];
+                    return Ok(Cow::Borrowed(value));
+                }
+                b'\\' => stop,
+                _ => return Err("unescaped JSON control character"),
             }
-            let value = str::from_utf8(body).map_err(|_| "invalid JSON UTF-8")?;
-            self.remaining = &text[next + 1..];
-            return Ok(Cow::Borrowed(value));
-        }
+        } else {
+            let next = text
+                .iter()
+                .position(|&b| matches!(b, b'"' | b'\\'))
+                .ok_or("unterminated JSON string")?;
+            if text[next] == b'"' {
+                let body = &text[..next];
+                if !body.iter().all(|&b| b >= 0x20) {
+                    return Err("unescaped JSON control character");
+                }
+                let value = str::from_utf8(body).map_err(|_| "invalid JSON UTF-8")?;
+                self.remaining = &text[next + 1..];
+                return Ok(Cow::Borrowed(value));
+            }
+            next
+        };
         let mut tail = &text[next..];
         while let Some(index) = memchr2(b'"', b'\\', tail) {
             if tail[index] == b'"' {
@@ -1324,43 +1330,6 @@ impl<'a> JsonInput<'a> {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[target_feature(enable = "sse2")]
-fn ascii_string_end(text: &[u8]) -> Option<usize> {
-    use std::arch::x86_64::{
-        _mm_cmpeq_epi8, _mm_cmplt_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
-        _mm_set1_epi8,
-    };
-
-    let (blocks, tail) = text.as_chunks::<16>();
-    let (quote, slash, control) = (
-        _mm_set1_epi8(b'"' as i8),
-        _mm_set1_epi8(b'\\' as i8),
-        _mm_set1_epi8(0x20),
-    );
-    for (index, block) in blocks.iter().enumerate() {
-        // SAFETY: the block has 16 bytes, the load accepts any alignment, and x86_64 has SSE2.
-        let bytes = unsafe { _mm_loadu_si128(block.as_ptr().cast()) };
-        // Negative signed bytes are non-ASCII and take the ordinary UTF-8 path.
-        let special = _mm_movemask_epi8(_mm_or_si128(
-            _mm_cmplt_epi8(bytes, control),
-            _mm_or_si128(_mm_cmpeq_epi8(bytes, quote), _mm_cmpeq_epi8(bytes, slash)),
-        ));
-        if special != 0 {
-            let offset = special.trailing_zeros() as usize;
-            return (block[offset] == b'"').then_some(index * 16 + offset);
-        }
-    }
-    for (index, byte) in tail.iter().enumerate() {
-        match byte {
-            b'"' => return Some(blocks.len() * 16 + index),
-            0..=0x1f | b'\\' | 0x80..=0xff => return None,
-            _ => {}
-        }
-    }
-    None
-}
-
 fn plain_integer(token: &[u8]) -> bool {
     let digits = token.strip_prefix(b"-").unwrap_or(token);
     match digits {
@@ -1368,21 +1337,6 @@ fn plain_integer(token: &[u8]) -> bool {
         [b'1'..=b'9', tail @ ..] if tail.len() < 18 => tail.iter().all(u8::is_ascii_digit),
         _ => false,
     }
-}
-
-// High bits from either 0x20/0x40 or 0x80 distinguish every byte >= 0x20.
-fn no_ascii_control(bytes: &[u8]) -> bool {
-    let (groups, tail) = bytes.as_chunks::<16>();
-    for group in groups {
-        let word = u128::from_ne_bytes(*group);
-        let bits = word | (word << 1) | (word << 2);
-        if bits & 0x8080_8080_8080_8080_8080_8080_8080_8080
-            != 0x8080_8080_8080_8080_8080_8080_8080_8080
-        {
-            return false;
-        }
-    }
-    tail.iter().all(|&b| b >= 0x20)
 }
 
 #[derive(Deserialize)]
@@ -1734,22 +1688,19 @@ fn valid_xml_character(c: char) -> bool {
 }
 
 pub(crate) fn valid_xml_characters(bytes: &[u8], optimized: bool) -> bool {
-    if optimized && bytes.is_ascii() && xml_ascii_controls(bytes) {
-        return true;
+    if !optimized {
+        return str::from_utf8(bytes).is_ok_and(|text| text.chars().all(valid_xml_character));
     }
-    str::from_utf8(bytes).is_ok_and(|text| text.chars().all(valid_xml_character))
-}
-
-/// ASCII text whose only control characters are the tab and line breaks XML allows. A
-/// pretty-printed document has one of those in most blocks, which `no_ascii_control` alone would
-/// send to the per-character path for the whole document; only those blocks are checked bytewise.
-fn xml_ascii_controls(bytes: &[u8]) -> bool {
-    let allowed = |b: &u8| *b >= 0x20 || matches!(b, b'\t' | b'\n' | b'\r');
-    let (groups, tail) = bytes.as_chunks::<16>();
-    groups
-        .iter()
-        .all(|group| no_ascii_control(group) || group.iter().all(allowed))
-        && tail.iter().all(allowed)
+    // Decoding every character of non-ASCII text ran at under 1 GB/s. In valid UTF-8 the only
+    // characters `valid_xml_character` refuses are the ASCII controls and U+FFFE / U+FFFF
+    // (surrogates cannot be encoded), so after the ASCII prefix three vector scans decide it.
+    // The prefix ends on a block boundary after ASCII bytes, so the rest starts a character.
+    let rest = &bytes[scan::xml_ascii_prefix(bytes)..];
+    rest.is_empty()
+        || (!scan::xml_forbidden_control(rest)
+            && scan::utf8(rest).is_some()
+            && !memmem::find_iter(rest, b"\xef\xbf")
+                .any(|at| matches!(rest.get(at + 2), Some(0xbe | 0xbf))))
 }
 
 #[cfg(test)]
@@ -2099,41 +2050,70 @@ mod tests {
         }
     }
 
+    // The optimized XML character check against the per-character definition, with every one-
+    // and two-byte variation of a mixed Czech text at the positions around a block boundary:
+    // invalid UTF-8, split sequences, controls, U+FFFE and U+FFFF all land on both paths.
     #[test]
-    fn optimized_ascii_scan_matches_scalar_for_every_byte_and_position() {
-        for index in 0..33 {
-            for byte in 0..=255 {
-                let mut lane = [b' '; 33];
-                lane[index] = byte;
-                assert_eq!(
-                    no_ascii_control(&lane),
-                    byte >= 32,
-                    "lane {index}, byte {byte}"
-                );
+    fn optimized_xml_characters_match_scalar() {
+        let base = "Příliš žluťoučký kůň úpěl ďábelské ódy, \u{fffd}\t\r\n".repeat(3);
+        let bytes = base.as_bytes();
+        let cases = [
+            &b"\xef\xbf\xbe"[..],
+            b"\xef\xbf\xbf",
+            b"\xef\xbf\xbd",
+            b"\xed\xa0\x80",
+            b"\xc3",
+            b"\x00",
+            b"\x1f",
+            b"\x7f",
+            b"\xf4\x90\x80\x80",
+        ];
+        let singles: Vec<[u8; 1]> = (0..=u8::MAX).map(|byte| [byte]).collect();
+        for at in (0..bytes.len()).filter(|i| i % 7 == 0 || (56..72).contains(i)) {
+            for insert in cases
+                .iter()
+                .copied()
+                .chain(singles.iter().map(|byte| &byte[..]))
+            {
+                for prefix in [&b""[..], &[b'a'; 64][..]] {
+                    let mut text = prefix.to_vec();
+                    text.extend_from_slice(&bytes[..at]);
+                    text.extend_from_slice(insert);
+                    text.extend_from_slice(&bytes[at..]);
+                    assert_eq!(
+                        valid_xml_characters(&text, true),
+                        valid_xml_characters(&text, false),
+                        "{at} {insert:x?}"
+                    );
+                }
             }
         }
     }
 
     #[test]
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    fn optimized_string_prefix_matches_scalar_for_every_byte_and_position() {
-        let mut bytes = [b'x'; 63];
-        bytes[62] = b'"';
-        for index in 0..62 {
-            for byte in 0..=u8::MAX {
-                bytes[index] = byte;
-                let expected = match byte {
-                    b'"' => Some(index),
-                    0..=0x1f | b'\\' | 0x80..=0xff => None,
-                    _ => Some(62),
-                };
-                // SAFETY: this test is compiled only when the target enables SSE2.
-                assert_eq!(unsafe { ascii_string_end(&bytes) }, expected);
-            }
-            bytes[index] = b'x';
+    fn optimized_json_strings_match_scalar() {
+        let validator = checked_json(json!({"type": ["string"]}));
+        for text in [
+            "\"Příliš žluťoučký kůň\"",
+            "\"ascii only\"",
+            "\"esc\\\"aped ř\"",
+            "\"ř\\u0159\"",
+            "\"ř\u{1}\"",
+            "\"\u{1}\\n\"",
+            "\"ř",
+            "\"",
+        ] {
+            assert_eq!(
+                validator.check(text.as_bytes(), true).is_ok(),
+                validator.check(text.as_bytes(), false).is_ok(),
+                "{text}"
+            );
         }
-        // SAFETY: this test is compiled only when the target enables SSE2.
-        assert_eq!(unsafe { ascii_string_end(&bytes[..62]) }, None);
+        let mut invalid = b"\"\xc5\x99".to_vec();
+        invalid.extend_from_slice(&[b'x'; 70]);
+        invalid.extend_from_slice(b"\xc5\"");
+        assert!(validator.check(&invalid, true).is_err());
+        assert!(validator.check(&invalid, false).is_err());
     }
 
     #[test]
@@ -2170,12 +2150,38 @@ mod tests {
         let structured_xml = envelope(&payload);
         let structured = soap_rule(SoapVersion::V11, fields);
         assert_eq!(json_body.len(), 508_875);
+        // The same shapes in Czech: one byte in eight is non-ASCII, which is what the estate's
+        // own payloads look like and what sends every scan above off its ASCII fast path.
+        let czech = |bytes: usize| {
+            let sentence = "Příliš žluťoučký kůň úpěl ďábelské ódy. ";
+            let mut text = sentence.repeat(bytes / sentence.len() + 1);
+            let end = (0..=bytes)
+                .rev()
+                .find(|&i| text.is_char_boundary(i))
+                .unwrap();
+            text.truncate(end);
+            text
+        };
+        let row = czech(224);
+        let czech_rows: Vec<_> = (0..2048)
+            .map(|id| format!(r#"{{"id":{id},"message":"{row}"}}"#))
+            .collect();
+        let czech_json = format!(
+            r#"{{"id":1,"title":"issue","rows":[{}]}}"#,
+            czech_rows.join(",")
+        );
+        let czech_xml = envelope(&format!("<x:value>{}</x:value>", czech(508_875 - 158)));
+        let czech_single = soap_rule(SoapVersion::V11, ["value".to_owned()]);
         for (case, validator, body) in [
             ("JSON", json(), json_body),
             ("SOAP text", single, plain_xml),
             ("SOAP fields", structured, structured_xml),
+            ("JSON Czech", json(), czech_json),
+            ("SOAP text Czech", czech_single, czech_xml),
         ] {
-            if let Validation::Json { .. } = &validator {
+            if case == "JSON"
+                && let Validation::Json { .. } = &validator
+            {
                 fn use_layout(rule: &mut Json, indexed: bool) {
                     match rule {
                         Json::Object { fields, .. } => {

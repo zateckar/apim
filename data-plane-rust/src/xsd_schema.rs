@@ -196,7 +196,7 @@ impl Schema {
 
     fn document<'a>(&self, bytes: &'a [u8], depth: usize, count: usize) -> Result<Document<'a>> {
         check_xml_structure(bytes, depth, count)?;
-        let xml = std::str::from_utf8(bytes).map_err(|_| "invalid XML UTF-8")?;
+        let xml = crate::scan::utf8(bytes).ok_or("invalid XML UTF-8")?;
         let nodes = count.saturating_mul(8).saturating_add(32);
         Document::parse_with_options(
             xml,

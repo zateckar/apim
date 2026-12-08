@@ -192,6 +192,16 @@ The Rust qualification gateway SHALL activate a v6 configuration and the corresp
 - **WHEN** the control plane publishes a supported policy update during traffic
 - **THEN** each gateway applies the updated configuration under the same process identity
 - **AND** requests already admitted keep using their original snapshot
+- **AND** reading, parsing and compiling the document SHALL happen off the request runtime, so a
+  change on a large estate does not hold requests in flight behind it
+
+#### Scenario: An instance has just activated a new document
+
+- **WHEN** a poll activates a new configuration
+- **THEN** the next poll SHALL be sent after a quarter of a second, or `POLL_INTERVAL_SEC` if that
+  is shorter, rather than a full interval later
+- **AND** the reason SHALL be that the control plane learns of an activation only from the digest
+  the next poll reports, and every operation and subscription waiting on the fleet waits for it
 
 #### Scenario: An instance restarts while the control plane is unreachable
 
@@ -747,6 +757,9 @@ SHALL bound all attempts.
 
 - **WHEN** an eligible bodyless request reaches an origin that fails in a configured retryable way
 - **THEN** the gateway SHALL try an eligible peer within the configured attempt count
+- **AND** once every origin in the order has been tried, the last one SHALL be tried once more if
+  attempts remain, so a single-origin route clears a transient failure exactly as the reference
+  gateway does
 - **AND** a write SHALL NOT be replayed
 - **AND** an abandoned half-open probe SHALL release its slot
 

@@ -105,6 +105,8 @@ presents. Backends live in `binding`, per environment, **never in policy**.
 - WHEN a backend attempt fails
 - THEN the retry SHALL be bounded by the unit's count, and SHALL move on to the next backend in the
   selection order rather than hammering the same one
+- AND past the end of the order the last backend SHALL be tried once more, so a route with a single
+  backend still gets one retry
 - AND a request whose method is not safe to repeat SHALL not be retried after the backend has
   received it
 

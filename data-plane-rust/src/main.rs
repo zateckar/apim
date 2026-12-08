@@ -752,7 +752,13 @@ impl Gateway {
     async fn poll(&self, mut control: Control, interval: Duration) {
         let mut last_error = None;
         let mut can_restore = true;
+        // The control plane learns of an activation only from the digest the next poll reports,
+        // and operations and subscriptions waiting on the fleet wait for that report. So the poll
+        // after an activation goes out at once instead of an interval later: one extra unchanged
+        // poll per change, and every change converges one interval sooner.
+        let acknowledge = Duration::from_millis(250).min(interval);
         loop {
+            let mut next = interval;
             let active = self.active.load_full();
             let digest = active.as_ref().map_or("", |cfg| &cfg.digest);
             let coverage = active
@@ -774,6 +780,7 @@ impl Gateway {
                     self.activate(snapshot, false);
                     can_restore = false;
                     last_error = None;
+                    next = acknowledge;
                 }
                 Ok(None) => {
                     self.serving_from_cache.store(false, Relaxed);
@@ -810,7 +817,7 @@ impl Gateway {
                     }
                 }
             }
-            tokio::time::sleep(interval).await;
+            tokio::time::sleep(next).await;
         }
     }
 
@@ -2146,13 +2153,17 @@ impl Gateway {
         has_body: bool,
         deadline: Instant,
     ) -> Result<Response<Incoming>, Failure> {
-        if rules.origins.len() == 1 && rules.origins[0].breaker.is_none() {
-            return self.send_upstream(rules, request).await;
-        }
         let can_retry = rules
             .retries
             .as_ref()
             .filter(|retry| retry.allows(request.method(), has_body));
+        // The fast path is for a route with nothing to decide. It used to skip the loop whenever
+        // there was one origin and no breaker, retries or not, so `retries` on a single-backend
+        // route was silently inert here while the reference gateway retried it (real-world run,
+        // 2026-12-08: every transient 503 reached the caller).
+        if rules.origins.len() == 1 && rules.origins[0].breaker.is_none() && can_retry.is_none() {
+            return self.send_upstream(rules, request).await;
+        }
         let mut remaining = can_retry.map_or(1, |retry| retry.attempts + 1);
         let (parts, body) = request.into_parts();
         let mut first_body = Some(body);
@@ -2162,7 +2173,10 @@ impl Gateway {
             || &FAILOVER[..rules.origins.len()],
             |rotation| rotation.next_order(),
         );
-        for &index in order {
+        // Each origin once in selection order, then the last one once more: a pool shorter than
+        // the attempt count still gets its retry, as the reference gateway gives it
+        // (`data-plane/src/pipeline/proxy.ts`, `order.length + 1`). `remaining` bounds the total.
+        for index in order.iter().copied().chain(order.last().copied()) {
             let origin = &rules.origins[index];
             let probe = if let Some(breaker) = &origin.breaker {
                 let Some(attempt) = breaker.admit() else {
@@ -3193,12 +3207,30 @@ async fn serve() -> Result<(), BoxError> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let (shutdown, _) = watch::channel(false);
     let mut peers = JoinSet::new();
-    let poll = tokio::spawn({
-        let gateway = gateway.clone();
-        async move {
-            gateway.poll(control, Duration::from_secs(interval)).await;
-        }
-    });
+    // The control loop runs on a thread and runtime of its own. Reading, parsing and compiling a
+    // multi-megabyte document is CPU work with almost no await in it; on the request runtime it held
+    // a worker for hundreds of milliseconds per change, and with one worker every request in flight
+    // waited behind it (real-world run, 2026-12-08: p99 of a 1 ms route rose to 400 ms under policy
+    // churn on 1000 routes, and a 1 s origin crossed a 1.5 s timeout). Activation is one `ArcSwap`
+    // store, so nothing on the request side needs to know which thread built the snapshot.
+    let (stop_poll, poll_stopped) = tokio::sync::oneshot::channel::<()>();
+    let poll = std::thread::Builder::new()
+        .name("apim-control".into())
+        .spawn({
+            let gateway = gateway.clone();
+            move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("the control loop's runtime");
+                runtime.block_on(async move {
+                    tokio::select! {
+                        () = gateway.poll(control, Duration::from_secs(interval)) => {}
+                        _ = poll_stopped => {}
+                    }
+                });
+            }
+        })?;
     loop {
         tokio::select! {
             _ = terminate.recv() => break,
@@ -3281,8 +3313,9 @@ async fn serve() -> Result<(), BoxError> {
     }
     drop(listener);
     drop(unix);
-    poll.abort();
-    let _ = poll.await;
+    // Stopped before the drain, as the aborted task was: no new document activates mid-drain.
+    let _ = stop_poll.send(());
+    let _ = tokio::task::spawn_blocking(move || poll.join()).await;
     gateway
         .stream_access
         .send_modify(|access| access.stopping = true);

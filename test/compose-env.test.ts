@@ -196,7 +196,13 @@ describe("the compose files and the environment contract", () => {
     // before it ships. A file that still offered MAX_BODY_BYTES would be a file that cannot bring
     // a gateway up, which is a worse failure than either the old behaviour or the new one.
     const declared = composeEnv(read(PLANES["data plane"]!.file));
-    const retired = GATEWAY_SETTING_KEYS.map((key) => GATEWAY_SETTING_DEFS[key].env);
+    // The two removed outright are checked too: they are in no table any more, and a compose file
+    // offering either would be a file that cannot bring the gateway up (main.rs REMOVED_VARIABLES).
+    const retired = [
+      ...GATEWAY_SETTING_KEYS.map((key) => GATEWAY_SETTING_DEFS[key].env),
+      "VALIDATE_QUEUE_DEPTH",
+      "ARTIFACT_CACHE_MAX_BYTES",
+    ];
     expect(retired.filter((name) => declared.has(name))).toEqual([]);
   });
 });

@@ -212,9 +212,6 @@ export interface ValidateUnit {
   always?: ValidateAlways;
   /** Warning mode only: sampling plus rejecting would make the same payload succeed by luck. */
   sample?: ValidateSample;
-  maxConcurrent?: number;
-  onSaturated?: "skip";
-  logEvents?: { includeBodyExcerptBytes?: number };
 }
 
 export interface RewriteUnit {
@@ -422,7 +419,6 @@ export const VALIDATE_DEFAULTS = {
   maxArrayLength: 10_000,
   duplicateKeys: "reject" as const,
   maxElements: 100_000,
-  maxConcurrent: 8,
   sampleRate: 0.1,
   coldStart: 20,
   onFailureEscalateSec: 300,
@@ -1041,9 +1037,6 @@ function validateValidate(value: unknown, opts: { operationScoped?: boolean } = 
         "body",
         "always",
         "sample",
-        "maxConcurrent",
-        "onSaturated",
-        "logEvents",
       ],
       "validate",
     ),
@@ -1142,23 +1135,6 @@ function validateValidate(value: unknown, opts: { operationScoped?: boolean } = 
     }
   }
 
-  intField(value.maxConcurrent, "validate.maxConcurrent", 1, 64, errors);
-  if (value.onSaturated !== undefined && value.onSaturated !== "skip") {
-    errors.push('validate.onSaturated: only "skip" is implemented — the pool never queues without bound');
-  }
-  if (value.logEvents !== undefined) {
-    if (!isPlainObject(value.logEvents)) errors.push("validate.logEvents: expected an object");
-    else {
-      errors.push(...unknownKeys(value.logEvents, ["includeBodyExcerptBytes"], "validate.logEvents"));
-      intField(
-        value.logEvents.includeBodyExcerptBytes,
-        "validate.logEvents.includeBodyExcerptBytes",
-        0,
-        4096,
-        errors,
-      );
-    }
-  }
   return errors;
 }
 

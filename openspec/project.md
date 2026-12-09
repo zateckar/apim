@@ -1102,10 +1102,8 @@ An out-of-range value is refused on write and clamped on read.
 | `maxBodyBytes` | `MAX_BODY_BYTES` | `8 MiB` | 1 KiB – 1 GiB |
 | `blockingBufferBudgetBytes` | `BLOCKING_BUFFER_BUDGET_BYTES` | `256 MiB` | 1 MiB – 8 GiB |
 | `validatePoolSize` | `VALIDATE_POOL_SIZE` | `4` | 1 – 256 |
-| `validateQueueDepth` | `VALIDATE_QUEUE_DEPTH` | `256` | 1 – 100 000 |
 | `responseCacheMaxEntries` | `RESPONSE_CACHE_MAX_ENTRIES` | `10 000` | 0 – 10 000 000; `0` turns the cache off here |
 | `responseCacheMaxBytes` | `RESPONSE_CACHE_MAX_BYTES` | `64 MiB` | 0 – 8 GiB |
-| `artifactCacheMaxBytes` | `ARTIFACT_CACHE_MAX_BYTES` | `512 MiB` | 1 MiB – 8 GiB |
 | `jwksMinRefetchSec` | `JWKS_MIN_REFETCH_SEC` | `60` | 1 – 86 400 s |
 | `telemetry` | `DP_TELEMETRY` | `on` | flag |
 | `telemetryMaxSeries` | `TELEMETRY_MAX_SERIES` | `2000` | 1 – 1 000 000 |
@@ -1143,7 +1141,9 @@ The admin-registered references a policy may name, plus the estate's ceilings:
 `denyCidrs[]`, `xml` limits, `validationCeilings`, `tlsExceptionMaxDays`, and the issuer /
 token-provider / HMAC / secret registries. A dangling reference *within the file* is a **boot
 failure** naming both the reference and where it is used — a `tokenProviders` entry pointing at a
-missing secret would otherwise fail at the first request instead.
+missing secret would otherwise fail at the first request instead. `validationCeilings` carries
+`maxBodyBytes` and `minSampleRate`; a file still carrying `maxConcurrent` or
+`maxIncludeBodyExcerptBytes` there is a boot failure, since no gateway enforces either.
 
 It is no longer the only source. The references that are purely secret resolve through
 `app_credential` as well, written `app:<applicationId>:<name>`, and those are owned and rotated by

@@ -89,11 +89,10 @@ writeSettingOverrides(
       // let through unvalidated. It bounds `maxBodyBytes x concurrent blocking requests`, which
       // with the numbers above would otherwise be far more memory than a process has.
       blockingBufferBudgetBytes: 256 * 1024 * 1024,
-      // Warning-mode validation: concurrency, and the queue in front of it. Past the queue a
-      // sample is dropped and counted — it is an observation, and a backlog of observations is not
-      // worth a request's latency.
+      // Warning-mode validation concurrency. Past the queue in front of it a sample is dropped and
+      // counted — it is an observation, and a backlog of observations is not worth a request's
+      // latency.
       validatePoolSize: 4,
-      validateQueueDepth: 256,
       // Streams held per gateway, on top of each route's own `maxConcurrentConnections`. A stream
       // holds a client socket and an upstream socket for its whole life, so this counts against
       // `nofile` too.

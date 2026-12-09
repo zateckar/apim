@@ -212,6 +212,15 @@ export function loadDpConfig(overrides: DpConfigOverrides = {}): DpConfig {
 }
 
 /**
+ * The two sizes that were gateway settings until they were removed from the table
+ * (`shared/gateway-settings.ts`). Nothing in the fleet sets them any longer, so this gateway keeps
+ * the values it had by default rather than reading a number nobody can change. The Bun gateway is
+ * being retired (openspec data-plane-gateway), and these go with it.
+ */
+const BUN_VALIDATE_QUEUE_DEPTH = 256;
+const BUN_ARTIFACT_CACHE_MAX_BYTES = 512 * 1024 * 1024;
+
+/**
  * A variable that moved into the configuration document, still set on this container.
  *
  * This is a startup failure rather than a warning, and it is the whole upgrade path. The shipped
@@ -226,6 +235,10 @@ export function assertNoRetiredSettings(env: Record<string, string | undefined>)
   for (const key of GATEWAY_SETTING_KEYS) {
     const variable = GATEWAY_SETTING_DEFS[key].env;
     if ((env[variable] ?? "") !== "") found.push(`${variable} is now the "${key}" gateway setting`);
+  }
+  // Removed outright, so there is nothing to name instead; the Rust gateway refuses them the same way.
+  for (const variable of ["VALIDATE_QUEUE_DEPTH", "ARTIFACT_CACHE_MAX_BYTES"]) {
+    if ((env[variable] ?? "") !== "") found.push(`${variable} is removed: no gateway reads it`);
   }
   if (found.length === 0) return;
   throw new Error(
@@ -311,12 +324,12 @@ export class DataPlane {
       directory: config.artifactCachePath,
       cpUrl: config.cpUrl,
       token: config.token,
-      maxBytes: settings.artifactCacheMaxBytes,
+      maxBytes: BUN_ARTIFACT_CACHE_MAX_BYTES,
       log: (message) => console.warn(message),
     });
     this.streams = new StreamRegistry(settings.maxConcurrentUpgrades);
     this.cache = new ResponseCache(settings.responseCacheMaxEntries, settings.responseCacheMaxBytes);
-    this.pool = new ValidationPool(settings.validatePoolSize, settings.validateQueueDepth);
+    this.pool = new ValidationPool(settings.validatePoolSize, BUN_VALIDATE_QUEUE_DEPTH);
     this.budget = new BlockingBudget(settings.blockingBufferBudgetBytes);
     this.client = new ConfigClient({
       cpUrl: config.cpUrl,
@@ -398,9 +411,9 @@ export class DataPlane {
     this.gate.resize(next.maxConcurrentRequests);
     this.streams.resize(next.maxConcurrentUpgrades);
     this.cache.resize(next.responseCacheMaxEntries, next.responseCacheMaxBytes);
-    this.pool.resize(next.validatePoolSize, next.validateQueueDepth);
+    this.pool.resize(next.validatePoolSize, BUN_VALIDATE_QUEUE_DEPTH);
     this.budget.resize(next.blockingBufferBudgetBytes);
-    this.artifacts.resize(next.artifactCacheMaxBytes);
+    this.artifacts.resize(BUN_ARTIFACT_CACHE_MAX_BYTES);
     this.telemetry.resize(next.telemetryMaxSeries, next.telemetryMaxWindowsPerReport);
     this.jwks.setMinRefetchMs(next.jwksMinRefetchSec * 1000);
     if (next.accessLog !== previous.accessLog) {

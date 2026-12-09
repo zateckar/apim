@@ -3202,10 +3202,8 @@ const RETIRED_SETTINGS: &[(&str, &str)] = &[
     ("maxBodyBytes", "MAX_BODY_BYTES"),
     ("blockingBufferBudgetBytes", "BLOCKING_BUFFER_BUDGET_BYTES"),
     ("validatePoolSize", "VALIDATE_POOL_SIZE"),
-    ("validateQueueDepth", "VALIDATE_QUEUE_DEPTH"),
     ("responseCacheMaxEntries", "RESPONSE_CACHE_MAX_ENTRIES"),
     ("responseCacheMaxBytes", "RESPONSE_CACHE_MAX_BYTES"),
-    ("artifactCacheMaxBytes", "ARTIFACT_CACHE_MAX_BYTES"),
     ("jwksMinRefetchSec", "JWKS_MIN_REFETCH_SEC"),
     ("telemetry", "DP_TELEMETRY"),
     ("telemetryMaxSeries", "TELEMETRY_MAX_SERIES"),
@@ -3219,20 +3217,37 @@ const RETIRED_SETTINGS: &[(&str, &str)] = &[
     ("serverTiming", "DP_SERVER_TIMING"),
 ];
 
+/// Variables whose settings were removed outright: no gateway reads them any longer, so there is no
+/// replacement to name. The Bun gateway was the only reader of both, until it was retired.
+const REMOVED_VARIABLES: &[(&str, &str)] = &[
+    ("validateQueueDepth", "VALIDATE_QUEUE_DEPTH"),
+    ("artifactCacheMaxBytes", "ARTIFACT_CACHE_MAX_BYTES"),
+];
+
 /// The Bun gateway's `assertNoRetiredSettings`: a retired variable that is set refuses the start,
 /// naming the variable and the setting that replaced it, so a fleet never serves with a limit its
-/// own compose file appears to set and does not.
+/// own compose file appears to set and does not. A removed variable refuses the same way, saying
+/// it is removed, for the same reason.
 fn assert_no_retired_settings(variable: impl Fn(&str) -> Option<String>) -> Result<(), BoxError> {
-    let found: Vec<String> = RETIRED_SETTINGS
+    let set = |name: &str| variable(name).is_some_and(|value| !value.is_empty());
+    let mut found: Vec<String> = RETIRED_SETTINGS
         .iter()
-        .filter(|(_, name)| variable(name).is_some_and(|value| !value.is_empty()))
+        .filter(|(_, name)| set(name))
         .map(|(key, name)| format!("{name} is now the \"{key}\" gateway setting"))
         .collect();
+    found.extend(
+        REMOVED_VARIABLES
+            .iter()
+            .filter(|(_, name)| set(name))
+            .map(|(key, name)| {
+                format!("{name} is removed: the \"{key}\" setting no longer exists")
+            }),
+    );
     if found.is_empty() {
         return Ok(());
     }
     Err(format!(
-        "{} retired environment variable(s) are set on this gateway:\n  {}\nThese are decided by the control plane now and travel in the configuration document, so every gateway in a fleet has one value and it is visible in one place. Set them on the portal's gateway settings — fleet-wide, per environment, or on this gateway alone — and remove them from this container's environment. Until then this gateway refuses to start rather than serve with a limit its own compose file appears to set and does not.",
+        "{} retired or removed environment variable(s) are set on this gateway:\n  {}\nRetired settings are decided by the control plane now and travel in the configuration document, so every gateway in a fleet has one value and it is visible in one place: set those on the portal's gateway settings — fleet-wide, per environment, or on this gateway alone. Removed settings have no replacement. Remove every variable listed from this container's environment. Until then this gateway refuses to start rather than serve with a limit its own compose file appears to set and does not.",
         found.len(),
         found.join("\n  ")
     )

@@ -275,16 +275,20 @@ export const GATEWAY_SETTING_DEFS: {
      * replica's handshakes by group so the effect of `hybrid-only` can be weighed before it is set.
      */
     default: "hybrid-preferred",
+    // In the words Health Status counts handshakes in — "post-quantum" and "classical" — so the
+    // setting and the column that weighs it read as one subject. The labels were "Hybrid preferred
+    // (X25519MLKEM768, then classical)", which nested inside "Inherit from the fleet (…)" twice over.
     options: [
-      { value: "hybrid-preferred", label: "Hybrid preferred (X25519MLKEM768, then classical)" },
-      { value: "hybrid-only", label: "Hybrid only (refuse classical peers)" },
-      { value: "classical", label: "Classical only (no ML-KEM)" },
+      { value: "hybrid-preferred", label: "Post-quantum preferred" },
+      { value: "hybrid-only", label: "Post-quantum only" },
+      { value: "classical", label: "Classical only" },
     ],
     label: "TLS key exchange",
     purpose:
-      "The key-exchange groups of the direct TLS listener and of every TLS origin connection. " +
-      "X25519MLKEM768 keeps recorded traffic confidential against a future quantum computer; " +
-      "hybrid-only refuses any client or origin that cannot offer it.",
+      "The key exchange of the direct TLS listener and of every TLS origin connection. " +
+      "Post-quantum (hybrid X25519MLKEM768) keeps recorded traffic confidential against a future " +
+      "quantum computer. Preferred falls back to classical for a peer that cannot offer it; " +
+      "post-quantum only refuses that peer — check the classical share on Health Status first.",
   },
 };
 

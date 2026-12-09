@@ -55,11 +55,14 @@ function MemberPicker({
   onChange: (next: string[]) => void;
 }) {
   if (resources.length === 0) {
+    // An empty state with the one thing that fills it, rather than a sentence that sends the reader
+    // off to find the publish button themselves.
     return (
-      <p className="muted">
-        This application publishes nothing yet, so there is nothing to bundle. Publish an API first
-        and it appears here.
-      </p>
+      <EmptyState
+        title="Nothing to bundle yet"
+        detail="This application publishes nothing yet. A product bundles the APIs it publishes."
+        action={<Link className="btn sm" to="/publish">Publish an API</Link>}
+      />
     );
   }
   return (

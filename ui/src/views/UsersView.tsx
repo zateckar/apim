@@ -47,7 +47,7 @@ export function UsersView({ user, canCreate }: { user: User; canCreate: boolean 
   const [creating, setCreating] = useState(false);
   const list = useAsync(
     () =>
-      api.get<{ items: DirectoryUser[]; providers: string[] }>(
+      api.get<{ items: DirectoryUser[]; providers: string[]; nextCursor?: string | null }>(
         `/api/users?limit=200${query ? `&q=${encodeURIComponent(query)}` : ""}${
           provider ? `&provider=${provider}` : ""
         }`,
@@ -84,7 +84,13 @@ export function UsersView({ user, canCreate }: { user: User; canCreate: boolean 
               ))}
             </select>
           </div>
-          <span className="muted small">{rows.length} people</span>
+          {/* A page, not the directory: the read asks for 200 and says when there are more. Showing
+              "200 people" for an estate of 900 was a count that looked complete. */}
+          <span className="muted small">
+            {list.data?.nextCursor
+              ? `The first ${rows.length} — search to narrow it`
+              : `${rows.length} ${rows.length === 1 ? "person" : "people"}`}
+          </span>
         </div>
 
         {creating && (
@@ -294,7 +300,8 @@ export function UserView({ userId, me }: { userId: string; me: User }) {
           </dd>
         </dl>
 
-        {!managed && <EditLocal row={row} onSave={patch} busy={action.busy} />}
+        {/* "Saved." because the form stays as it was after a save, and nothing else said it went. */}
+        {!managed && <EditLocal row={row} onSave={(payload) => patch(payload, "Saved.")} busy={action.busy} />}
       </Panel>
 
       <Panel

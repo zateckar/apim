@@ -59,9 +59,10 @@ export function LoginView({
     return (
       <div className="login">
         <Panel title="Nobody can sign in">
-          <p className="muted">
-            This deployment has no sign-in method enabled. Set <code>AUTH_PROVIDERS</code> on the
-            control plane and restart it.
+          {/* Whoever reads this is anonymous by definition, so the instruction is for them; the
+              variable to set is the operator's, and lives in the README and the tooltip. */}
+          <p className="muted" title="Set AUTH_PROVIDERS on the control plane and restart it.">
+            Sign-in is not set up on this portal yet. Ask whoever runs it to enable a sign-in method.
           </p>
         </Panel>
       </div>

@@ -87,11 +87,22 @@ export function HealthView({ user }: { user: User }) {
   // faster would only ever re-read the same snapshot.
   const intervalMs = snapshot?.intervalMs ?? 30_000;
   useEffect(() => {
-    const timer = setInterval(() => setTick((value) => value + 1), intervalMs);
+    // Not while the tab is hidden: nobody is reading it, the way the shell's own ticker behaves.
+    const timer = setInterval(() => {
+      if (!document.hidden) setTick((value) => value + 1);
+    }, intervalMs);
     return () => clearInterval(timer);
   }, [intervalMs]);
 
+  // "Probing…" answers the button somebody pressed. The background re-read every thirty seconds
+  // flipped the label and disabled the button too, so it was unclickable for a moment at random.
+  const [probing, setProbing] = useState(false);
+  useEffect(() => {
+    if (!health.loading) setProbing(false);
+  }, [health.loading]);
+
   async function refresh() {
+    setProbing(true);
     setRefreshing(true);
     setTick((value) => value + 1);
     // Cleared on the next paint rather than awaited: `useAsync` owns the request, and the flag only
@@ -115,8 +126,8 @@ export function HealthView({ user }: { user: User }) {
             </>
           )}
         </div>
-        <button className="btn" onClick={() => void refresh()} disabled={health.loading}>
-          {health.loading ? "Probing…" : "Refresh"}
+        <button className="btn" onClick={() => void refresh()} disabled={probing}>
+          {probing ? "Probing…" : "Refresh"}
         </button>
       </div>
 
@@ -141,7 +152,9 @@ export function HealthView({ user }: { user: User }) {
               {rollup.impact.length > 0 && (
                 <ul className="health-impact">
                   {rollup.impact.map((label) => (
-                    <li key={label}>{label} is not answering</li>
+                    // The label is a component ("local replicas", "onprem address"), plural or
+                    // not, so the sentence does not conjugate a verb around it.
+                    <li key={label}>Not answering: {label}</li>
                   ))}
                 </ul>
               )}
@@ -301,6 +314,10 @@ function Synthetics({ admin, chain }: { admin: boolean; chain: string[] }) {
       {!selected ? (
         history.loading ? (
           <Skeleton rows={2} />
+        ) : history.error ? (
+          // A failed read said "No gateway is registered in any environment yet" under the error
+          // banner — a false statement about the estate, with an "Add a gateway" button after it.
+          <button className="btn sm" onClick={history.reload}>Try again</button>
         ) : (
           <EmptyState
             title="No gateway is registered in any environment yet"
@@ -309,13 +326,18 @@ function Synthetics({ admin, chain }: { admin: boolean; chain: string[] }) {
                 ? "An uptime strip is drawn per gateway, so there is nothing to draw until one exists."
                 : "An uptime strip is drawn per gateway, so there is nothing to draw until an administrator adds one."
             }
-            // A member cannot add a gateway, and a link to a screen that says so is not an action.
+            // A member cannot add a gateway, and a link to a screen that says so is not an action;
+            // what they can still do is look at their own application while they wait.
             action={
               admin ? (
                 <Link className="btn primary" to="/gateways">
                   Add a gateway
                 </Link>
-              ) : undefined
+              ) : (
+                <Link className="btn" to="/dashboard">
+                  Open your dashboard
+                </Link>
+              )
             }
           />
         )

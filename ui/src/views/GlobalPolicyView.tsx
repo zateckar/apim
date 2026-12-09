@@ -420,7 +420,10 @@ function GlobalUnit({
               </button>
             )}
             <span className="muted small">
-              Reaches {affected} API{affected === 1 ? "" : "s"} in {env} at the next configuration.
+              {/* The same figure the detach dialog uses: an API that sets its own value does not
+                  receive this one, so counting it overstated what Save changes. */}
+              Reaches {attached ? relying : affected} API{(attached ? relying : affected) === 1 ? "" : "s"} in {env} at the next configuration
+              {attached && attached.overriddenBy > 0 ? `; ${attached.overriddenBy} set their own value and keep it` : ""}.
             </span>
           </div>
         </>

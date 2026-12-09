@@ -57,8 +57,8 @@ export interface ScreenContext {
 
 export const SCREENS: Record<string, (context: ScreenContext) => ReactNode> = {
   // ------------------------------------------------------------------ the selected application
-  dashboard: ({ session, operations, tick }) => (
-    <Dashboard session={session} operations={operations} tick={tick} />
+  dashboard: ({ session, operations, operationsLoading, tick }) => (
+    <Dashboard session={session} operations={operations} operationsLoading={operationsLoading} tick={tick} />
   ),
   apis: ({ session, tick }) => <Catalog session={session} section="apis" tick={tick} />,
   mcp: ({ session, tick }) => <Catalog session={session} section="mcp" tick={tick} />,

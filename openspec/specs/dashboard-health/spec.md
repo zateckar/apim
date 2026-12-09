@@ -57,6 +57,9 @@ there has been. Plus the telemetry both read from.
 - WHEN it is pressed
 - THEN a fresh probe round SHALL be requested explicitly
 - AND the button SHALL say it is probing while in flight
+- AND the periodic re-read SHALL NOT change or disable the button, and SHALL pause while the page
+  is hidden, because a button that turns into "Probing…" on its own every thirty seconds cannot be
+  pressed when somebody reaches for it
 
 ### Requirement: `disabled` is a third state, and it is not `down`
 

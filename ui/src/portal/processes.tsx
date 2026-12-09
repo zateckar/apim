@@ -358,7 +358,13 @@ export function Subscriptions({
                 ? `${s.applicationName(withdraw.applicationId)}'s request is withdrawn before the publisher decides. Asking again means a new request.`
                 : `${s.applicationName(withdraw.applicationId)}'s keys stop working once the gateways apply the change. A revoked subscription cannot be restored.`
             }
-            permission={ALLOWED}
+            // The row's own capabilities, as the subscription's screen reads them: an always-on
+            // button here met a 403 from the server where that screen explained in advance.
+            permission={
+              (withdraw.capabilities ?? ["delete"]).includes("delete")
+                ? ALLOWED
+                : { enabled: false, reason: "Only the application holding the keys, or the publisher of the product, can end this." }
+            }
             busy={w.busy}
             error={w.error}
             onConfirm={() =>
@@ -452,6 +458,9 @@ export function Approvals({
             onClick={() => {
               setSelected(e);
               setReason("");
+              // The action is shared by every row, so a failure on the last request reviewed was
+              // shown again on the next one before anything had been tried.
+              w.setError(null);
             }}
           >
             Review <I.ChevRight />
@@ -464,7 +473,7 @@ export function Approvals({
     <Panel
       className="approval-list"
       title="Access requests"
-      hint="Simulated SkoNET. Approved access is set up automatically."
+      hint="Approved access is set up automatically. The approval system is simulated in this deployment."
       actions={
         all.length === 0 ? undefined : (
           <Segmented

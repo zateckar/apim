@@ -529,7 +529,9 @@ export function tlsHandshakeSummary(reported: unknown): string | null {
   const total = Object.values(completed).reduce<number>((sum, value) => sum + count(value), 0);
   const classical = total - hybrid;
   const refused = count(failed);
-  const failedText = refused > 0 ? ` · ${refused.toLocaleString("en-GB")} failed` : "";
+  // "2 failed" did not say what had failed.
+  const failedText =
+    refused > 0 ? ` · ${refused.toLocaleString("en-GB")} ${refused === 1 ? "handshake" : "handshakes"} failed` : "";
   if (total === 0) return `No handshakes yet${failedText}`;
   const share = (part: number) => {
     const percent = (part / total) * 100;
@@ -538,6 +540,14 @@ export function tlsHandshakeSummary(reported: unknown): string | null {
     return part > 0 && percent < 1 ? "<1%" : `${Math.round(percent)}%`;
   };
   return `${share(hybrid)} post-quantum · ${share(classical)} classical (${classical.toLocaleString("en-GB")} of ${total.toLocaleString("en-GB")})${failedText}`;
+}
+
+/**
+ * "1 route", "3 routes". Counts are written inline in forty places with a hand-rolled `s`; the ones
+ * that forgot it said "1 routes" and "1 subscriptions". Regular nouns only — pass `many` otherwise.
+ */
+export function plural(count: number, one: string, many = `${one}s`): string {
+  return `${count.toLocaleString("en-GB")} ${count === 1 ? one : many}`;
 }
 
 /** A gateway whose deployments are held. It still serves; it is the *changes* that wait. */

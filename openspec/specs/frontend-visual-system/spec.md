@@ -259,6 +259,18 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
 - AND the reason SHALL be that neither has a next action, and inventing one to satisfy the rule
   would be worse than the dead end the rule is about
 
+#### Scenario: A list or a figure could not be read
+
+- GIVEN a screen whose read failed and that holds nothing from an earlier answer — an application's
+  API list, the dashboard, an API's workspace, the uptime strips, the target stage of a promotion
+- WHEN it renders
+- THEN it SHALL show the error and a way to try the read again, and SHALL NOT show the empty state,
+  a zero, or a skeleton that keeps shimmering
+- AND a form that depends on the failed read SHALL NOT be submittable
+- AND the reason SHALL be that each of those states a fact nobody observed: "has no APIs yet —
+  publish one" invited a duplicate publish, "no gateway is registered" described an estate that had
+  several, and a promotion with no target state defaulted to every gateway
+
 ### Requirement: Confirm a destructive action by typing the object's name
 
 #### Scenario: Something destructive is offered

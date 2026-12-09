@@ -1261,9 +1261,15 @@ function SubscriptionsTab({
         title={`${count} owned by ${s.applicationName(s.application)}`}
         hint={`Access in ${envLabel(topic.environment)}. Each operation is its own grant; a READ has its own consumer group.`}
         actions={
-          <button type="button" className="btn sm primary" onClick={() => setAsking(true)} disabled={topic.state !== "ready"}>
-            <I.Plus /> New subscription
-          </button>
+          // Disabled with the reason beside it, not a button that simply does nothing.
+          <span className="action">
+            <button type="button" className="btn sm primary" onClick={() => setAsking(true)} disabled={topic.state !== "ready"}>
+              <I.Plus /> New subscription
+            </button>
+            {topic.state !== "ready" && (
+              <span className="action-reason">The topic is not ready in {envLabel(topic.environment)} yet.</span>
+            )}
+          </span>
         }
         flush
       >
@@ -1367,7 +1373,10 @@ function SubscriptionsTab({
                   {listener.address ? (
                     <span className="copy-row"><code>{listener.address}</code><CopyButton value={listener.address} what={`the ${AUTH_LABEL[listener.authType]} bootstrap address`} /></span>
                   ) : (
-                    <span className="muted">not configured — port {listener.port}; an administrator sets {connection.data!.variable}</span>
+                    // The variable is for whoever can set it; a member is told who to ask.
+                    <span className="muted" title={`Set by ${connection.data!.variable} on the control plane`}>
+                      not configured yet (port {listener.port}) — ask a platform administrator for the address
+                    </span>
                   )}
                 </span>
               </div>

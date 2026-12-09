@@ -171,8 +171,8 @@ describe("a replica's TLS key exchange", () => {
 
   test("the classical share is given as a count, because it is what hybrid-only would refuse", () => {
     expect(tlsHandshakeSummary(counts(92, 8))).toBe("92% post-quantum · 8% classical (8 of 100)");
-    expect(tlsHandshakeSummary(counts(0, 0, 3))).toBe("No handshakes yet · 3 failed");
-    expect(tlsHandshakeSummary(counts(5000, 0, 2))).toBe("100% post-quantum · 0% classical (0 of 5,000) · 2 failed");
+    expect(tlsHandshakeSummary(counts(0, 0, 3))).toBe("No handshakes yet · 3 handshakes failed");
+    expect(tlsHandshakeSummary(counts(5000, 0, 2))).toBe("100% post-quantum · 0% classical (0 of 5,000) · 2 handshakes failed");
   });
 
   test("a few classical clients on a busy replica are never rounded away", () => {

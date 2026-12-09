@@ -851,8 +851,11 @@ export function platformAttention(app: App, scope: Scope, options: { jobs: boole
           "gateway-stale",
           subject,
           instance.last_seen_at
-            ? `Gateway ${instance.name} in ${instance.environment.toUpperCase()} last reported at ${instance.last_seen_at}. It is either stopped or cannot reach the portal — it keeps serving the configuration it already has.`
-            : `Gateway ${instance.name} in ${instance.environment.toUpperCase()} has never reported. Its token was minted but no gateway has used it.`,
+            ? // A replica, not a gateway: the gateway is the named deployment and this is one process
+              // behind it. The time is written for a reader, not as the raw ISO string the column
+              // holds — the sentence is rendered as it is, with no chance for the browser to format it.
+              `Replica ${instance.name} in ${instance.environment.toUpperCase()} last reported on ${instance.last_seen_at.slice(0, 16).replace("T", " ")} UTC. It is either stopped or cannot reach the portal — it keeps serving the configuration it already has.`
+            : `Replica ${instance.name} in ${instance.environment.toUpperCase()} has never reported. Its token was minted but no replica has used it.`,
           href,
           instance.environment,
         ),
@@ -865,7 +868,7 @@ export function platformAttention(app: App, scope: Scope, options: { jobs: boole
         row(
           "gateway-activation-blocked",
           subject,
-          `Gateway ${instance.name} in ${instance.environment.toUpperCase()} refused the current configuration and is still serving the previous one: ${instance.blocked}`,
+          `Replica ${instance.name} in ${instance.environment.toUpperCase()} refused the current configuration and is still serving the previous one: ${instance.blocked}`,
           href,
           instance.environment,
         ),

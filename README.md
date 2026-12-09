@@ -603,14 +603,15 @@ replica. The control-plane connection keeps a variable of its own, `GATEWAY_CP_T
 1. Upgrade the control plane. A gateway of the previous release ignores the new key in its document
    and keeps the policy its variable chose, so nothing changes yet.
 2. If any gateway ran with a value other than `hybrid-preferred`, set it on Gateway settings at the
-   layer it applied to.
+   layer it applied to. The screen names the values *Post-quantum preferred* (`hybrid-preferred`),
+   *Post-quantum only* (`hybrid-only`) and *Classical only* (`classical`).
 3. Remove `APIM_RUST_TLS_KEY_EXCHANGE` from every gateway's environment. Where a gateway reached an
    HTTPS control plane under `classical` or `hybrid-only`, set `GATEWAY_CP_TLS_KEY_EXCHANGE` to that
    value instead.
 4. Roll the gateways. One that still has the old variable refuses to start, naming the setting and
    `GATEWAY_CP_TLS_KEY_EXCHANGE`.
 
-Before choosing `hybrid-only` for a gateway that terminates TLS itself, read the **TLS key exchange**
+Before choosing `hybrid-only` (*Post-quantum only*) for a gateway that terminates TLS itself, read the **TLS key exchange**
 column of its replicas on Health Status: the classical count is how many handshakes it would have
 refused.
 

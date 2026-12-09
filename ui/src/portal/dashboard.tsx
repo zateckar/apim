@@ -62,10 +62,14 @@ function windowLabel(sinceMin: number): string {
 export function Dashboard({
   session: s,
   operations,
+  operationsLoading,
   tick,
 }: {
   session: Session;
   operations: any[];
+  /** True until the shell's first read of the operations has answered: "0 in progress" before
+   *  then would be a claim nobody has checked. */
+  operationsLoading: boolean;
   tick: number;
 }) {
   const [chosen, choose] = useWindowChoice();
@@ -78,6 +82,10 @@ export function Dashboard({
     `${s.application}:${s.environment}:${chosen}`,
   );
   const d = data.data;
+  // A failed read is not a slow one. Every card used to keep shimmering when `/api/dashboard`
+  // answered with an error, which read as "still loading" under a banner that said otherwise.
+  const failed = !d && !!data.error;
+  const shown = (value: string | null): string | null => value ?? (failed ? "—" : null);
   // Nothing chosen yet means the control plane's `DASHBOARD_DEFAULT_SINCE_MIN`, which the response
   // echoes. The screen used to default to its own first button, an hour, whatever the deployment
   // had configured (dashboard-health, "The window is changed").
@@ -100,7 +108,14 @@ export function Dashboard({
     (s.user.isAdmin ? (d?.platform.attentionTruncated ?? 0) : 0);
   return (
     <>
-      <Notice kind="error">{data.error}</Notice>
+      <Notice kind="error">
+        {data.error && (
+          <>
+            {data.error}{" "}
+            <button className="btn sm" onClick={data.reload}>Try again</button>
+          </>
+        )}
+      </Notice>
 
       {/* The same rows the attention list below draws, so the same component: this was a second
           rendering with its own chip, its own button and the raw severity word as its label. */}
@@ -124,29 +139,30 @@ export function Dashboard({
       <div className="kpi-row">
         <Kpi
           label={sinceMin === null ? "Requests" : `Requests · last ${windowLabel(sinceMin)}`}
-          value={traffic ? traffic.requests.toLocaleString() : null}
+          value={shown(traffic ? traffic.requests.toLocaleString() : null)}
           delta={delta(traffic?.requests, previous?.requests, "more")}
           spark={<Sparkline series={traffic?.series ?? []} />}
-          onOpen={() => go(`/${s.application}/apis`)}
+          // No chevron: it opened the APIs list, which says nothing about requests. "Which API is
+          // this traffic" is answered by the "Traffic by API" table directly below.
           hint={`in ${env}`}
         />
         <Kpi
           label="Refused by the gateway"
-          value={traffic ? traffic.gatewayRejections.toLocaleString() : null}
+          value={shown(traffic ? traffic.gatewayRejections.toLocaleString() : null)}
           tone={traffic && traffic.gatewayRejections > 0 ? "warn" : undefined}
           delta={delta(traffic?.gatewayRejections, previous?.gatewayRejections, "fewer")}
           hint="rate limits, quotas, missing or invalid keys"
         />
         <Kpi
           label="Failed upstream"
-          value={traffic ? traffic.upstreamErrors.toLocaleString() : null}
+          value={shown(traffic ? traffic.upstreamErrors.toLocaleString() : null)}
           tone={traffic && traffic.upstreamErrors > 0 ? "err" : undefined}
           delta={delta(traffic?.upstreamErrors, previous?.upstreamErrors, "fewer")}
           hint="your backend answered 5xx, or did not answer"
         />
         <Kpi
           label="p95 latency"
-          value={traffic ? (traffic.p95Ms === null ? "—" : formatDuration(traffic.p95Ms)) : null}
+          value={shown(traffic ? (traffic.p95Ms === null ? "—" : formatDuration(traffic.p95Ms)) : null)}
           /* The gateway's own share, in the hint rather than as a tile of its own: what an owner
              opening this page needs is their API's latency, and the one thing they cannot work out
              from it is how much of it this platform is responsible for. Saying it here answers
@@ -165,26 +181,32 @@ export function Dashboard({
       <div className="kpi-row">
         <Kpi
           label="Published APIs"
-          value={d ? String(d.owner.apis.total) : null}
+          value={shown(d ? String(d.owner.apis.total) : null)}
           onOpen={() => go(`/${s.application}/apis`)}
           hint={d ? `${d.owner.apis.liveByEnvironment[s.environment] ?? 0} live in ${env}` : undefined}
         />
         <Kpi
           label="Subscriptions"
-          value={d ? String(d.consumer.subscriptions.length) : null}
+          value={shown(d ? String(d.consumer.subscriptions.length) : null)}
           onOpen={() => go(`/${s.application}/subscriptions`)}
           hint="products this application consumes"
         />
         <Kpi
           label="Changes in progress"
-          value={String(inFlight.length)}
+          value={operationsLoading ? null : String(inFlight.length)}
           tone={inFlight.length > 0 ? "warn" : undefined}
           onOpen={() => go(`/${s.application}/activity`)}
-          hint={inFlight.length > 0 ? "still settling across the gateways" : "everything has converged"}
+          hint={
+            operationsLoading
+              ? undefined
+              : inFlight.length > 0
+                ? "still settling across the gateways"
+                : "everything has converged"
+          }
         />
         <Kpi
           label="Needs attention"
-          value={d ? String(attention.length + truncated) : null}
+          value={shown(d ? String(attention.length + truncated) : null)}
           tone={attention.some((row) => row.severity === "blocker") ? "err" : attention.length ? "warn" : undefined}
           hint={attention.length === 0 ? "nothing is waiting on you" : "listed below"}
         />
@@ -258,8 +280,16 @@ export function Dashboard({
         </Panel>
       )}
 
-      <Panel title="Recent activity">
-        <OperationList items={operations.slice(0, 8)} />
+      <Panel
+        title="Recent activity"
+        actions={
+          // The panel shows eight; the rest were reachable only from the sidebar.
+          operations.length > 8 ? (
+            <Link className="btn sm" to={`/${s.application}/activity`}>All changes</Link>
+          ) : undefined
+        }
+      >
+        {operationsLoading ? <Skeleton rows={3} /> : <OperationList items={operations.slice(0, 8)} />}
       </Panel>
     </>
   );

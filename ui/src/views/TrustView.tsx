@@ -92,7 +92,12 @@ export function TrustView({
       </div>
 
       {tab === "anchors" && (
-        <TrustAnchors meta={meta} environment={environment} isAdmin={user.isAdmin} />
+        <TrustAnchors
+          meta={meta}
+          environment={environment}
+          isAdmin={user.isAdmin}
+          openExceptions={() => setTab("exceptions")}
+        />
       )}
       {/* The estate-wide reading of the rows an application manages on its own Credentials screen.
           One component for both, so a certificate does not describe itself one way to its owner
@@ -240,7 +245,11 @@ function ExceptionRowView({ row, isAdmin, reload }: { row: TlsExceptionRow; isAd
         </td>
         <td>
           <StatusChip chip={tlsExceptionChip(row)} />
-          <div className="muted small">{formatDate(row.revokedAt ?? row.expiresAt)}</div>
+          {/* Says which date it is: a revoked row showed its revocation date under the Expires
+              heading, indistinguishable from an expiry. */}
+          <div className="muted small">
+            {row.revokedAt ? `revoked ${formatDate(row.revokedAt)}` : formatDate(row.expiresAt)}
+          </div>
         </td>
         <td className="small">{row.reason}</td>
         <td className="muted small" title={row.createdBy}>{row.createdByName ?? row.createdBy}</td>

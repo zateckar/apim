@@ -42,13 +42,14 @@ export const ATTENTION_LABEL: Record<AttentionCode, { title: string; action: str
   "key-expired": { title: "Key has expired", action: "Rotate the key" },
   "subscribed-api-deprecated": { title: "API deprecated", action: "See the API" },
   "subscribed-api-retired": { title: "API retired", action: "See the API" },
-  "gateway-stale": { title: "Gateway not reporting", action: "See the fleet" },
-  "gateway-activation-blocked": { title: "Configuration refused", action: "See the fleet" },
+  // "the fleet" was the screen's old name; the sidebar and the page head both say Health Status.
+  "gateway-stale": { title: "Replica not reporting", action: "Open Health Status" },
+  "gateway-activation-blocked": { title: "Configuration refused", action: "Open Health Status" },
   "job-failed": { title: "Background job failed", action: "See jobs" },
   "job-retrying": { title: "Background job retrying", action: "See jobs" },
   "start-here-publish": { title: "Publish an API", action: "Start" },
   "start-here-subscribe": { title: "Call an API", action: "Browse the catalog" },
-  "start-here-operate": { title: "Check the estate", action: "Open the fleet" },
+  "start-here-operate": { title: "Check the estate", action: "Open Health Status" },
 };
 
 const TONES: Record<AttentionSeverity, Tone> = {

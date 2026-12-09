@@ -1,7 +1,7 @@
 import { formatDateTime } from "../lib/datetime";
 import { api, type EnvironmentsView, type FleetHealth, type Meta, type User } from "../api";
 import { Digest, EmptyState, envLabel, Link, Notice, Panel, Skeleton, StatusChip, useAsync } from "../components";
-import { gatewaySyncChip, PAUSED_CHIP, replicaChip, tlsHandshakeSummary } from "../lib/status";
+import { gatewaySyncChip, PAUSED_CHIP, plural, replicaChip, tlsHandshakeSummary } from "../lib/status";
 
 /**
  * Health Status's administrators' detail: what each environment's gateways are *doing*. Nothing on
@@ -45,7 +45,7 @@ function Fleet({ environment }: { environment: string }) {
               })}
             />
             <span className="chip">
-              {fleet.liveInstances} of {fleet.expectedInstances} replicas answering
+              {fleet.liveInstances} of {plural(fleet.expectedInstances, "replica")} answering
             </span>
           </div>
         )
@@ -56,7 +56,7 @@ function Fleet({ environment }: { environment: string }) {
       {fleet && (
         <>
           <p className="muted small">
-            {fleet.routes} routes · {fleet.subscriptions} subscriptions
+            {plural(fleet.routes, "route")} · {plural(fleet.subscriptions, "subscription")}
           </p>
           {/* One section per gateway: an environment can be served from several localities, and a
               disagreement between replicas lives in one of them rather than in the environment. */}
@@ -84,7 +84,7 @@ function GatewaySection({ gateway, instances }: { gateway: GatewayHealth; instan
       <div className="row wrap">
         <StatusChip chip={gatewaySyncChip(gateway)} />
         {gateway.paused && <StatusChip chip={PAUSED_CHIP} />}
-        <span className="chip">{gateway.routes} routes</span>
+        <span className="chip">{plural(gateway.routes, "route")}</span>
         <span className="muted small">
           config <Digest value={gateway.configDigest} />
         </span>
@@ -155,7 +155,9 @@ function GatewaySection({ gateway, instances }: { gateway: GatewayHealth; instan
                   <td className="muted">
                     {(instance.process?.requestsTotal as number | undefined)?.toLocaleString() ?? "—"}
                   </td>
-                  {direct && <td className="muted">{tlsHandshakeSummary(instance.process?.tlsHandshakes) ?? "—"}</td>}
+                  {/* Not muted: the classical count is the figure somebody reads before choosing
+                      post-quantum only, and grey made it the quietest thing on the row. */}
+                  {direct && <td>{tlsHandshakeSummary(instance.process?.tlsHandshakes) ?? "—"}</td>}
                   <td>
                     <StatusChip
                       chip={replicaChip({
@@ -171,6 +173,16 @@ function GatewaySection({ gateway, instances }: { gateway: GatewayHealth; instan
             })}
           </tbody>
         </table>
+      )}
+      {/* Said under the table, not only in the header's tooltip, which a keyboard or a touch screen
+          never shows — and the counts are cumulative, so two replicas started a month apart are not
+          comparable without knowing that. */}
+      {direct && instances.length > 0 && (
+        <p className="hint">
+          TLS key exchange counts this replica's direct TLS handshakes since it last started.
+          Post-quantum only would refuse every classical one; choose it on{" "}
+          <Link to="/gateway-settings">Gateway settings</Link>.
+        </p>
       )}
     </section>
   );

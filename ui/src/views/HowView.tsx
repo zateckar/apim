@@ -55,7 +55,7 @@ const JOURNEYS: Array<{ title: string; who: string; steps: string[]; ends: strin
     title: "Subscribe to a resource",
     who: "You want to call something somebody else publishes.",
     steps: [
-      "Catalog uses the application selected in the main menu for your subscription.",
+      "Catalog uses the application selected in the sidebar for your subscription.",
       "Choose the environment. Keys are per environment, so a DEV key never works in PROD.",
       "Describe what you will use it for, check the product and limits if needed, and subscribe.",
     ],

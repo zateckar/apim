@@ -360,6 +360,9 @@ export function Publish({ session: s }: { session: Session }) {
     [source, setSource] = useState("text"),
     [url, setUrl] = useState(""),
     [spec, setSpec] = useState("");
+  // What the wizard's copy calls the thing, from the kind chosen on the first step rather than the
+  // address: "API definition" under an MCP server read as a mistake.
+  const kindNoun = kind === "mcp" ? "MCP server" : kind === "a2a" ? "A2A agent" : "API";
   const first = s.meta.chain[0]!;
   const localities = s.meta.environments.find((e) => e.environment === first)?.localities ?? [];
   // Everything the environment has, until somebody narrows it: publishing on every gateway is
@@ -380,7 +383,10 @@ export function Publish({ session: s }: { session: Session }) {
   useEffect(() => {
     if (published === null) return;
     s.setEnvironment(s.meta.chain[0]!);
-    go(`/${s.application}/apis/${published}`);
+    // Under the list the kind belongs to, so the sidebar and the trail say MCP Servers or A2A
+    // Agents after publishing one, the way opening it from its list does.
+    const section = kind === "mcp" || kind === "a2a" ? kind : "apis";
+    go(`/${s.application}/${section}/${published}`);
   }, [published]);
   // The route's title is "Publish an API"; the wizard also publishes the other two kinds.
   usePageTitle(fixedKind ? `Publish ${noun === "API" ? "an API" : `an ${noun}`}` : null);
@@ -521,17 +527,20 @@ export function Publish({ session: s }: { session: Session }) {
               </Field>
             ) : (
               <>
-                <input
-                  aria-label="Upload API definition"
-                  type="file"
-                  accept=".json,.yaml,.yml,.xml,.wsdl"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) void w.run(async () => setSpec(await file.text()));
-                  }}
-                />
+                {/* Labelled on screen, not only for a screen reader: a bare "Choose file" did not
+                    say what file, or that pasting below is the alternative. */}
+                <Field label="Upload a file" hint="Or paste the document below.">
+                  <input
+                    type="file"
+                    accept=".json,.yaml,.yml,.xml,.wsdl"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) void w.run(async () => setSpec(await file.text()));
+                    }}
+                  />
+                </Field>
                 <CodeMirror
-                  aria-label="API definition"
+                  aria-label={`${kindNoun} definition`}
                   value={spec}
                   extensions={[yaml()]}
                   minHeight="260px"
@@ -581,7 +590,7 @@ export function Publish({ session: s }: { session: Session }) {
                 who genuinely wants to bundle has anything to do. */}
             <p className="muted">
               <Term name="product">A product</Term> named <strong>{name || "…"}</strong> will be
-              created for this <Term name="api">API</Term>, because that is what consumers subscribe
+              created for this {kindNoun === "API" ? <Term name="api">API</Term> : kindNoun}, because that is what consumers subscribe
               to. Later versions of {name || "it"} join the same one. To sell several APIs together
               instead, put them in one product on{" "}
               <Link to={`/${s.application}/products`}>Products</Link>.
@@ -663,6 +672,10 @@ export function Editor({
           operations={operations.filter((o) => o.resourceId === id)}
           tick={tick}
         />
+      ) : data.error ? (
+        // A failed read used to leave the skeleton shimmering under the banner forever, with no
+        // way out but reloading the page.
+        <button className="btn sm" onClick={data.reload}>Try again</button>
       ) : (
         // Not an empty state — nothing is empty, the request has not answered yet. A skeleton the
         // size of what is coming keeps the page from jumping when it does.
@@ -1809,6 +1822,11 @@ function PromoteDialog({
         <Notice kind="error">{there.error}</Notice>
         {there.loading && !there.data ? (
           <Skeleton rows={3} />
+        ) : there.error && !there.data ? (
+          // Without the target's state the form cannot say whether a backend URL is required or
+          // which gateways the API already answers on — it defaulted to "not first" and "every
+          // gateway", the very default the comment above rules out. So it does not offer itself.
+          <button type="button" className="btn sm" onClick={there.reload}>Try again</button>
         ) : (
           <>
             <Field
@@ -1838,7 +1856,7 @@ function PromoteDialog({
         <div className="native-actions">
           <button
             className="btn primary"
-            disabled={w.busy || there.loading || selected.length === 0}
+            disabled={w.busy || there.loading || !there.data || selected.length === 0}
           >
             {w.busy ? "Promoting…" : `Promote to ${envLabel(to)}`}
           </button>

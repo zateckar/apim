@@ -47,11 +47,18 @@ export function ApplicationPicker({
       options[next]?.focus();
     };
     if (applications.length <= 6) box.current?.querySelector<HTMLButtonElement>('[role="option"][aria-selected="true"], [role="option"]')?.focus();
+    // Tabbing out of the menu closes it too, the way clicking outside does; it used to stay open
+    // over the page behind a focus that had already moved on.
+    const onFocus = (event: FocusEvent) => {
+      if (!box.current?.contains(event.target as Node)) setOpen(false);
+    };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
+    document.addEventListener("focusin", onFocus);
     return () => {
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
+      document.removeEventListener("focusin", onFocus);
     };
   }, [open]);
 
@@ -88,7 +95,9 @@ export function ApplicationPicker({
         ref={trigger}
         aria-haspopup="listbox"
         aria-expanded={open}
-        aria-label="Application"
+        // The selected application is the name, not just the word "Application": a bare
+        // `aria-label` overrode the visible content, so a screen reader never said which one was on.
+        aria-label={`Application: ${current?.name ?? "none selected"}`}
         onClick={() => {
           setOpen(!open);
           setSearch("");

@@ -44,7 +44,7 @@ export function SubscribeWizard({ resourceId, session }: { resourceId: string; s
   if (!application) {
     return (
       <EmptyState
-        title="Select an application in the main menu"
+        title="Select an application in the sidebar"
         detail="You need an application you can act for to subscribe. Ask an administrator for membership if none is available."
         action={<Link to="/account">View your account</Link>}
       />
@@ -207,7 +207,9 @@ function SubscriptionForm({
           </Notice>
         )}
 
-        <details>
+        {/* Open: the header promises consumers see what they agree to, and a folded summary is a
+            promise kept only for those who think to unfold it. */}
+        <details open>
           <summary>Limits in {envLabel(environment)}</summary>
           <p className="muted small">These are this resource's limits. Other resources in the product may have different ones.</p>
           <dl className="kv">

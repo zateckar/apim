@@ -465,6 +465,11 @@ function LayerEditor({
   );
 }
 
+/** The layer as it reads mid-sentence: "off for every gateway", not "off for Every gateway". */
+function inSentence(layer: Layer): string {
+  return layer.scope === "fleet" ? "every gateway" : layer.label;
+}
+
 /**
  * The access log is the one setting here that is a promise to somebody outside engineering: its
  * lines are the record that a request was served, and there is deliberately no setting that thins
@@ -491,7 +496,7 @@ function SensitiveSwitch({
     return (
       <>
         <Notice kind="warn">
-          <strong>{def.label}</strong> is off for {layer.label}. {layer.reach}
+          <strong>{def.label}</strong> is off for {inSentence(layer)}. {layer.reach}
         </Notice>
         <Notice kind="error">{error}</Notice>
         <div className="row">
@@ -504,7 +509,7 @@ function SensitiveSwitch({
   }
   return (
     <DangerZone
-      what={`Turn ${def.label.toLowerCase()} off for ${layer.label}`}
+      what={`Turn ${def.label.toLowerCase()} off for ${inSentence(layer)}`}
       name={layer.name}
       consequence={`${def.purpose} ${layer.reach} From each one's next poll until somebody turns it back on, requests are answered without being recorded. The change is audited.`}
       permission={ALLOWED}

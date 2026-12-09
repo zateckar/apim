@@ -180,7 +180,8 @@ export function MarketView({
             </div>
           </div>
           <div className="catalog-result-total" aria-live="polite">
-            <strong>{listing.loading && total === undefined ? "…" : total ?? 0}</strong>
+            {/* "0 resources" under a failed search read as an empty catalogue; it is an unknown one. */}
+            <strong>{listing.loading && total === undefined ? "…" : total ?? (listing.error ? "—" : 0)}</strong>
             <span>{total === 1 ? "resource" : "resources"}</span>
           </div>
         </div>
@@ -375,7 +376,7 @@ function DomainSection({
       </button>
       {open && (
         <div className="domain-body">
-          {entry.value === "other" && <p className="catalog-domain-note muted small">Published before domains existed.</p>}
+          {entry.value === "other" && <p className="catalog-domain-note muted small">Resources that have no domain set.</p>}
           {entry.topics > 0 && (
             <p className="catalog-domain-note muted small">
               {entry.topics} Kafka topic{entry.topics === 1 ? "" : "s"} also filed here. <Link to="/kafka">Open Kafka</Link>

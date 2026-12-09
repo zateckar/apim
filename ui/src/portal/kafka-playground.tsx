@@ -219,7 +219,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
                 {certificates.data && matching.length === 0 ? (
                   <Notice kind="warn">
                     No uploaded certificate matches <span className="mono">{grant.principal}</span> in {envLabel(topic.environment)}.{" "}
-                    <Link className="btn sm" to={`/${s.application}/credentials`}>Go to Certificates</Link>
+                    <Link className="btn sm" to={`/${s.application}/credentials`}>Go to Credentials</Link>
                   </Notice>
                 ) : (
                   <Field label="Client certificate" hint="One of yours whose subject is the grant's principal.">
@@ -274,14 +274,14 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
                 <>
                   <Field label="Position">
                     <select value={position} onChange={(e) => setPosition(e.target.value as Position)}>
-                      <option value="latest">Latest N</option>
+                      <option value="latest">Latest messages</option>
                       <option value="earliest">Earliest</option>
                       <option value="offset">From offset</option>
                       <option value="timestamp">From time</option>
                     </select>
                   </Field>
                   {position === "latest" && (
-                    <Field label="N">
+                    <Field label="How many">
                       <input type="number" min={1} max={PLAYGROUND_MAX_MESSAGES} value={count} onChange={(e) => setCount(Number(e.target.value))} />
                     </Field>
                   )}
@@ -344,7 +344,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
             {problem && grant && <p className="muted">Still needed: {problem}</p>}
             <div className="native-actions">
               <button type="button" className="btn primary" disabled={w.busy || Boolean(problem)} onClick={send}>
-                {operation === "read" ? <><I.Download /> Read</> : <><I.Upload /> Write</>}
+                {operation === "read" ? <><I.Download /> Read</> : <><I.Upload /> {lastStage ? `Write to ${envLabel(topic.environment)}` : "Write"}</>}
               </button>
               <span className="muted small">Simulated broker.</span>
             </div>
@@ -423,7 +423,7 @@ function PlaygroundResult({ entry }: { entry: HistoryEntry }) {
         <span className="muted small">{entry.summary}</span>
       </div>
       {records.length === 0 ? (
-        <p className="muted">No messages at that position.</p>
+        <p className="muted">No messages at that position. Choose Earliest under Position to read from the start of the topic.</p>
       ) : (
         <table className="tbl">
           <thead><tr><th>Partition</th><th>Offset</th><th>Key</th><th>Timestamp</th><th>Value</th></tr></thead>

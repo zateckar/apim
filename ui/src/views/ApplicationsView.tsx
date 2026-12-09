@@ -185,6 +185,14 @@ function CreateApplication({
 }
 
 /** One application: who is in it, how they got there, and what stands in the way of deleting it. */
+const OWNED_LABEL: Record<string, string> = {
+  resources: "APIs",
+  products: "Products",
+  subscriptions: "Subscriptions",
+  certificates: "Certificates",
+  processes: "Changes",
+};
+
 export function ApplicationView({ applicationId, user }: { applicationId: string; user: User }) {
   const detail = useAsync(() => api.get<ApplicationDetail>(`/api/applications/${applicationId}`), [applicationId]);
   const action = useAction();
@@ -207,7 +215,17 @@ export function ApplicationView({ applicationId, user }: { applicationId: string
       {/* No "← Applications" link and no name in this panel's title: the shell draws the trail and
           the page title. */}
       <Panel title="What it owns">
-        <div className="ownership-summary">{Object.entries(application.owns).map(([kind, count]) => <div key={kind}><strong>{count}</strong><span>{kind === "resources" ? "APIs" : kind === "processes" ? "Process records" : kind}</span></div>)}</div>
+        {/* One label per kind, in the screen's case. The keys were printed as they came — "products",
+            "certificates" in lowercase beside "APIs" — and "Process records" named nothing a reader
+            knows; they are the changes listed on the application's Activity. */}
+        <div className="ownership-summary">
+          {Object.entries(application.owns).map(([kind, count]) => (
+            <div key={kind}>
+              <strong>{count}</strong>
+              <span>{OWNED_LABEL[kind] ?? kind}</span>
+            </div>
+          ))}
+        </div>
         {user.isAdmin && (
           <dl className="kv">
             <dt>Granted by the group</dt>

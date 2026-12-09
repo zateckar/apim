@@ -235,7 +235,7 @@ export function Portal({ session: s, path }: { session: Session; path: string })
           <div className="native-actions">
             <span
               className="chip neutral"
-              title="Kafka, SkoNET, email, the directory, FixMe and LeanIX are simulated in this phase. What they return is recorded, and nothing outside the portal is changed."
+              title="Kafka, SkoNET, email, the directory, FixMe and LeanIX are simulated in this deployment. What they return is recorded, and nothing outside the portal is changed."
             >
               External systems simulated
             </span>
@@ -322,7 +322,9 @@ export function Portal({ session: s, path }: { session: Session; path: string })
                 />
               )}
               <span className="page-actions-slot" ref={setActionsSlot} />{/* PageActions portal here */}
-              {["apis", "mcp", "a2a", "dashboard"].includes(section) && route.id !== "api" && applicationId && (
+              {/* Not on the wizard itself: `/apis/new` is under the APIs section, and the button
+                  linked to the page it was drawn on. */}
+              {["apis", "mcp", "a2a", "dashboard"].includes(section) && route.id !== "api" && route.id !== "publish" && applicationId && (
                 <Link
                   className="btn primary"
                   to={

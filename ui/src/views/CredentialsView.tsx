@@ -525,7 +525,7 @@ function AddCredential({
       : !secret || (shape.principal !== null && !principal.trim()));
 
   return (
-    <Modal title={`Add to ${envLabel(s.environment)}`} close={close}>
+    <Modal title={`Add a credential to ${envLabel(s.environment)}`} close={close}>
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -623,9 +623,29 @@ function AddCredential({
             />
           </>
         )}
-        <button className="btn primary" disabled={w.busy || blocked}>
-          {w.busy ? "Saving…" : "Add"}
-        </button>
+        {/* The missing piece is said beside the button, and Cancel is a button like in every other
+            dialog rather than only the corner cross. */}
+        <div className="native-actions">
+          <span className="action">
+            <button className="btn primary" disabled={w.busy || blocked}>
+              {w.busy ? "Saving…" : "Add credential"}
+            </button>
+            {blocked && !nameProblem && (
+              <span className="action-reason">
+                {!name
+                  ? "Give it a name."
+                  : isCertificate
+                    ? "Paste the certificate and its private key."
+                    : shape.principal !== null && !principal.trim()
+                      ? "Fill in every field above."
+                      : "Enter the secret."}
+              </span>
+            )}
+          </span>
+          <button type="button" className="btn" onClick={close}>
+            Cancel
+          </button>
+        </div>
       </form>
     </Modal>
   );

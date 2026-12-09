@@ -23,7 +23,7 @@ import {
   useAsync,
 } from "../components";
 import { formatClock, formatDuration } from "../lib/datetime";
-import { instanceChip, telemetryOutcomeChip } from "../lib/status";
+import { instanceChip, plural, telemetryOutcomeChip } from "../lib/status";
 
 /**
  * G4: gateway telemetry, in the control plane.
@@ -395,7 +395,7 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
                   <td className="muted">
                     {(row.process?.droppedSeries ?? 0) + (row.process?.droppedWindows ?? 0) === 0
                       ? "none"
-                      : `${row.process?.droppedSeries ?? 0} series, ${row.process?.droppedWindows ?? 0} windows`}
+                      : `${row.process?.droppedSeries ?? 0} series, ${plural(row.process?.droppedWindows ?? 0, "window")}`}
                   </td>
                 </tr>
               ))}

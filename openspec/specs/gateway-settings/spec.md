@@ -403,6 +403,9 @@ The portal SHALL offer an administrator one place to read and change every setti
 - AND the reason SHALL be that `hybrid-only` refuses every client that cannot offer
   X25519MLKEM768, and the share of classical handshakes is how an administrator knows how many
   that is before choosing it
+- AND the table SHALL say on screen, not only in a tooltip, that the counts run from the replica's
+  last start, and the setting's options SHALL be named in the same words the counts use —
+  "post-quantum" and "classical"
 
 #### Scenario: A sensitive setting is changed
 

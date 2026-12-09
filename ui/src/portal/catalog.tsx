@@ -371,6 +371,11 @@ export function Catalog({
 
         {data.loading && !data.data ? (
           <Skeleton rows={4} />
+        ) : data.error && !data.data ? (
+          // A list that could not be read is not an empty one. This used to fall through to
+          // "<application> has no APIs yet — Publish an API", which invited a duplicate publish of
+          // something that was there all along.
+          <button className="btn sm" onClick={data.reload}>Try again</button>
         ) : filtered.length === 0 ? (
           filtering ? (
             <EmptyState
@@ -383,6 +388,8 @@ export function Catalog({
               }
               detail="This list searches names, domains, publishers and descriptions. To search inside every published contract, use the Catalog."
               action={
+                <>
+                <Link className="btn sm" to="/catalog">Search the Catalog</Link>{" "}
                 <button
                   className="btn sm"
                   onClick={() => {
@@ -392,6 +399,7 @@ export function Catalog({
                 >
                   Clear the filters
                 </button>
+                </>
               }
             />
           ) : (
@@ -399,6 +407,7 @@ export function Catalog({
               title={`${s.applicationName(s.application)} has no ${noun.many} yet`}
               detail={`Publish your first ${noun.one}, or find a resource to subscribe to in the Catalog.`}
               action={
+                <>
                 <Link
                   className="btn sm"
                   to={`/${s.application}/publish${section === "mcp" || section === "a2a" ? `?kind=${section}` : ""}`}
@@ -406,7 +415,9 @@ export function Catalog({
                   {/* All three are read letter-first — "an API", "an MCP server", "an A2A agent" —
                       so the article is a constant rather than a fourth field on the noun. */}
                   Publish an {noun.one}
-                </Link>
+                </Link>{" "}
+                <Link className="btn sm" to="/catalog">Open the Catalog</Link>
+                </>
               }
             />
           )

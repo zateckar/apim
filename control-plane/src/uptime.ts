@@ -47,6 +47,16 @@ interface ProbeDef {
   run: () => Promise<HealthItem>;
 }
 
+/** The external systems by the names their owners use. A key missing here renders as itself. */
+const INTEGRATION_LABEL: Record<string, string> = {
+  kafka: "Kafka",
+  skonet: "SkoNET",
+  email: "Email",
+  ldapws: "LdapWS directory",
+  fixme: "FixMe",
+  leanix: "LeanIX",
+};
+
 function nowIso(): string {
   return new Date().toISOString();
 }
@@ -221,7 +231,8 @@ export class UptimeMonitor {
         status: "down",
         latencyMs: null,
         checkedAt: nowIso(),
-        message: `none of its ${mine.length} replica(s) has polled recently`,
+        message:
+          mine.length === 1 ? "its replica has not polled recently" : `none of its ${mine.length} replicas has polled recently`,
       };
     }
     return {
@@ -231,8 +242,8 @@ export class UptimeMonitor {
       checkedAt: nowIso(),
       message:
         live.length === mine.length
-          ? `${live.length} replica(s) reporting`
-          : `${live.length} of ${mine.length} replica(s) reporting`,
+          ? `${live.length} ${live.length === 1 ? "replica" : "replicas"} reporting`
+          : `${live.length} of ${mine.length} replicas reporting`,
     };
   }
 
@@ -334,13 +345,18 @@ export class UptimeMonitor {
     const waiting = stuck?.n ?? 0;
     return {
       id: `integration:${name}`,
-      label: name,
+      // The system's own name, as External systems writes it — the matrix showed the config key
+      // ("skonet", "ldapws") beside proper names like "Control plane".
+      label: INTEGRATION_LABEL[name] ?? name,
       kind: "integration",
       environment: null,
       status: "up",
       latencyMs: null,
       checkedAt: nowIso(),
-      message: waiting > 0 ? `${waiting} event(s) waiting in the outbox` : "simulated — nothing was contacted",
+      message:
+        waiting > 0
+          ? `${waiting} ${waiting === 1 ? "event" : "events"} waiting in the outbox`
+          : "simulated — nothing was contacted",
       tag: "Simulated",
       simulated: true,
     };

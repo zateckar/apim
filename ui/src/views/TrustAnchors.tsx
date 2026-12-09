@@ -46,10 +46,13 @@ export function TrustAnchors({
   meta,
   environment,
   isAdmin,
+  openExceptions,
 }: {
   meta: Meta;
   environment: string;
   isAdmin: boolean;
+  /** Where a member is sent from here, since there is nothing on this tab they can change. */
+  openExceptions?: () => void;
 }) {
   const permission = permitAdmin(isAdmin, "register or remove a certificate authority");
   const anchors = useAsync(
@@ -67,10 +70,14 @@ export function TrustAnchors({
       <EmptyState
         title="Certificate authorities are managed by platform administrators"
         detail={permission.reason!}
+        // A muted sentence stood where the action belongs. What a member *can* do about an
+        // unverified backend of theirs is ask for a TLS exception, which is the next tab.
         action={
-          <span className="muted small">
-            Deciding whose certificates a gateway verifies is an estate-wide decision, not an API's.
-          </span>
+          openExceptions && (
+            <button type="button" className="btn" onClick={openExceptions}>
+              See the TLS exceptions
+            </button>
+          )
         }
       />
     );
@@ -431,6 +438,7 @@ function CopyFrom({
       )}
 
       <div className="native-actions">
+        <span className="action">
         <button
           type="button"
           className="btn"
@@ -449,6 +457,11 @@ function CopyFrom({
         >
           Show me what this would do
         </button>
+          {/* Disabled with the reason beside it, like the copy button next to it. */}
+          {chosen.length === 0 && !source.loading && !source.error && (
+            <span className="action-reason">Choose at least one authority.</span>
+          )}
+        </span>
         <span className="action">
           <button
             type="button"

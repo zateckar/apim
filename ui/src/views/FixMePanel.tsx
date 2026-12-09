@@ -88,7 +88,7 @@ export function FixMePanel({ session: s }: { session: Session }) {
   return (
     <Panel
       title="Diagnose and repair"
-      hint={`FixMe inspects ${name}'s deployment in one environment, repairs what it finds and checks that the repair held. Simulated in this phase: every step is recorded and nothing outside the portal is changed.`}
+      hint={`FixMe inspects the deployment of ${name} in one environment, repairs what it finds and checks that the repair held. Simulated here: every step is recorded and nothing outside the portal is changed.`}
     >
       <div className="native-actions fixme-run">
         <Segmented

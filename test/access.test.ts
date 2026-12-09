@@ -27,6 +27,9 @@ const SELF_ROUTES = [
   "GET /api/playground/history",
   "DELETE /api/playground/history/:id",
   "DELETE /api/playground/history",
+  // A reader's own read marker on the mail feed (notifications-and-mail, schema-024).
+  "POST /api/notifications/read",
+  "POST /api/notifications/:id/read",
 ].sort();
 
 /**

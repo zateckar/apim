@@ -50,8 +50,8 @@ async function requestAccess(productId: string) {
   return response.json();
 }
 
-function feed(applicationId: string) {
-  return notificationsFor(cp.app, [applicationId], 50);
+function feed(applicationId: string, reader = "clara") {
+  return notificationsFor(cp.app, [applicationId], 50, reader);
 }
 
 describe("the notification feed", () => {
@@ -162,9 +162,9 @@ describe("the notification feed", () => {
     const { productId } = await publish("many-api");
     await requestAccess(productId);
     runIntegrationEvents(cp.app);
-    const items = notificationsFor(cp.app, null, 1);
+    const items = notificationsFor(cp.app, null, 1, "alice");
     expect(items.length).toBe(1);
-    const all = notificationsFor(cp.app, null, 50);
+    const all = notificationsFor(cp.app, null, 50, "alice");
     for (let i = 1; i < all.length; i++) {
       expect(all[i - 1]!.at >= all[i]!.at).toBe(true);
     }
@@ -189,6 +189,141 @@ describe("the notification feed", () => {
     expect(
       everything.items.every((item: { applicationId: string }) => item.applicationId === "application_orders"),
     ).toBe(true);
+  });
+});
+
+/**
+ * Read state is the reader's, and it lives on the control plane (`mail_read_state`, schema-024).
+ *
+ * What matters: a mark is written for the person who made it and for nobody else; nobody can mark an
+ * event they could not read, by id or in bulk; "everything" is bounded by a time when the caller
+ * says so; and the mark survives a restart, which a browser's localStorage could never promise.
+ */
+describe("read state, per reader", () => {
+  /** A request for access: one unread item for the consumer and one approval waiting for the publisher. */
+  async function requestedAccess() {
+    const { productId } = await publish("read-api");
+    await requestAccess(productId);
+    runIntegrationEvents(cp.app);
+  }
+
+  async function listed(path: string, user: string) {
+    const response = await call("GET", path, user);
+    expect(response.status).toBe(200);
+    return response.json();
+  }
+
+  test("a message is unread until its reader marks it, and the mark is theirs alone", async () => {
+    await requestedAccess();
+    const before = await listed("/api/notifications?applicationId=application_orders", "clara");
+    expect(before.unread).toBeGreaterThan(0);
+    expect(before.items.every((item: { read: boolean }) => item.read === false)).toBe(true);
+    const target = before.items[0].id as string;
+
+    const marked = await call("POST", `/api/notifications/${target}/read`, "clara");
+    expect(marked.status).toBe(200);
+    expect((await marked.json()).marked).toBe(1);
+
+    const after = await listed("/api/notifications?applicationId=application_orders", "clara");
+    expect(after.items.find((item: { id: string }) => item.id === target).read).toBe(true);
+    expect(after.unread).toBe(before.unread - 1);
+
+    // The administrator reads the same message through the whole estate and it is still unread for
+    // her: a mark is a fact about the reader, not about the event.
+    const alice = await listed("/api/notifications", "alice");
+    expect(alice.items.find((item: { id: string }) => item.id === target).read).toBe(false);
+  });
+
+  test("one user cannot mark another's message, by id or in bulk", async () => {
+    await requestedAccess();
+    // The publisher's side is in application_platform, which Clara is not in.
+    const pavel = await listed("/api/notifications?applicationId=application_platform", "pavel");
+    const theirs = pavel.items.find((item: { kind: string }) => item.kind === "subscription.approval-needed");
+    expect(theirs).toBeDefined();
+
+    const byId = await call("POST", `/api/notifications/${theirs.id}/read`, "clara");
+    expect(byId.status).toBe(404);
+
+    const bulk = await call("POST", "/api/notifications/read", "clara", { ids: [theirs.id] });
+    expect(bulk.status).toBe(200);
+    expect((await bulk.json()).marked).toBe(0);
+
+    const scoped = await call("POST", "/api/notifications/read", "clara", {
+      applicationId: "application_platform",
+    });
+    expect(scoped.status).toBe(403);
+
+    // Clara marking everything she can see does not reach across into the publisher's mail.
+    await call("POST", "/api/notifications/read", "clara", {});
+    const stillUnread = await listed("/api/notifications?applicationId=application_platform", "pavel");
+    expect(stillUnread.items.find((item: { id: string }) => item.id === theirs.id).read).toBe(false);
+  });
+
+  test("marking everything read up to a time leaves anything newer unread", async () => {
+    await requestedAccess();
+    const longAgo = new Date(Date.now() - 60_000).toISOString();
+    const early = await call("POST", "/api/notifications/read", "clara", {
+      applicationId: "application_orders",
+      upTo: longAgo,
+    });
+    expect((await early.json()).marked).toBe(0);
+
+    const later = await call("POST", "/api/notifications/read", "clara", {
+      applicationId: "application_orders",
+      upTo: new Date(Date.now() + 60_000).toISOString(),
+    });
+    expect((await later.json()).marked).toBeGreaterThan(0);
+    expect((await listed("/api/notifications?applicationId=application_orders", "clara")).unread).toBe(0);
+  });
+
+  test("the unread count covers the whole scope, not the page the bell asked for", async () => {
+    await requestedAccess();
+    emitIntegration(cp.app, "application_orders", "email", "operation.complete", "operation_extra_1", { subject: "one" });
+    emitIntegration(cp.app, "application_orders", "email", "operation.complete", "operation_extra_2", { subject: "two" });
+
+    const page = await listed("/api/notifications?applicationId=application_orders&limit=1", "clara");
+    expect(page.items).toHaveLength(1);
+    expect(page.unread).toBeGreaterThanOrEqual(3);
+  });
+
+  test("a bulk mark of ids is repeatable, and counts only what it newly marked", async () => {
+    await requestedAccess();
+    const listing = await listed("/api/notifications?applicationId=application_orders", "clara");
+    const ids = listing.items.map((item: { id: string }) => item.id);
+
+    const first = await call("POST", "/api/notifications/read", "clara", { ids });
+    expect((await first.json()).marked).toBe(ids.length);
+    const second = await call("POST", "/api/notifications/read", "clara", { ids });
+    expect((await second.json()).marked).toBe(0);
+    expect((await listed("/api/notifications?applicationId=application_orders", "clara")).unread).toBe(0);
+  });
+
+  test("a malformed request is refused before anything is written", async () => {
+    await requestedAccess();
+    const notAList = await call("POST", "/api/notifications/read", "clara", { ids: "x" });
+    expect(notAList.status).toBe(400);
+    const tooMany = await call("POST", "/api/notifications/read", "clara", {
+      ids: Array.from({ length: 501 }, (_, i) => `notification_${i}`),
+    });
+    expect(tooMany.status).toBe(400);
+    const badTime = await call("POST", "/api/notifications/read", "clara", { upTo: "yesterday-ish" });
+    expect(badTime.status).toBe(400);
+    const both = await call("POST", "/api/notifications/read", "clara", { ids: [], upTo: new Date().toISOString() });
+    expect(both.status).toBe(400);
+
+    const rows = cp.app.db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM mail_read_state").get();
+    expect(rows?.n).toBe(0);
+  });
+
+  test("a mark survives a restart of the control plane", async () => {
+    await requestedAccess();
+    const target = (await listed("/api/notifications?applicationId=application_orders", "clara")).items[0].id;
+    expect((await call("POST", `/api/notifications/${target}/read`, "clara")).status).toBe(200);
+
+    cp.restart();
+
+    const again = await listed("/api/notifications?applicationId=application_orders", "clara");
+    expect(again.items.find((item: { id: string }) => item.id === target).read).toBe(true);
   });
 });
 

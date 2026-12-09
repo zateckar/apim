@@ -206,6 +206,7 @@ struct WireRoute {
     resource_id: String,
     resource_name: Option<String>,
     api_version: Option<String>,
+    revision_id: Option<String>,
     rev: Option<u64>,
     #[serde(default)]
     lifecycle: String,
@@ -2026,6 +2027,18 @@ fn wire_mismatch(content_type: &str, body: &[u8]) -> Option<String> {
     ))
 }
 
+/// A `401` or `403` on an artifact or certificate fetch refuses that asset, not the instance. Only the poll
+/// revokes an instance (Bun config-client.ts, which reads 401/403 from the poll alone); mapping it to
+/// `Revoked` here would decommission a gateway for one schema the control plane will not hand over.
+fn asset_refusal(error: ControlError) -> ControlError {
+    match error {
+        ControlError::Revoked => {
+            ControlError::retry("the control plane refused this asset (401 or 403)")
+        }
+        other => other,
+    }
+}
+
 // The control plane refused the poll before applying it: revoked, or an HTTP error status. A
 // timeout or a dropped connection is not one of these, because the deltas may already be applied.
 fn refused_before_apply(error: &ControlError) -> bool {
@@ -2388,7 +2401,8 @@ impl Control {
                 full(bytes::Bytes::new()),
                 ARTIFACT_LIMIT,
             )
-            .await?
+            .await
+            .map_err(asset_refusal)?
         };
         if format!("{:x}", Sha256::digest(&bytes)) != hash {
             return Err(ControlError::retry("artifact digest mismatch"));
@@ -2429,9 +2443,24 @@ impl Control {
                 full(bytes::Bytes::new()),
                 1 << 20,
             )
-            .await?
+            .await
+            .map_err(asset_refusal)?
         };
-        let material = serde_json::from_slice(&bytes)
+        // Checked on every read, as Bun's `ArtifactCache.certificate` does: the thumbprint is what the
+        // cache is keyed by, so a response that names another one is refused rather than held under this one.
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| ControlError::retry("invalid client identity response"))?;
+        let stated = value
+            .get("thumbprint")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if stated != reference.thumbprint {
+            return Err(ControlError::retry(format!(
+                "certificate {id} arrived with thumbprint {stated}, expected {}",
+                reference.thumbprint
+            )));
+        }
+        let material = serde_json::from_value(value)
             .map_err(|_| ControlError::retry("invalid client identity response"))?;
         if self.cache.is_some() && saved.is_none() {
             assets.insert(identity_key, bytes);
@@ -2818,6 +2847,7 @@ impl Control {
                             name: route.resource_name.clone(),
                             version: route.api_version.clone(),
                             rev: route.rev,
+                            revision_id: route.revision_id.clone(),
                             query_key: route
                                 .policy
                                 .get("auth.subscriptionKey")

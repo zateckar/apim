@@ -495,6 +495,15 @@ async fn a_blocking_rejection_writes_a_validation_line_beside_the_request_line()
     assert_eq!(finding["mode"], "blocking");
     assert_eq!(finding["outcome"], "rejected");
     assert_eq!(finding["schema"], "request");
+    // The revision the route was published at, as the document names it (Bun `validation.failed`).
+    let published = plane.documents[0]["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|route| route["basePath"] == "/it/solution/orders")
+        .unwrap()["revisionId"]
+        .clone();
+    assert_eq!(finding["revisionId"], published);
     assert_eq!(finding["environment"], "dev");
     assert_eq!(
         finding["resourceId"],

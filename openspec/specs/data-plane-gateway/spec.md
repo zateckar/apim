@@ -883,6 +883,8 @@ whoever sent the request — and it is the default unless the process says other
 - WHEN a window closes
 - THEN counters SHALL be reported per series, bounded by the `telemetryMaxSeries` and
   `telemetryMaxWindowsPerReport` settings, and the whole report by `MAX_REPORT_BYTES`
+- AND `telemetryMaxSeries` SHALL bound the series held across every window not yet acknowledged, not
+  each window alone; a series past it folds into the overflow series and counts toward `droppedSeries`
 - AND an outcome SHALL distinguish served, refused by the gateway, and failed upstream
 - AND the `telemetry` setting SHALL be able to switch counting off for a gateway, which blanks the
   Telemetry view for it and hands the response body through rather than pulling it through a
@@ -1223,7 +1225,9 @@ with the same five fields, and the sentence a human reads SHALL say what was ref
 - WHEN it is rotated
 - THEN the file SHALL be **renamed** and a new one opened, keeping `accessLogKeep` generations
 - AND it SHALL NOT be truncated in place, because a tailing shipper loses whatever it had not read
-- AND a failed rotation SHALL reopen the file anyway, so a rotation problem never becomes a logging
-  outage
+- AND with `accessLogKeep` at `0` the live file SHALL still be renamed to a single generation, as the
+  Bun gateway does, and not truncated
+- AND a failed rotation SHALL reopen the file anyway, and the line that triggered it SHALL still be
+  written, so a rotation problem never becomes a logging outage
 - AND one path SHALL serve one instance: two gateways sharing a path would interleave their buffers
   and race each other's rotation

@@ -152,6 +152,8 @@ struct FakeState {
     /// The delta answered to an instance that holds its `base` and asks for one (see
     /// [`FakeControl::serve_delta`]).
     delta: Option<Value>,
+    /// The status every artifact and certificate fetch answers with, when set (see `refuse_assets`).
+    asset_refusal: Option<u16>,
 }
 
 impl FakeControl {
@@ -228,6 +230,13 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
     }
     if let Some(digest) = request.uri().path().strip_prefix("/api/gateway/artifacts/") {
         let state = state.lock().unwrap();
+        if let Some(status) = state.asset_refusal {
+            return response(
+                Status::from_u16(status).unwrap(),
+                "application/json",
+                "{}".into(),
+            );
+        }
         return match state.artifacts.get(digest) {
             Some(bytes) => response(Status::OK, "application/json", bytes.clone()),
             None => response(Status::NOT_FOUND, "application/json", "{}".into()),
@@ -239,6 +248,13 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
         .strip_prefix("/api/gateway/certificates/")
     {
         let state = state.lock().unwrap();
+        if let Some(status) = state.asset_refusal {
+            return response(
+                Status::from_u16(status).unwrap(),
+                "application/json",
+                "{}".into(),
+            );
+        }
         return match state.certificates.get(id) {
             Some(bytes) => response(Status::OK, "application/json", bytes.clone()),
             None => response(Status::NOT_FOUND, "application/json", "{}".into()),
@@ -1550,5 +1566,14 @@ impl TestAuthority {
             "keyPem": key.serialize_pem(),
             "chainPem": self.cert.pem(),
         })
+    }
+}
+
+// Appended for the parity observability tests: every artifact and certificate fetch answers with a status.
+impl FakeControl {
+    /// Answers every artifact and certificate fetch with `status`, as a control plane that will not hand a
+    /// bundle over does. The polls are unaffected.
+    pub(crate) fn refuse_assets(&self, status: u16) {
+        self.state.lock().unwrap().asset_refusal = Some(status);
     }
 }

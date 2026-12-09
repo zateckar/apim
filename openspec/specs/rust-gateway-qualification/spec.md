@@ -976,3 +976,60 @@ than served, so the two planes never disagree about what is allowed.
 - **THEN** the gateway SHALL refuse it as an invalid JSON number, naming the path, before any schema rule is applied
 - **AND** the reason SHALL be that a value that overflows to infinity would pass a `number` rule and reach the backend as something the caller never sent
 
+### Requirement: Match the Bun gateway's observable contract for the access line, the poll report and the asset channel
+
+The Rust gateway SHALL write the same access line, poll report and asset requests as the Bun gateway,
+field for field, except for the hardening this requirement names. Each difference below is deliberate and
+stated here, so the parity sweep can tell a recorded difference from a defect.
+
+#### Scenario: A stream is attributed as the Bun gateway attributes it
+
+- **GIVEN** a WebSocket or SSE exchange that closes with outcome `stream-closed`
+- **WHEN** route telemetry counts it
+- **THEN** it SHALL count toward requests, bytes and total-latency buckets
+- **AND** it SHALL be absent from `gatewayBuckets`, `backendMsSum` and `backendCount`, as a stream's open duration is neither the gateway's cost nor the backend's
+
+#### Scenario: The series ceiling holds across every window still held
+
+- **GIVEN** `telemetryMaxSeries` series already held across the windows the instance has not yet had acknowledged
+- **WHEN** a new series arrives in any window
+- **THEN** it SHALL fold into the overflow series and count toward `droppedSeries`, as the Bun gateway's `seriesCount` bound does
+- **AND** the ceiling SHALL NOT be applied per minute, which would let `telemetryMaxWindowsPerReport` times `telemetryMaxSeries` series reach one report
+
+#### Scenario: A validation line names the revision
+
+- **GIVEN** a blocking rejection that writes a `validation.failed` line
+- **WHEN** the line is written
+- **THEN** it SHALL carry `revisionId` as the route's document names it, not `null`
+
+#### Scenario: An artifact or certificate refusal is not a revocation
+
+- **GIVEN** the control plane answers an artifact or client-certificate fetch with `401` or `403`
+- **WHEN** the gateway is fetching the document's assets
+- **THEN** the document SHALL be blocked with the reason, and the instance SHALL NOT be decommissioned, because only the poll revokes an instance
+- **AND** a client certificate whose thumbprint is not the one the document names SHALL be refused rather than held under the name it was requested by
+
+#### Scenario: Startup refuses what the Bun gateway accepted and misread
+
+- **GIVEN** `GATEWAY_CP_URL` unset, `DP_PORT` not a port number, `POLL_INTERVAL_SEC` not a positive integer, or a `TRUSTED_PROXY_CIDRS` entry that is not an IP prefix
+- **WHEN** the Rust gateway starts
+- **THEN** it SHALL exit with a message naming the variable, rather than polling a default such as `http://localhost:8080`, listening on a value it could not parse, or trusting a proxy network it cannot read
+- **AND** the Bun gateway's defaults for `DP_PORT` and `POLL_INTERVAL_SEC` (`8081`, `2`) SHALL NOT be applied by the Rust gateway; its Compose file sets `POLL_INTERVAL_SEC` to `5`, as `openspec/project.md` records
+
+#### Scenario: The access-log file is private to the process
+
+- **GIVEN** `DP_ACCESS_LOG_PATH` names a file the Rust gateway creates
+- **WHEN** it creates or rotates it
+- **THEN** the file SHALL be created with mode `0600`, because its lines name every caller; the Bun gateway leaves the mode to the umask
+
+#### Scenario: A failed rotation does not drop the lines that follow it
+
+- **GIVEN** the live access-log file has reached `accessLogMaxBytes` and a rename in the rotation fails
+- **WHEN** the next line is written
+- **THEN** the file SHALL be reopened and the line SHALL be written, as the Bun gateway does; the failure SHALL be reported as a sink error and SHALL NOT stop the lines being written
+
+#### Scenario: Gateway-only fields are additive
+
+- **GIVEN** a TLS-terminating listener on the Rust gateway
+- **WHEN** an access line is written
+- **THEN** it MAY carry `tls.kxGroup`, which the Bun gateway does not write; no control-plane reader depends on it

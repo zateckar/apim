@@ -132,17 +132,23 @@ fn bucket(us: u64) -> usize {
 }
 
 impl Cell {
-    fn add(&mut self, sample: &Sample) {
+    fn add(&mut self, sample: &Sample, stream_closed: bool) {
         let duration = micros(sample.duration);
         let backend = sample.backend.map_or(0, micros);
         self.count += 1;
         self.duration_max = self.duration_max.max(duration);
         self.duration_sum = self.duration_sum.saturating_add(duration);
-        self.backend_sum = self.backend_sum.saturating_add(backend);
-        self.backend_count += u64::from(sample.backend.is_some());
         self.bytes_in = self.bytes_in.saturating_add(sample.bytes_in);
         self.bytes_out = self.bytes_out.saturating_add(sample.bytes_out);
         self.buckets[bucket(duration)] += 1;
+        // How long a WebSocket or SSE connection stayed open is neither this gateway's cost nor the backend's:
+        // it counts toward requests, bytes and total latency, and is absent from both attributions (Bun
+        // telemetry.ts, the same rule the backend clock follows).
+        if stream_closed {
+            return;
+        }
+        self.backend_sum = self.backend_sum.saturating_add(backend);
+        self.backend_count += u64::from(sample.backend.is_some());
         self.gateway_buckets[bucket(duration.saturating_sub(backend))] += 1;
     }
 
@@ -188,13 +194,24 @@ impl Telemetry {
             _ => {}
         }
         let at = minute(at).max(state.sealed_before);
+        // The ceiling is on everything held, not per minute (Bun telemetry.ts `seriesCount`): a per-minute
+        // ceiling let max_windows x max_series series reach one report.
+        let held: usize = state.windows.values().map(HashMap::len).sum();
+        let present = state
+            .windows
+            .get(&at)
+            .is_some_and(|window| window.contains_key(&sample.key));
         let window = state.windows.entry(at).or_default();
-        if window.len() >= max_series.saturating_sub(1) && !window.contains_key(&sample.key) {
-            window.entry(overflow()).or_default().add(&sample);
+        let stream_closed = sample.key.outcome == "stream-closed";
+        if held >= max_series && !present {
+            window
+                .entry(overflow())
+                .or_default()
+                .add(&sample, stream_closed);
             state.dropped_series += 1;
         } else {
             let key = std::mem::take(&mut sample.key);
-            window.entry(key).or_default().add(&sample);
+            window.entry(key).or_default().add(&sample, stream_closed);
         }
         while state.windows.len() > max_windows.max(2) {
             state.windows.pop_first();

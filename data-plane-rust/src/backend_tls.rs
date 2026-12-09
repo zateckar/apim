@@ -11,6 +11,7 @@ use crate::{
     Body, Failure, backend_connector,
     buffered_io::BufferedConnector,
     client_builder,
+    exchange::Transport,
     key_exchange::{self, Policy},
 };
 use arc_swap::ArcSwap;
@@ -459,12 +460,12 @@ pub(crate) struct SecureBackend {
 }
 
 impl SecureBackend {
-    /// `detail` receives what the failure says, in words, for the access log: the TLS or
-    /// connection error and its causes (`exchange::error_text`). The caller adds the origin.
+    /// `detail` receives what the failure says, in Bun's two words (`exchange::Transport`): the TLS or
+    /// connection error and the cause beneath it. The caller adds the origin for the access line.
     pub async fn request(
         &self,
         req: Request<Body>,
-        detail: &mut Option<String>,
+        detail: &mut Option<Transport>,
     ) -> Result<Response<Incoming>, Failure> {
         self.send(req, OffsetDateTime::now_utc(), detail).await
     }
@@ -475,17 +476,17 @@ impl SecureBackend {
         &self,
         req: Request<Body>,
         now: OffsetDateTime,
-        detail: &mut Option<String>,
+        detail: &mut Option<Transport>,
     ) -> Result<Response<Incoming>, Failure> {
         let client = match self.client_at(now) {
             Ok(client) => client,
             Err(reason) => {
-                *detail = Some(reason.into());
+                *detail = Some(Transport::words(reason.into()));
                 return Err(Failure::Transport);
             }
         };
         client.request(req).await.map_err(|error| {
-            *detail = Some(crate::exchange::error_text(&error));
+            *detail = Some(Transport::of(&error));
             Failure::Transport
         })
     }

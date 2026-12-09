@@ -316,6 +316,7 @@ Auth column: `pub` = public, `ses` = session cookie, `inst` = gateway instance t
 | POST | `/api/resources/:id/versions` | ses |
 | GET | `/api/resources/:id/divergence` | ses |
 | GET | `/api/resources/:id/promotion` | ses |
+| GET | `/api/resources/:id/promotion-preview` | ses |
 | POST | `/api/resources/:id/promote` | ses |
 | GET · PUT | `/api/revisions/:id/spec` | ses |
 | GET | `/api/revisions/:id/diff` | ses |

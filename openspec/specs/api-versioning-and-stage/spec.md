@@ -328,6 +328,69 @@ an order. See *Release States* in `openspec/project.md`.
   route, binding, policy units, gateways — differs
 - AND the reader SHALL be able to see this before deciding to promote
 
+### Requirement: Show what a promotion changes before it is confirmed
+
+#### Scenario: The preview is read
+
+- GIVEN a resource and a target environment after the first link of the chain
+- WHEN `GET /api/resources/:id/promotion-preview?to=<env>` is read
+- THEN it SHALL report what promoting the predecessor's revision would change in the target, against
+  what the target serves now: the revision, the definition, the policy, the base path, the host, the
+  backend and the gateways
+- AND it SHALL write nothing: no release, operation, plan or policy row
+- AND every application SHALL be able to read it, as any API can be read
+- AND a target that is the first link SHALL be refused with a reason, and so SHALL a predecessor that
+  does not serve the API; the promotion's own refusals (a route another API holds, a pending path
+  reservation) are answered when the promotion is sent, not repeated here
+
+#### Scenario: The definition is summarised, not text-diffed
+
+- GIVEN a target that serves a different revision from the one being carried
+- WHEN the preview is read
+- THEN the definition SHALL be the structural diff of the two normalized models: operations added,
+  removed and changed, each marked breaking when a rule fires
+- AND a target whose revision was pruned SHALL be reported as not comparable with the reason, never as
+  "no change"
+
+#### Scenario: A first promotion lists what arrives
+
+- GIVEN a target that has never published the API
+- WHEN the preview is read
+- THEN `firstPromotion` SHALL be true, and every operation and policy unit the predecessor carries
+  SHALL be listed as arriving
+- AND the host and base path SHALL be the predecessor's, and the backend SHALL be left to the URL the
+  publisher gives
+
+#### Scenario: The policy change follows the promotion, not the release path
+
+- GIVEN a promotion
+- WHEN the preview lists policy units
+- THEN the units SHALL be the difference between the target's effective document now and the one the
+  promotion would leave, named by their registry titles
+- AND a unit the predecessor no longer carries SHALL be listed as removed, because the promotion
+  rewrites the target's policy rows from the document it carries; the reason is that the promotion
+  path and the release path (`promotion.ts` `computePlan`) differ on removal, and the preview shows
+  the one the publisher is about to run
+
+#### Scenario: Nothing differs except the version
+
+- GIVEN a target that already serves the definition, policy, address and backend the promotion would
+  give it
+- WHEN the dialog shows the changes
+- THEN it SHALL say that nothing differs except the version, and name the revision that moves
+- AND when the revision is also the same, it SHALL say nothing differs and that promoting again
+  changes nothing
+
+#### Scenario: The preview fails to load
+
+- GIVEN the preview read fails
+- WHEN the promotion dialog is open
+- THEN the error SHALL be shown with a Try again control
+- AND Promote SHALL stay allowed with a warning that the changes were not shown, because the preview
+  is advice and the promotion still refuses on its own checks when it is sent
+- AND Promote SHALL wait while the preview is still loading, so the publisher does not confirm before
+  the changes are shown
+
 ### Requirement: Delete forward-first
 
 #### Scenario: A resource is deleted while a later environment still serves it

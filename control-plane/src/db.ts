@@ -62,6 +62,9 @@ export const MIGRATIONS: Migration[] = [
   { version: 21, name: "an MCP server is generated from a REST API", file: "schema-021.sql" },
   { version: 22, name: "which part of a gateway document a change touched", file: "schema-022.sql" },
   { version: 23, name: "what no gateway reads is not kept", file: "schema-023.sql" },
+  // Read state moves from each browser to the control plane, per reader (notifications-and-mail).
+  // The file name is distinctive so a parallel branch's step 24 cannot collide with it on disk.
+  { version: 24, name: "mail read state, kept per reader", file: "schema-024-mail-read-state.sql" },
 ];
 
 /**

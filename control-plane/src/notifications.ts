@@ -1,6 +1,8 @@
 import type { App } from "./router.ts";
-import { json, READ, Router } from "./router.ts";
+import type { User } from "./auth.ts";
+import { badRequest, json, notFound, READ, readJson, Router, SELF } from "./router.ts";
 import { assertCan } from "./api/common.ts";
+import { nowIso } from "./db.ts";
 
 /**
  * The notification feed — what happened that you may not have seen.
@@ -12,9 +14,12 @@ import { assertCan } from "./api/common.ts";
  * was actually sent, and the first bug would be a bell that says something the mailbox does not.
  *
  * So the bell and the mailbox are one query with two renderings. The mailbox shows the message; the
- * bell shows its first line and a link to the screen that acts on it. What is "read" is a property
- * of one person's eyes rather than of the estate, so it lives in that person's browser — the
- * control plane has no opinion about it and stores nothing.
+ * bell shows its first line and a link to the screen that acts on it.
+ *
+ * "Read" is per reader and lives on the control plane (`mail_read_state`, schema-024). It used to
+ * live in each browser, which made a message read on a laptop unread on a phone and let a cleared
+ * browser mark the whole mailbox unread again. It is still one person's fact rather than the
+ * estate's, so the marker is keyed by the reader and nobody else's view changes when it is written.
  *
  * The transport is simulated in this phase, like the other five external systems, and every item
  * says so. The *events* are real: they are emitted by real decisions and they survive a restart.
@@ -45,6 +50,8 @@ export interface NotificationItem {
   href: string | null;
   /** Always true in this phase: the message was composed and never handed to a mail server. */
   simulated: boolean;
+  /** Whether the reader this page was built for has read it (`mail_read_state`). */
+  read: boolean;
 }
 
 interface Row {
@@ -57,7 +64,14 @@ interface Row {
   result_json: string | null;
   created_at: string;
   updated_at: string;
+  is_read: number;
 }
+
+/**
+ * The most ids one request may mark read. It is the bound the portal itself keeps for the local
+ * read state it migrates (`REMEMBER` in the UI), so a browser's whole legacy set fits in one call.
+ */
+const MAX_IDS = 500;
 
 /** What a subject id turns out to name, once looked up. */
 interface Subject {
@@ -169,27 +183,51 @@ function subjectsOf(app: App, rows: Row[]): Map<string, Subject> {
 }
 
 /**
- * One page of the feed, newest first, for the applications `scope` names — or for everything when
- * `scope` is `null`, which is what an administrator asking for the whole estate means.
+ * Which outbox events a caller may read: the email ones, for the applications `scope` names, or for
+ * all of them when `scope` is `null` — what an administrator asking for the whole estate means.
+ *
+ * One clause, shared by the list, the unread count and the marks, so the three cannot disagree
+ * about what "everything" is.
+ */
+function scopeOf(scope: string[] | null): { where: string; params: string[] } {
+  if (scope === null) return { where: "integration = 'email'", params: [] };
+  return {
+    where: `integration = 'email' AND application_id IN (${scope.map(() => "?").join(",") || "NULL"})`,
+    params: scope,
+  };
+}
+
+/**
+ * The applications a caller reads: the one the request names (already checked by the caller), or
+ * everything they are in, or everything at all for an administrator.
+ */
+function scopeFor(user: User, applicationId: string | null): string[] | null {
+  if (applicationId) return [applicationId];
+  return user.isAdmin ? null : user.applications;
+}
+
+/**
+ * One page of the feed, newest first, for the applications `scope` names. Each item says whether
+ * `reader` has read it.
  */
 export function notificationsFor(
   app: App,
   scope: string[] | null,
   limit: number,
+  reader: string,
 ): NotificationItem[] {
-  const where =
-    scope === null
-      ? "integration = 'email'"
-      : `integration = 'email' AND application_id IN (${scope.map(() => "?").join(",") || "NULL"})`;
+  const { where, params } = scopeOf(scope);
   const rows = app.db
     .query<Row, string[]>(
-      `SELECT id, application_id, kind, subject, state, payload_json, result_json, created_at, updated_at
+      `SELECT id, application_id, kind, subject, state, payload_json, result_json, created_at, updated_at,
+              EXISTS (SELECT 1 FROM mail_read_state m
+                       WHERE m.principal_id = ? AND m.integration_event_id = integration_event.id) AS is_read
          FROM integration_event
         WHERE ${where}
         ORDER BY created_at DESC, id DESC
         LIMIT ${Math.trunc(limit)}`,
     )
-    .all(...(scope ?? []));
+    .all(reader, ...params);
 
   const names = new Map(
     app.db.query<{ id: string; name: string }, []>("SELECT id, name FROM application").all().map((a) => [a.id, a.name]),
@@ -218,8 +256,76 @@ export function notificationsFor(
       tone: known?.tone ?? "info",
       href: known?.act ? `/${row.application_id}/approvals` : (subject?.href ?? null),
       simulated: true,
+      read: row.is_read === 1,
     };
   });
+}
+
+/**
+ * How many events in scope `reader` has not read. Counted over the whole scope rather than over the
+ * page, so a bell that shows 25 items still says "41 unread" when there are 41.
+ */
+export function unreadFor(app: App, scope: string[] | null, reader: string): number {
+  const { where, params } = scopeOf(scope);
+  return (
+    app.db
+      .query<{ n: number }, string[]>(
+        `SELECT COUNT(*) AS n FROM integration_event
+          WHERE ${where}
+            AND NOT EXISTS (SELECT 1 FROM mail_read_state m
+                             WHERE m.principal_id = ? AND m.integration_event_id = integration_event.id)`,
+      )
+      .get(...params, reader)?.n ?? 0
+  );
+}
+
+/**
+ * Record that `reader` has read some events, and return how many were newly marked.
+ *
+ * Two selections. `ids` marks exactly those events, and any id outside the reader's scope is
+ * silently not written, so a bulk request cannot mark somebody else's mail. Otherwise every event in
+ * scope is marked, and `upTo` limits that to events created at or before it — so a message that
+ * arrives between the feed being read and the button being pressed stays unread.
+ *
+ * `INSERT OR IGNORE` keeps a second mark of the same event a no-op, so a repeated request is safe.
+ */
+export function markRead(
+  app: App,
+  reader: string,
+  scope: string[] | null,
+  selection: { ids: string[] } | { upTo: string | null },
+): number {
+  const { where, params } = scopeOf(scope);
+  const now = nowIso();
+  if ("ids" in selection) {
+    if (selection.ids.length === 0) return 0;
+    const marks = selection.ids.map(() => "?").join(",");
+    return app.db
+      .run(
+        `INSERT OR IGNORE INTO mail_read_state (principal_id, integration_event_id, read_at)
+         SELECT ?, id, ? FROM integration_event
+          WHERE ${where} AND id IN (${marks})`,
+        [reader, now, ...params, ...selection.ids],
+      ).changes;
+  }
+  const bound = selection.upTo ? "AND created_at <= ?" : "";
+  return app.db
+    .run(
+      `INSERT OR IGNORE INTO mail_read_state (principal_id, integration_event_id, read_at)
+       SELECT ?, id, ? FROM integration_event
+        WHERE ${where} ${bound}`,
+      [reader, now, ...params, ...(selection.upTo ? [selection.upTo] : [])],
+    ).changes;
+}
+
+/** Whether an event is in the scope the caller reads. An event outside it does not exist for them. */
+function inScope(app: App, scope: string[] | null, id: string): boolean {
+  const { where, params } = scopeOf(scope);
+  return (
+    app.db
+      .query<{ n: number }, string[]>(`SELECT COUNT(*) AS n FROM integration_event WHERE ${where} AND id = ?`)
+      .get(...params, id)?.n === 1
+  );
 }
 
 export function registerNotificationRoutes(router: Router): void {
@@ -236,12 +342,64 @@ export function registerNotificationRoutes(router: Router): void {
     if (applicationId) assertCan(user, applicationId, "read this application's notifications");
     const asked = Number(ctx.url.searchParams.get("limit") ?? 50);
     const limit = Number.isFinite(asked) ? Math.min(200, Math.max(1, Math.trunc(asked))) : 50;
-    const scope = applicationId ? [applicationId] : user.isAdmin ? null : user.applications;
+    const scope = scopeFor(user, applicationId);
     return json({
-      items: notificationsFor(ctx.app, scope, limit),
+      items: notificationsFor(ctx.app, scope, limit, user.id),
+      unread: unreadFor(ctx.app, scope, user.id),
       // The transport, not the events. Said on the wire so the screen does not have to guess from
       // the absence of a real mail server.
       transport: "simulated",
     });
+  });
+
+  /**
+   * Mark events read, for the signed-in reader. Two shapes, one route:
+   *
+   * - `{ ids }` — these events. The migration of a browser's old local read state sends this once.
+   * - `{ applicationId?, upTo? }` — everything in scope, or in one application; `upTo` (an ISO time,
+   *   normally the newest item the reader has seen) keeps anything that arrived since from being
+   *   marked by a click it was not part of.
+   *
+   * `SELF` is the declared rule — the write changes only the caller's own read state, so there is no
+   * owning application to name. The scope is the reader's own: a reader can never write a marker for
+   * an event they could not read, and a marker is keyed by the reader, so nobody else's read state
+   * is touched either way.
+   */
+  router.add("POST", "/api/notifications/read", SELF, async (ctx) => {
+    const user = ctx.user;
+    const body = await readJson<{ ids?: unknown; applicationId?: unknown; upTo?: unknown }>(ctx);
+    const applicationId = typeof body.applicationId === "string" && body.applicationId ? body.applicationId : null;
+    if (applicationId) assertCan(user, applicationId, "read this application's notifications");
+    const scope = scopeFor(user, applicationId);
+
+    if (body.ids !== undefined) {
+      if (body.upTo !== undefined) throw badRequest("give ids or upTo, not both");
+      if (
+        !Array.isArray(body.ids) ||
+        body.ids.length > MAX_IDS ||
+        !body.ids.every((id) => typeof id === "string" && id.length > 0 && id.length <= 200)
+      ) {
+        throw badRequest(`ids must be up to ${MAX_IDS} notification ids`);
+      }
+      return json({ marked: markRead(ctx.app, user.id, scope, { ids: body.ids as string[] }) });
+    }
+
+    // Normalised to the form `created_at` is stored in, so the comparison is between like strings.
+    let upTo: string | null = null;
+    if (body.upTo !== undefined && body.upTo !== null) {
+      const time = typeof body.upTo === "string" ? Date.parse(body.upTo) : Number.NaN;
+      if (!Number.isFinite(time)) throw badRequest("upTo must be an ISO time");
+      upTo = new Date(time).toISOString();
+    }
+    return json({ marked: markRead(ctx.app, user.id, scope, { upTo }) });
+  });
+
+  router.add("POST", "/api/notifications/:id/read", SELF, (ctx) => {
+    const user = ctx.user;
+    const id = ctx.params.id!;
+    // Not in scope is the same answer as not existing: the reader is not told that it is someone
+    // else's message.
+    if (!inScope(ctx.app, scopeFor(user, null), id)) throw notFound("no such notification for you");
+    return json({ marked: markRead(ctx.app, user.id, scopeFor(user, null), { ids: [id] }) });
   });
 }

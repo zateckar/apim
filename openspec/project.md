@@ -387,6 +387,7 @@ defines — see *Policy Vocabulary* and `api-policy-controls`.
 | GET · POST | `/api/logs/body-capture` | ses |
 | DELETE | `/api/logs/body-capture/:id` | ses |
 | GET | `/api/notifications` | ses |
+| POST | `/api/notifications/read` · `/api/notifications/:id/read` | ses |
 | GET | `/api/integrations` · `/api/integration-events` | ses |
 | POST | `/api/integration-events/:id/decision` | ses |
 | POST | `/api/applications/:id/integrations/:integration` | ses |
@@ -494,6 +495,8 @@ Tables, by the capability that owns them:
   the resource whose `platform_role` is `kafka-proxy`, owned by the reserved application `platform`,
   which has no members (`kafka-rest-proxy`).
 - **Logs** — `body_capture`. The lines themselves live in the log index, never here.
+- **Mail** — `mail_read_state`: one row per reader and outbox event, the reader's own read marker
+  (`notifications-and-mail`, schema-024). It holds no state machine; an absent row is unread.
 - **Everything else** — `audit`, `integration_event`, `playground_call`, `schema_version`.
 
 Migrations are numbered SQL files applied in order and recorded in `schema_version`. There is no

@@ -4,7 +4,8 @@
 
 Define the notifications bell and the Mail screen: **one query with two renderings**, read from the
 email outbox rather than from a second table. The bell shows headlines and a link to the screen that
-acts on each; the mailbox shows the message.
+acts on each; the mailbox shows the message. What a reader has read is kept per reader on the
+control plane, so it is the same on every device the reader uses.
 
 ## Requirements
 
@@ -52,29 +53,71 @@ acts on each; the mailbox shows the message.
 - THEN it SHALL link to the screen that acts on it
 - AND a notification with nothing to do but know SHALL carry no link rather than a link to nowhere
 
-### Requirement: What is read lives in the reader's browser
+### Requirement: Read state is kept per reader on the control plane
 
-#### Scenario: A notification is read
+Read state is one person's fact, so it is keyed by that person. It is kept on the control plane in
+`mail_read_state` (schema-024), one row per reader and outbox event, so a message read on one device
+is read on every other device the same person signs in on. The rows are markers: an absent row
+means unread, and nothing moves a marker between states.
 
-- GIVEN a reader who opens the bell
-- WHEN the items are seen
-- THEN they SHALL be marked read in that person's browser
-- AND the control plane SHALL store nothing about it and SHALL have no opinion
-- AND the reason SHALL be that "read" is a property of one person's eyes rather than of the estate
+#### Scenario: A reader marks one message read
 
-#### Scenario: The same person has two tabs open
+- GIVEN a signed-in reader who can read a notification
+- WHEN they mark it read through `POST /api/notifications/:id/read`
+- THEN a marker SHALL be recorded for that reader and that event
+- AND the response SHALL say how many markers were newly written
+- AND marking an event that is already read SHALL be a no-op rather than an error
+- AND the reason SHALL be that the bell and the mailbox must agree about one reader's state, and
+  survive a reload, a new browser and a restart of the control plane
 
-- GIVEN two tabs of the portal
-- WHEN one of them marks items read
-- THEN the other SHALL update too
-- AND the reason SHALL be that the browser's cross-tab storage event does not fire in the tab that
-  wrote it, so a same-tab signal is needed as well
+#### Scenario: One reader's marks are not another's
 
-#### Scenario: The read set grows without bound
+- GIVEN two readers who can both read the same notification
+- WHEN one of them marks it read
+- THEN the other SHALL still see it unread
+- AND the reason SHALL be that a mark is a fact about the reader, not about the event
 
-- GIVEN a long-lived browser
-- WHEN read ids accumulate
-- THEN only a bounded number of the most recent SHALL be remembered
+#### Scenario: A reader cannot mark a message they cannot read
+
+- GIVEN a notification that belongs to an application the reader is not in
+- WHEN the reader marks it read by id
+- THEN the response SHALL be `404`, the same as for a message that does not exist
+- AND when it is named in a bulk request, it SHALL be silently not written
+- AND no marker SHALL be recorded for it
+- AND naming an application the reader may not read in a mark-all request SHALL be refused with `403`
+
+#### Scenario: Everything is marked read, up to a time
+
+- GIVEN a reader who asks to mark everything read, optionally for one application
+- WHEN the request carries an `upTo` time
+- THEN every event in scope created at or before that time SHALL be marked
+- AND an event created after it SHALL stay unread
+- AND the reason SHALL be that a message which arrives between the feed being read and the button
+  being pressed was not part of what the reader saw
+
+#### Scenario: A browser's old read state is moved once
+
+- GIVEN a browser that still holds read ids from before the control plane kept them
+- WHEN the portal first reads the feed in that browser
+- THEN the ids SHALL be sent once as a bulk mark of at most 500 ids, each of up to 200 characters
+- AND the browser's copy SHALL be removed only after the control plane has accepted them
+- AND a failure SHALL be shown and SHALL leave the ids in place for the next read to try again
+
+#### Scenario: A request asks for ids and a time at once
+
+- GIVEN a mark request
+- WHEN it names both `ids` and `upTo`, or `ids` that is not a list of at most 500 strings, or an
+  `upTo` that is not an ISO time
+- THEN it SHALL be refused with `400`
+- AND nothing SHALL be written
+
+#### Scenario: The unread count is the whole scope's
+
+- GIVEN a feed page of fewer items than are unread
+- WHEN the feed is read
+- THEN each item SHALL say whether this reader has read it
+- AND `unread` SHALL count every unread event in scope, not only the items on the page
+- AND the reason SHALL be that a bell showing 25 items must still say "41 unread" when there are 41
 
 ### Requirement: The bell counts unread, and answers a different question from the activity count
 
@@ -98,12 +141,52 @@ acts on each; the mailbox shows the message.
 - AND opening the mailbox from it SHALL be a link, not a button that navigates
 - AND there SHALL be no parallel toast stack
 
+#### Scenario: Following an item marks it read first
+
+- GIVEN an unread item in the popover
+- WHEN it is activated
+- THEN it SHALL be marked read, and the popover SHALL then follow its link
+- AND if the mark fails, the popover SHALL stay open and show the failure instead of following the link
+
+#### Scenario: Another tab's change arrives on the next poll
+
+- GIVEN the same reader with two tabs of the portal open
+- WHEN one tab marks items read
+- THEN the other tab SHALL show them read on its next poll of the feed
+- AND a change made in one surface of a tab SHALL reach the other surface of that tab at once
+
 #### Scenario: The feed is polled
 
 - GIVEN the portal open
 - WHEN time passes
 - THEN the feed SHALL be re-read on a modest interval
 - AND the bound on how many items are fetched SHALL be clamped on the server
+
+### Requirement: The bell and the mailbox are announced to assistive technology
+
+The unread state and the disclosure are conveyed in the markup, not only by colour or by a CSS
+class.
+
+#### Scenario: Unread is said, not only shown
+
+- GIVEN an unread item
+- WHEN it is read by a screen reader
+- THEN its text SHALL begin with an "Unread" marker
+- AND the bell's accessible name SHALL carry the unread count
+
+#### Scenario: The popover takes focus when it opens
+
+- GIVEN the bell
+- WHEN the popover opens
+- THEN focus SHALL move into the `dialog` labelled "Notifications"
+- AND when it closes with Escape, focus SHALL return to the bell
+
+#### Scenario: A disclosure names what it controls
+
+- GIVEN the bell or a mailbox message
+- WHEN it is expanded
+- THEN its `aria-expanded` SHALL be `true` and its `aria-controls` SHALL name the element it opens
+- AND while it is collapsed, `aria-controls` SHALL NOT name an element that is not in the document
 
 ### Requirement: Mail is a screen in its own right
 
@@ -125,6 +208,13 @@ acts on each; the mailbox shows the message.
 - GIVEN an event in `queued` or `retrying`
 - WHEN it renders
 - THEN it SHALL be shown as not sent yet, distinguishable from `delivered`, which SHALL read *Sent*
+
+#### Scenario: The hint agrees with the chip
+
+- GIVEN the Mail section, which says delivery is simulated
+- WHEN its hint renders
+- THEN the hint SHALL say what *Sent* means in this phase — handed to the simulated transport
+- AND it SHALL NOT say that no email was sent while a message is marked *Sent*
 
 #### Scenario: The feed has not answered yet
 

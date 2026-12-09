@@ -1,6 +1,7 @@
 mod access_log;
 mod data_plane;
 mod fleet;
+mod gateway_settings;
 mod harness;
 mod incremental;
 mod migration;

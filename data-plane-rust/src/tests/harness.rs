@@ -144,6 +144,9 @@ struct FakeState {
     /// Compiled artifacts by digest, served from `/api/gateway/artifacts/<digest>` (see
     /// [`FakeControl::serve_artifacts`]).
     artifacts: Vec<(String, Vec<u8>)>,
+    /// The fleet quota aggregates every reply carries (`quotaAggregates`), set by
+    /// [`FakeControl::serve_aggregates`].
+    aggregates: Vec<Value>,
 }
 
 impl FakeControl {
@@ -257,17 +260,23 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
         return refused;
     }
     let document = state.phases[state.phase].clone();
+    // The gateway applies aggregates before it looks at the document, so an unchanged reply carries them too.
+    let aggregates = state.aggregates.clone();
     if poll["instance"]["activeDigest"] == document["digest"] {
         return response(
             Status::OK,
             "application/json",
-            r#"{"unchanged":true}"#.into(),
+            json!({"unchanged": true, "quotaAggregates": aggregates})
+                .to_string()
+                .into(),
         );
     }
     response(
         Status::OK,
         "application/json",
-        json!({"config": document}).to_string().into(),
+        json!({"config": document, "quotaAggregates": aggregates})
+            .to_string()
+            .into(),
     )
 }
 
@@ -656,7 +665,11 @@ impl Plane {
         let fake = FakeControl::start(documents.clone()).await;
         let gateway = test_gateway("data-plane").build_arc();
         // One poll status shared by the poll and `/healthz`, as `main` wires them.
-        let control = fake.control("data-plane").with_status(gateway.poll.clone());
+        // The subscriber counters too, so the poll reports this gateway's deltas and applies its aggregates.
+        let control = fake
+            .control("data-plane")
+            .with_status(gateway.poll.clone())
+            .with_counters(gateway.counters.clone());
         let (address, listener) = listen(gateway.clone()).await;
         Self {
             gateway,
@@ -707,7 +720,11 @@ impl Plane {
         let mut gateway = test_gateway("data-plane").build();
         configure(&mut gateway);
         let gateway = Arc::new(gateway);
-        let control = fake.control("data-plane").with_status(gateway.poll.clone());
+        // The subscriber counters too, so the poll reports this gateway's deltas and applies its aggregates.
+        let control = fake
+            .control("data-plane")
+            .with_status(gateway.poll.clone())
+            .with_counters(gateway.counters.clone());
         let (address, listener) = listen(gateway.clone()).await;
         Self {
             gateway,
@@ -751,4 +768,14 @@ pub(crate) fn artifacts(text: &str) -> Vec<(String, Vec<u8>)> {
     map.into_iter()
         .map(|(digest, body)| (digest, body.into_bytes()))
         .collect()
+}
+
+// The quota family's fleet aggregates, which every reply carries until the test changes them.
+impl FakeControl {
+    /// The fleet quota aggregates every reply carries from now on: the control plane's sum of what the
+    /// instances reported, as `quotaAggregates` (`{subscriptionId, scopeKind, scopeId, periodSec,
+    /// windowStart, count}`). Served on the next poll, changed or not.
+    pub(crate) fn serve_aggregates(&self, aggregates: Vec<Value>) {
+        self.state.lock().unwrap().aggregates = aggregates;
+    }
 }

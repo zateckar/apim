@@ -2,6 +2,7 @@ mod access_log;
 mod data_plane;
 mod harness;
 mod migration;
+mod quota;
 mod telemetry;
 
 pub(crate) use harness::*;

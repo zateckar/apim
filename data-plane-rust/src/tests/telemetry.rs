@@ -9,9 +9,7 @@
 
 use super::*;
 use crate::config::WIRE_VERSION;
-use std::{
-    sync::{Arc, atomic::Ordering::Relaxed},
-};
+use std::sync::{Arc, atomic::Ordering::Relaxed};
 use time::{Duration as Span, OffsetDateTime};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -59,7 +57,10 @@ fn series(report: &Value) -> Vec<Value> {
 }
 
 fn total(report: &Value, field: &str) -> f64 {
-    series(report).iter().map(|row| row[field].as_f64().unwrap()).sum()
+    series(report)
+        .iter()
+        .map(|row| row[field].as_f64().unwrap())
+        .sum()
 }
 
 /// The zeroed timings the recorded bodies carry (see the module note).
@@ -79,7 +80,9 @@ fn zero_timings(report: &mut Value) {
 
 /// An origin that answers each request with what `answer` says for its request target, read from the
 /// request head and written by hand, so a test controls the headers a stock server would not let it set.
-async fn raw_origin(answer: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> std::net::SocketAddr {
+async fn raw_origin(
+    answer: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static,
+) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let answer = Arc::new(answer);
@@ -130,8 +133,14 @@ async fn the_gateway_counts_what_it_serves_and_reports_one_series_per_exit() {
     let held = fixture_key("counted");
     let keyed = [("X-Api-Key", held.as_str())];
 
-    assert_eq!(plane.get("/counted/pet", &keyed).await.status, StatusCode::OK);
-    assert_eq!(plane.get("/counted/pet", &keyed).await.status, StatusCode::OK);
+    assert_eq!(
+        plane.get("/counted/pet", &keyed).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        plane.get("/counted/pet", &keyed).await.status,
+        StatusCode::OK
+    );
     assert_eq!(
         plane.get("/counted/pet", &[]).await.status,
         StatusCode::UNAUTHORIZED
@@ -186,7 +195,13 @@ async fn a_rejected_request_attributes_its_whole_duration_to_the_gateway() {
     // Measured, not rounded up to a floor: the fraction of a millisecond it took.
     assert!(rows[0]["durationMsSum"].as_f64().unwrap() < 10.0);
     let gateway_buckets = rows[0]["gatewayBuckets"].as_array().unwrap();
-    assert_eq!(gateway_buckets.iter().map(|n| n.as_u64().unwrap()).sum::<u64>(), 1);
+    assert_eq!(
+        gateway_buckets
+            .iter()
+            .map(|n| n.as_u64().unwrap())
+            .sum::<u64>(),
+        1
+    );
 
     let mut body = poll_body(&plane, report);
     zero_timings(&mut body["telemetry"]);
@@ -242,7 +257,10 @@ async fn a_missing_key_is_counted_as_no_key() {
     let mut plane = Plane::start(&[TELEMETRY], backend.addr).await;
     plane.fake.serve_artifacts(artifacts(TELEMETRY_ARTIFACTS));
     assert!(plane.poll().await.unwrap());
-    assert_eq!(plane.get("/refused/pet", &[]).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        plane.get("/refused/pet", &[]).await.status,
+        StatusCode::UNAUTHORIZED
+    );
     let rows = series(&closed_report(&plane));
     assert_eq!(rows[0]["outcome"], "no-key");
 }
@@ -252,7 +270,8 @@ async fn a_missing_key_is_counted_as_no_key() {
 /// Response bytes come from the declared length when it can be trusted, and are counted off the stream
 /// when it cannot: a gzip body's declared length is the compressed size, and the body arrives expanded.
 #[tokio::test]
-async fn response_bytes_come_from_content_length_when_it_can_be_trusted_and_from_the_stream_when_not() {
+async fn response_bytes_come_from_content_length_when_it_can_be_trusted_and_from_the_stream_when_not()
+ {
     let plain = "y".repeat(5000);
     let gzipped = gzip(plain.as_bytes());
     let origin = raw_origin(move |target| {
@@ -277,7 +296,10 @@ async fn response_bytes_come_from_content_length_when_it_can_be_trusted_and_from
                 "y".repeat(5000).into_bytes(),
             )
         };
-        let mut answer = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n{headers}\r\n").into_bytes();
+        let mut answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n{headers}\r\n"
+        )
+        .into_bytes();
         answer.extend(body);
         answer
     })
@@ -407,10 +429,8 @@ async fn switched_off_telemetry_leaves_requests_total_at_zero_while_served_count
 async fn past_the_series_cap_further_keys_fold_into_one_and_the_drop_is_counted() {
     let origin = raw_origin(|target| {
         let status = status_of_target(target);
-        format!(
-            "HTTP/1.1 {status} X\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx"
-        )
-        .into_bytes()
+        format!("HTTP/1.1 {status} X\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx")
+            .into_bytes()
     })
     .await;
     let mut plane = Plane::start(&[CAPPED], origin).await;

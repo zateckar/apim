@@ -1,0 +1,35 @@
+{
+  "wireVersion": 7,
+  "instance": {
+    "name": "data-plane",
+    "runId": "fixture-run",
+    "activeDigest": null,
+    "process": {
+      "rssBytes": 1,
+      "cpuUserMs": 1,
+      "cpuSystemMs": 1,
+      "uptimeSec": 1
+    },
+    "startedAt": "1970-01-01T00:00:00.000Z",
+    "requestsTotal": 3,
+    "activationBlocked": null,
+    "acceptsDelta": true
+  },
+  "quota": {
+    "deltas": [
+      {
+        "subscriptionId": "sub_0000000010",
+        "scopeKind": "route",
+        "scopeId": "res_0000000002",
+        "periodSec": 3600,
+        "windowStart": "1970-01-01T00:00:00.000Z",
+        "count": 3
+      }
+    ]
+  },
+  "telemetry": {
+    "droppedSeries": 0,
+    "droppedWindows": 0,
+    "windows": []
+  }
+}

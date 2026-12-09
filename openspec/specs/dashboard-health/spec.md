@@ -352,6 +352,14 @@ there has been. Plus the telemetry both read from.
 - AND a reader in no application SHALL be told so, with a link to their account, rather than offered
   a control that would be refused
 
+#### Scenario: FixMe is run in the last stage
+
+- GIVEN the last environment of the chain chosen in the *Diagnose and repair* section
+- WHEN a run is started
+- THEN a dialog naming the application and the environment SHALL ask first, because a run repairs
+  as well as diagnoses and the last stage is where real consumers call
+- AND earlier stages SHALL start on one click
+
 ### Requirement: Keep dashboard and telemetry context consistent with the shell
 
 #### Scenario: A person belongs to several applications

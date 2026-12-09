@@ -6,6 +6,7 @@ import {
   Link,
   Notice,
   PageActionsProvider,
+  ApplicationNameProvider,
   PageTitleProvider,
   Segmented,
   envLabel,
@@ -355,6 +356,7 @@ export function Portal({ session: s, path }: { session: Session; path: string })
               lends them the estate's. Which ones need it is declared in the route table. */}
           <PageTitleProvider value={setObjectTitle}>
             <PageActionsProvider value={actionsSlot}>
+            <ApplicationNameProvider value={s.applicationName}>
             <Fragment key={`${path}:${applicationId}:${route.environmentScoped ? s.environment : ""}`}>
             {route.plainChrome ? (
               <div className="native-legacy">
@@ -364,6 +366,7 @@ export function Portal({ session: s, path }: { session: Session; path: string })
               screenFor({ match, session: effective, operations: items, operationsLoading: operations.loading && !operations.data, tick })
             )}
             </Fragment>
+            </ApplicationNameProvider>
             </PageActionsProvider>
           </PageTitleProvider>
         </main>

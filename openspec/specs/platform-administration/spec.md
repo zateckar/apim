@@ -123,6 +123,9 @@ screen explains something about their own APIs.
   member" for an administrator
 - AND when a demotion leaves the person an administrator because the identity provider grants it,
   the response's explanation SHALL be shown beside the controls
+- AND "Make an administrator" SHALL ask once in a dialog that states what the role reaches before it
+  is applied, without a typed confirmation — it is undone by "Make a member", but it grants every
+  application and the estate's controls in one click
 
 #### Scenario: One person or one application is opened
 
@@ -139,6 +142,10 @@ screen explains something about their own APIs.
 - THEN every session SHALL be revoked
 - AND it SHALL not require a typed confirmation, because it is a containment action rather than a
   deletion: nothing is lost and they can sign in again
+- AND it SHALL still be asked once in a dialog naming the person and how many sessions end, because
+  whatever is unsaved in those browsers is lost
+- AND each session SHALL be listed by its browser, as the person's own account lists it, so the
+  administrator can tell them apart
 
 #### Scenario: The last administrator would be removed
 

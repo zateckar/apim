@@ -95,6 +95,11 @@ registry says which component answers each of them. The shell resolves nothing o
 - THEN both SHALL resolve to the same screen
 - AND a shape that resolved only the first SHALL be treated as a defect, because it renders the
   *list* with the id silently dropped, which looks like the link worked and did not
+- AND once `/apis/:id` has loaded, when the API's owner differs from the selected application and
+  the reader can open the owner, the address SHALL be corrected in place to the owner's — no
+  history entry — so the picker, the sidebar and the trail name the API's own application
+- AND an address that names an application SHALL be left as it is, because a consumer opens an API
+  it subscribes to under its own application on purpose
 
 #### Scenario: A segment names something that is not an API
 

@@ -364,9 +364,9 @@ function CredentialPicker({
       </Field>
       {dangling && (
         <Notice kind="warn">
-          {catalogue.applicationId ? `Nothing in ${catalogue.applicationId}, and nothing` : "Nothing"} an
-          administrator registered, answers to <span className="mono">{value}</span>. Every request
-          through this route is refused with 503 until it does —{" "}
+          {catalogue.applicationId ? "No credential of this application, and nothing" : "Nothing"} an
+          administrator registered, is named <span className="mono">{value}</span> in this
+          environment. Every request through this route is refused with 503 until one is —{" "}
           {catalogue.applicationId ? "choose another, or add it on Credentials." : "choose another."}
         </Notice>
       )}
@@ -793,8 +793,10 @@ function PolicyCard({
       <div className={`policy-card${enabled ? "" : " off"}`}>
         <PolicyIcon group={unit.group} />
         <div className="policy-card-body">
-          <div className="policy-card-title">
-            {unit.title} <span className="mono muted">{unit.key}</span>
+          {/* The registry key is the policy document's name for the unit, which somebody reading
+              the JSON needs and somebody choosing a policy does not: a tooltip, not the title. */}
+          <div className="policy-card-title" title={unit.key}>
+            {unit.title}
             {inherited && <span className="chip">whole environment</span>}
           </div>
           <div className="policy-card-summary">

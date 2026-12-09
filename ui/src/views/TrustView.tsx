@@ -27,6 +27,7 @@ import {
   envLabel,
   useAction,
   useAsync,
+  useApplicationName,
 } from "../components";
 import { ALLOWED } from "../lib/capabilities";
 import { tlsExceptionChip, tlsModeChip } from "../lib/status";
@@ -338,12 +339,18 @@ function NewException({ environment, onDone }: { environment: string; onDone: ()
   const [pinThumbprint, setPinThumbprint] = useState("");
   const [reason, setReason] = useState("");
   const [days, setDays] = useState(30);
+  const [typed, setTyped] = useState("");
   const action = useAction();
 
   const pinError = mode === "pin" && !/^[a-fA-F0-9]{64}$/.test(pinThumbprint.replace(/:/g, "")) ? "Enter the 64 hexadecimal characters of the SHA-256 thumbprint." : null;
   const daysError = integerError(days, 1);
   const invalid = !resourceId || Boolean(httpUrlError(backendUrl, true) || daysError || pinError) || reason.trim().length < 20 || resources.loading || Boolean(resources.error);
   const chosen = MODES.find((entry) => entry.value === mode);
+  // Skipping verification entirely is the one mode that hands the traffic to anybody on the path,
+  // so it is confirmed the way a deletion is: by typing the API's name back. The other two keep a
+  // check in place and stay one click.
+  const apiName = resources.data?.items.find((resource) => resource.id === resourceId)?.name ?? "";
+  const unconfirmed = mode === "insecure" && (apiName === "" || typed.trim() !== apiName);
 
   return (
     <div className="subform">
@@ -351,7 +358,7 @@ function NewException({ environment, onDone }: { environment: string; onDone: ()
       <div className="row">
         <Field label="API">
           <select value={resourceId} onChange={(event) => setResourceId(event.target.value)}>
-            <option value="">choose…</option>
+            <option value="">Choose an API…</option>
             {(resources.data?.items ?? []).map((resource) => (
               <option key={resource.id} value={resource.id}>
                 {resource.name} {resource.apiVersion}
@@ -378,6 +385,14 @@ function NewException({ environment, onDone }: { environment: string; onDone: ()
         hint={mode === "insecure" ? undefined : chosen?.help}
       />
       {mode === "insecure" && <Notice kind="warn">{chosen?.help}</Notice>}
+      {mode === "insecure" && apiName && (
+        <TextField
+          label={`Type ${apiName} to confirm`}
+          value={typed}
+          onChange={setTyped}
+          hint="Required for this mode only: it turns off every check on the backend's certificate."
+        />
+      )}
 
       {mode === "pin" && (
         <TextField
@@ -394,9 +409,9 @@ function NewException({ environment, onDone }: { environment: string; onDone: ()
       {invalid && <p className="hint">Choose an API, provide a reason of at least 20 characters, and complete the fields required by the selected mode.</p>}
       <button
         type="button"
-        className="btn primary" disabled={action.busy || invalid}
+        className="btn primary" disabled={action.busy || invalid || unconfirmed}
         onClick={async () => {
-          if (invalid) return;
+          if (invalid || unconfirmed) return;
           const ok = await action.run(
             () =>
               api.post("/api/trust/exceptions", {
@@ -544,13 +559,12 @@ function DenyRules({ meta, environment }: { meta: Meta; environment: string }) {
 
 /** Where a blocked route lives: the API, its environment, and the backend the rule matched. */
 function BlockedRouteLine({ route }: { route: BlockedRoute }) {
+  const applicationName = useApplicationName();
   return (
     <li>
       <Link to={`/apis/${route.resourceId}`}>{route.resourceName}</Link>{" "}
       <span className="muted">{envLabel(route.environment)} ·</span>{" "}
-      <Link to={`/applications/${route.applicationId}`}>
-        <span className="mono small">{route.applicationId}</span>
-      </Link>{" "}
+      <Link to={`/applications/${route.applicationId}`}>{applicationName(route.applicationId)}</Link>{" "}
       <span className="mono small">{route.backendUrl}</span>
     </li>
   );
@@ -802,6 +816,7 @@ function NewDenyRule({
 // ---------------------------------------------------------------- the governance report
 
 function Report() {
+  const applicationName = useApplicationName();
   const report = useAsync(() => api.get<GovernanceReport>("/api/governance/exceptions"), []);
   if (report.error) return <Notice kind="error">{report.error}</Notice>;
   if (!report.data) return <Skeleton rows={4} />;
@@ -874,7 +889,7 @@ function Report() {
               <tr key={`${row.resourceId}:${row.environment}:${row.hostPattern}`}>
                 <td>
                   <Link to={`/apis/${row.resourceId}`}>{row.resourceName}</Link>
-                  <div className="muted small mono">{row.applicationId}</div>
+                  <div className="muted small">{applicationName(row.applicationId)}</div>
                 </td>
                 <td>{envLabel(row.environment)}</td>
                 <td className="mono small">{row.backendUrl}</td>

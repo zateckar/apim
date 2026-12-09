@@ -4,6 +4,7 @@ import { api } from "../api";
 import {
   EmptyState,
   Link,
+  Modal,
   Notice,
   Panel,
   Segmented,
@@ -63,6 +64,7 @@ export function FixMePanel({ session: s }: { session: Session }) {
     application,
   );
   const run = useAction();
+  const [confirming, setConfirming] = useState(false);
   const items = (runs.data?.items ?? []).filter((event) => event.integration === "fixme");
   const pending = items.some((event) => PENDING.has(event.state));
 
@@ -85,6 +87,14 @@ export function FixMePanel({ session: s }: { session: Session }) {
   }
 
   const name = s.applicationName(application);
+  const lastStage = environment === s.meta.chain[s.meta.chain.length - 1];
+  const start = () =>
+    void run.run(async () => {
+      await api.post(`/api/applications/${encodeURIComponent(application)}/integrations/fixme`, {
+        environment,
+      });
+      runs.reload();
+    });
   return (
     <Panel
       title="Diagnose and repair"
@@ -101,18 +111,36 @@ export function FixMePanel({ session: s }: { session: Session }) {
           type="button"
           className="btn primary"
           disabled={run.busy}
-          onClick={() =>
-            void run.run(async () => {
-              await api.post(`/api/applications/${encodeURIComponent(application)}/integrations/fixme`, {
-                environment,
-              });
-              runs.reload();
-            })
-          }
+          onClick={() => (lastStage ? setConfirming(true) : start())}
         >
           {run.busy ? "Starting…" : `Diagnose ${name} in ${envLabel(environment)}`}
         </button>
       </div>
+      {/* A run repairs as well as diagnoses, so in the last stage — where real consumers are — it is
+          asked first. Earlier stages stay one click: that is where trying it is the point. */}
+      {confirming && (
+        <Modal title={`Diagnose and repair ${name} in ${envLabel(environment)}?`} close={() => setConfirming(false)}>
+          <p>
+            FixMe changes what it finds wrong in {name}'s {envLabel(environment)} deployment, where
+            real consumers call it, and then checks that the repair held. Every step is recorded.
+          </p>
+          <div className="native-actions">
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => {
+                setConfirming(false);
+                start();
+              }}
+            >
+              Run in {envLabel(environment)}
+            </button>
+            <button type="button" className="btn" onClick={() => setConfirming(false)}>
+              Cancel
+            </button>
+          </div>
+        </Modal>
+      )}
       <Notice kind="error">{run.error}</Notice>
       <Notice kind="error">{runs.error}</Notice>
 

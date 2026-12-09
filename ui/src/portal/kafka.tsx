@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import CodeMirror from "@uiw/react-codemirror";
 import { json as jsonLanguage } from "@codemirror/lang-json";
 import { EditorView } from "@codemirror/view";
@@ -23,6 +23,7 @@ import {
   useAsync,
   useLeaveGuard,
   usePageTitle,
+  Stepper,
 } from "../components";
 import { ALLOWED } from "../lib/capabilities";
 import { kafkaGrantChip, kafkaTopicChip, topicApiChip } from "../lib/status";
@@ -168,13 +169,13 @@ export function KafkaTopics({ session: s, tick }: { session: Session; tick: numb
             <EmptyState
               title={`${s.applicationName(s.application)} publishes no topics yet`}
               detail={`A topic is created in ${envLabel(s.meta.kafkaChain[0])} with its schema, then staged to ${envLabel(s.meta.kafkaChain.at(-1))} from its page.`}
-              action={<Link className="btn sm" to={`/${s.application}/kafka/new`}>Create a topic</Link>}
+              action={<Link className="btn sm" to={`/${s.application}/kafka/new`}>Create Topic</Link>}
             />
           ) : (
             <EmptyState
               title={`${s.applicationName(s.application)} consumes no other application's topics`}
               detail="Access is asked for per principal — a certificate's DN or an OAuth client id — and the topic's owner approves it."
-              action={<button type="button" className="btn sm" onClick={() => setSubscribing(true)}>Subscribe to a topic</button>}
+              action={<button type="button" className="btn sm" onClick={() => setSubscribing(true)}>Subscribe to Topic</button>}
             />
           )
         ) : (
@@ -391,7 +392,7 @@ function SubscribeDialog({
     );
 
   return (
-    <Modal title={preset ? `New subscription to ${preset.displayName}` : "Subscribe to a topic"} close={close}>
+    <Modal title={preset ? `New subscription to ${preset.displayName}` : "Subscribe to Topic"} close={close}>
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -606,23 +607,7 @@ export function KafkaCreate({ session: s }: { session: Session }) {
 
   return (
     <Panel title={`Create a Kafka topic in ${envLabel(first)}`} className="publish-flow kafka-create">
-      <div className="stepper">
-        {CREATE_STEPS.map((label, index) => (
-          <Fragment key={label}>
-            {index > 0 && <span className="sep" />}
-            <button
-              type="button"
-              className={`step ${index === at ? "active" : index < at ? "done" : ""}`}
-              aria-current={index === at ? "step" : undefined}
-              disabled={index > furthest}
-              onClick={() => setStep(index)}
-            >
-              <span className="n">{index + 1}</span>
-              {label}
-            </button>
-          </Fragment>
-        ))}
-      </div>
+      <Stepper steps={[...CREATE_STEPS]} current={at} furthest={furthest} onSelect={setStep} />
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -901,7 +886,7 @@ export function KafkaTopic({
         <div className="native-actions">
           {siblings.length > 1 ? (
             <label className="workspace-version">
-              <span className="lbl">Ver</span>
+              <span className="lbl">Version</span>
               <select aria-label="Version" value={topic.name} onChange={(e) => go(topicAddress(s.application, e.target.value))}>
                 {siblings.map((sibling) => (
                   <option key={sibling} value={sibling}>{all.find((t) => t.name === sibling)?.version ?? sibling}</option>
@@ -1135,6 +1120,8 @@ function PropertiesCard({ topic, onSaved }: { topic: TopicRow; onSaved: () => vo
       </Field>
       {problem && <p className="field-error">{problem}</p>}
       <Notice kind="error">{w.error}</Notice>
+      {/* Said, because the form looks the same after a save as before it. */}
+      <Notice kind="ok">{dirty ? null : w.message}</Notice>
       <div className="native-actions">
         <button
           type="button"
@@ -1148,7 +1135,7 @@ function PropertiesCard({ topic, onSaved }: { topic: TopicRow; onSaved: () => vo
                 minInsyncReplicas: minInsync ? Number(minInsync) : null,
               });
               onSaved();
-            })
+            }, "Saved.")
           }
         >
           <I.Save /> Save
@@ -1193,6 +1180,8 @@ function DetailsCard({ topic, onSaved }: { topic: TopicRow; onSaved: () => void 
       </div>
       {problem && <p className="field-error">{problem}</p>}
       <Notice kind="error">{w.error}</Notice>
+      {/* Said, because the form looks the same after a save as before it. */}
+      <Notice kind="ok">{dirty ? null : w.message}</Notice>
       <div className="native-actions">
         <button
           type="button"
@@ -1202,7 +1191,7 @@ function DetailsCard({ topic, onSaved }: { topic: TopicRow; onSaved: () => void 
             void w.run(async () => {
               await api.patch(`/api/kafka/topics/${topic.id}`, { description, wikiLink: wikiLink.trim() || null });
               onSaved();
-            })
+            }, "Saved.")
           }
         >
           <I.Save /> Save
@@ -1529,7 +1518,7 @@ function HttpProxyDialog({
   const [created, setCreated] = useState(false);
   const blockers = topic.apiBlockers.filter((b) => certificateId === (topic.certificateId ?? "") || !/certificate/i.test(b));
   return (
-    <Modal title={topic.apiPublished ? "HTTP proxy" : "Create HTTP proxy"} close={close}>
+    <Modal title={topic.apiPublished ? "HTTP Proxy" : "Create HTTP Proxy"} close={close}>
       <p>
         <StatusChip chip={topicApiChip(topic.apiPublished, topic.apiBlockers[0])} /> An API generated from this topic's JSON schema, which
         produces each call's body as a record through the shared Kafka proxy.
@@ -1577,7 +1566,7 @@ function HttpProxyDialog({
                 })
               }
             >
-              Create HTTP proxy
+              Create HTTP Proxy
             </button>
           </div>
           <p className="muted small">

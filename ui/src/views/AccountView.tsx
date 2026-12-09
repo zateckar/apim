@@ -221,7 +221,7 @@ function SessionList({ items, onChanged }: { items: SessionView[]; onChanged: ()
  * browser lies about this string, and the only job here is to let somebody tell one row from
  * another.
  */
-function shortAgent(agent: string | null): string {
+export function shortAgent(agent: string | null): string {
   if (!agent) return "Unknown browser";
   for (const [needle, label] of [
     ["Edg/", "Edge"],

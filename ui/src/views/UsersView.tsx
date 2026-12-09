@@ -28,6 +28,7 @@ import {
 } from "../components";
 import { blockedBecause } from "../lib/capabilities";
 import { accountChips } from "../lib/status";
+import { shortAgent } from "./AccountView";
 
 /**
  * The directory (v5 plan §8).
@@ -226,6 +227,7 @@ export function UserView({ userId, me }: { userId: string; me: User }) {
   const applications = useAsync(() => api.get<{ items: ApplicationRow[] }>("/api/applications"), []);
   const action = useAction();
   const [removing, setRemoving] = useState<{ applicationId: string; applicationName: string; fromIdp: boolean } | null>(null);
+  const [confirming, setConfirming] = useState<"admin" | "sessions" | null>(null);
   // What the control plane said about the last removal. It was typed `{ note }` and then thrown
   // away, so the one sentence explaining that an identity-provider membership comes straight back
   // (platform-administration, "A membership came from the identity provider") was never read.
@@ -341,15 +343,35 @@ export function UserView({ userId, me }: { userId: string; me: User }) {
               Make a member
             </Action>
           ) : (
-            <button
-              className="btn"
-              disabled={action.busy}
-              onClick={() => void patch({ role: "admin" }, "They are an administrator now.")}
-            >
-              Make an administrator
+            <button className="btn" disabled={action.busy} onClick={() => setConfirming("admin")}>
+              Make an administrator…
             </button>
           )}
         </div>
+        {/* Asked, not applied on one click: it grants every application and the estate's controls
+            at once. Not a typed confirmation — it is undone by "Make a member" — but the reach is
+            said before it happens rather than in the hint above the button. */}
+        {confirming === "admin" && (
+          <Modal title={`Make ${row.displayName} an administrator?`} close={() => setConfirming(null)}>
+            <p>
+              They can then change every application, the gateways, global policy, the trust store
+              and this directory, and read the audit log. The change is audited.
+            </p>
+            <div className="native-actions">
+              <button
+                className="btn primary"
+                disabled={action.busy}
+                onClick={async () => {
+                  setConfirming(null);
+                  await patch({ role: "admin" }, "They are an administrator now.");
+                }}
+              >
+                Make an administrator
+              </button>
+              <button className="btn" onClick={() => setConfirming(null)}>Cancel</button>
+            </div>
+          </Modal>
+        )}
         <Notice kind="warn">{roleNote ?? row.note}</Notice>
       </Panel>
 
@@ -444,23 +466,43 @@ export function UserView({ userId, me }: { userId: string; me: User }) {
           <>
             <ul className="plain">
               {row.sessions.map((session) => (
+                // The browser, as their own account page names it: a list of "Identity provider ·
+                // started …" lines did not say which session was which.
                 <li key={session.id} className="muted">
-                  {providerName(session.provider)} · started {formatDateTime(session.createdAt)} ·
-                  last seen {session.lastSeenAt ? formatDateTime(session.lastSeenAt) : "—"}
+                  {shortAgent(session.userAgent)} · {providerName(session.provider)} · started{" "}
+                  {formatDateTime(session.createdAt)} · last seen{" "}
+                  {session.lastSeenAt ? formatDateTime(session.lastSeenAt) : "—"}
                 </li>
               ))}
             </ul>
-            {/* "Revoke", as on your own account page: the same act had three names. */}
-            <button
-              className="btn"
-              disabled={action.busy}
-              onClick={async () => {
-                const ok = await action.run(() => api.del(`/api/users/${row.id}/sessions`));
-                if (ok) reload();
-              }}
-            >
-              Revoke every session ({row.sessions.length})
+            {/* "Revoke", as on your own account page: the same act had three names. Asked first,
+                because it signs a colleague out of everything they have open, mid-task. */}
+            <button className="btn" disabled={action.busy} onClick={() => setConfirming("sessions")}>
+              Revoke every session ({row.sessions.length})…
             </button>
+            {confirming === "sessions" && (
+              <Modal title={`Sign ${row.displayName} out everywhere?`} close={() => setConfirming(null)}>
+                <p>
+                  Their {row.sessions.length === 1 ? "session ends" : `${row.sessions.length} sessions end`} now;
+                  anything unsaved in those browsers is lost. They can sign in again unless the
+                  account is disabled.
+                </p>
+                <div className="native-actions">
+                  <button
+                    className="btn primary"
+                    disabled={action.busy}
+                    onClick={async () => {
+                      setConfirming(null);
+                      const ok = await action.run(() => api.del(`/api/users/${row.id}/sessions`));
+                      if (ok) reload();
+                    }}
+                  >
+                    Revoke every session
+                  </button>
+                  <button className="btn" onClick={() => setConfirming(null)}>Cancel</button>
+                </div>
+              </Modal>
+            )}
           </>
         )}
       </Panel>

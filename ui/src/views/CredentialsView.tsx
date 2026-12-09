@@ -15,6 +15,7 @@ import {
   envLabel,
   useAction,
   useAsync,
+  useApplicationName,
 } from "../components";
 import { ALLOWED, type Permission } from "../lib/capabilities";
 import { formatDate, formatDateTime } from "../lib/datetime";
@@ -381,6 +382,7 @@ function HeldRow({
   onChanged: () => void;
 }) {
   const w = useAction();
+  const applicationName = useApplicationName();
   const endpoint = row.certificate ? "certificates" : "credentials";
   const writable: Permission = canWrite
     ? ALLOWED
@@ -394,7 +396,7 @@ function HeldRow({
         </span>
         <small>
           {row.detail}
-          {showOwner ? ` · ${row.applicationId}` : ""}
+          {showOwner ? ` · ${applicationName(row.applicationId)}` : ""}
         </small>
         <small className="mono">{row.identifier}</small>
         <small>

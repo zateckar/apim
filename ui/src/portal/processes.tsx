@@ -665,6 +665,10 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
     w = useAction();
   // The administrator's two fields, held apart from the refresh underneath them.
   const [draft, setDraft] = useState<{ backendUrl: string; clusterId: string } | null>(null);
+  // Which control the shared action last ran for — the shared form or one topic's row — so its
+  // error is drawn beside that control. One topic's failed Create used to appear under the
+  // administrator's proxy form above, or at the foot of the list, nowhere near the row.
+  const [ranFor, setRanFor] = useState<string | null>(null);
   if (status.error) return <Notice kind="error">{status.error}</Notice>;
   if (!status.data) return <Skeleton rows={4} />;
   const data = status.data;
@@ -691,12 +695,14 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
   const topics = data.topics.filter((t) => t.environment === s.environment && t.applicationId === s.application);
   const kafka = `/${s.application}/kafka`;
 
-  const run = (fn: () => Promise<unknown>) =>
+  const run = (fn: () => Promise<unknown>, at = "shared") => {
+    setRanFor(at);
     void w.run(async () => {
       await fn();
       setDraft(null);
       status.reload();
     });
+  };
 
   return (
     <>
@@ -741,7 +747,7 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
               hint="The Kafka cluster's id, as GET /v3/clusters on that proxy reports it."
             />
             {action.blocked && <p className="hint">{action.blocked}</p>}
-            <Notice kind="error">{w.error}</Notice>
+            <Notice kind="error">{ranFor === "shared" ? w.error : null}</Notice>
             <div className="native-actions">
               <button className="btn primary" disabled={w.busy || Boolean(action.blocked) || !form.backendUrl || !form.clusterId}>
                 {action.label}
@@ -786,6 +792,7 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
                     {t.certificateName ? `certificate ${t.certificateName}` : "no client certificate"}
                   </small>
                   {next.reason && <small>{next.reason}</small>}
+                  <Notice kind="error">{ranFor === t.id ? w.error : null}</Notice>
                 </div>
                 <div className="native-actions">
                   {next.kind === "open" && (
@@ -795,7 +802,7 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
                     <button
                       className="btn sm primary"
                       disabled={w.busy}
-                      onClick={() => run(() => command(`/api/kafka/topics/${t.id}/proxy`, {}))}
+                      onClick={() => run(() => command(`/api/kafka/topics/${t.id}/proxy`, {}), t.id)}
                     >
                       {next.kind === "create" ? "Create HTTP API" : `Promote its API to ${envLabel(s.environment)}`}
                     </button>
@@ -808,7 +815,6 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
             );
           })
         )}
-        {!s.user.isAdmin && <Notice kind="error">{w.error}</Notice>}
         <p className="muted small">
           Other applications' topic APIs are in the <Link to="/catalog">Catalog</Link>, where they are subscribed to like any API.
         </p>

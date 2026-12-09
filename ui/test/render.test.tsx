@@ -159,9 +159,9 @@ describe("the components keep their promises", () => {
 
   test("a stepper says where you are, what is behind and what is ahead", () => {
     const html = renderToStaticMarkup(<Stepper steps={["One", "Two", "Three"]} current={1} />);
-    expect(html).toContain('class="done"');
+    expect(html).toContain('class="step done"');
     expect(html).toContain('aria-current="step"');
-    expect(html).toContain('class="todo"');
+    expect(html).toContain('class="step todo"');
   });
 
   test("nothing destructive without typing the name back", () => {

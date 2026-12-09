@@ -1,4 +1,4 @@
-import { Children, cloneElement, createContext, isValidElement, type ReactElement, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { Children, cloneElement, createContext, Fragment, isValidElement, type ReactElement, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ApiError } from "./api";
 import { bySeverity, labelFor, severityTone, SEVERITY_LABEL, type AttentionRow } from "./lib/attention";
@@ -53,6 +53,16 @@ export function whenLeaving(proceed: () => void) {
 
 export function go(to: string) {
   whenLeaving(() => navigator(to));
+}
+
+/**
+ * Correct the address in place, without a history entry: for a screen that learns, once its data
+ * arrives, that it was opened under the wrong address. A push there would leave the wrong address
+ * behind the back button, which would only redirect forward again.
+ */
+export function replaceAddress(to: string) {
+  window.history.replaceState({}, "", to);
+  window.dispatchEvent(new PopStateEvent("popstate"));
 }
 
 /**
@@ -525,6 +535,18 @@ export function usePageTitle(title: string | null | undefined) {
 }
 
 /**
+ * An application's name, from its id, for screens deep enough that the session is not handed to
+ * them. Administrators' tables on Trust and its certificate list printed the raw id
+ * (`application_orders`) as link text because the name was three components away; the shell
+ * already holds every application, so it provides the lookup once. Unknown ids read as themselves.
+ */
+const ApplicationNameContext = createContext<(id: string) => string>((id) => id);
+export const ApplicationNameProvider = ApplicationNameContext.Provider;
+export function useApplicationName(): (id: string) => string {
+  return useContext(ApplicationNameContext);
+}
+
+/**
  * A detail screen's own controls, drawn in the page head beside the environment switcher.
  *
  * The head belongs to the shell, so a screen could not put anything in it: a topic's "Stage to
@@ -729,21 +751,44 @@ export function AttentionList({
   );
 }
 
-/** The wizard stepper: where you are, what is behind you, and what is still to come. */
-export function Stepper({ steps, current }: { steps: string[]; current: number }) {
+/**
+ * The wizard stepper: where you are, what is behind you, and what is still to come — and a way
+ * back to a step already reachable.
+ *
+ * This was a read-only `<ol>` here that no screen used, while the publish and Kafka wizards each
+ * drew the clickable version by hand. One component now, the clickable one, in the classes
+ * `brand.css` styles; a step past `furthest` is disabled, because its prerequisites are unanswered.
+ */
+export function Stepper({
+  steps,
+  current,
+  furthest = current,
+  onSelect,
+}: {
+  steps: string[];
+  current: number;
+  /** The last step whose earlier steps are all answered. */
+  furthest?: number;
+  onSelect?: (index: number) => void;
+}) {
   return (
-    <ol className="stepper">
+    <div className="stepper">
       {steps.map((step, index) => (
-        <li
-          key={step}
-          className={index === current ? "current" : index < current ? "done" : "todo"}
-          aria-current={index === current ? "step" : undefined}
-        >
-          <span className="step-number">{index + 1}</span>
-          {step}
-        </li>
+        <Fragment key={step}>
+          {index > 0 && <span className="sep" />}
+          <button
+            type="button"
+            className={`step ${index === current ? "active" : index < current ? "done" : "todo"}`}
+            aria-current={index === current ? "step" : undefined}
+            disabled={!onSelect || index > furthest}
+            onClick={() => onSelect?.(index)}
+          >
+            <span className="n">{index + 1}</span>
+            {step}
+          </button>
+        </Fragment>
       ))}
-    </ol>
+    </div>
   );
 }
 

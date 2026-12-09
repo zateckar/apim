@@ -109,6 +109,14 @@ the estate rather than about an API.
 - THEN the anchors SHALL NOT apply
 - AND the reason SHALL be that nothing is verified in that mode and adding a CA would be theatre
 
+#### Scenario: An exception that skips verification is created
+
+- GIVEN the form for a new TLS exception with the mode `insecure`
+- WHEN it is submitted
+- THEN the API's name SHALL have to be typed back first, as for a deletion
+- AND `pin` and `skip-hostname` SHALL stay one click, because each keeps a check in place while
+  `insecure` hands the traffic to anybody on the path
+
 #### Scenario: The system roots are excluded
 
 - GIVEN `TRUST_SYSTEM_ROOTS=0` on a gateway

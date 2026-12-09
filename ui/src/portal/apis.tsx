@@ -3,7 +3,7 @@ import { EMPTY_CATALOGUE, PolicyForm, type CredentialCatalogue } from "./PolicyF
 import { PlaygroundPanel } from "../views/PlaygroundPanel";
 import { LogsPanel } from "../views/LogsPanel";
 import { RevisionsPanel } from "../views/RevisionsPanel";
-import { Fragment, useEffect, useState, useId } from "react";
+import { useEffect, useState, useId } from "react";
 import { EditorView } from "@codemirror/view";
 import type { Session } from "../App";
 import { api, type Locality } from "../api";
@@ -29,6 +29,8 @@ import {
   useLeaveGuard,
   usePageTitle,
   whenLeaving,
+  Stepper,
+  replaceAddress,
 } from "../components";
 import { ALLOWED, type Permission } from "../lib/capabilities";
 import { lifecycleChip, localityChip } from "../lib/status";
@@ -425,23 +427,12 @@ export function Publish({ session: s }: { session: Session }) {
 
   return (
     <Panel title={`Publish ${noun} to ${envLabel(first)}`} className="publish-flow">
-      <div className="stepper">
-        {PUBLISH_STEPS.map((entry, index) => (
-          <Fragment key={entry.key}>
-            {index > 0 && <span className="sep" />}
-            <button
-              type="button"
-              className={`step ${index === at ? "active" : index < at ? "done" : ""}`}
-              aria-current={index === at ? "step" : undefined}
-              disabled={index > furthest}
-              onClick={() => setStep(index)}
-            >
-              <span className="n">{index + 1}</span>
-              {entry.label}
-            </button>
-          </Fragment>
-        ))}
-      </div>
+      <Stepper
+        steps={PUBLISH_STEPS.map((entry) => entry.label)}
+        current={at}
+        furthest={furthest}
+        onSelect={setStep}
+      />
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -496,7 +487,7 @@ export function Publish({ session: s }: { session: Session }) {
             {resources.error && <><Notice kind="error">{resources.error}</Notice><button type="button" className="btn" onClick={resources.reload}>Retry name check</button></>}
             <DomainPicker domain={domain} subdomain={subdomain} onChange={(next) => { setDomain(next.domain); setSubdomain(next.subdomain); }} />
             {!nameProblem && !versionProblem && domain && (
-              <Field label="Published path">
+              <Field label="Public path">
                 <code>{publishedPath({ domain, subdomain, name, apiVersion })}</code>
               </Field>
             )}
@@ -646,6 +637,7 @@ export function Editor({
   session: s,
   operations,
   tick,
+  unprefixed,
 }: {
   id: string;
   /** The panel to open on, from `/apis/:id/:tab`. `?tab=` is read when the address carries none. */
@@ -653,12 +645,25 @@ export function Editor({
   session: Session;
   operations: any[];
   tick: number;
+  /** The address named no application — `/apis/:id`, as Trust, Telemetry and Global policy write. */
+  unprefixed?: boolean;
 }) {
   const data = useAsync(
     () =>
       api.get<any>(`/api/resources/${id}/editor?environment=${s.environment}`),
     [id, s.environment],
   );
+  // An unprefixed link resolves under whichever application happened to be selected, so an
+  // administrator following one from Trust or Telemetry got the API under the wrong application —
+  // the wrong picker, the wrong sidebar, the wrong trail. Once the owner is known, the address is
+  // corrected to the owner's, when the reader can open that application. A consumer's own
+  // `/:application/apis/:id` for an API it subscribes to is left alone: that one is deliberate.
+  const owner: string | undefined = data.data?.resource.applicationId;
+  useEffect(() => {
+    if (!unprefixed || !owner || owner === s.application) return;
+    if (!(s.user.isAdmin || s.user.applications.includes(owner))) return;
+    replaceAddress(`/${owner}${location.pathname}${location.search}`);
+  }, [unprefixed, owner]);
   return (
     <>
       <Notice kind="error">{data.error}</Notice>
@@ -1208,7 +1213,7 @@ function EditorForm({
               target="_blank"
               rel="noopener noreferrer"
             >
-              Open wiki ↗
+              Documentation ↗
             </a>
           )}
           {/* Beside "New version", because switching version and making one are the same kind
@@ -1373,7 +1378,7 @@ function EditorForm({
                     "where do I read more", and two answers to it means one of them is stale. */}
                 <Field
                   label="Documentation link"
-                  hint="Once saved, it appears as Open wiki at the top of this workspace and on the catalog listing. Leave it empty for no link."
+                  hint="Once saved, it appears as Documentation at the top of this workspace and on the catalog listing. Leave it empty for no link."
                 >
                   <input
                     type="url"
@@ -1651,7 +1656,7 @@ function EditorForm({
         {tab === "history" && (
           /* The one place deployment progress is reported. Finishing is announced by the bell
              rather than by a table somebody has to be looking at (`operation.complete`). */
-          <Panel title="Deployment progress">
+          <Panel title="History" hint="Every change to this API, and how far each has reached the gateways.">
             <OperationList items={operations} />
           </Panel>
         )}

@@ -16,7 +16,7 @@ test("published URLs follow gateway selection and are absent from Identify", asy
   await openPortal(page, "/publish");
   await page.getByRole("textbox", { name: "API name", exact: true }).fill(`logic-qa-${Date.now()}`);
   await page.getByLabel("Domain", { exact: true }).selectOption("IT");
-  await expect(page.getByText("Published path", { exact: true })).toBeVisible();
+  await expect(page.getByText("Public path", { exact: true })).toBeVisible();
   await expect(page.locator(".publish-flow .url-list")).toHaveCount(0);
   await page.getByRole("button", { name: "Next: Define" }).click();
   await page.getByRole("radio", { name: "Import from URL" }).check();

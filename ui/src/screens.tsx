@@ -71,6 +71,7 @@ export const SCREENS: Record<string, (context: ScreenContext) => ReactNode> = {
       key={`${match.params.resourceId}:${session.environment}`}
       id={match.params.resourceId!}
       tab={match.params.tab}
+      unprefixed={match.applicationId === null}
       session={session}
       operations={operations}
       tick={tick}

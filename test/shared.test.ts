@@ -492,14 +492,19 @@ describe("write-time refusals shared with the Rust gateway", () => {
     ).toContain("passthrough.websocket: cache cannot be attached");
   });
 
-  test("operation validate keeps the keys the gateways read nowhere, and refuses nothing for them", () => {
-    expect(
-      validateUnit(operationUnitKey("read", "validate"), {
+  test("validate refuses the keys nothing read, at operation and route level alike", () => {
+    // maxConcurrent, onSaturated and logEvents were removed: no gateway read them, so a unit that
+    // carries one is refused by name rather than accepted as if a limit were in force.
+    for (const key of [operationUnitKey("read", "validate"), "validate"]) {
+      const errors = validateUnit(key, {
         maxConcurrent: 4,
         onSaturated: "skip",
         logEvents: { includeBodyExcerptBytes: 0 },
-      }),
-    ).toEqual([]);
+      });
+      expect(errors.join()).toContain("maxConcurrent");
+      expect(errors.join()).toContain("onSaturated");
+      expect(errors.join()).toContain("logEvents");
+    }
   });
 });
 

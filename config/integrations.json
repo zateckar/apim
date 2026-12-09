@@ -16,12 +16,10 @@
     "contentTypes": ["text/xml", "application/soap+xml"]
   },
 
-  "_validationCeilings": "Design section 8.4. The bounds a route's own `validate` unit may not exceed, so one API cannot spend the whole gateway's memory or CPU on validation. minSampleRate stops warning mode being switched off by setting a rate of zero and calling it observed. maxIncludeBodyExcerptBytes is 0 by default deliberately: a validation log line that quotes the body is a log line that carries whatever was in the body.",
+  "_validationCeilings": "Design section 8.4. The bounds a route's own `validate` unit may not exceed, so one API cannot spend the whole gateway's memory or CPU on validation. minSampleRate stops warning mode being switched off by setting a rate of zero and calling it observed.",
   "validationCeilings": {
     "maxBodyBytes": 8388608,
-    "minSampleRate": 0.01,
-    "maxConcurrent": 8,
-    "maxIncludeBodyExcerptBytes": 0
+    "minSampleRate": 0.01
   },
 
   "_tlsExceptionMaxDays": "Design section 5.4. The longest a TLS exception may be created or renewed for. Renewing is a decision somebody makes again; a long expiry is a hope.",

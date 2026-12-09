@@ -133,8 +133,8 @@ services:
       # file could only ever disagree with it.
       #
       # Set on the portal's gateway settings screen and deliberately not here: the request-body
-      # cap, the four concurrency and buffer ceilings, the two cache sizes, the artifact cache
-      # size, the JWKS refetch floor, the two telemetry bounds and the three access-log switches.
+      # cap, the four concurrency and buffer ceilings, the two cache sizes, the JWKS refetch floor,
+      # the two telemetry bounds and the three access-log switches.
       # Setting any of them here is a startup failure that names it.
     volumes:
       # Per instance and it must be: the artifact cache holds compiled validators, and certificate

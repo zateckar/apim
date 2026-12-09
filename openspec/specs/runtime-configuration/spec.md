@@ -217,6 +217,14 @@ what this capability owns is that the check happens before the first request rat
 - AND the file SHALL remain valid, because the ceilings are administrator configuration with safe
   defaults rather than required keys
 
+#### Scenario: The integrations file still carries a retired ceiling
+
+- GIVEN `validationCeilings` declares `maxConcurrent` or `maxIncludeBodyExcerptBytes`
+- WHEN it is read
+- THEN startup SHALL fail, naming each key and saying it is retired, because no gateway enforces it
+- AND the reason SHALL be that a ceiling an operator believes is in force and is not is the failure
+  to prevent, as for `egressAllowlist`
+
 ### Requirement: Log provision never silently falls back
 
 `LOGS_PROVIDER` SHALL be honoured exactly.

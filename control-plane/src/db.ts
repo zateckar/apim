@@ -61,6 +61,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 20, name: "track changes to gateway configuration", file: "schema-020.sql" },
   { version: 21, name: "an MCP server is generated from a REST API", file: "schema-021.sql" },
   { version: 22, name: "which part of a gateway document a change touched", file: "schema-022.sql" },
+  { version: 23, name: "what no gateway reads is not kept", file: "schema-023.sql" },
 ];
 
 /**

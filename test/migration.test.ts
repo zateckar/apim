@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MIGRATIONS, openDb } from "../control-plane/src/db.ts";
@@ -132,6 +132,60 @@ describe("migrations", () => {
       expect(db.query("PRAGMA foreign_key_check").all()).toHaveLength(0);
       // Foreign keys are back on after a migration that turned them off.
       expect((db.query("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys).toBe(1);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  /**
+   * schema-023 retires `validateQueueDepth`, `artifactCacheMaxBytes` and three `validate` keys that
+   * no gateway read. Run it over rows that carry them, and over rows that must not change: a stored
+   * policy whose other keys survive is the difference between a retirement and a silent rewrite.
+   */
+  test("schema-023 drops the retired settings and validate keys, and nothing else", () => {
+    const dir = mkdtempSync(join(tmpdir(), "apim-migrate-"));
+    const path = join(dir, "v1.sqlite");
+    copyFileSync(FIXTURE, path);
+    const db = openDb(path);
+    try {
+      const resourceId = (db.query("SELECT id FROM resource LIMIT 1").get() as { id: string }).id;
+      const at = "2026-12-09T00:00:00.000Z";
+      db.run(
+        "INSERT INTO gateway_setting (scope, scope_id, key, value_json, set_at, set_by) VALUES ('fleet', '', 'validateQueueDepth', '4', ?, 'seed'), ('fleet', '', 'artifactCacheMaxBytes', '1048576', ?, 'seed'), ('fleet', '', 'validatePoolSize', '2', ?, 'seed')",
+        [at, at, at],
+      );
+      db.run(
+        "INSERT INTO policy_entry (resource_id, environment, unit_key, value_json, updated_by, updated_at) VALUES (?, 'migration', 'validate', ?, 'seed', ?), (?, 'migration', 'operations[\"read\"].validate', ?, 'seed', ?), (?, 'migration', 'rateLimit', ?, 'seed', ?)",
+        [
+          resourceId, JSON.stringify({ request: "blocking", maxConcurrent: 4, logEvents: { includeBodyExcerptBytes: 0 } }), at,
+          resourceId, JSON.stringify({ onSaturated: "skip", sample: { rate: 0.5 } }), at,
+          resourceId, JSON.stringify({ calls: 10, periodSec: 60, per: "subscription" }), at,
+        ],
+      );
+      db.run(
+        "INSERT INTO global_policy_entry (environment, unit_key, value_json, updated_by, updated_at) VALUES ('migration', 'validate', ?, 'seed', ?)",
+        [JSON.stringify({ request: "blocking", onSaturated: "skip" }), at],
+      );
+
+      db.exec(readFileSync(new URL("../control-plane/migrations/schema-023.sql", import.meta.url), "utf8"));
+
+      expect(
+        db.query("SELECT key FROM gateway_setting ORDER BY key").all() as Array<{ key: string }>,
+      ).toEqual([{ key: "validatePoolSize" }]);
+
+      const policy = db
+        .query("SELECT unit_key, value_json FROM policy_entry WHERE resource_id = ? ORDER BY unit_key")
+        .all(resourceId) as Array<{ unit_key: string; value_json: string }>;
+      const byKey = Object.fromEntries(policy.map((row) => [row.unit_key, JSON.parse(row.value_json)]));
+      expect(byKey.validate).toEqual({ request: "blocking" });
+      expect(byKey['operations["read"].validate']).toEqual({ sample: { rate: 0.5 } });
+      expect(byKey.rateLimit).toEqual({ calls: 10, periodSec: 60, per: "subscription" });
+
+      const global = db
+        .query("SELECT value_json FROM global_policy_entry WHERE environment = 'migration' AND unit_key = 'validate'")
+        .get() as { value_json: string };
+      expect(JSON.parse(global.value_json)).toEqual({ request: "blocking" });
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });

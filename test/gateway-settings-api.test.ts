@@ -109,9 +109,22 @@ describe("the settings endpoints", () => {
     const response = await patch({
       scope: "fleet",
       scopeId: "",
+      values: { maxBodyBytes: 65536, validatePoolSize: 0 },
+    });
+    expect(response.status).toBe(400);
+    expect(readSettingOverrides(cp.app.db)).toEqual([]);
+  });
+
+  test("a removed setting is refused as not a setting, and nothing lands with it", async () => {
+    // validateQueueDepth and artifactCacheMaxBytes were removed: the key is no longer in the table,
+    // so the same refusal as any other unknown key applies, and the rest of the set is not applied.
+    const response = await patch({
+      scope: "fleet",
+      scopeId: "",
       values: { maxBodyBytes: 65536, validateQueueDepth: 0 },
     });
     expect(response.status).toBe(400);
+    expect((await response.json()).detail).toContain("validateQueueDepth is not a gateway setting");
     expect(readSettingOverrides(cp.app.db)).toEqual([]);
   });
 

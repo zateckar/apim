@@ -755,8 +755,8 @@ whoever sent the request — and it is the default unless the process says other
 
 #### Scenario: Concurrency ceilings are reached
 
-- GIVEN the `maxConcurrentRequests`, `maxConcurrentUpgrades`, `validatePoolSize`,
-  `validateQueueDepth` or `blockingBufferBudgetBytes` setting
+- GIVEN the `maxConcurrentRequests`, `maxConcurrentUpgrades`, `validatePoolSize` or
+  `blockingBufferBudgetBytes` setting
 - WHEN one is reached
 - THEN the excess SHALL be refused or shed with a stated status, and counted
 - AND a validation sample that does not fit SHALL be counted rather than allowed to hold memory
@@ -833,7 +833,8 @@ whoever sent the request — and it is the default unless the process says other
 - GIVEN a `validate` unit in enforcing mode and a body that does not match the schema
 - WHEN the request arrives
 - THEN it SHALL be refused, with the failure described in the problem document
-- AND the excerpt included SHALL be bounded by `maxIncludeBodyExcerptBytes`
+- AND the validation log record SHALL NOT include the payload, so a log line never carries the body
+  that failed validation
 
 #### Scenario: A route validates in warning mode
 

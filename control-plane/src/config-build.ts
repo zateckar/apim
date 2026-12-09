@@ -146,14 +146,6 @@ function validateFor(
         ),
       },
     },
-    maxConcurrent: Math.min(attached.maxConcurrent ?? VALIDATE_DEFAULTS.maxConcurrent, ceilings.maxConcurrent),
-    onSaturated: "skip",
-    logEvents: {
-      includeBodyExcerptBytes: Math.min(
-        attached.logEvents?.includeBodyExcerptBytes ?? 0,
-        ceilings.maxIncludeBodyExcerptBytes,
-      ),
-    },
     ...(attached.downgradeReason ? { downgradeReason: attached.downgradeReason } : {}),
   };
 

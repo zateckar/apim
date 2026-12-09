@@ -8,7 +8,7 @@
 //! `origin_pool.rs` tests the weighted rotation, and the tests below answer through the gateway.
 
 use super::*;
-use crate::origin_pool::{Breaker, BreakerSettings};
+use crate::origin_pool::{Breaker, BreakerSettings, Rotation};
 use std::{net::SocketAddr, time::Duration as StdDuration};
 
 const BACKENDS: &str = include_str!("../testdata/backends.json");
@@ -112,6 +112,23 @@ async fn failures_outside_the_window_do_not_accumulate() {
     // Three failures, but spread over more than `windowSec`: an origin that fails twice an hour is
     // not an origin that is down.
     assert_eq!(breaker.open_state(), None);
+}
+
+// ------------------------------------------------------------------------ the rotation itself
+
+/// The weighted order (`origin_pool.rs`, `Rotation`): every order names each origin once, and across a
+/// cycle an origin leads as many times as its weight, so the heavier one takes three of every four.
+#[test]
+fn a_weighted_rotation_leads_each_cycle_in_proportion_to_weight() {
+    let rotation = Rotation::new([3, 1].into_iter());
+    let mut leads = [0usize; 2];
+    for _ in 0..4 {
+        let order = rotation.next_order().to_vec();
+        assert_eq!(order.len(), 2);
+        assert_ne!(order[0], order[1]);
+        leads[order[0]] += 1;
+    }
+    assert_eq!(leads, [3, 1]);
 }
 
 // ----------------------------------------------------------------------- pools, through a gateway

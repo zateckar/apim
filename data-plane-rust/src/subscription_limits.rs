@@ -303,10 +303,9 @@ impl Counters {
                 continue;
             };
             let start = start.unix_timestamp();
-            if start.rem_euclid(wire.period_sec) != 0
-                || start > now
-                || start + wire.period_sec + 60 < now
-            {
+            // A window that starts after this gateway's clock is kept: the control plane's clock may be
+            // ahead at a window boundary, and the count is stored at once, as the Bun gateway stored it.
+            if start.rem_euclid(wire.period_sec) != 0 || start + wire.period_sec + 60 < now {
                 continue;
             }
             let key = Key {

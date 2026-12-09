@@ -46,6 +46,10 @@ use std::{
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Envelope<'a> {
+    /// The wire version the control plane speaks. Bun refuses an answer that does not state this
+    /// build's version, so an answer that does not is not applied and no telemetry is taken back.
+    #[serde(default)]
+    wire_version: Option<u64>,
     #[serde(default)]
     unchanged: bool,
     #[serde(borrow)]
@@ -143,6 +147,14 @@ fn default_telemetry_series() -> usize {
 /// The report byte budget before any 413. A 413 halves it and an accepted poll restores it, as Bun's
 /// clearAccepted resets its window batch (telemetry.ts).
 pub(crate) const DEFAULT_REPORT_BYTES: usize = 768 << 10;
+
+/// How long one poll may take before it is abandoned: ten seconds, as the Bun gateway's poll was.
+pub(crate) const POLL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long one artifact or client-identity fetch may take: thirty seconds, as the Bun gateway's
+/// fetches were. Longer than the poll's, because a bundle is fetched whole and a slow link would
+/// otherwise block the activation it belongs to.
+pub(crate) const ASSET_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What a 413 leaves: half the budget, never below 2 KiB (Bun halveBatch halves the window count, floor 1).
 pub(crate) fn halved_report_bytes(bytes: usize) -> usize {
@@ -2335,12 +2347,15 @@ impl Control {
         }
     }
 
+    /// One control-plane request, abandoned after `limit`. The poll and the asset fetches have
+    /// different limits because Bun's do: [`POLL_TIMEOUT`] and [`ASSET_TIMEOUT`].
     async fn request(
         &self,
         method: Method,
         path: &str,
         body: Body,
         cap: usize,
+        limit: Duration,
     ) -> Result<bytes::Bytes, ControlError> {
         let call = async {
             let mut request = Request::builder()
@@ -2391,7 +2406,7 @@ impl Control {
                 .await
                 .map_err(|e| ControlError::retry(format!("{e:?}")))
         };
-        tokio::time::timeout(Duration::from_secs(15), call)
+        tokio::time::timeout(limit, call)
             .await
             .map_err(ControlError::retry)?
     }
@@ -2424,6 +2439,7 @@ impl Control {
                 &path,
                 full(bytes::Bytes::new()),
                 ARTIFACT_LIMIT,
+                ASSET_TIMEOUT,
             )
             .await
             .map_err(asset_refusal)?
@@ -2466,6 +2482,7 @@ impl Control {
                 &format!("/api/gateway/certificates/{id}"),
                 full(bytes::Bytes::new()),
                 1 << 20,
+                ASSET_TIMEOUT,
             )
             .await
             .map_err(asset_refusal)?
@@ -2567,6 +2584,7 @@ impl Control {
                 "/api/gateway/poll",
                 full(body.to_string().into()),
                 128 << 20,
+                POLL_TIMEOUT,
             )
             .await;
         if matches!(&fetched, Err(ControlError::Retry(reason)) if reason.starts_with("413")) {
@@ -2581,6 +2599,16 @@ impl Control {
         // The control plane answered with a body: from here on a failure is a document refused.
         self.answered = true;
         let envelope: Envelope<'_> = serde_json::from_slice(&bytes).map_err(ControlError::retry)?;
+        // Refused before anything in the answer is applied, so the report's counts are sent again and
+        // the fleet's counts are not taken in.
+        if envelope.wire_version != Some(WIRE_VERSION) {
+            return Err(ControlError::retry(format!(
+                "wire version {} is not supported (this build speaks {WIRE_VERSION})",
+                envelope
+                    .wire_version
+                    .map_or_else(|| "absent".to_owned(), |version| version.to_string())
+            )));
+        }
         // Accepted: what this report carried is taken back, and no more (Bun,
         // `acknowledge(sentValidation)`).
         if let (Some((telemetry, _)), Some(counted)) = (&self.telemetry, validation_sent) {

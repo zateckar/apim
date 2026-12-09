@@ -412,6 +412,8 @@ enum Check {
 
 pub(crate) struct Precondition {
     check: Check,
+    /// What the access line names as the reason for a refusal by this check (`header:<name>` and so on).
+    label: String,
     status: Status,
     reason: String,
     body: Option<Value>,
@@ -427,7 +429,8 @@ impl Precondition {
                     .ok()
                     .filter(|status| status.is_client_error() || status.is_server_error())
                     .ok_or("unsupported precondition status")?;
-                let check = match (
+                // The name the access line gives a refusal by this check, as the rule writes it.
+                let (check, label) = match (
                     rule.require_header,
                     rule.require_query,
                     rule.require_client_cert,
@@ -435,17 +438,19 @@ impl Precondition {
                 ) {
                     (Some(header), None, None, None) => {
                         let (name, check) = ValueCheck::compile(header, Some(references))?;
-                        let header = HeaderName::from_bytes(name.as_bytes())
+                        let header_name = HeaderName::from_bytes(name.as_bytes())
                             .map_err(|_| "invalid precondition header")?;
-                        Check::Header(header, check)
+                        (Check::Header(header_name, check), format!("header:{name}"))
                     }
                     (None, Some(query), None, None) => {
                         let (name, check) = ValueCheck::compile(query, None)?;
-                        Check::Query(name, check)
+                        (Check::Query(name.clone(), check), format!("query:{name}"))
                     }
-                    (None, None, Some(cert), None) => Check::Certificate(cert),
+                    (None, None, Some(cert), None) => {
+                        (Check::Certificate(cert), "clientCert".to_owned())
+                    }
                     (None, None, None, Some(operation)) if !operation.methods.is_empty() => {
-                        Check::Operation(operation.methods)
+                        (Check::Operation(operation.methods), "operation".to_owned())
                     }
                     _ => return Err("unsupported precondition check"),
                 };
@@ -461,6 +466,7 @@ impl Precondition {
                     .collect::<Result<_, &'static str>>()?;
                 Ok(Self {
                     check,
+                    label,
                     status,
                     reason: rule.deny.reason,
                     body: rule.deny.body,
@@ -468,6 +474,11 @@ impl Precondition {
                 })
             })
             .collect()
+    }
+
+    /// The access line's name for a refusal by this rule's check.
+    pub fn label(&self) -> &str {
+        &self.label
     }
 
     pub fn rejection(

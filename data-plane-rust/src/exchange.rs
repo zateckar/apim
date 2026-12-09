@@ -171,11 +171,23 @@ struct Trace {
 /// W3C Trace Context on the one hop this gateway is (rust-gateway-qualification, the trace requirements). Made for
 /// every request, logged or not: the backend is always handed a `traceparent` naming this hop, so the
 /// access line's ids are the ones the backend saw.
+/// A header as `Headers.get` reads it in the runtime Bun gateway runs on: every value of a repeated
+/// name, joined with `, `. A repeated `traceparent` is therefore one malformed value, and a
+/// repeated `tracestate` is forwarded as the one value the caller sent.
+pub(crate) fn joined_header(headers: &HeaderMap, name: &str) -> Option<Vec<u8>> {
+    let mut values = headers.get_all(name).iter();
+    let mut joined = values.next()?.as_bytes().to_vec();
+    for value in values {
+        joined.extend_from_slice(b", ");
+        joined.extend_from_slice(value.as_bytes());
+    }
+    Some(joined)
+}
+
 impl Trace {
     fn new(headers: &HeaderMap) -> Option<Self> {
-        let incoming = headers
-            .get("traceparent")
-            .and_then(|value| value.to_str().ok())
+        let incoming = joined_header(headers, "traceparent")
+            .and_then(|bytes| String::from_utf8(bytes).ok())
             .and_then(|value| {
                 let mut fields = value.trim().split('-');
                 let (version, id, parent, flags) = (
@@ -245,6 +257,8 @@ pub struct Exchange {
     gateway: Option<String>,
     duration: Duration,
     stream_note: Option<&'static str>,
+    /// The access line's note for a refusal by a precondition: `precondition:<check>`.
+    precondition_note: Option<String>,
     event_end: Option<Arc<OnceLock<&'static str>>>,
     stream: bool,
     rpc_limit: Option<RpcLimit>,
@@ -278,6 +292,7 @@ impl Exchange {
             gateway: None,
             duration: Duration::ZERO,
             stream_note: None,
+            precondition_note: None,
             event_end: None,
             stream: false,
             rpc_limit: None,
@@ -452,12 +467,16 @@ impl Exchange {
                 "traceparent",
                 HeaderValue::from_str(&value).expect("validated trace context"),
             );
-            let state = headers.remove("tracestate");
+            let state = joined_header(headers, "tracestate");
+            headers.remove("tracestate");
+            // Vendor data is carried as bytes: Bun forwards a UTF-8 value unchanged, and a value
+            // that is not visible ASCII must not be dropped on the way through.
             if trace.parent.is_some()
-                && let Some(state) = state.and_then(|value| {
-                    let text = value.to_str().ok()?.trim();
+                && let Some(state) = state.and_then(|bytes| {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let text = text.trim();
                     (!text.is_empty() && text.len() <= 512)
-                        .then(|| HeaderValue::from_str(text).ok())
+                        .then(|| HeaderValue::from_bytes(text.as_bytes()).ok())
                         .flatten()
                 })
             {
@@ -491,6 +510,10 @@ impl Exchange {
 
     pub fn outcome(&mut self, value: &'static str) {
         self.outcome = Some(value);
+    }
+    /// The check a precondition refused the request by, for the access line's `note`.
+    pub fn precondition(&mut self, label: &str) {
+        self.precondition_note = Some(format!("precondition:{label}"));
     }
     pub fn failure(&mut self, value: &'static str) {
         self.failure = Some(value);
@@ -629,6 +652,25 @@ impl Exchange {
         }
     }
 
+    /// The access line's `note`, as the Bun gateway wrote it. A stream gives its close reason and a precondition
+    /// its check. Every other refusal the gateway wrote itself carries its outcome, because the Bun gateway's
+    /// `deny` passes the outcome as the note. A served or proxied answer carries none. An interrupted response
+    /// body keeps the note it always had.
+    fn note(&self, outcome: &str, error: bool) -> Option<String> {
+        const SERVED: [&str; 5] = [
+            "ok",
+            "cache-hit",
+            "stream-closed",
+            "rpc-error",
+            "upstream-error",
+        ];
+        self.stream_note
+            .map(str::to_owned)
+            .or_else(|| self.precondition_note.clone())
+            .or_else(|| error.then(|| "response body interrupted".to_owned()))
+            .or_else(|| (!SERVED.contains(&outcome)).then(|| outcome.to_owned()))
+    }
+
     fn finish(
         &mut self,
         completed: bool,
@@ -698,7 +740,7 @@ impl Exchange {
                 "outcome": outcome, "resourceId": route.map(|route| &route.id), "resourceName": route.and_then(|route| route.name.as_deref()),
                 "apiVersion": route.and_then(|route| route.version.as_deref()), "rev": route.and_then(|route| route.rev),
                 "operationId": self.operation, "subscriptionId": (!self.subscription.is_empty()).then_some(&self.subscription), "applicationId": self.application,
-                "durationMs": ms(self.duration), "backendMs": backend.map(ms), "note": self.stream_note.or(error.then_some("response body interrupted")),
+                "durationMs": ms(self.duration), "backendMs": backend.map(ms), "note": self.note(outcome, error),
                 "error": reason,
             });
             if let Value::Object(extra) = extra {

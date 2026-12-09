@@ -239,6 +239,15 @@ through the administrator-registered integrations file.
   API's own application, and be one the caller may use
 - AND each failure SHALL be named
 
+#### Scenario: A client identity is never written over plain HTTP
+
+- GIVEN a binding, or a route's effective backend, that names a client certificate
+- WHEN any origin in its pool is not `https`
+- THEN the write SHALL be refused, naming the origin, so the person who set the identity sees which
+  origin to change
+- AND the gateway SHALL refuse such a route if it is handed one anyway, presenting the identity
+  nowhere (rust-gateway-qualification, "A client identity over an origin that is not HTTPS")
+
 #### Scenario: The certificate is delivered to the gateway
 
 - GIVEN a route whose backend names a client certificate
@@ -246,6 +255,17 @@ through the administrator-registered integrations file.
 - THEN the document SHALL carry the certificate's id, name, thumbprint and expiry
 - AND the **material** SHALL be fetched separately over the instance channel, keyed
   `<id>-<thumbprint>`
+
+### Requirement: Refuse an SA-Key-Lite key that is not base64 when the operator writes it
+
+#### Scenario: The operator's scheme names a key that is not base64
+
+- GIVEN an `hmacSchemes` entry whose `appKeyRef` resolves to a value that is not canonical base64
+- WHEN the control plane starts
+- THEN it SHALL refuse to start, naming the scheme and the reference, because the key is decoded
+  before it signs anything and a value that is not base64 would sign with bytes nobody chose
+- AND the same rule SHALL hold for an application's own `hmac` credential when it is saved
+  (app-credentials)
 
 ### Requirement: Verify the backend's own certificate by default
 

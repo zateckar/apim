@@ -1,6 +1,7 @@
 import type { DB } from "./db.ts";
 import { decrypt } from "./crypto.ts";
 import { parseAppCredentialRef } from "../../shared/policy.ts";
+import { isCanonicalBase64 } from "../../shared/base64.ts";
 import { PLATFORM_KAFKA_KEY_REF } from "../../shared/kafka-proxy.ts";
 import { platformKafkaKey } from "./kafka-proxy.ts";
 import { NAME_PATTERN, NAME_RULE } from "./api/common.ts";
@@ -103,6 +104,12 @@ export function parseCredentialDraft(input: {
     throw new CredentialError(`secret: expected ${shape.secret.toLowerCase()}, which cannot be empty`);
   }
   if (secret.length > 4096) throw new CredentialError("secret: expected at most 4096 characters");
+  // An SA-Key-Lite application key is the HMAC key itself, written in base64. The gateway decodes it
+  // strictly and refuses the scheme when it is not (data-plane-rust backend_auth.rs), so a key that is
+  // not base64 is refused here, where the person who saved it can correct it, rather than at every call.
+  if (kind === "hmac" && !isCanonicalBase64(secret)) {
+    throw new CredentialError("secret: expected the application key in base64, the form the SA-Key-Lite signature is keyed with");
+  }
 
   let principal: string | null = null;
   if (shape.principal) {

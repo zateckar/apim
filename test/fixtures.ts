@@ -24,6 +24,13 @@ import { hashSubscriptionKey } from "../shared/keys.ts";
  */
 export const FIXTURE_ORIGIN = "http://127.0.0.1:1";
 
+/**
+ * The same placeholder for an origin the platform presents a client identity to. The control plane
+ * refuses that over plain HTTP (backend-pool.ts `assertIdentityOverHttps`), so such a fixture names an
+ * HTTPS origin; the Rust side substitutes its own TLS origin and trusts it through a document anchor.
+ */
+export const FIXTURE_TLS_ORIGIN = "https://127.0.0.1:1";
+
 /** A backend that must be unreachable (502). The Rust side leaves it as written. */
 export const FIXTURE_DEAD = "http://127.0.0.1:2";
 

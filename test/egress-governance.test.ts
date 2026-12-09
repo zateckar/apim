@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { buildConfig } from "../control-plane/src/config-build.ts";
 import { readIntegrations } from "../control-plane/src/config.ts";
 import { parseDenyRuleDraft, DenyRuleError } from "../control-plane/src/deny-rules.ts";
-import { matchingDenyRule, type DenyRule } from "../control-plane/src/egress.ts";
+import { matchingDenyRule, validateIntegrations, type DenyRule, type Integrations } from "../control-plane/src/egress.ts";
 import { denyRule, makeCp, publishApi, startBackend, type TestCp } from "./helpers.ts";
 
 /**
@@ -421,5 +421,25 @@ describe("the retired allowlist", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("an SA-Key-Lite key is base64 at startup", () => {
+  // The key is decoded before it signs, so a plain-text key would sign with bytes nobody chose. Refused
+  // when the integrations are read, naming the variable, as the other wrong values are.
+  const integrations = (key: string) =>
+    ({
+      sharedSecrets: { "sa-app": { value: "APP123" }, "sa-key": { value: key } },
+      hmacSchemes: { safmec: { appIdRef: "sa-app", appKeyRef: "sa-key" } },
+    }) as unknown as Integrations;
+
+  test("a key that is not base64 is refused, naming the reference", () => {
+    expect(() => validateIntegrations(integrations("s3cr3t-key"), "INTEGRATIONS_FILE")).toThrow(
+      'hmacSchemes.safmec.appKeyRef: the value of "sa-key" is not base64',
+    );
+  });
+
+  test("the same key in base64 is accepted", () => {
+    expect(() => validateIntegrations(integrations("czNjcjN0LWtleQ=="), "INTEGRATIONS_FILE")).not.toThrow();
   });
 });

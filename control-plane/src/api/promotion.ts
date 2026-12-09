@@ -25,6 +25,7 @@ import {
   type Ctx,
 } from "../router.ts";
 import { assertEnvironment, getResource, resourceOwner } from "./common.ts";
+import { latestOperations } from "./resources.ts";
 import { globalOverrideRefusal, globalUnitChanges, inheritedUnits } from "../globals.ts";
 
 /**
@@ -329,7 +330,7 @@ export function registerPromotionRoutes(router: Router): void {
       if (moved.length > 0) throw forbidden(globalOverrideRefusal(to, moved));
     }
 
-    const errors = validateDocument(after, { kind: row.kind });
+    const errors = validateDocument(after, { kind: row.kind, operations: latestOperations(ctx.app.db, row.id) });
     if (errors.length > 0) throw conflict(`the result would be invalid: ${errors.join("; ")}`);
 
     const at = nowIso();

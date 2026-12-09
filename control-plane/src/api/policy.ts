@@ -24,6 +24,7 @@ import {
   resourceUnits,
   VALIDATION_DOWNGRADED,
 } from "../globals.ts";
+import { latestOperations } from "./resources.ts";
 import {
   admin,
   badRequest,
@@ -81,7 +82,10 @@ function conflictsFor(
       if (isGloballyAttachable(unit)) merged[unit] = value;
     }
     for (const [unit, value] of own) merged[unit] = value;
-    const errors = validateDocument(merged, { kind: resource.kind });
+    const errors = validateDocument(merged, {
+      kind: resource.kind,
+      operations: latestOperations(ctx.app.db, resource.id),
+    });
     if (errors.length > 0) {
       out.push({
         resourceId: resource.id,

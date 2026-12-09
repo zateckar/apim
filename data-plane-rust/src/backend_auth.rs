@@ -28,8 +28,8 @@ use time::{
 };
 use tokio::time::Instant;
 
-/// The sentences for a backend credential that did not produce a credential (pplyBackendAuth). A reply that is not
-/// a success names its status (	he token endpoint returned HTTP <status>); a fetch that never got a reply is worded
+/// The sentences for a backend credential that did not produce a credential (`applyBackendAuth`). A reply that is not
+/// a success names its status (`the token endpoint returned HTTP <status>`); a fetch that never got a reply is worded
 /// as below, since the runtime's own transport text is not the gateway's to repeat.
 const UNAVAILABLE: &str =
     "could not obtain a backend token: the token endpoint could not be reached";

@@ -17,14 +17,32 @@ const DEFAULT_REPORT_BYTES: usize = 768 << 10;
 #[derive(Default)]
 pub struct Telemetry(Mutex<State>);
 
-#[derive(Clone, Copy, Default, Serialize)]
+/// The validation counters a poll reports (design section 5.1). Each field is a running total; what
+/// a poll sends is the part not yet acknowledged, `since` the last accepted poll's totals.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ValidationTotals {
-    rejected: u64,
-    observed: usize,
-    sample_dropped: usize,
-    unavailable: u64,
-    budget_shed: u64,
+pub struct ValidationTotals {
+    pub rejected: u64,
+    pub observed: u64,
+    pub sample_dropped: u64,
+    pub unavailable: u64,
+    pub budget_shed: u64,
+}
+
+impl ValidationTotals {
+    /// What was counted after `acknowledged` was read: the counters only grow, so this is a difference
+    /// and never wraps.
+    pub fn since(self, acknowledged: ValidationTotals) -> ValidationTotals {
+        ValidationTotals {
+            rejected: self.rejected.saturating_sub(acknowledged.rejected),
+            observed: self.observed.saturating_sub(acknowledged.observed),
+            sample_dropped: self
+                .sample_dropped
+                .saturating_sub(acknowledged.sample_dropped),
+            unavailable: self.unavailable.saturating_sub(acknowledged.unavailable),
+            budget_shed: self.budget_shed.saturating_sub(acknowledged.budget_shed),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -227,14 +245,15 @@ impl Telemetry {
         }
     }
 
-    pub fn validation(&self, observed: usize, sample_dropped: usize) -> Value {
+    /// The running validation totals. The gateway's warning counters are passed in, since they are
+    /// counted where the sampler runs, not here.
+    pub fn validation(&self, observed: u64, sample_dropped: u64) -> ValidationTotals {
         let state = self.0.lock().unwrap();
-        serde_json::to_value(ValidationTotals {
+        ValidationTotals {
             observed,
             sample_dropped,
             ..state.validation
-        })
-        .expect("integer validation totals")
+        }
     }
 
     pub fn acknowledge(&self, report: Report, accepted: &[String]) {
@@ -323,11 +342,36 @@ mod tests {
             telemetry.record(item, at(60), 100, 5);
         }
         assert_eq!(
-            telemetry.validation(7, 3),
+            serde_json::to_value(telemetry.validation(7, 3)).unwrap(),
             json!({
                 "rejected": 1, "observed": 7, "sampleDropped": 3, "unavailable": 1, "budgetShed": 2
             })
         );
+    }
+
+    #[test]
+    fn what_was_acknowledged_is_taken_away_and_what_came_after_is_kept() {
+        let read = ValidationTotals {
+            rejected: 1,
+            observed: 4,
+            ..ValidationTotals::default()
+        };
+        let later = ValidationTotals {
+            rejected: 3,
+            observed: 4,
+            budget_shed: 2,
+            ..ValidationTotals::default()
+        };
+        assert_eq!(
+            later.since(read),
+            ValidationTotals {
+                rejected: 2,
+                budget_shed: 2,
+                ..ValidationTotals::default()
+            }
+        );
+        // A baseline past the running total (never reached, but never wraps) leaves nothing to send.
+        assert_eq!(read.since(later), ValidationTotals::default());
     }
 
     #[test]

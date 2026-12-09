@@ -22,11 +22,14 @@ own poll. The clear rule below applies to each such series independently.
 
 At most one poll is in flight (`ConfigClient.lean`, `in_order`), so the model has one.
 
-`guarded = true` is the code: `acknowledge(sent)` subtracts the snapshot the report carried, and
-`clearAccepted(windows, readAtMs)` clears an accepted window only if it had already closed on the
-instance's own clock when the report was read. `guarded = false` is the code before the fix —
-`clear()` replaced the counter object, and every accepted window was deleted — kept in each
-section's regression theorems.
+`guarded = true` is the code: `acknowledge(sent)` subtracts the snapshot the report carried
+(`data-plane/src/validate.ts` and `config-client.ts`), and the Rust gateway does the same by keeping
+the totals the last accepted poll reported (`data-plane-rust/src/config.rs` `validation_acked`, taken
+back in `poll_document` only after the answer is read, so a report that is not accepted is not
+taken back). `clearAccepted(windows, readAtMs)` clears an accepted window only if it had already
+closed on the instance's own clock when the report was read. `guarded = false` is the code before
+the fix — `clear()` replaced the counter object, and every accepted window was deleted — kept in
+each section's regression theorems.
 
 Proved, guarded: what was reported plus what is held is everything counted (`deltas_conserved`);
 and once the instance has forgotten a window, the control plane holds all of it

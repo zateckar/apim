@@ -96,6 +96,7 @@ impl TestGateway {
             peak_in_flight: AtomicUsize::new(0),
             poll: Arc::default(),
             requests_total: AtomicUsize::new(0),
+            served: AtomicUsize::new(0),
             id: AtomicUsize::new(0),
             run_id: self.name.clone(),
             name: self.name,
@@ -682,6 +683,16 @@ impl Plane {
             documents,
             _listener: listener,
         }
+    }
+
+    /// Sends the telemetry report with every poll from now on, as production does: what a test of the
+    /// report's own fields needs, and what the fixture-checked polls do not carry.
+    pub(crate) fn reporting_telemetry(mut self) -> Self {
+        let control = self.control.take().expect("this plane polls by hand");
+        self.control = Some(
+            control.with_telemetry(self.gateway.telemetry.clone(), self.gateway.warning.clone()),
+        );
+        self
     }
 
     /// One poll, as the poll loop makes it.

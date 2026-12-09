@@ -161,7 +161,10 @@ presents. Backends live in `binding`, per environment, **never in policy**.
 
 - GIVEN an accepted WebSocket passthrough upgrade
 - WHEN the gateway's handshake with the upstream exceeds the effective `timeoutMs`
-- THEN the gateway SHALL close the client connection with `1011` and record `backend-timeout`
+- THEN the gateway SHALL first answer the client `101`, as Bun does, because the upstream is opened after the client's upgrade has been written
+- AND SHALL then close the client connection with `1011` and record `backend-timeout`
+- AND an upstream that refuses the upgrade, or cannot be reached, SHALL close the client `1000` with the reason `backend`, after the same `101`
+- AND messages the client sends before the upstream opens SHALL be held in order, up to 32 messages and 1 MiB; a client that exceeds either SHALL be closed `1013` before the upstream opens, and a client whose messages are refused for a byte budget SHALL be closed `1000` with the reason `byte-budget`
 
 #### Scenario: The bounds are questioned
 

@@ -496,22 +496,25 @@ async fn a_config_change_re_arms_sampling_on_the_instance() {
 }
 
 #[tokio::test]
-#[ignore = "parity: validation counters are running totals, not subtracted when the poll is accepted"]
 async fn validation_counters_travel_on_the_poll_and_are_subtracted_when_it_is_accepted() {
     let backend = origin().await;
-    let mut plane = start(DOCUMENT, &backend).await;
+    let mut plane = plane_with_artifacts(&[DOCUMENT], &[BUNDLE], backend.addr)
+        .await
+        .reporting_telemetry();
+    assert!(plane.poll().await.unwrap());
     assert_eq!(
         order(&plane, "default", r#"{"sku":"nope","qty":1}"#)
             .await
             .status,
         Status::BAD_REQUEST
     );
+    // The first poll activated the document, before the rejection, so the rejection is in the second.
     plane.poll().await.unwrap();
     let rejected = |body: &Value| body["telemetry"]["validation"]["rejected"].as_u64();
-    assert_eq!(rejected(&plane.fake.polls()[0]), Some(1));
-    // The first report was accepted, so what it carried is gone; a re-sent report would double-count.
+    assert_eq!(rejected(&plane.fake.polls()[1]), Some(1));
+    // The report was accepted, so what it carried is gone; a re-sent report would double-count.
     plane.poll().await.unwrap();
-    assert_eq!(rejected(&plane.fake.polls()[1]), Some(0));
+    assert_eq!(rejected(&plane.fake.polls()[2]), Some(0));
 }
 
 #[tokio::test]

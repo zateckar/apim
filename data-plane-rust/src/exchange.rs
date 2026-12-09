@@ -32,6 +32,7 @@ pub struct RouteLog {
     pub name: Option<String>,
     pub version: Option<String>,
     pub rev: Option<u64>,
+    pub revision_id: Option<String>,
     pub capture_until: Option<OffsetDateTime>,
     pub query_key: Option<String>,
 }
@@ -613,7 +614,7 @@ impl Exchange {
             "schema": detail.schema, "resourceId": route.map(|route| &route.id),
             "resourceName": route.and_then(|route| route.name.as_deref()),
             "apiVersion": route.and_then(|route| route.version.as_deref()),
-            "rev": route.and_then(|route| route.rev), "revisionId": Value::Null,
+            "rev": route.and_then(|route| route.rev), "revisionId": route.and_then(|route| route.revision_id.as_deref()),
             "environment": log.environment, "operationId": self.operation,
             "subscriptionId": (!self.subscription.is_empty()).then_some(&self.subscription),
             "applicationId": self.application, "errors": detail.issues, "truncated": detail.truncated,

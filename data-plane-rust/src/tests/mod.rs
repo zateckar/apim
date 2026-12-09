@@ -12,6 +12,7 @@ mod incremental;
 mod kafka;
 mod mcp;
 mod migration;
+mod parity_observability;
 mod parity_sweep;
 mod parity_upstream;
 mod policies;

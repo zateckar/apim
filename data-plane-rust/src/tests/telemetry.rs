@@ -39,7 +39,8 @@ fn closed_report(plane: &Plane) -> Value {
 /// The poll body the gateway's poll loop sends with `report` in it (`config::poll_document`).
 fn poll_body(plane: &Plane, report: Value) -> Value {
     json!({"wireVersion": WIRE_VERSION, "instance": {
-        "name": "data-plane", "runId": plane.gateway.run_id, "activeDigest": plane.digest(0),
+        // No held digest in the recorded body: the digest is re-sealed with this test's backend port.
+        "name": "data-plane", "runId": plane.gateway.run_id, "activeDigest": null,
         "process": {"rssBytes": 1, "cpuUserMs": 1, "cpuSystemMs": 1, "uptimeSec": 1},
         "startedAt": "1970-01-01T00:00:00.000Z", "requestsTotal": plane.gateway.requests_total.load(Relaxed),
         "activationBlocked": null, "acceptsDelta": false
@@ -63,7 +64,8 @@ fn total(report: &Value, field: &str) -> f64 {
         .sum()
 }
 
-/// The zeroed timings the recorded bodies carry (see the module note).
+/// The zeroed timings the recorded bodies carry (see the module note). The series and the windows come
+/// out of a map, so their order is not the gateway's to promise: the recorded body sorts them by content.
 fn zero_timings(report: &mut Value) {
     for window in report["windows"].as_array_mut().unwrap() {
         window["windowStart"] = json!("1970-01-01T00:00:00.000Z");
@@ -75,7 +77,15 @@ fn zero_timings(report: &mut Value) {
                 row[field] = json!(vec![0; row[field].as_array().unwrap().len()]);
             }
         }
+        window["series"]
+            .as_array_mut()
+            .unwrap()
+            .sort_by_cached_key(|row| row.to_string());
     }
+    report["windows"]
+        .as_array_mut()
+        .unwrap()
+        .sort_by_cached_key(|window| window.to_string());
 }
 
 /// An origin that answers each request with what `answer` says for its request target, read from the

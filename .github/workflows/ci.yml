@@ -19,8 +19,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # One version, pinned exactly, in four places: here, `images.yml`, and both Bun Dockerfiles.
-  # README.md, "Container images", names all four.
+  # One version, pinned exactly, in three places: here, `images.yml`, and the control-plane Dockerfile.
+  # README.md, "Container images", names all three.
   BUN_VERSION: "1.4.5"
 
 jobs:
@@ -42,7 +42,7 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
-      - name: Control plane and gateway tests
+      - name: Control plane and shared tests
         run: bun test ./test
         env:
           NODE_ENV: test

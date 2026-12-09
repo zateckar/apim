@@ -4,7 +4,6 @@
   "type": "module",
   "scripts": {
     "cp": "bun run control-plane/src/server.ts",
-    "dp": "bun run data-plane/src/server.ts",
     "backend": "bun run tools/backend/server.ts",
     "mcp": "bun run tools/mcp/server.ts",
     "a2a": "bun run tools/a2a/agent.ts",

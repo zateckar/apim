@@ -1,25 +1,24 @@
 /-!
 # Gateway configuration polling
 
-`data-plane/src/config-client.ts` `ConfigClient.pollOnce` is the only writer of the route table an
-instance serves. A poll is two steps with the network between them, and the model has one step
-for each:
+`data-plane-rust/src/config.rs` `Control::poll` is the only writer of the route table an instance
+serves: `poll_document` does the work, and the loop in `data-plane-rust/src/main.rs` is its only
+caller. A poll is two steps with the network between them, and the model has one step for each:
 
 * `send` — the `fetch` of `/api/gateway/poll`. Sends are numbered in the order they leave.
-* `process k` — everything after the last `await` of send `k`'s poll: the synchronous tail that
-  either activates the document (`this.table = this.tableFor(config)`), drops the table on a 401 or
-  403 (`this.table = null`), or leaves it alone (`unchanged`, `blocked`, a transport error, a 413).
-  An accepted answer also takes back the validation counters its poll carried (`Counters.lean`,
-  `Deltas`; Rust `config.rs` `validation_acked`, Bun `config-client.ts` `acknowledge`); a refused
+* `process k` — everything after the last `await` of send `k`'s poll: the tail that
+  either activates the document (`self.held` and the snapshot the loop activates), drops the table on
+  a 401 or 403 (`active.store(None)`), or leaves it alone (`unchanged`, `blocked`, a transport error, a 413).
+  An accepted answer also takes back the validation counters its poll carried (`Counters.lean`;
+  Rust `config.rs` `validation_acked`); a refused
   answer takes back nothing, so those counts are sent again.
 
-The timer calls `pollOnce` every interval whether or not the last one has returned, and a poll can
-outlast an interval: the fetch may take ten seconds and `blockerFor` fetches a new document's
-artifacts with no bound at all. So without a guard any number of polls are between `send` and
-`process` at once, and they are processed in the order they *finish*. The guard is `inFlight`: a
-`pollOnce` that finds it set returns `"skipped"` without sending. The check and the set have no
-`await` between them, so in one event loop they are one step; that is `send`'s precondition
-`guard = true → s.inflight = []`.
+The Rust loop awaits each poll before it sleeps and polls again, so one poll is in flight at a time. The
+guard is then the loop's own order, and `send`'s precondition `guard = true → s.inflight = []` holds
+structurally. A poll can outlast its interval (the artifact compile awaits with no bound), so a loop
+that let polls overlap would have any number of them between `send` and `process` at once,
+processed in the order they *finish*. `guard = false` is that case; the `Unguarded` section shows
+why the sequential loop matters.
 
 What the control plane answers is a parameter, `ans : Nat → Answer`, read as "what it said to send
 `k`". Revocation is permanent (`gateway_instance.revoked_at` is never cleared), so a theorem that
@@ -28,17 +27,21 @@ needs it assumes a revoked answer is followed only by revoked answers.
 Proved, with the guard: answers are applied in the order they were asked for (`in_order`); the table
 is the newest document answered, with nothing but "leave it alone" answered since
 (`newest_document_serves`); and once a 401 has been processed, the instance serves nothing again
-(`revoked_stays_down`). In the `Unguarded` section, the same steps without the guard: a 200 sent
+(`revoked_stays_down`). In the `Unguarded` section, the same steps with the guard off, which is what overlapping polls would be: a 200 sent
 before the revocation and processed after it puts the routes back (`late_answer_undoes_revocation`),
 and an older document is activated over a newer one (`older_document_wins`).
 
 Not modelled: `activationBlocked`. It is a report, not a state anything reads to decide what to
-serve; `test/artifacts.test.ts` holds that an `unchanged` answer clears it.
+serve; `test/artifacts.test.ts` holds that an `unchanged` answer clears it. Also not modelled:
+restoring the snapshot saved on disk. The Rust loop does that only after a failed poll, and only
+before anything has been activated in this process (`can_restore` in `main.rs`). The table then
+holds a document that no send of this run delivered, so the theorems about the newest answered
+document speak to polls alone.
 
 ## Deltas (incremental-config)
 
 An answer may carry the document as a difference from one the instance already holds
-(`shared/config-delta.ts`): `delta b` says "the document of send `k`, as a difference from the one
+(`shared/config-delta.ts`, applied by `data-plane-rust/src/config_delta.rs`): `delta b` says "the document of send `k`, as a difference from the one
 send `b` delivered". The instance rebuilds the whole document and activates it only if its digest
 reproduces — which, digests being collision-free, is exactly "the table holds `b`'s document". So
 `apply (.delta b) k t` is `some k` when `t = some b`, and `t` otherwise: a refused delta is an
@@ -252,7 +255,7 @@ theorem revoked_stays_down {ans : Nat → Answer}
     rw [hrev l m (by omega) hr]
     rfl
 
-/-! ## Without the guard: the regression proof -/
+/-! ## Without the guard: what overlapping polls would do -/
 
 namespace Unguarded
 

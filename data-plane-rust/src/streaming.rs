@@ -77,7 +77,7 @@ impl StreamRule {
         Ok(rule)
     }
 
-    /// Takes the instance's slot and then the route's, as Bun's `StreamRegistry.admit` (stream.ts)
+    /// Takes the instance's slot and then the route's, as Bun's `StreamRegistry.admit`
     /// checks them, and says which one refused.
     pub fn reserve(
         &self,
@@ -108,8 +108,7 @@ pub struct Slots {
     _route: Option<Charge>,
 }
 
-/// Which ceiling refused a stream or an upgrade. Bun names the two apart (`pipeline/response.ts`,
-/// `upstream.ts`) because which one fired is the whole diagnosis: one says buy more instances, the other
+/// Which ceiling refused a stream or an upgrade. Bun names the two apart because which one fired is the whole diagnosis: one says buy more instances, the other
 /// says raise this route's limit (plan [R3-09]).
 #[derive(Clone, Copy)]
 pub enum Ceiling {
@@ -337,7 +336,7 @@ impl Upgrade {
     }
 
     /// The 101 the client is answered with, before the backend is contacted (Bun's `server.upgrade`,
-    /// server.ts: "all that is left is the 101"). Its accept key is derived from the client's own nonce,
+    /// The server: "all that is left is the 101"). Its accept key is derived from the client's own nonce,
     /// because the backend's answer does not exist yet; what the backend answers is checked against
     /// `Expectation` once it arrives, and a refusal closes the client rather than changing the 101.
     pub fn switch(self) -> (Response<Body>, OnUpgrade, Expectation) {
@@ -446,7 +445,7 @@ type Socket = WebSocketStream<TokioIo<Upgraded>>;
 pub type BackendUpgrade = Pin<Box<dyn Future<Output = Result<Socket, &'static str>> + Send>>;
 
 /// Client messages held while the backend has not answered yet, as Bun's bridge holds them
-/// (data-plane/src/stream.ts, `fromClient`): at most this many, and this many bytes.
+/// (rust-gateway-qualification, the WebSocket hold requirement): at most this many, and this many bytes.
 const MAX_PENDING_MESSAGES: usize = 32;
 const MAX_PENDING_BYTES: usize = 1024 * 1024;
 
@@ -454,7 +453,7 @@ pub struct Tunnel {
     client: OnUpgrade,
     backend: BackendUpgrade,
     /// The route's deadline for the backend to open (`timeoutMs`): a backend that has not answered by
-    /// then closes the client with 1011 `backend-timeout` (stream.ts, `handshakeTimer`).
+    /// then closes the client with 1011 `backend-timeout` (`handshakeTimer`).
     handshake: Duration,
 }
 

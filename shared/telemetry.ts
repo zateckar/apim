@@ -274,10 +274,6 @@ export interface ValidationCounters {
   budgetShed: number;
 }
 
-export function emptyValidationCounters(): ValidationCounters {
-  return { rejected: 0, observed: 0, sampleDropped: 0, unavailable: 0, budgetShed: 0 };
-}
-
 export interface TelemetryReport {
   droppedSeries: number;
   droppedWindows: number;

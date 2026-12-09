@@ -972,7 +972,7 @@ async fn a_compressed_body_is_forwarded_in_the_encoding_the_origin_chose_with_it
 }
 
 /// The `Vary` half of a carried-through encoding (openspec data-plane-gateway, "Carry a compressed
-/// response through untouched"; Bun adds it in data-plane/src/pipeline/response.ts `backendHeaders`).
+/// response through untouched"; the backend headers rule adds it).
 #[tokio::test]
 async fn a_compressed_body_carries_accept_encoding_in_vary() {
     let (plane, _backend, _) = estate(&[POLICIES]).await;
@@ -1096,7 +1096,7 @@ async fn a_path_the_definition_does_not_declare_is_refused_not_proxied() {
     assert!(to(&backend, "declared").is_empty());
 }
 
-/// The refusal's wording, as Bun words it (data-plane/src/pipeline/operation.ts:180): the method and the
+/// The refusal's wording, as the qualification contract words it: the method and the
 /// path the caller sent, "is not an operation this API declares". Every protocol says it, with its own
 /// subject: a path, a JSON-RPC selector, a SOAP body element.
 #[tokio::test]
@@ -1503,7 +1503,7 @@ async fn a_body_that_is_not_json_is_415_and_one_that_does_not_parse_is_400() {
 }
 
 /// The 415's detail names what the route accepts. Bun says "accepts application/json"
-/// (data-plane/src/pipeline/upstream.ts:131); Rust answers a bare title (data-plane-rust/src/main.rs:1558-1561).
+/// (the qualification contract); Rust answers a bare title (data-plane-rust/src/main.rs:1558-1561).
 #[tokio::test]
 async fn a_kafka_refusal_names_what_it_wants() {
     let (plane, _backend, _) = estate(&[POLICIES]).await;

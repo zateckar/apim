@@ -477,7 +477,7 @@ struct Reply {
     paced: bool,
     /// Whether the caller negotiated an encoding and nothing on the response side has to read the
     /// body, so a compressed answer is carried through still encoded (`mayCarryEncoding` in
-    /// data-plane/src/pipeline/upstream.ts). When false a compressed answer is decoded here, as the
+    /// the upstream request rules). When false a compressed answer is decoded here, as the
     /// Bun runtime decodes it, because the caller did not ask to receive one.
     carry: bool,
 }
@@ -1084,7 +1084,7 @@ impl Gateway {
         let request_id = id.to_str().unwrap_or_default();
         let Some(config) = config else {
             // No document: either this instance was decommissioned (its token revoked, which clears the
-            // snapshot) or it has never had one. Bun answers the two differently (`server.ts`, `serve`).
+            // snapshot) or it has never had one. Bun answers the two differently (`serve`).
             if self.poll.view().decommissioned {
                 observed.outcome("decommissioned");
                 return problem(Status::SERVICE_UNAVAILABLE, REVOKED_DETAIL, request_id);
@@ -1145,8 +1145,7 @@ impl Gateway {
             .and_then(|rules| rules.admission.concurrency.as_ref());
         let Some(flight) = Charge::new(&self.in_flight, 1, config.settings.max_concurrent_requests)
         else {
-            // Bun's gate checks the route's own ceiling before the instance's (concurrency.ts,
-            // `tryAcquire`): a full route on a full instance is named as the route, which is the
+            // Bun's gate checks the route's own ceiling before the instance's (`tryAcquire`): a full route on a full instance is named as the route, which is the
             // statement about that backend, not about the whole gateway.
             if let Some(gate) = concurrency.filter(|gate| gate.counter.load(Relaxed) >= gate.limit)
             {
@@ -1159,7 +1158,7 @@ impl Gateway {
                 "this gateway instance is at its concurrent-request ceiling; the request was shed rather than queued",
                 json!({"maxInFlight": config.settings.max_concurrent_requests, "scope": "instance"}),
             );
-            // proxy.ts: the route's own Retry-After when the route has a unit, and one second when not.
+            // The route's own Retry-After when the route has a unit, and one second when not.
             let retry_after = concurrency.map_or(HeaderValue::from_static("1"), |gate| {
                 gate.retry_after.clone()
             });
@@ -1381,7 +1380,7 @@ impl Gateway {
         let op = if let Some(kind) = rules.rpc {
             if request.method() == hyper::Method::POST {
                 // A body posted under a sub-path is not an RPC endpoint; any other method is answered by
-                // the method's own refusal below, whatever the path (operation.ts).
+                // the method's own refusal below, whatever the path.
                 if suffix != "/" {
                     return errors.problem(Status::NOT_FOUND, "RPC endpoint not found");
                 }
@@ -1450,7 +1449,7 @@ impl Gateway {
                     Err(message) => return errors.rpc(Status::BAD_REQUEST, -32600, message),
                 };
                 errors.id = call.id;
-                // Bun's order (operation.ts): an undeclared method is named before a stream is refused.
+                // Bun's order: an undeclared method is named before a stream is refused.
                 let Some(found) = rules.rpc_operation(&call.selector) else {
                     observed.outcome("rpc-unknown-method");
                     return errors.problem(
@@ -1486,7 +1485,7 @@ impl Gateway {
                 Some(session)
             } else {
                 // Stateless: the server offers no stream to GET and no session to DELETE, and says so
-                // in Bun's words (operation.ts): the stream and the session end need `passthrough.sse`.
+                // in Bun's words: the stream and the session end need `passthrough.sse`.
                 observed.outcome("no-route");
                 let message = if kind == rpc::Kind::Mcp
                     && matches!(
@@ -1552,10 +1551,10 @@ impl Gateway {
             };
             let op = rules.soap_operation(&element);
             // Bun reads the declaration with `headers.get`, which joins repeated values, and compares it as
-            // text (shared/soap.ts, `actionAgrees`). A repeated header is therefore a disagreement, not a
+            // text (`actionAgrees`). A repeated header is therefore a disagreement, not a
             // separate refusal of its own.
             let declared = declared_soap_action(version, request.headers());
-            // An element the contract does not declare is named as Bun names it (operation.ts); an action
+            // An element the contract does not declare is named as Bun names it; an action
             // that disagrees with a declared element is the SOAP mismatch, worded as Bun words it.
             let Some(op) = op else {
                 observed.outcome("soap-mismatch");
@@ -1564,7 +1563,7 @@ impl Gateway {
                     &format!("the envelope body element {element} is not an operation of this API"),
                 );
             };
-            // Set before the refusal, as Bun sets `ex.operation` before it denies (operation.ts), so the line
+            // Set before the refusal, as Bun sets `ex.operation` before it denies, so the line
             // names the operation whose declaration disagreed.
             observed.operation(&op.id);
             let bound = op.action.as_deref().unwrap_or_default();
@@ -1584,7 +1583,7 @@ impl Gateway {
         };
         let Some(op) = op else {
             // REST (and a SOAP route's non-POST, above): the same sentence every protocol's undeclared
-            // answer uses, with the method and path the caller sent (operation.ts).
+            // answer uses, with the method and path the caller sent.
             observed.outcome("no-operation");
             return errors.problem(
                 Status::NOT_FOUND,
@@ -1664,7 +1663,7 @@ impl Gateway {
                 request.headers(),
                 &["application/json", "application/*+json"],
             ) {
-                // Bun's sentence (upstream.ts), naming the media type the caller sent.
+                // Bun's sentence, naming the media type the caller sent.
                 let media = request
                     .headers()
                     .get(header::CONTENT_TYPE)
@@ -1698,7 +1697,7 @@ impl Gateway {
         let head = request.method() == hyper::Method::HEAD;
         let has_body = rpc_body.is_some() || !prefix.is_empty() || !original.is_end_stream();
         if kafka.is_some() && !has_body {
-            // An empty body is what the JSON reader refuses first (upstream.ts, readJsonBody).
+            // An empty body is what the JSON reader refuses first (readJsonBody).
             return errors.problem(
                 Status::BAD_REQUEST,
                 "the request body is not acceptable JSON: unexpected end of input",
@@ -1802,7 +1801,7 @@ impl Gateway {
         // A generated tool's REST request, once its arguments have passed the tool's schema (mcp-from-rest).
         let mut mapped: Option<mcp_rest::Mapped> = None;
         // The body as far as a retry can repeat it: `Some` when it is already in memory (or absent),
-        // `None` when it streams upstream and the first attempt is its only send (proxy.ts, `stream !== null`).
+        // `None` when it streams upstream and the first attempt is its only send (`stream !== null`).
         let mut replay: Option<Bytes> = None;
         let checked = if let Some(body) = rpc_body {
             if let Some(validator) = validator
@@ -2094,10 +2093,10 @@ impl Gateway {
         {
             parts.headers.remove(header::AUTHORIZATION);
         }
-        // Bun's `mayCarryEncoding` (upstream.ts). The caller's own Accept-Encoding goes on unchanged
+        // Bun's `mayCarryEncoding`. The caller's own Accept-Encoding goes on unchanged
         // only when the caller negotiated one and nothing here has to read the body; otherwise the
         // backend is asked for identity, which is how a proxy that must read the body asks for one it
-        // can read (upstream.ts `outboundRequest`). A body the backend compresses anyway is decoded.
+        // can read (`outboundRequest`). A body the backend compresses anyway is decoded.
         let carry = negotiated_encoding(&parts.headers)
             && !(cache.is_some()
                 || operation.response.is_some()
@@ -2125,7 +2124,7 @@ impl Gateway {
         let credential_query;
         let query = if let Some(auth) = &admission.backend_auth {
             // The open operation of a route that declares no operations has no template; Bun signs the
-            // request's own relative path there (`operationTemplate` in proxy.ts), so that is what it gets.
+            // request's own relative path there (`operationTemplate`), so that is what it gets.
             let template = op
                 .method_template
                 .split_once(' ')
@@ -2182,7 +2181,7 @@ impl Gateway {
             };
             observed.forwarded_headers(&mut parts.headers);
             if let Some((upgrade, rule, slots)) = websocket {
-                // Bun's order (server.ts, stream.ts): the whole request side has run, the 101 is written,
+                // Bun's order: the whole request side has run, the 101 is written,
                 // and only then is the backend opened. A backend that stalls or refuses is therefore the
                 // client's close (1011 `backend-timeout`, or 1000 `backend`), not a 504 or a 502. The
                 // backend is the first origin whose breaker is not refusing (`firstBackend`), and no probe
@@ -2358,7 +2357,7 @@ impl Gateway {
                 }
                 if matches!(cause, Failure::Pool) {
                     observed.outcome("pool-open");
-                    // proxy.ts: the last refusing breaker's sentence, and a Retry-After from the soonest
+                    // The last refusing breaker's sentence, and a Retry-After from the soonest
                     // any refusing breaker admits a probe again, never less than a second.
                     let soonest = rules
                         .origins
@@ -2390,7 +2389,7 @@ impl Gateway {
                 }
                 // A blocking response the instance cannot reserve room for. The 503 is the Rust gateway's, recorded in
                 // rust-gateway-qualification ("Blocking validation runs out of its shared buffering budget"), where Bun
-                // answers 502 (response.ts). The sentence is Bun's: the status is the recorded difference, the words are not.
+                // answers 502. The sentence is Bun's: the status is the recorded difference, the words are not.
                 if matches!(cause, Failure::Budget) {
                     observed.outcome("validate-budget");
                     return errors.problem(
@@ -2414,7 +2413,7 @@ impl Gateway {
                     return errors.validation(Status::BAD_GATEWAY, response_issues);
                 }
                 // A body that failed after the backend answered is the response's failure, which Bun words
-                // as `failedBody` does (response.ts): the body ended before it was complete.
+                // as `failedBody` does: the body ended before it was complete.
                 if observed.backend_answered() && matches!(cause, Failure::Body | Failure::Encoding)
                 {
                     observed.outcome("upstream-error");
@@ -2423,7 +2422,7 @@ impl Gateway {
                         "the backend's response body ended before it was complete",
                     );
                 }
-                // Bun's words for a transport failure (proxy.ts): the sentence the exchange holds, which names the
+                // Bun's words for a transport failure: the sentence the exchange holds, which names the
                 // transport's own message and nothing beneath it.
                 let detail = observed
                     .transport_text()
@@ -2449,7 +2448,7 @@ impl Gateway {
         deadline: Instant,
         observed: &mut Exchange,
     ) -> Result<Response<Incoming>, Failure> {
-        // proxy.ts, `maxAttempts`: a retry needs an idempotent method and a body the gateway holds
+        // `maxAttempts`: a retry needs an idempotent method and a body the gateway holds
         // in memory. A streamed body has gone upstream by the first attempt, so it is never repeated.
         let can_retry = rules
             .retries
@@ -2473,12 +2472,12 @@ impl Gateway {
         );
         // Each origin once in selection order, then the last one once more: a pool shorter than
         // the attempt count still gets its retry, as the reference gateway gives it
-        // (`data-plane/src/pipeline/proxy.ts`, `order.length + 1`). `remaining` bounds the total.
+        // (one attempt per origin in the pool, plus one). `remaining` bounds the total.
         for index in order.iter().copied().chain(order.last().copied()) {
             let origin = &rules.origins[index];
             let probe = if let Some(breaker) = &origin.breaker {
                 let Some(attempt) = breaker.admit() else {
-                    // A refused admission is an attempt spent, as proxy.ts counts it, and its
+                    // A refused admission is an attempt spent, as the proxy counts it, and its
                     // last-error is the pool's answer if nothing else follows. The next origin
                     // is still tried, which is the pool failover this route has always had.
                     remaining = remaining.saturating_sub(1);
@@ -2490,7 +2489,7 @@ impl Gateway {
             } else {
                 None
             };
-            // proxy.ts checks the remaining budget after admission and before the backend is
+            // The remaining budget is checked after admission and before the backend is
             // called. A slot taken with no time left is released, not settled: nothing was asked.
             if Instant::now() >= deadline {
                 return Err(Failure::Timeout);
@@ -2534,7 +2533,7 @@ impl Gateway {
             }
             remaining = remaining.saturating_sub(1);
             // A timed-out attempt is repeated only under `timeout`, and only if the deadline still
-            // has room: the check at the top of the loop answers 504 when it does not (proxy.ts).
+            // has room: the check at the top of the loop answers 504 when it does not.
             let retry = remaining != 0
                 && can_retry.is_some_and(|retry| match &result {
                     Ok(response) => retry.on_status(response.status()),
@@ -2800,7 +2799,7 @@ impl Gateway {
                 Ok(Response::from_parts(parts, full(bytes)))
             }
             // Too large, or no budget to read it: the answer is streamed whole and not stored, and the
-            // sample that would have been read is dropped and counted (Bun response.ts, the non-blocking
+            // sample that would have been read is dropped and counted (Bun, the non-blocking
             // `readResumable` limit, `sampleDropped`).
             Inspection::Passthrough(response) => {
                 self.warning.dropped.fetch_add(1, Relaxed);
@@ -3122,7 +3121,7 @@ fn encoding(headers: &HeaderMap) -> Option<ContentEncoding> {
 }
 
 /// Whether the caller negotiated an encoding: an `Accept-Encoding` with something in it
-/// (`mayCarryEncoding`, upstream.ts). The runtime supplies one of its own when a request has none, so
+/// (`mayCarryEncoding`). The runtime supplies one of its own when a request has none, so
 /// a caller that asked for nothing must not be handed a compressed body it never agreed to.
 fn negotiated_encoding(headers: &HeaderMap) -> bool {
     headers
@@ -3133,7 +3132,7 @@ fn negotiated_encoding(headers: &HeaderMap) -> bool {
 
 /// Adds `Accept-Encoding` to `Vary` (spec data-plane-gateway, "Carry a compressed response through
 /// untouched"), so no intermediary serves one caller's encoding to another. Bun does the same in
-/// `backendHeaders` (data-plane/src/pipeline/response.ts).
+/// the backend response headers rule.
 fn vary_accept_encoding(headers: &mut HeaderMap) {
     let named = headers
         .get_all(header::VARY)
@@ -3195,7 +3194,7 @@ fn upstream(base: &Uri, suffix: &str, query: Option<&str>) -> Result<Uri, BoxErr
 }
 
 /// One attempt at an origin, with no breaker, retry or pool choice: a WebSocket's upgrade is opened once
-/// (stream.ts). The TLS policy is the one `send_upstream` applies.
+///. The TLS policy is the one `send_upstream` applies.
 async fn open_upstream(
     client: &Client,
     secure: Option<&backend_tls::SecureBackend>,
@@ -3252,7 +3251,7 @@ fn response(code: Status, media: &'static str, bytes: Bytes) -> Response<Body> {
     response
 }
 
-/// The `title` of every problem the gateway writes: Bun's table (`data-plane/src/respond.ts`,
+/// The `title` of every problem the gateway writes: the status-title table the qualification contract names,
 /// `STATUS_TITLES`), so a consumer reads the same words from either gateway. A status Bun does not name
 /// takes the standard reason, which Bun would have called "Error".
 pub(crate) fn status_title(code: Status) -> &'static str {
@@ -3275,10 +3274,10 @@ pub(crate) fn status_title(code: Status) -> &'static str {
     }
 }
 
-/// The answer the revoked instance gives (`data-plane/src/server.ts`, `serve`).
+/// The answer the revoked instance gives (rust-gateway-qualification, the revocation requirements).
 const REVOKED_DETAIL: &str =
     "this gateway instance's token was revoked by the control plane; it is not serving traffic";
-/// The answer an instance with no document and no cache gives (`data-plane/src/server.ts`, `serve`).
+/// The answer an instance with no document and no cache gives (rust-gateway-qualification, the startup requirements).
 const NO_CONFIG_DETAIL: &str = "no gateway configuration yet: the control plane has not been reached and there is no cached config";
 
 /// One problem body, shaped as Bun's `gatewayError` writes it: `type`, `title`, `status`, `detail` and
@@ -3313,18 +3312,17 @@ pub(crate) fn problem_with(
     )
 }
 
-/// Bun's words for a body that overran its cap while it was being read (`pipeline/exchange.ts`,
-/// `tooLarge`). The chunked case is the one a declared length cannot catch.
+/// Bun's words for a body that overran its cap while it was being read (`tooLarge`). The chunked case is the one a declared length cannot catch.
 pub(crate) fn too_large_while_streaming(cap: usize) -> String {
     format!("body larger than {cap} bytes (enforced while streaming)")
 }
 
-/// A body whose declared length is over the cap, refused before it is read (`pipeline/inbound.ts`, step 3).
+/// A body whose declared length is over the cap, refused before it is read (step 3).
 pub(crate) fn too_large_declared(cap: usize) -> String {
     format!("body larger than {cap} bytes (declared Content-Length)")
 }
 
-/// The 504 for a backend that did not answer within the operation's budget (`pipeline/proxy.ts`). The
+/// The 504 for a backend that did not answer within the operation's budget. The
 /// budget is named, so a caller learns whether the time it was given was the problem.
 fn timed_out(errors: &rpc::Errors<'_>, observed: &Exchange, after: Duration) -> Response<Body> {
     errors.detail_with(
@@ -3335,8 +3333,8 @@ fn timed_out(errors: &rpc::Errors<'_>, observed: &Exchange, after: Duration) -> 
 }
 
 /// The answer to a deadline that passed. Before the backend answered, it is the attempt's: the 504 names
-/// its budget (proxy.ts). After it, the time ran out on the response body, which Bun answers as its
-/// `failedBody` does (response.ts): a 504 with no backend field, and a sentence about the body.
+/// its budget. After it, the time ran out on the response body, which Bun answers as its
+/// `failedBody` does: a 504 with no backend field, and a sentence about the body.
 fn timed_out_or_body(
     errors: &rpc::Errors<'_>,
     observed: &mut Exchange,
@@ -3352,7 +3350,7 @@ fn timed_out_or_body(
     timed_out(errors, observed, after)
 }
 
-/// The action a request declares, as Bun reads it (`shared/soap.ts`, `declaredAction`): SOAP 1.1 takes the
+/// The action a request declares, as Bun reads it (`declaredAction`): SOAP 1.1 takes the
 /// SOAPAction header with its quotes taken off, SOAP 1.2 the `action` parameter of the media type. A
 /// repeated header is read joined by ", " as `Headers.get` reads it, and a value that is not text is read
 /// lossily, so it can only disagree with a binding. An absent declaration is the empty string, which is
@@ -3380,7 +3378,7 @@ fn declared_soap_action(version: SoapVersion, headers: &HeaderMap) -> String {
 }
 
 /// The `action` parameter of a media type, found as Bun's expression finds it
-/// (`/;\s*action\s*=\s*("([^"]*)"|([^;]*))/i`, `shared/soap.ts`): the first `;` after which the parameter
+/// (`/;\s*action\s*=\s*("([^"]*)"|([^;]*))/i`): the first `;` after which the parameter
 /// name, `=` and their whitespace stand, then a quoted value closed by the next quote, or else everything
 /// up to the next `;`. The value is trimmed, as Bun trims it. A quote that never closes is therefore part of
 /// an unquoted value, which is what Bun does with it.
@@ -3455,7 +3453,7 @@ fn soap_fault(
     response(code, media, format!(r#"<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="{namespace}"><s:Body><s:Fault>{fault}</s:Fault></s:Body></s:Envelope>"#).into())
 }
 
-/// A route's own concurrency ceiling refused the request (proxy.ts): the limit is named, and the
+/// A route's own concurrency ceiling refused the request: the limit is named, and the
 /// Retry-After is the unit's own.
 fn shed_route(errors: &rpc::Errors<'_>, gate: &policies::Concurrency) -> Response<Body> {
     let mut reply = errors.detail_with(
@@ -3473,8 +3471,8 @@ fn shed_route(errors: &rpc::Errors<'_>, gate: &policies::Concurrency) -> Respons
 }
 
 /// The request-side body-buffer ceiling refused a body that could not be held for inspection
-/// (exchange.ts): the caller is told to come back in a second. A response that cannot be buffered is
-/// a different answer, a 502 with no Retry-After (response.ts), and is not this one.
+///: the caller is told to come back in a second. A response that cannot be buffered is
+/// a different answer, a 502 with no Retry-After, and is not this one.
 fn body_budget_shed(errors: &rpc::Errors<'_>, observed: &mut Exchange) -> Response<Body> {
     observed.outcome("validate-budget");
     let mut reply = errors.problem(

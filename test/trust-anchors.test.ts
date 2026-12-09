@@ -10,7 +10,6 @@ import {
   liveAnchorsFor,
   MAX_ANCHOR_PEM_BYTES,
 } from "../control-plane/src/trust-store.ts";
-import { TrustSet } from "../data-plane/src/trust.ts";
 import { makeCp, makeDp, poll, publishApi, serveCp, type TestCp } from "./helpers.ts";
 import { generateCertificate, type GeneratedCertificate } from "./x509.ts";
 
@@ -494,7 +493,6 @@ describe("the gateway verifies through the anchor (G4)", () => {
 
   test("TEST is unaffected until the anchor is copied there", async () => {
     const backend = tlsBackend();
-    const served = serveCp(cp);
     const alice = await cp.login("alice");
     const api = await publishApi(cp, { backendUrl: backend.url });
     await register(alice);
@@ -508,19 +506,14 @@ describe("the gateway verifies through the anchor (G4)", () => {
       .get();
     expect(testToken).not.toBeNull();
 
-    const dp = makeDp(served.url, cp.token, cp.dir);
-    try {
-      await dp.start();
-      expect(dp.client.table!.trust.liveCount()).toBe(1);
-      // Trusting a CA in another environment is another decision, and nothing propagates on its own.
-      expect(liveAnchorsFor(cp.app.db, "test")).toEqual([]);
-      expect(caBundleFor(cp.app.db, "test")).toBeNull();
-      void api;
-    } finally {
-      dp.stop();
-      served.stop();
-      backend.stop();
-    }
+    // The dev document carries the anchor; the TEST document is what it was before.
+    const { config } = await poll(cp);
+    expect(config!.trustAnchors).toHaveLength(1);
+    // Trusting a CA in another environment is another decision, and nothing propagates on its own.
+    expect(liveAnchorsFor(cp.app.db, "test")).toEqual([]);
+    expect(caBundleFor(cp.app.db, "test")).toBeNull();
+    void api;
+    backend.stop();
   });
 
   test("a skip-hostname exception still needs the chain, so the anchor is what makes it work", async () => {
@@ -627,46 +620,9 @@ describe("the gateway verifies through the anchor (G4)", () => {
   });
 });
 
-// --------------------------------------------------------------------------- the composed set
-
-describe("the gateway's trust set", () => {
-  test("is the system roots plus the anchors, and TRUST_SYSTEM_ROOTS=0 is the only way to lose them", () => {
-    const anchor = {
-      id: "anch_1",
-      name: "corp-root",
-      thumbprint: "AA",
-      notAfter: new Date(Date.now() + 86_400_000).toISOString(),
-      pem: ca.certPem,
-    };
-    const withRoots = new TrustSet([anchor]).bundle()!;
-    expect(withRoots).toContain(ca.certPem.trim());
-    expect(withRoots).toContain(rootCertificates[0]!);
-    expect((withRoots.match(/BEGIN CERTIFICATE/g) ?? []).length).toBe(rootCertificates.length + 1);
-
-    const onlyOurs = new TrustSet([anchor], { systemRoots: false }).bundle()!;
-    expect((onlyOurs.match(/BEGIN CERTIFICATE/g) ?? []).length).toBe(1);
-
-    // No anchors means no `ca` at all: an estate with none sends exactly what it sent before G4.
-    expect(new TrustSet([]).bundle()).toBeNull();
-  });
-
-  test("drops an anchor whose notAfter has passed, on this instance's own clock", async () => {
-    const expiring = {
-      id: "anch_2",
-      name: "soon",
-      thumbprint: "BB",
-      notAfter: new Date(Date.now() + 60).toISOString(),
-      pem: ca.certPem,
-    };
-    const set = new TrustSet([expiring]);
-    expect(set.bundle()).not.toBeNull();
-    await Bun.sleep(120);
-    // Fail-static config cannot keep a dead CA alive: the instance stops honouring it without
-    // being told, exactly as it does for a TLS exception's expiry (design section 5.4).
-    expect(set.bundle()).toBeNull();
-    expect(set.liveCount()).toBe(0);
-  });
-});
+// The gateway's trust set (system roots plus anchors, and an anchor dropped past its notAfter on the
+// instance's own clock) was data-plane/src/trust.ts. Its Rust counterparts are in data-plane-rust/src/backend_tls.rs
+// (the_platform_roots_are_on_unless_the_setting_is_zero, an_expired_anchor_leaves_the_trust_set_and_the_others_stay).
 
 // --------------------------------------------------------------------------- the control plane's own fetches
 

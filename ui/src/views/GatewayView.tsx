@@ -1,7 +1,7 @@
-import { formatDateTime } from "../lib/datetime";
 import { api, type EnvironmentsView, type FleetHealth, type Meta, type User } from "../api";
 import { Digest, EmptyState, envLabel, Link, Notice, Panel, Skeleton, StatusChip, useAsync } from "../components";
-import { gatewaySyncChip, PAUSED_CHIP, replicaChip, tlsHandshakeSummary } from "../lib/status";
+import { gatewaySyncChip, PAUSED_CHIP } from "../lib/status";
+import { ReplicaTable } from "./GatewayParts";
 
 /**
  * Health Status's administrators' detail: what each environment's gateways are *doing*. Nothing on
@@ -63,6 +63,7 @@ function Fleet({ environment }: { environment: string }) {
           {fleet.gateways.map((gateway) => (
             <GatewaySection
               key={gateway.name}
+              environment={environment}
               gateway={gateway}
               instances={fleet.instances.filter((instance) => instance.gateway === gateway.name)}
             />
@@ -73,12 +74,20 @@ function Fleet({ environment }: { environment: string }) {
   );
 }
 
-function GatewaySection({ gateway, instances }: { gateway: GatewayHealth; instances: Instance[] }) {
-  const direct = instances.some((instance) => tlsHandshakeSummary(instance.process?.tlsHandshakes) !== null);
+function GatewaySection({
+  environment,
+  gateway,
+  instances,
+}: {
+  environment: string;
+  gateway: GatewayHealth;
+  instances: Instance[];
+}) {
   return (
     <section className="workspace-section">
       <h4>
-        {gateway.name}
+        {/* The page for this gateway is where its replicas are minted and its settings are read. */}
+        <Link to={`/gateways/${environment}/${gateway.name}`}>{gateway.name}</Link>
         {gateway.label ? ` · ${gateway.label}` : ""}
       </h4>
       <div className="row wrap">
@@ -109,68 +118,20 @@ function GatewaySection({ gateway, instances }: { gateway: GatewayHealth; instan
         )}
       </p>
 
+      {/* Against its own gateway's document, not the environment's: an on-premise replica serving a
+          subset is current, not behind. */}
       {instances.length === 0 ? (
         <EmptyState
           title="No replicas registered"
           detail="Nothing serves this gateway until a replica is started with a minted token."
           action={
-            <Link className="btn" to="/gateways">
-              Mint a token on Gateways
+            <Link className="btn" to={`/gateways/${environment}/${gateway.name}`}>
+              Mint a token on the gateway's page
             </Link>
           }
         />
       ) : (
-        <table>
-          <thead>
-            <tr>
-              <th>Replica</th>
-              <th>Active config</th>
-              <th>Last seen</th>
-              <th>Requests</th>
-              {/* Only where a replica terminates TLS itself; behind a proxy the handshake is the
-                  proxy's and there is nothing to show. */}
-              {direct && <th title="Direct TLS handshakes since the replica started, by key exchange">TLS key exchange</th>}
-              <th>State</th>
-            </tr>
-          </thead>
-          <tbody>
-            {instances.map((instance) => {
-              // Why it is behind, rather than leaving it looking merely slow to converge: a config
-              // whose artifacts or certificates are not available is never activated, and the
-              // replica keeps serving the last good one (plan `[R1-21]`).
-              const blocked = instance.process?.activationBlocked;
-              const refused = typeof blocked === "string" ? blocked : null;
-              return (
-                <tr key={instance.id}>
-                  <td>{instance.name}</td>
-                  <td>
-                    {/* Against its own gateway's document, not the environment's: an on-premise
-                        replica serving a subset is current, not behind. */}
-                    <Digest value={instance.configDigest} />
-                    {refused && <p className="field-error">Not activated: {refused}</p>}
-                  </td>
-                  <td className="muted">
-                    {instance.lastSeenAt ? formatDateTime(instance.lastSeenAt) : "never"}
-                  </td>
-                  <td className="muted">
-                    {(instance.process?.requestsTotal as number | undefined)?.toLocaleString() ?? "—"}
-                  </td>
-                  {direct && <td className="muted">{tlsHandshakeSummary(instance.process?.tlsHandshakes) ?? "—"}</td>}
-                  <td>
-                    <StatusChip
-                      chip={replicaChip({
-                        revoked: instance.revoked,
-                        stale: instance.stale,
-                        current: instance.configDigest === gateway.configDigest,
-                        refused,
-                      })}
-                    />
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+        <ReplicaTable digest={gateway.configDigest} instances={instances} />
       )}
     </section>
   );

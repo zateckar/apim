@@ -158,6 +158,9 @@ there has been. Plus the telemetry both read from.
   environment's panel with its sync state, whether it is paused, its routes and its digest, because a
   disagreement between replicas lives in one gateway rather than in the environment
 - AND a replica's state SHALL be the chip `platform-administration` defines
+- AND each gateway's name SHALL link to that gateway's page, which is where its replicas are minted and
+  revoked and its settings are read (`platform-administration`, *A gateway has a page of its own*);
+  the replica table itself SHALL be the one component the gateway's page also draws
 
 ### Requirement: Show availability over a window, and say when it is simulated
 

@@ -365,6 +365,16 @@ The portal SHALL offer an administrator one place to read and change every setti
   Health Status, as every screen in the Administration group behaves (`portal-shell-navigation`);
   the control plane still refuses a member's write
 
+#### Scenario: A gateway's settings are reached from its page
+
+- GIVEN a gateway's page (`platform-administration`, *A gateway has a page of its own*)
+- WHEN the administrator chooses to edit at that gateway's layer
+- THEN Gateway settings SHALL open on that gateway's layer, carried in the address as
+  `?layer=gateway:<id>`
+- AND an address with no layer, or one that names none of the layers, SHALL open on the fleet
+- AND each gateway's name on this screen SHALL link to that gateway's page, because a select cannot
+  hold a link and the name is what an administrator looks for
+
 #### Scenario: A size or a duration is shown and typed
 
 - GIVEN a setting of kind `bytes` or `seconds`

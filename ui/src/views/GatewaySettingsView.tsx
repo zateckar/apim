@@ -144,16 +144,25 @@ function rangeOf(def: SettingDef): string {
 }
 
 /** Where an inherited value comes from, as the sentence under the field names it. */
-function fromLayer(scope: SettingScope | null, environment?: string): string {
+export function fromLayer(scope: SettingScope | null, environment?: string): string {
   if (scope === null) return "the built-in default";
   if (scope === "fleet") return "the fleet";
   if (scope === "environment") return environment ? envLabel(environment) : "the environment";
   return "this gateway";
 }
 
+/**
+ * The layer the picker opens on. A gateway's page links here with `?layer=gateway:<id>` so that
+ * "edit at this gateway's layer" lands on that layer rather than on the fleet's. An unknown or absent
+ * value falls back to the fleet, which is what the screen always opened on.
+ */
+export function initialLayer(search: string): string {
+  return new URLSearchParams(search).get("layer") ?? "fleet:";
+}
+
 export function GatewaySettingsView() {
   const model = useAsync(() => api.get<GatewaySettingsModel>("/api/gateway-settings"), []);
-  const [selected, setSelected] = useState("fleet:");
+  const [selected, setSelected] = useState(() => initialLayer(window.location.search));
 
   const layers = useMemo<Layer[]>(() => {
     if (!model.data) return [];
@@ -218,6 +227,21 @@ export function GatewaySettingsView() {
               ))}
             </select>
           </Field>
+          {/* A select cannot hold a link, so each gateway's name is one beside it. Its page is where
+              what it is running and its own replicas are; the layer above is where its settings are set. */}
+          {model.data.gateways.length > 0 && (
+            <p className="hint">
+              Each gateway has its own page:{" "}
+              {model.data.gateways.map((gateway, index) => (
+                <span key={gateway.id}>
+                  {index > 0 ? " · " : ""}
+                  <Link to={`/gateways/${gateway.environment}/${gateway.name}`}>
+                    {gateway.name} in {envLabel(gateway.environment)}
+                  </Link>
+                </span>
+              ))}
+            </p>
+          )}
           </div>
           {/* Keyed on the layer so switching layers discards half-typed edits rather than carrying
               them onto a different set of gateways, which would be the worst kind of surprise. */}

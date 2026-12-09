@@ -237,7 +237,9 @@ already has, kept because losing one costs a working link.
 | `account` | `/account` | Your account | global | — *(the signed-in name in the sidebar footer)* |
 | `fleet` | `/fleet` · `/health` · `/fixme` | Health Status | global | Global |
 | `integrations` | `/integrations` | External systems | global | Administration |
-| `gateway-settings` | `/gateway-settings` | Gateway settings | global | Administration |
+| `gateways` | `/gateways` | Gateways | global | Administration |
+| `gateway` | `/gateways/:environment/:gateway` | Gateway *(detail of Gateways; not in the sidebar)* | global | — |
+| `gateway-settings` | `/gateway-settings` · `?layer=gateway:<id>` opens on one layer | Gateway settings | global | Administration |
 | `applications` | `/applications` | Applications | global | Administration |
 | `application` | `/applications/:applicationId` | Application | global | — |
 | `users` | `/users` | People | global | Administration |

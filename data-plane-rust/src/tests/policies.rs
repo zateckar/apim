@@ -456,7 +456,12 @@ async fn jwt_checks_iss_aud_exp_and_nbf_and_every_failure_answers_the_same() {
     );
     // One answer for every rejection: a caller learning *why* a token failed learns the shape of the
     // check, and can probe it.
-    assert!(rejected.windows(2).all(|pair| pair[0].body == pair[1].body));
+    // Compared by `detail`: each problem also carries its own request id.
+    let details: Vec<Value> = rejected
+        .iter()
+        .map(|answer| answer.json()["detail"].clone())
+        .collect();
+    assert!(details.windows(2).all(|pair| pair[0] == pair[1]));
     assert_eq!(to(&backend, "jwt-aud").len(), 1);
 }
 

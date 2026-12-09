@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { runDueJobs } from "../control-plane/src/jobs.ts";
 import { dispatch } from "../control-plane/src/router.ts";
-import { InstanceTelemetry } from "../data-plane/src/telemetry.ts";
 import { ValidationCounterSet } from "../data-plane/src/validate.ts";
 import { CONFIG_VERSION } from "../shared/config-doc.ts";
 import { makeCp, ORIGIN, type TestCp } from "./helpers.ts";
@@ -274,7 +273,14 @@ describe("a row is written back only over the version it was read at", () => {
   });
 });
 
+// The window still open when a report was read is kept whatever the control plane accepted: that is
+// `telemetry.rs`, partial_acknowledgement_preserves_unsent_series_and_retransmits_without_mutation (the
+// report seals only minutes closed at its own read time, and acknowledgement removes only what it sent).
+
 describe("counters reported on the poll", () => {
+  // Parity with the Rust gateway, which still sends running totals: `data-plane-rust/src/tests/validation.rs`,
+  // validation_counters_travel_on_the_poll_and_are_subtracted_when_it_is_accepted (ignored as parity).
+  // This case stays until that one passes; it is the only gateway case left in this file.
   test("a validation count made while the poll was away is in the next report", () => {
     const counters = new ValidationCounterSet();
     counters.rejected();
@@ -290,40 +296,5 @@ describe("counters reported on the poll", () => {
       unavailable: 0,
       budgetShed: 0,
     });
-  });
-
-  function record(telemetry: InstanceTelemetry, atMs: number): void {
-    telemetry.record({
-      resourceId: "r",
-      subscriptionId: "s",
-      outcome: "ok",
-      status: 200,
-      durationMs: 1,
-      bytesIn: 0,
-      bytesOut: 0,
-      completedAtMs: atMs,
-    });
-  }
-
-  function counts(telemetry: InstanceTelemetry): Record<string, number> {
-    return Object.fromEntries(
-      telemetry.snapshot().windows.map((w) => [w.windowStart, w.series.reduce((n, s) => n + s.count, 0)]),
-    );
-  }
-
-  test("a window still open here when the report was read is not cleared, whatever the control plane accepted", () => {
-    const telemetry = new InstanceTelemetry({ maxSeries: 100, maxWindowsPerReport: 10 });
-    const minute = Date.parse("2026-09-26T12:00:00.000Z");
-    record(telemetry, minute + 59_000);
-    const readAt = minute + 59_900;
-    // Filed in the same minute after the report was read, by this instance's clock.
-    record(telemetry, minute + 59_950);
-    // The control plane's clock is ahead: it has left the minute, so it accepts it.
-    telemetry.clearAccepted([new Date(minute).toISOString()], readAt);
-    expect(counts(telemetry)).toEqual({ [new Date(minute).toISOString()]: 2 });
-
-    // Read again after the minute closed here, and accepted again: now it goes, whole.
-    telemetry.clearAccepted([new Date(minute).toISOString()], minute + 60_100);
-    expect(counts(telemetry)).toEqual({});
   });
 });

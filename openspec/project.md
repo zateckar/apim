@@ -542,6 +542,12 @@ Every refusal is RFC 7807:
 served as `application/problem+json`, with `x-request-id` on every response. `detail` is the
 sentence a human reads; nothing asserts on `title` alone.
 
+The gateway's own refusals carry the same five fields, and so does every problem the data plane
+writes: `title` is the status's word from one table (Bun's `STATUS_TITLES`), and `requestId` is the
+`x-request-id` on the response. A JSON-RPC or SOAP error keeps its own shape and carries the same
+sentence as its message or fault string (`data-plane-gateway`, *Answer every gateway-written error in
+one shape*).
+
 ### Slug Normalisation
 
 ```

@@ -2249,3 +2249,528 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod reader_and_xsd_tests {
+    //! The instance's bounded JSON scan and its XSD checks on a SOAP payload, as the gateway runs them. These are
+    //! the runtime halves of `test/jsonschema.test.ts` and `test/xsd.test.ts`; compiling the same constructs
+    //! (SchemaCompiler, compileXsdSet, group expansion and its refusals) stays in bun, on the control plane.
+    use super::*;
+    use serde_json::{Map, Value, json};
+
+    const XS_STRING: &str = "{http://www.w3.org/2001/XMLSchema}string";
+    const XS_INT: &str = "{http://www.w3.org/2001/XMLSchema}int";
+    const XS_DATE: &str = "{http://www.w3.org/2001/XMLSchema}date";
+    const XS_DECIMAL: &str = "{http://www.w3.org/2001/XMLSchema}decimal";
+    const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+
+    /// The fast path and the full scan must give one verdict, which is returned.
+    fn accepts(validator: &Validation, text: &str) -> bool {
+        let fast = validator.check(text.as_bytes(), true).is_ok();
+        let full = validator.check(text.as_bytes(), false).is_ok();
+        assert_eq!(fast, full, "{text}");
+        fast
+    }
+
+    fn structure() -> Validation {
+        Validation::json_structure(32, 3000).unwrap()
+    }
+
+    /// Path, rule and message of the first issue reported for a refused text.
+    fn first(validator: &Validation, text: &str) -> (String, &'static str, String) {
+        let issues = validator.issues(text.as_bytes(), "rejected");
+        let issue = &issues.items[0];
+        (issue.path.clone(), issue.rule, issue.message.clone())
+    }
+
+    #[test]
+    fn the_structure_scan_reads_what_json_parse_reads() {
+        assert!(accepts(
+            &structure(),
+            r#"{"a":[1,2,{"b":"x"}],"c":null,"d":true,"e":-1.5e3}"#
+        ));
+        for number in [
+            "0",
+            "-0",
+            "-3456",
+            "999999999999999",
+            "1000000000000000",
+            "9007199254740993",
+            "-9007199254740993",
+            "2.2250738585072014e-308",
+            "-0.0",
+        ] {
+            assert!(accepts(&structure(), number), "{number}");
+        }
+    }
+
+    // Bun's reader accepts an out-of-range literal (test/jsonschema.test.ts, the number list, was `1e400`);
+    // serde_json refuses it at validation.rs number(), so the Rust gateway refuses the body.
+    #[test]
+    #[ignore = "parity: bun's reader accepts 1e400 as Infinity; Rust refuses an out-of-range literal (validation.rs:1174)"]
+    fn an_out_of_range_number_is_accepted_as_bun_did() {
+        assert!(accepts(&structure(), "1e400"));
+    }
+
+    #[test]
+    fn a_duplicate_key_is_refused_unless_last_wins_is_chosen() {
+        let text = r#"{"a":1,"a":2}"#;
+        assert!(!accepts(&structure(), text));
+        let (path, rule, message) = first(&structure(), text);
+        assert_eq!((path.as_str(), rule), ("/", "json"));
+        assert!(message.contains(r#"duplicate object key "a""#), "{message}");
+        assert!(accepts(&structure().with_last_wins(true), text));
+    }
+
+    #[test]
+    fn decoded_duplicate_keys_are_found_past_the_second_name() {
+        let text = r#"{"rows":[{"":1,"other":2,"\u006fther":3}]}"#;
+        assert!(!accepts(&structure(), text));
+        let (path, rule, _) = first(&structure(), text);
+        assert_eq!((path.as_str(), rule), ("/rows/0", "json"));
+        assert!(accepts(
+            &structure(),
+            r#"{"":1,"other":2,"third":3,"fourth":4}"#
+        ));
+        assert!(accepts(&structure().with_last_wins(true), text));
+    }
+
+    #[test]
+    fn the_prototype_accessor_name_is_an_ordinary_key() {
+        assert!(accepts(&structure(), r#"{"__proto__":{"field":1}}"#));
+        let repeated = r#"{"__proto__":1,"\u005f_proto__":2}"#;
+        assert!(!accepts(&structure(), repeated));
+        assert!(accepts(&structure().with_last_wins(true), repeated));
+    }
+
+    #[test]
+    fn depth_and_array_bounds_are_reported_with_their_limit() {
+        let deep = format!("{}1{}", "[".repeat(40), "]".repeat(40));
+        assert!(!accepts(&structure(), &deep));
+        assert!(
+            first(&structure(), &deep)
+                .2
+                .contains("nested deeper than 32")
+        );
+        let narrow = Validation::json_structure(32, 3).unwrap();
+        assert!(!accepts(&narrow, "[1,2,3,4]"));
+        assert!(
+            first(&narrow, "[1,2,3,4]")
+                .2
+                .contains("array longer than 3 elements")
+        );
+    }
+
+    #[test]
+    fn control_characters_and_trailing_content_are_refused() {
+        assert!(!accepts(&structure(), "\"a\nb\""));
+        assert!(!accepts(&structure(), "{} {}"));
+        let (path, rule, message) = first(&structure(), "{} {}");
+        assert_eq!((path.as_str(), rule), ("/", "json"));
+        assert!(message.contains("trailing content"), "{message}");
+        assert!(!accepts(&structure(), "{"));
+        assert!(!accepts(&structure(), r#"{"bad":"\u00pz"}"#));
+    }
+
+    #[test]
+    fn long_string_runs_keep_their_escapes_and_stop_at_a_control_character() {
+        let prefix = format!("\"{}", "z".repeat(12_000));
+        let escaped = format!("{prefix}\\\"\\u00e9{}\"", "a".repeat(300));
+        assert!(accepts(&structure(), &escaped));
+        assert!(!accepts(&structure(), &format!("{prefix}\n\"")));
+        assert!(!accepts(&structure(), &prefix));
+        let run = "é😀".repeat(60);
+        let object = format!("{{\"description\":\"{run}\\t{run}");
+        let valid = format!("{object}\\u0000\\\"{run}\"}}");
+        assert!(accepts(&structure(), &valid));
+        for suffix in ["\u{1}\"}", "\\", ""] {
+            assert!(
+                !accepts(&structure(), &format!("{object}{suffix}")),
+                "{suffix:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn strings_at_the_scan_boundary_keep_their_escapes() {
+        for length in [7, 8, 9] {
+            let prefix = format!("\"{}", "a".repeat(length));
+            assert!(accepts(&structure(), &format!("{prefix}\\\"tail\"")));
+            assert!(!accepts(&structure(), &format!("{prefix}\u{1}\"")));
+        }
+    }
+
+    #[test]
+    fn the_pointer_names_the_offending_value_and_escapes_its_key() {
+        let pets = Validation::json_structure(32, 2).unwrap();
+        let (path, _, _) = first(&pets, r#"{"pets":[{"id":1},{"id":[1,2,3]}]}"#);
+        assert_eq!(path, "/pets/1/id");
+        let slashed = Validation::json_structure(32, 1).unwrap();
+        let (path, _, _) = first(&slashed, r#"{"a~/b":[1,2]}"#);
+        assert_eq!(path, "/a~0~1b");
+    }
+
+    #[test]
+    fn a_large_body_is_scanned_in_place_and_its_pointers_survive() {
+        let text = serde_json::to_string(&json!({
+            "a~/b": [{"id": 1, "body": "é".repeat(200_000)}, {"id": 2}]
+        }))
+        .unwrap();
+        assert!(accepts(&structure(), &text));
+        let arrays = Validation::json_structure(32, 1).unwrap();
+        assert_eq!(first(&arrays, &text).0, "/a~0~1b");
+        let shallow = Validation::json_structure(3, 3000).unwrap();
+        assert_eq!(first(&shallow, &text).0, "/a~0~1b/0/id");
+    }
+
+    fn element(qname: &str, type_ref: &str) -> Value {
+        json!({"qname": qname, "typeRef": type_ref})
+    }
+
+    fn slot(min: i64, max: i64, decl: Value) -> Value {
+        json!({"kind": "element", "min": min, "max": max, "decl": decl})
+    }
+
+    fn group(kind: &str, min: i64, max: i64, items: Vec<Value>) -> Value {
+        json!({"kind": kind, "min": min, "max": max, "items": items})
+    }
+
+    fn complex(particle: Value, attributes: Value) -> Value {
+        json!({"kind": "complex", "particle": particle, "attributes": attributes})
+    }
+
+    fn simple(builtin: &str, facets: Value) -> Value {
+        json!({"kind": "simple", "builtin": builtin, "variety": "atomic", "facets": facets})
+    }
+
+    /// A contract whose only global element is `root`, of the named type, with `types` beside it.
+    fn document(root: &str, type_ref: &str, types: Value) -> Validation {
+        let mut elements = Map::new();
+        elements.insert(root.into(), element(root, type_ref));
+        let schema: Xsd =
+            serde_json::from_value(json!({"elements": elements, "types": types})).unwrap();
+        Validation::soap(&schema, root, SoapVersion::V11, 24, 2000).unwrap()
+    }
+
+    /// The payload in a SOAP 1.1 envelope, the only shape the gateway checks XSD against.
+    fn envelope(payload: &str) -> String {
+        format!(r#"<s:Envelope xmlns:s="{SOAP11}"><s:Body>{payload}</s:Body></s:Envelope>"#)
+    }
+
+    fn payload_accepts(validator: &Validation, payload: &str) -> bool {
+        accepts(validator, &envelope(payload))
+    }
+
+    fn pet() -> Validation {
+        document(
+            "{urn:test}Pet",
+            "{urn:test}PetType",
+            json!({
+                "{urn:test}PetType": complex(
+                    group("sequence", 1, 1, vec![
+                        slot(1, 1, element("{urn:test}id", XS_INT)),
+                        slot(1, 1, element("{urn:test}name", "{urn:test}NameType")),
+                        slot(0, 1, element("{urn:test}tag", XS_STRING)),
+                        slot(0, -1, element("{urn:test}photo", XS_STRING)),
+                    ]),
+                    json!([
+                        {"qname": "status", "typeRef": "{urn:test}StatusType", "use": "required"},
+                        {"qname": "note", "typeRef": XS_STRING, "use": "optional"}
+                    ]),
+                ),
+                "{urn:test}NameType": simple("string", json!({"minLength": 2, "maxLength": 20})),
+                "{urn:test}StatusType": simple("string", json!({"enumeration": ["available", "sold"]})),
+            }),
+        )
+    }
+
+    #[test]
+    fn a_conforming_pet_passes_and_an_undeclared_root_is_refused() {
+        let pet = pet();
+        assert!(payload_accepts(
+            &pet,
+            r#"<tns:Pet xmlns:tns="urn:test" status="available"><tns:id>1</tns:id><tns:name>Rex</tns:name></tns:Pet>"#
+        ));
+        assert!(!payload_accepts(&pet, r#"<tns:Cat xmlns:tns="urn:test"/>"#));
+    }
+
+    #[test]
+    fn sequence_order_and_cardinality_are_enforced() {
+        let pet = pet();
+        let swapped = r#"<tns:Pet xmlns:tns="urn:test" status="sold"><tns:name>Rex</tns:name><tns:id>1</tns:id></tns:Pet>"#;
+        let missing = r#"<tns:Pet xmlns:tns="urn:test" status="sold"><tns:id>1</tns:id></tns:Pet>"#;
+        let repeated = r#"<tns:Pet xmlns:tns="urn:test" status="sold"><tns:id>1</tns:id><tns:name>Rex</tns:name><tns:photo>a</tns:photo><tns:photo>b</tns:photo></tns:Pet>"#;
+        let too_many = r#"<tns:Pet xmlns:tns="urn:test" status="sold"><tns:id>1</tns:id><tns:name>Rex</tns:name><tns:tag>a</tns:tag><tns:tag>b</tns:tag></tns:Pet>"#;
+        assert!(!payload_accepts(&pet, swapped));
+        assert!(!payload_accepts(&pet, missing));
+        assert!(payload_accepts(&pet, repeated));
+        assert!(!payload_accepts(&pet, too_many));
+    }
+
+    #[test]
+    fn simple_type_facets_and_lexical_forms_are_reported_against_the_element() {
+        let pet = pet();
+        let short = r#"<tns:Pet xmlns:tns="urn:test" status="sold"><tns:id>1</tns:id><tns:name>R</tns:name></tns:Pet>"#;
+        let bad_int = r#"<tns:Pet xmlns:tns="urn:test" status="sold"><tns:id>x</tns:id><tns:name>Rex</tns:name></tns:Pet>"#;
+        assert!(!payload_accepts(&pet, short));
+        assert!(!payload_accepts(&pet, bad_int));
+        assert_eq!(first(&pet, &envelope(short)).1, "minLength");
+        assert_eq!(first(&pet, &envelope(bad_int)).1, "type");
+    }
+
+    #[test]
+    fn required_enumerated_and_undeclared_attributes_are_each_refused() {
+        let pet = pet();
+        let body = "<tns:id>1</tns:id><tns:name>Rex</tns:name>";
+        assert!(payload_accepts(
+            &pet,
+            &format!(r#"<tns:Pet xmlns:tns="urn:test" status="available">{body}</tns:Pet>"#)
+        ));
+        assert!(!payload_accepts(
+            &pet,
+            &format!(r#"<tns:Pet xmlns:tns="urn:test">{body}</tns:Pet>"#)
+        ));
+        assert!(!payload_accepts(
+            &pet,
+            &format!(r#"<tns:Pet xmlns:tns="urn:test" status="gone">{body}</tns:Pet>"#)
+        ));
+        assert!(!payload_accepts(
+            &pet,
+            &format!(
+                r#"<tns:Pet xmlns:tns="urn:test" status="available" colour="red">{body}</tns:Pet>"#
+            )
+        ));
+    }
+
+    #[test]
+    fn a_choice_takes_one_branch_once() {
+        let payment = document(
+            "{urn:test}Payment",
+            "{urn:test}PaymentType",
+            json!({
+                "{urn:test}PaymentType": complex(
+                    group("choice", 1, 1, vec![
+                        slot(1, 1, element("{urn:test}card", XS_STRING)),
+                        slot(1, 1, element("{urn:test}iban", XS_STRING)),
+                    ]),
+                    json!([]),
+                ),
+            }),
+        );
+        assert!(payload_accepts(
+            &payment,
+            r#"<tns:Payment xmlns:tns="urn:test"><tns:iban>X</tns:iban></tns:Payment>"#
+        ));
+        assert!(!payload_accepts(
+            &payment,
+            r#"<tns:Payment xmlns:tns="urn:test"><tns:cash>X</tns:cash></tns:Payment>"#
+        ));
+        assert!(!payload_accepts(
+            &payment,
+            r#"<tns:Payment xmlns:tns="urn:test"><tns:card>A</tns:card><tns:iban>B</tns:iban></tns:Payment>"#
+        ));
+    }
+
+    #[test]
+    fn an_all_group_is_unordered_but_every_member_is_required() {
+        let order = document(
+            "{urn:test}Order",
+            "{urn:test}OrderType",
+            json!({
+                "{urn:test}OrderType": complex(
+                    group("all", 1, 1, vec![
+                        slot(1, 1, element("{urn:test}a", XS_STRING)),
+                        slot(1, 1, element("{urn:test}b", XS_STRING)),
+                    ]),
+                    json!([]),
+                ),
+            }),
+        );
+        assert!(payload_accepts(
+            &order,
+            r#"<tns:Order xmlns:tns="urn:test"><tns:b>1</tns:b><tns:a>2</tns:a></tns:Order>"#
+        ));
+        assert!(!payload_accepts(
+            &order,
+            r#"<tns:Order xmlns:tns="urn:test"><tns:b>1</tns:b></tns:Order>"#
+        ));
+    }
+
+    #[test]
+    fn an_extension_is_the_base_model_then_the_derived_one() {
+        let dog = document(
+            "{urn:test}Dog",
+            "{urn:test}DogType",
+            json!({
+                "{urn:test}DogType": complex(
+                    group("sequence", 1, 1, vec![
+                        slot(1, 1, element("{urn:test}id", XS_INT)),
+                        slot(1, 1, element("{urn:test}breed", XS_STRING)),
+                    ]),
+                    json!([{"qname": "kind", "typeRef": XS_STRING, "use": "optional"}]),
+                ),
+            }),
+        );
+        assert!(payload_accepts(
+            &dog,
+            r#"<tns:Dog xmlns:tns="urn:test" kind="pet"><tns:id>1</tns:id><tns:breed>lab</tns:breed></tns:Dog>"#
+        ));
+        assert!(!payload_accepts(
+            &dog,
+            r#"<tns:Dog xmlns:tns="urn:test"><tns:breed>lab</tns:breed></tns:Dog>"#
+        ));
+    }
+
+    #[test]
+    fn simple_content_is_text_of_a_simple_type_plus_attributes() {
+        let price = document(
+            "{urn:test}Price",
+            "{urn:test}PriceType",
+            json!({
+                "{urn:test}PriceType": {
+                    "kind": "complex",
+                    "particle": null,
+                    "textTypeRef": XS_DECIMAL,
+                    "attributes": [{"qname": "currency", "typeRef": XS_STRING, "use": "required"}]
+                }
+            }),
+        );
+        assert!(payload_accepts(
+            &price,
+            r#"<tns:Price xmlns:tns="urn:test" currency="CZK">10.50</tns:Price>"#
+        ));
+        assert!(!payload_accepts(
+            &price,
+            r#"<tns:Price xmlns:tns="urn:test" currency="CZK">ten</tns:Price>"#
+        ));
+        assert!(!payload_accepts(
+            &price,
+            r#"<tns:Price xmlns:tns="urn:test">10</tns:Price>"#
+        ));
+    }
+
+    #[test]
+    fn nil_is_accepted_only_on_a_nillable_element() {
+        let boxed = document(
+            "{urn:test}Box",
+            "{urn:test}BoxType",
+            json!({
+                "{urn:test}BoxType": complex(
+                    group("sequence", 1, 1, vec![
+                        json!({"kind": "element", "min": 1, "max": 1, "decl": {
+                            "qname": "{urn:test}maybe", "typeRef": XS_STRING, "nillable": true
+                        }}),
+                        slot(1, 1, element("{urn:test}always", XS_STRING)),
+                    ]),
+                    json!([]),
+                ),
+            }),
+        );
+        let namespaces = format!(r#"xmlns:tns="urn:test" xmlns:xsi="{XSI}""#);
+        assert!(payload_accepts(
+            &boxed,
+            &format!(
+                r#"<tns:Box {namespaces}><tns:maybe xsi:nil="true"/><tns:always>x</tns:always></tns:Box>"#
+            )
+        ));
+        let refused = format!(
+            r#"<tns:Box {namespaces}><tns:maybe>a</tns:maybe><tns:always xsi:nil="true"/></tns:Box>"#
+        );
+        assert!(!payload_accepts(&boxed, &refused));
+        assert_eq!(first(&boxed, &envelope(&refused)).1, "nillable");
+    }
+
+    #[test]
+    fn unqualified_local_elements_are_in_no_namespace() {
+        let req = document(
+            "{urn:test}Req",
+            "{urn:test}ReqType",
+            json!({
+                "{urn:test}ReqType": complex(
+                    group("sequence", 1, 1, vec![slot(1, 1, element("id", XS_INT))]),
+                    json!([]),
+                ),
+            }),
+        );
+        assert!(payload_accepts(
+            &req,
+            r#"<tns:Req xmlns:tns="urn:test"><id>1</id></tns:Req>"#
+        ));
+        assert!(!payload_accepts(
+            &req,
+            r#"<tns:Req xmlns:tns="urn:test"><tns:id>1</tns:id></tns:Req>"#
+        ));
+    }
+
+    #[test]
+    fn a_union_accepts_a_member_and_reports_when_none_matches() {
+        let reference = document(
+            "{urn:test}Ref",
+            "{urn:test}RefType",
+            json!({
+                "{urn:test}RefType": {
+                    "kind": "simple", "builtin": "", "variety": "union", "facets": {},
+                    "memberRefs": [XS_INT, XS_DATE]
+                }
+            }),
+        );
+        assert!(payload_accepts(
+            &reference,
+            r#"<tns:Ref xmlns:tns="urn:test">7</tns:Ref>"#
+        ));
+        assert!(payload_accepts(
+            &reference,
+            r#"<tns:Ref xmlns:tns="urn:test">2026-09-01</tns:Ref>"#
+        ));
+        let refused = r#"<tns:Ref xmlns:tns="urn:test">nope</tns:Ref>"#;
+        assert!(!payload_accepts(&reference, refused));
+        assert_eq!(first(&reference, &envelope(refused)).1, "union");
+    }
+
+    #[test]
+    fn a_list_validates_every_item() {
+        let ids = document(
+            "{urn:test}Ids",
+            "{urn:test}IdList",
+            json!({
+                "{urn:test}IdList": {"kind": "simple", "builtin": "", "variety": "list", "facets": {}, "itemRef": XS_INT}
+            }),
+        );
+        assert!(payload_accepts(
+            &ids,
+            r#"<tns:Ids xmlns:tns="urn:test">1 2 3</tns:Ids>"#
+        ));
+        assert!(!payload_accepts(
+            &ids,
+            r#"<tns:Ids xmlns:tns="urn:test">1 x 3</tns:Ids>"#
+        ));
+    }
+
+    #[test]
+    fn a_pattern_facet_is_matched_anchored() {
+        let vin = document(
+            "{urn:test}Vin",
+            "{urn:test}VinType",
+            json!({
+                "{urn:test}VinType": simple("string", json!({"patterns": ["^(?:[A-Z0-9]{5})$"]}))
+            }),
+        );
+        assert!(payload_accepts(
+            &vin,
+            r#"<tns:Vin xmlns:tns="urn:test">ABC12</tns:Vin>"#
+        ));
+        assert!(!payload_accepts(
+            &vin,
+            r#"<tns:Vin xmlns:tns="urn:test">xxABC12xx</tns:Vin>"#
+        ));
+    }
+
+    #[test]
+    fn a_document_type_declaration_is_refused_before_the_schema_is_consulted() {
+        let pet = pet();
+        let hostile = format!(
+            r#"<!DOCTYPE x [<!ENTITY e "boom">]><s:Envelope xmlns:s="{SOAP11}"><s:Body><tns:Pet xmlns:tns="urn:test"/></s:Body></s:Envelope>"#
+        );
+        assert!(!accepts(&pet, &hostile));
+    }
+}

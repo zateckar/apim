@@ -461,6 +461,7 @@ exchange upstream.
 
 - **WHEN** a route requires a subscription key
 - **THEN** an absent or unknown key SHALL return 401 and a key for another product SHALL return 403
+- **AND** each refusal's `detail` SHALL carry the sentence the Bun gateway writes: the 401 names the header or query parameter the key goes in, and the 403 says the product does not contain this API
 - **AND** a valid key's header or all occurrences of its query parameter, and the Authorization header,
   SHALL be removed before proxying unless
   the policy explicitly allows forwarding credentials
@@ -791,7 +792,7 @@ SHALL bound all attempts.
 - **GIVEN** an origin in a pool or behind a circuit breaker
 - **WHEN** the exchange deadline passes before the origin returns response headers
 - **THEN** the gateway SHALL count the attempt as a failure of that origin's circuit breaker
-- **AND** it SHALL NOT start another attempt and SHALL answer `504`
+- **AND** it SHALL NOT start another attempt and SHALL answer `504` whose detail names the time budget in milliseconds, as the Bun gateway does
 
 ### Requirement: Announce a deprecated route on each response
 
@@ -886,7 +887,7 @@ Routes in one active snapshot SHALL share a JWKS cache by registered issuer.
 #### Scenario: A request path the gateway refuses to route
 
 - **WHEN** a request path contains an empty segment (`//`), a dot segment (`.` or `..`), or an encoded dot segment (`%2e`, `.%2e`, `%2e.`, `%2e%2e`, in any case)
-- **THEN** the gateway SHALL answer `400` with the title "Unsupported path encoding" and call no backend
+- **THEN** the gateway SHALL answer `400` with the detail "Unsupported path encoding" and call no backend
 - **AND** the gateway SHALL do so before it matches a route, so no route's policy is applied to a path it would have to normalise
 
 #### Scenario: A compressed request body reaches a single-endpoint route

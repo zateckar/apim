@@ -16,7 +16,7 @@
 use crate::*;
 use hyper::{header::AUTHORIZATION, server::conn::http1};
 use sha2::{Digest, Sha256};
-use std::{convert::Infallible, net::SocketAddr, sync::Mutex, time::Instant};
+use std::{collections::HashMap, convert::Infallible, net::SocketAddr, sync::Mutex, time::Instant};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -110,7 +110,7 @@ impl TestGateway {
             identity: IdentityTransport::new(None),
             counters: Arc::default(),
             streams: Arc::default(),
-            stream_access: watch::channel(streaming::Access::default()).0,
+            stream_access: watch::channel(crate::streaming::Access::default()).0,
             serving_from_cache: AtomicBool::new(false),
             failures: std::array::from_fn(|_| AtomicUsize::new(0)),
             warning: Arc::default(),
@@ -141,8 +141,8 @@ struct FakeState {
     phase: usize,
     refusal: Option<(u16, String, String)>,
     polls: Vec<Value>,
-    /// The stored text of each artifact, by digest, as the control plane serves it.
-    artifacts: std::collections::HashMap<String, String>,
+    /// Bundles served at `GET /api/gateway/artifacts/<digest>`, by digest. See `serve_artifact`.
+    artifacts: HashMap<String, Bytes>,
 }
 
 impl FakeControl {
@@ -218,10 +218,9 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
         return response(Status::UNAUTHORIZED, "application/json", "{}".into());
     }
     if let Some(digest) = request.uri().path().strip_prefix("/api/gateway/artifacts/") {
-        // Served as stored: the gateway checks the digest of these exact bytes.
         let state = state.lock().unwrap();
         return match state.artifacts.get(digest) {
-            Some(text) => response(Status::OK, "application/json", text.clone().into()),
+            Some(bytes) => response(Status::OK, "application/json", bytes.clone()),
             None => response(Status::NOT_FOUND, "application/json", "{}".into()),
         };
     }
@@ -682,6 +681,367 @@ impl Plane {
     }
 }
 
+// --------------------------------------------------------------------------------------------------
+// Streams, gated origins and pools: the helpers the streaming, concurrency, backends and shutdown
+// families share. Appended here so the families do not edit the same lines.
+
+use futures_util::{SinkExt, StreamExt, stream::poll_fn};
+use http_body_util::{BodyExt, StreamBody};
+use hyper::{body::Frame, body::Incoming, upgrade};
+use hyper_util::rt::TokioIo;
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration as StdDuration,
+};
+use time::OffsetDateTime;
+use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Message, handshake::derive_accept_key, protocol::Role},
+};
+
+/// Rewrites a fixture whose pools name several local origins. Each `placeholder` is a URL the bun
+/// producer wrote (for example `http://127.0.0.1:1/a`), and is replaced by the origin it is paired
+/// with; the rest of the document is re-sealed as [`fixture`] does.
+pub(crate) fn fixture_origins(text: &str, origins: &[(&str, SocketAddr)]) -> Value {
+    let mut text = text.to_owned();
+    for (placeholder, origin) in origins {
+        // The closing quote is part of the match, so `:1/a` cannot also rewrite `:1/ab`.
+        text = text.replace(&format!("{placeholder}\""), &format!("http://{origin}\""));
+    }
+    sealed(serde_json::from_str(&text).expect("a fixture is JSON"))
+}
+
+/// A plane over documents the caller has already loaded (see [`fixture_origins`]); [`Plane::start`]
+/// is this with every origin the same.
+pub(crate) async fn plane_of(documents: Vec<Value>) -> Plane {
+    let fake = FakeControl::start(documents.clone()).await;
+    let gateway = test_gateway("data-plane").build_arc();
+    let control = fake.control("data-plane").with_status(gateway.poll.clone());
+    let (address, listener) = listen(gateway.clone()).await;
+    Plane {
+        gateway,
+        control: Some(control),
+        fake,
+        address,
+        documents,
+        _listener: listener,
+    }
+}
+
+/// The writing end of a streamed body: each `send` is one chunk, `fail` breaks the stream, and
+/// dropping the feed ends it cleanly.
+pub(crate) struct Feed(mpsc::UnboundedSender<Result<Frame<Bytes>, BoxError>>);
+
+impl Feed {
+    pub(crate) fn send(&self, text: &str) {
+        let _ = self
+            .0
+            .send(Ok(Frame::data(Bytes::copy_from_slice(text.as_bytes()))));
+    }
+
+    pub(crate) fn fail(&self) {
+        let _ = self.0.send(Err("the origin stopped mid-stream".into()));
+    }
+}
+
+/// A response body a test writes by hand, with the feed that writes it.
+pub(crate) fn feed() -> (Feed, Body) {
+    let (sender, mut receiver) = mpsc::unbounded_channel::<Result<Frame<Bytes>, BoxError>>();
+    let stream = poll_fn(move |cx| receiver.poll_recv(cx));
+    (Feed(sender), StreamBody::new(stream).boxed_unsync())
+}
+
+/// What a [`ScriptedOrigin`] answers to one request.
+pub(crate) enum Scripted {
+    /// A fixed answer: status, content type and body.
+    Fixed(Status, &'static str, Bytes),
+    /// A streamed answer with this content type; the body is written by its [`Feed`].
+    Stream(&'static str, Body),
+}
+
+/// An origin that answers its requests in the order of `script`, and counts them. Once the script
+/// is spent it answers 500, so an extra request is a visible failure rather than a hang.
+pub(crate) struct ScriptedOrigin {
+    pub(crate) addr: SocketAddr,
+    calls: Arc<AtomicUsize>,
+    _server: tokio::task::JoinHandle<()>,
+}
+
+impl ScriptedOrigin {
+    pub(crate) async fn start(script: Vec<Scripted>) -> Self {
+        let script = Arc::new(Mutex::new(VecDeque::from(script)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (addr, server) = local_http({
+            let (script, calls) = (script.clone(), calls.clone());
+            move |request: Request<Incoming>, _| {
+                let (script, calls) = (script.clone(), calls.clone());
+                async move {
+                    let mut body = request.into_body();
+                    let _ = collect(&mut body, 8 << 20, true).await;
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    // The guard is a temporary of this statement, so it is not held across an await.
+                    let next = script.lock().unwrap().pop_front();
+                    match next {
+                        Some(Scripted::Stream(media, stream)) => {
+                            let mut reply = Response::new(stream);
+                            reply.headers_mut().insert(
+                                hyper::header::CONTENT_TYPE,
+                                HeaderValue::from_static(media),
+                            );
+                            reply
+                        }
+                        Some(Scripted::Fixed(status, media, bytes)) => {
+                            response(status, media, bytes)
+                        }
+                        None => response(
+                            Status::INTERNAL_SERVER_ERROR,
+                            "text/plain",
+                            Bytes::from_static(b"script spent"),
+                        ),
+                    }
+                }
+            }
+        })
+        .await;
+        Self {
+            addr,
+            calls,
+            _server: server,
+        }
+    }
+
+    pub(crate) fn calls(&self) -> usize {
+        self.calls.load(Ordering::Relaxed)
+    }
+}
+
+/// An origin that answers `/fast` at once and holds every other request until `gate` is set to
+/// true, so a test keeps requests in flight for as long as it needs and releases them on purpose.
+pub(crate) struct GatedOrigin {
+    pub(crate) addr: SocketAddr,
+    /// Requests that reached the origin, held or answered.
+    pub(crate) seen: Arc<AtomicUsize>,
+    _server: tokio::task::JoinHandle<()>,
+}
+
+pub(crate) async fn gated_origin(gate: watch::Receiver<bool>) -> GatedOrigin {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let (addr, server) = local_http({
+        let seen = seen.clone();
+        move |request: Request<Incoming>, _| {
+            let (mut gate, seen) = (gate.clone(), seen.clone());
+            async move {
+                seen.fetch_add(1, Ordering::Relaxed);
+                let fast = request.uri().path().contains("/fast");
+                if !fast {
+                    let _ = gate.wait_for(|open| *open).await;
+                }
+                let answer = if fast {
+                    json!({"fast": true})
+                } else {
+                    json!({"slow": true})
+                };
+                response(Status::OK, "application/json", answer.to_string().into())
+            }
+        }
+    })
+    .await;
+    GatedOrigin {
+        addr,
+        seen,
+        _server: server,
+    }
+}
+
+/// A WebSocket origin: it accepts HTTP/1.1 upgrades, echoes each text message with an `echo:`
+/// prefix, and records every upgrade request's headers and every message it received. With a
+/// `stall` gate, it holds each upgrade until the gate is set to true.
+pub(crate) struct WsOrigin {
+    pub(crate) addr: SocketAddr,
+    pub(crate) upgrades: Arc<Mutex<Vec<HeaderMap>>>,
+    pub(crate) received: Arc<Mutex<Vec<String>>>,
+    _server: tokio::task::JoinHandle<()>,
+}
+
+pub(crate) async fn ws_origin(stall: Option<watch::Receiver<bool>>) -> WsOrigin {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upgrades = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let server = tokio::spawn({
+        let (upgrades, received) = (upgrades.clone(), received.clone());
+        async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let (upgrades, received, stall) =
+                    (upgrades.clone(), received.clone(), stall.clone());
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+                        let (upgrades, received, stall) =
+                            (upgrades.clone(), received.clone(), stall.clone());
+                        async move {
+                            Ok::<_, Infallible>(ws_answer(request, upgrades, received, stall).await)
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .with_upgrades()
+                        .await;
+                });
+            }
+        }
+    });
+    WsOrigin {
+        addr,
+        upgrades,
+        received,
+        _server: server,
+    }
+}
+
+async fn ws_answer(
+    request: Request<Incoming>,
+    upgrades: Arc<Mutex<Vec<HeaderMap>>>,
+    received: Arc<Mutex<Vec<String>>>,
+    stall: Option<watch::Receiver<bool>>,
+) -> Response<Body> {
+    upgrades.lock().unwrap().push(request.headers().clone());
+    let Some(key) = request.headers().get("sec-websocket-key").cloned() else {
+        return response(Status::BAD_REQUEST, "text/plain", Bytes::new());
+    };
+    if let Some(mut gate) = stall {
+        let _ = gate.wait_for(|open| *open).await;
+    }
+    let accept = derive_accept_key(key.as_bytes());
+    let on_upgrade = upgrade::on(request);
+    tokio::spawn(async move {
+        let Ok(upgraded) = on_upgrade.await else {
+            return;
+        };
+        let mut socket =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
+        while let Some(Ok(message)) = socket.next().await {
+            if let Message::Text(text) = message {
+                received.lock().unwrap().push(text.to_string());
+                if socket
+                    .send(Message::Text(format!("echo:{text}").into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+    let mut reply = Response::new(full(Bytes::new()));
+    *reply.status_mut() = Status::SWITCHING_PROTOCOLS;
+    reply.headers_mut().insert(
+        hyper::header::UPGRADE,
+        HeaderValue::from_static("websocket"),
+    );
+    reply.headers_mut().insert(
+        hyper::header::CONNECTION,
+        HeaderValue::from_static("upgrade"),
+    );
+    reply.headers_mut().insert(
+        "sec-websocket-accept",
+        HeaderValue::from_str(&accept).expect("an accept key is a header value"),
+    );
+    reply
+}
+
+/// A WebSocket client through the gateway. A refused upgrade is the `Err`, with the answer inside.
+pub(crate) async fn ws_connect(
+    address: SocketAddr,
+    path: &str,
+) -> Result<WebSocketStream<TcpStream>, tokio_tungstenite::tungstenite::Error> {
+    let socket = TcpStream::connect(address).await.unwrap();
+    let (stream, _) =
+        tokio_tungstenite::client_async(format!("ws://{address}{path}"), socket).await?;
+    Ok(stream)
+}
+
+/// A request whose answer is read as it arrives: the body comes back unread.
+pub(crate) async fn open(
+    address: SocketAddr,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Response<Incoming> {
+    let mut request = Request::builder()
+        .method("GET")
+        .uri(format!("http://{address}{path}"));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    client()
+        .request(request.body(full(Bytes::new())).unwrap())
+        .await
+        .unwrap()
+}
+
+/// One step of a streamed answer, as a test reads it.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Chunk {
+    Data(String),
+    End,
+    Broken,
+}
+
+/// The next chunk of a streamed answer. Waits up to three seconds, then fails the test.
+pub(crate) async fn chunk_of(body: &mut Incoming) -> Chunk {
+    match tokio::time::timeout(StdDuration::from_secs(3), body.frame()).await {
+        Err(_) => panic!("no chunk within 3 s"),
+        Ok(None) => Chunk::End,
+        Ok(Some(Err(_))) => Chunk::Broken,
+        Ok(Some(Ok(frame))) => Chunk::Data(
+            String::from_utf8_lossy(&frame.into_data().unwrap_or_default()).into_owned(),
+        ),
+    }
+}
+
+/// Every telemetry series with this outcome. The report is taken a couple of minutes ahead, so the
+/// current minute is sealed and included, as a poll a few minutes later would include it.
+pub(crate) fn series_with(gateway: &Gateway, outcome: &str) -> Vec<Value> {
+    let at = OffsetDateTime::now_utc() + StdDuration::from_secs(180);
+    let report = gateway.telemetry.report(at, 64, 1 << 20);
+    report.value["windows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|window| window["series"].as_array().cloned().unwrap_or_default())
+        .filter(|series| series["outcome"] == outcome)
+        .collect()
+}
+
+impl FakeControl {
+    /// Serves `bytes` at `GET /api/gateway/artifacts/<digest>`, under the digest they hash to, as the
+    /// control plane serves a stored bundle. Returns that digest, which is the one a document names.
+    pub(crate) fn serve_artifact(&self, bytes: &'static [u8]) -> String {
+        let digest = format!("sha256:{:x}", Sha256::digest(bytes));
+        self.state
+            .lock()
+            .unwrap()
+            .artifacts
+            .insert(digest.clone(), Bytes::from_static(bytes));
+        digest
+    }
+}
+
+/// A [`Plane`] whose control plane also serves `artifacts` (each a bundle the bun producer wrote,
+/// included with `include_bytes!`), so the gateway can fetch and verify what its documents name.
+pub(crate) async fn plane_with_artifacts(
+    texts: &[&str],
+    artifacts: &[&'static [u8]],
+    backend: SocketAddr,
+) -> Plane {
+    let plane = Plane::start(texts, backend).await;
+    for bytes in artifacts {
+        plane.fake.serve_artifact(bytes);
+    }
+    plane
+}
+
 impl Backend {
     /// A backend whose answer is a whole response, for the cases that shape one: headers of its own, a
     /// compressed body, a stream that fails or never ends. [`Backend::start`] answers with one status,
@@ -767,8 +1127,9 @@ pub(crate) async fn listen_as(gateway: Arc<Gateway>, peer: std::net::IpAddr) -> 
 }
 
 impl FakeControl {
-    /// The artifacts this control plane serves, by digest, as their stored text. A digest it does not
-    /// hold is a 404, as the control plane answers one it does not store.
+    /// The artifacts this control plane serves, by digest, as their stored text: the JSON object a
+    /// fixture writes. A digest it does not hold is a 404, as the control plane answers one it does not
+    /// store. Replaces what [`FakeControl::serve_artifact`] has served before.
     pub(crate) fn serve_artifacts(&self, artifacts: &Value) {
         let mut state = self.state.lock().unwrap();
         state.artifacts = artifacts
@@ -778,7 +1139,7 @@ impl FakeControl {
             .map(|(digest, text)| {
                 (
                     digest.clone(),
-                    text.as_str().expect("artifact text").to_owned(),
+                    Bytes::from(text.as_str().expect("artifact text").to_owned()),
                 )
             })
             .collect();

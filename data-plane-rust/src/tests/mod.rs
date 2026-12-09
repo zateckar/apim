@@ -1,10 +1,18 @@
+mod artifacts;
+mod backends;
+mod concurrency;
 mod credentials;
 mod data_plane;
 mod harness;
 mod kafka;
 mod migration;
 mod policies;
+mod shutdown;
+mod soap;
+mod streaming;
+mod validation;
 mod versioning;
+
 pub(crate) use harness::*;
 
 use super::*;
@@ -1677,7 +1685,7 @@ async fn gateway_serving(settings: Value, mut route: Value) -> SocketAddr {
         identity: IdentityTransport::new(None),
         counters: Arc::default(),
         streams: Arc::default(),
-        stream_access: watch::channel(streaming::Access::default()).0,
+        stream_access: watch::channel(crate::streaming::Access::default()).0,
         serving_from_cache: AtomicBool::new(false),
         failures: std::array::from_fn(|_| AtomicUsize::new(0)),
         warning: Arc::default(),

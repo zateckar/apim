@@ -126,8 +126,18 @@ Control-plane downtime SHALL never be a traffic outage.
 - GIVEN a poll that answers `401` or `403`
 - WHEN the instance receives it
 - THEN it SHALL stop serving
+- AND every request SHALL be answered `503` with a problem whose `detail` says the instance's token
+  was revoked by the control plane and that it is not serving traffic
 - AND this SHALL be distinguished from a revoked **subscription**, which simply leaves the
   configuration document
+
+#### Scenario: An instance has no configuration to serve
+
+- GIVEN no configuration has been applied and no cached configuration is held
+- WHEN a request arrives
+- THEN the gateway SHALL answer `503` with a problem whose `detail` says there is no gateway
+  configuration yet, because the control plane has not been reached and there is no cached config
+- AND the request SHALL NOT reach any backend
 
 ### Requirement: Gate activation on availability
 
@@ -1076,6 +1086,60 @@ whatever the caller put in it, and the log index is read by more people than the
   gateway generated is not the caller's data and is the only record of what went wrong
 - AND the same SHALL apply to every `5xx` the gateway itself produces
 
+### Requirement: Answer every gateway-written error in one shape
+
+Every refusal and failure the gateway writes itself, in the REST format, SHALL be a problem document
+with the same five fields, and the sentence a human reads SHALL say what was refused and why.
+
+#### Scenario: A refusal the gateway writes
+
+- GIVEN any `4xx` or `5xx` the gateway answers on its own account
+- WHEN the caller reads it
+- THEN the body SHALL carry `type` (`about:blank`), `title` (the status's word from the gateway's
+  table: "Unauthorized", "Not Found", "Payload Too Large", "Bad Gateway", and so on), `status`,
+  `detail` and `requestId`
+- AND `requestId` SHALL equal the `x-request-id` on the response
+
+#### Scenario: A caller with no key, a wrong key, or a key for another product
+
+- GIVEN a route that requires a subscription key
+- WHEN the key is absent, unknown or revoked, or it belongs to a product that does not contain the API
+- THEN the `401` detail SHALL name where the key goes, as the operator configured it (for example
+  "a subscription key is required in the X-Api-Key header", or the query parameter's name)
+- AND an unknown or revoked key's `401` SHALL say so, and a key for another product's `403` SHALL say
+  "this subscription's product does not contain this API"
+
+#### Scenario: No published route matches
+
+- GIVEN a host and path no published route matches
+- WHEN the request arrives
+- THEN the gateway SHALL answer `404` with the detail "no published route matches this host and path"
+
+#### Scenario: A body over its cap
+
+- GIVEN a request body larger than the cap that applies to its route
+- WHEN the gateway refuses it
+- THEN the `413` detail SHALL state the cap in bytes
+- AND a body that declared no length, and was cut while it was being read, SHALL say so with the words
+  "enforced while streaming"
+
+#### Scenario: A backend too slow, or unreachable
+
+- GIVEN a backend that does not answer within the operation's time budget, or cannot be reached
+- WHEN the gateway answers for it
+- THEN a timeout SHALL be a `504` whose detail names the budget in milliseconds ("the backend did not
+  respond within 60ms")
+- AND an unreachable backend SHALL be a `502` whose detail is "could not reach the backend" followed by
+  the transport's own reason
+- AND once a backend was tried, both SHALL carry the backend's origin as `backend`
+
+#### Scenario: The other error formats keep their shape
+
+- GIVEN a route whose error format is JSON-RPC or SOAP
+- WHEN the gateway refuses or fails a request on that route
+- THEN the answer SHALL keep that format's shape (a JSON-RPC error object, or a SOAP fault), with the
+  same sentence as its message or fault string and the same HTTP status
+
 ### Requirement: Correlate with W3C Trace Context
 
 #### Scenario: The caller sends a `traceparent`
@@ -1087,6 +1151,13 @@ whatever the caller put in it, and the log index is read by more people than the
   caller's span id SHALL be recorded as the parent
 - AND a `tracestate` SHALL be carried onward only on a continued trace, bounded to 512 bytes
 - AND the header sent to the backend SHALL name this gateway's span, not the caller's
+
+#### Scenario: Access logging is switched off
+
+- GIVEN the access log disabled on this gateway
+- WHEN a request carrying a `traceparent` is handled
+- THEN the backend SHALL still receive the continued trace with this hop's span, exactly as when the
+  log is on, because propagation does not depend on logging
 
 #### Scenario: The caller sends nothing, or something malformed
 

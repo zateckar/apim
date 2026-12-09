@@ -19,7 +19,6 @@ const PHASE3: &str = include_str!("../testdata/data_plane_phase3.json");
 const LIMITS: &str = include_str!("../testdata/data_plane_limits.json");
 
 #[tokio::test]
-#[ignore = "Rust's 401 answer carries no 'detail' string for a missing key; the status matches"]
 async fn no_key_and_an_unknown_key_are_401_problems_and_never_reach_the_backend() {
     let backend = Backend::echo().await;
     let mut plane = Plane::start(&[BASELINE], backend.addr).await;
@@ -67,7 +66,6 @@ async fn a_revoked_key_is_401_from_the_next_document_that_drops_it() {
 }
 
 #[tokio::test]
-#[ignore = "Rust's 403 for a product that does not contain the API has a different problem title; Bun's detail wording is not matched"]
 async fn a_valid_key_for_a_product_that_does_not_contain_this_api_is_403() {
     let backend = Backend::echo().await;
     let mut plane = Plane::start(&[BASELINE], backend.addr).await;
@@ -86,7 +84,6 @@ async fn a_valid_key_for_a_product_that_does_not_contain_this_api_is_403() {
 }
 
 #[tokio::test]
-#[ignore = "Rust's 404 is titled 'Route not found'; Bun says 'no published route matches'. The 404 matches"]
 async fn an_unknown_host_and_path_is_404() {
     let backend = Backend::echo().await;
     let mut plane = Plane::start(&[BASELINE], backend.addr).await;
@@ -261,7 +258,6 @@ async fn base_path_stripped_query_preserved_credentials_removed_forwarding_heade
 /// The other half of the test above: nothing asserted that everything else survives. A published API
 /// is a proxy for its backend, so an inbound header no rule mentions reaches it.
 #[tokio::test]
-#[ignore = "Rust forwards the caller's traceparent unchanged; Bun replaces the hop's parent id"]
 async fn a_header_no_rule_mentions_is_forwarded_and_the_gateways_own_headers_win() {
     let backend = Backend::echo().await;
     let mut plane = Plane::start(&[BASELINE], backend.addr).await;
@@ -392,7 +388,6 @@ async fn a_declared_content_length_over_the_cap_is_413_before_the_backend_is_tou
 }
 
 #[tokio::test]
-#[ignore = "Rust's 413 for a chunked body does not say 'while streaming' (Bun does); the status matches"]
 async fn a_body_with_no_declared_length_is_capped_while_streaming() {
     let backend = Backend::echo().await;
     let mut plane = Plane::start(&[LIMITS], backend.addr).await;
@@ -418,7 +413,6 @@ async fn a_body_with_no_declared_length_is_capped_while_streaming() {
 }
 
 #[tokio::test]
-#[ignore = "Rust's 504 and 502 problems are titled 'Gateway Timeout' and 'Bad Gateway' with no budget in the detail; Bun names the 60ms budget"]
 async fn a_slow_backend_is_504_and_an_unreachable_one_is_502() {
     let backend = Backend::start(|seen| {
         let delay = if seen.target.starts_with("/slow") {
@@ -446,9 +440,21 @@ async fn a_slow_backend_is_504_and_an_unreachable_one_is_502() {
             .is_some_and(|detail| detail.contains("60ms"))
     );
 
+    // Once a backend was tried, both failures name its origin, as Bun's body does.
+    assert!(
+        timed_out.json()["backend"]
+            .as_str()
+            .is_some_and(|origin| origin.starts_with("http://127.0.0.1:"))
+    );
+
     let gone = fixture_key("gone");
     let unreachable = plane.get("/gone/x", &[("X-Api-Key", &gone)]).await;
     assert_eq!(unreachable.status, StatusCode::BAD_GATEWAY);
+    assert!(
+        unreachable.json()["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.starts_with("could not reach the backend: "))
+    );
 }
 
 #[tokio::test]
@@ -582,7 +588,6 @@ async fn fail_static_a_restarted_instance_serves_from_the_cache_with_the_control
 }
 
 #[tokio::test]
-#[ignore = "Rust answers 'Gateway is not ready' (503) once the token is revoked; Bun says 'revoked'. The 503 matches"]
 async fn a_revoked_instance_token_fails_closed_every_request_becomes_503() {
     let backend = Backend::echo().await;
     let mut plane = Plane::start(&[BASELINE], backend.addr).await;
@@ -783,7 +788,6 @@ async fn http_1_0_probes_without_a_host_pass_through_the_real_listener() {
 }
 
 #[tokio::test]
-#[ignore = "Rust answers 'Gateway is not ready' (503) with no configuration; Bun says 'no gateway configuration'. The 503 matches"]
 async fn with_no_config_and_no_cache_every_request_is_503_rather_than_a_wrong_answer() {
     let gateway = test_gateway("data-plane").build_arc();
     let mut control = Control::new(
@@ -931,4 +935,95 @@ async fn the_first_poll_the_gateway_sends_is_the_one_the_control_plane_replays()
     let polls = plane.fake.polls();
     assert_eq!(polls.len(), 1);
     check_poll_report("poll_report", &polls[0]);
+}
+
+/// Bun's problem body (`data-plane/src/respond.ts`): every problem the gateway writes carries the same
+/// five fields, the title is the status's word from Bun's table, and the `requestId` in the body is the
+/// one on the response.
+#[tokio::test]
+async fn every_gateway_problem_carries_type_title_status_detail_and_the_request_id() {
+    let backend = Backend::echo().await;
+    let mut plane = Plane::start(&[BASELINE], backend.addr).await;
+    assert!(plane.poll().await.unwrap());
+
+    let no_route = plane.get("/nothing/here", &[]).await;
+    let no_key = plane.get("/petstore/store/inventory", &[]).await;
+    for (response, status, title) in [
+        (&no_route, 404, "Not Found"),
+        (&no_key, 401, "Unauthorized"),
+    ] {
+        let body = response.json();
+        assert_eq!(body["type"], "about:blank");
+        assert_eq!(body["title"], title);
+        assert_eq!(body["status"], status);
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|detail| !detail.is_empty())
+        );
+        assert!(body["requestId"].as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(body["requestId"].as_str(), response.header("x-request-id"));
+    }
+    // Bun names the header the key goes in, as the operator wrote it.
+    assert!(
+        no_key.json()["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("X-Api-Key header"))
+    );
+}
+
+/// Bun's trace rules (`data-plane/src/trace.ts`): a continued trace keeps its id and gets a fresh span
+/// for this hop; `tracestate` travels only with a trace that was continued; and a `traceparent` this
+/// gateway cannot use starts a new trace rather than being repaired into one.
+#[tokio::test]
+async fn a_trace_is_continued_with_a_fresh_span_and_tracestate_only_with_it() {
+    let backend = Backend::echo().await;
+    let mut plane = Plane::start(&[BASELINE], backend.addr).await;
+    assert!(plane.poll().await.unwrap());
+    let held = fixture_key("forward");
+    let trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let caller_span = "00f067aa0ba902b7";
+
+    plane
+        .get(
+            "/forward/x",
+            &[
+                ("X-Api-Key", &held),
+                ("traceparent", &format!("00-{trace}-{caller_span}-01")),
+                ("tracestate", "vendor=1"),
+            ],
+        )
+        .await;
+    let continued = backend.requests().remove(0);
+    let forwarded = continued.header("traceparent").unwrap_or_default();
+    let fields: Vec<&str> = forwarded.split('-').collect();
+    assert_eq!(fields.len(), 4, "{forwarded}");
+    assert_eq!(fields[0], "00");
+    assert_eq!(fields[1], trace);
+    assert_eq!(fields[2].len(), 16);
+    assert_ne!(
+        fields[2], caller_span,
+        "the hop must name itself as the parent"
+    );
+    assert_eq!(fields[3], "01");
+    assert_eq!(continued.header("tracestate"), Some("vendor=1"));
+
+    // Version 01 is not understood, so the trace starts here: a new id, and no vendor state.
+    plane
+        .get(
+            "/forward/x",
+            &[
+                ("X-Api-Key", &held),
+                ("traceparent", &format!("01-{trace}-{caller_span}-01")),
+                ("tracestate", "vendor=1"),
+            ],
+        )
+        .await;
+    let started = backend.requests().pop().unwrap();
+    let forwarded = started.header("traceparent").unwrap_or_default();
+    assert!(
+        forwarded.starts_with("00-") && !forwarded.contains(trace),
+        "{forwarded}"
+    );
+    assert!(started.header("tracestate").is_none());
 }

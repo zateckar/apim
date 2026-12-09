@@ -157,3 +157,223 @@ async fn a_token_the_provider_cannot_issue_is_refused_in_bun_words() {
         Ok(_) => panic!("a provider the configuration does not hold issues no token"),
     }
 }
+
+/// Hardening (qualification spec, "Strip caller forwarding and certificate headers"): a `Forwarded` header and any
+/// `X-Client-Cert-*` header a caller sends are removed before the origin sees the request, from a plain client
+/// and from a trusted proxy alike. A trusted proxy's certificate assertion is read for `auth.mtls` and is not
+/// passed on, so the origin never reads a certificate the gateway did not verify itself.
+#[tokio::test]
+async fn a_callers_forwarded_and_client_certificate_headers_never_reach_the_backend() {
+    let backend = Backend::echo().await;
+    let mut plane = Plane::start_configured(&[BASELINE], backend.addr, |gateway| {
+        gateway.trusted_proxies = vec!["10.0.0.0/8".parse().unwrap()];
+    })
+    .await;
+    assert!(plane.poll().await.unwrap());
+    let key = fixture_key("petstore");
+    let headers = [
+        ("X-Api-Key", key.as_str()),
+        ("Forwarded", "for=198.51.100.7;proto=https"),
+        ("X-Client-Cert-Subject-Dn", "CN=Mallory"),
+        ("X-Client-Cert-Verify", "SUCCESS"),
+    ];
+    assert_eq!(
+        plane
+            .get("/petstore/store/inventory", &headers)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let proxy = listen_as(plane.gateway.clone(), "10.1.2.3".parse().unwrap()).await;
+    assert_eq!(
+        get(proxy, "/petstore/store/inventory", &headers)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let seen = backend.requests();
+    assert_eq!(seen.len(), 2);
+    for request in &seen {
+        assert!(request.header("forwarded").is_none());
+        assert!(
+            request
+                .headers
+                .keys()
+                .all(|name| !name.as_str().starts_with("x-client-cert"))
+        );
+    }
+}
+
+/// Hardening (qualification spec, "Honour the forwarded scheme from a trusted proxy"): behind a trusted proxy the
+/// `X-Forwarded-Proto` it sent is what the origin reads; from any other peer the gateway's own scheme is.
+#[tokio::test]
+async fn a_trusted_proxys_forwarded_proto_is_honoured_and_an_untrusted_callers_is_not() {
+    let backend = Backend::echo().await;
+    let mut plane = Plane::start_configured(&[BASELINE], backend.addr, |gateway| {
+        gateway.trusted_proxies = vec!["10.0.0.0/8".parse().unwrap()];
+    })
+    .await;
+    assert!(plane.poll().await.unwrap());
+    let key = fixture_key("petstore");
+    let headers = [("X-Api-Key", key.as_str()), ("X-Forwarded-Proto", "https")];
+    let proxy = listen_as(plane.gateway.clone(), "10.1.2.3".parse().unwrap()).await;
+    assert_eq!(
+        get(proxy, "/petstore/store/inventory", &headers)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        plane
+            .get("/petstore/store/inventory", &headers)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let seen = backend.requests();
+    assert_eq!(seen[0].header("x-forwarded-proto"), Some("https"));
+    assert_eq!(seen[1].header("x-forwarded-proto"), Some("http"));
+}
+
+/// The header is always written (data-plane-gateway spec). A request that carries no `Host` gives the
+/// origin an empty `X-Forwarded-Host`, not a missing one. HTTP/1.0 sends no `Host`.
+#[tokio::test]
+async fn x_forwarded_host_is_written_empty_when_the_caller_sent_no_host() {
+    let backend = Backend::echo().await;
+    let mut plane = Plane::start(&[BASELINE], backend.addr).await;
+    assert!(plane.poll().await.unwrap());
+    let key = fixture_key("petstore");
+    let reply = raw(
+        plane.address,
+        &[format!(
+            "GET /it/solution/petstore/store/inventory HTTP/1.0\r\nX-Api-Key: {key}\r\n\r\n"
+        )
+        .as_bytes()],
+    )
+    .await;
+    assert_eq!(status_of(&reply), 200);
+    let seen = backend.requests().remove(0);
+    assert_eq!(seen.header("x-forwarded-host"), Some(""));
+}
+
+/// A reply from the token endpoint that is not a success names its status
+/// in the sentence Bun writes. A failed fetch is then held for one second: the endpoint is not asked again, and the
+/// caller reads the same sentence (the hardening, qualification spec, "Hold a failed token fetch for one second").
+#[tokio::test]
+async fn a_token_endpoint_refusal_names_its_status_and_is_not_refetched_within_a_second() {
+    let endpoint = Backend::start(|_| {
+        (
+            std::time::Duration::ZERO,
+            StatusCode::BAD_GATEWAY,
+            "text/plain",
+            "no".into(),
+        )
+    })
+    .await;
+    let transport = IdentityTransport::new(None);
+    let http = crate::client();
+    let references: References = serde_json::from_value(json!({
+        "tokenProviders": {"idp": {
+            "tokenUrl": format!("http://{}/token", endpoint.addr),
+            "grant": "client_credentials",
+            "credential": "id:secret"
+        }}
+    }))
+    .unwrap();
+    let BackendAuth::OAuth(oauth) = BackendAuth::compile(
+        &json!({"type": "oauth2-client-credentials", "tokenProviderRef": "idp"}),
+        &references,
+        false,
+        &mut TokenClients::new(),
+    )
+    .unwrap()
+    .unwrap() else {
+        panic!("an oauth2 unit compiles to the OAuth variant");
+    };
+    let expected = "could not obtain a backend token: the token endpoint returned HTTP 502";
+    for _ in 0..2 {
+        match oauth.token(&transport, &http).await {
+            Err(reason) => assert_eq!(reason, expected),
+            Ok(_) => panic!("a refusing token endpoint issues no token"),
+        }
+    }
+    assert_eq!(endpoint.requests().len(), 1);
+}
+
+/// A token response that carries no `access_token` is refused in the sentence the spec gives, and so is a token
+/// the gateway cannot carry as one header value (the hardening, "A backend token is capped and must be one header value").
+#[tokio::test]
+async fn a_token_response_without_a_usable_access_token_is_refused_in_bun_words() {
+    let endpoint = Backend::start(|seen| {
+        let body = if seen.target.ends_with("/none") {
+            json!({"token_type": "Bearer"})
+        } else {
+            json!({"access_token": "two words"})
+        };
+        (
+            std::time::Duration::ZERO,
+            StatusCode::OK,
+            "application/json",
+            body.to_string().into(),
+        )
+    })
+    .await;
+    let transport = IdentityTransport::new(None);
+    let http = crate::client();
+    for path in ["/none", "/spaced"] {
+        let references: References = serde_json::from_value(json!({
+            "tokenProviders": {"idp": {
+                "tokenUrl": format!("http://{}{path}", endpoint.addr),
+                "grant": "client_credentials",
+                "credential": "id:secret"
+            }}
+        }))
+        .unwrap();
+        let BackendAuth::OAuth(oauth) = BackendAuth::compile(
+            &json!({"type": "oauth2-client-credentials", "tokenProviderRef": "idp"}),
+            &references,
+            false,
+            &mut TokenClients::new(),
+        )
+        .unwrap()
+        .unwrap() else {
+            panic!("an oauth2 unit compiles to the OAuth variant");
+        };
+        match oauth.token(&transport, &http).await {
+            Err(reason) => assert_eq!(
+                reason,
+                "could not obtain a backend token: the token endpoint returned no access_token"
+            ),
+            Ok(_) => panic!("a token response with no usable access_token issues no token"),
+        }
+    }
+}
+
+/// A 205 with no `Content-Length` keeps the origin's headers and an empty body, and a
+/// 304 keeps its validators. The gateway used to remove the 204's length and write `0` on a 205.
+#[tokio::test]
+async fn bodyless_answers_keep_the_origins_headers() {
+    let key = fixture_key("petstore");
+    let reset =
+        raw_origin(b"HTTP/1.1 205 Reset Content\r\nX-Backend: kept\r\nConnection: close\r\n\r\n")
+            .await;
+    let mut plane = Plane::start(&[BASELINE], reset).await;
+    assert!(plane.poll().await.unwrap());
+    let answer = plane
+        .get("/petstore/store/inventory", &[("X-Api-Key", key.as_str())])
+        .await;
+    assert_eq!(answer.status, StatusCode::RESET_CONTENT);
+    assert_eq!(answer.header("x-backend"), Some("kept"));
+    assert!(answer.body.is_empty());
+
+    let not_modified =
+        raw_origin(b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n").await;
+    let mut plane = Plane::start(&[BASELINE], not_modified).await;
+    assert!(plane.poll().await.unwrap());
+    let answer = plane
+        .get("/petstore/store/inventory", &[("X-Api-Key", key.as_str())])
+        .await;
+    assert_eq!(answer.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(answer.header("etag"), Some("\"v1\""));
+    assert!(answer.body.is_empty());
+}

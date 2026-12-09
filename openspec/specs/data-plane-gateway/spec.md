@@ -475,6 +475,43 @@ the backend reads is the gateway's.
   a longer or unprintable one SHALL be replaced by a minted one, so an identifier that is written
   into the access log and echoed on every response is bounded
 
+#### Scenario: A caller sends no Host header
+
+- GIVEN an inbound HTTP/1.0 request that carries no `Host` header
+- WHEN it is forwarded
+- THEN the backend SHALL read `X-Forwarded-Host` as present and empty, as the reference gateway writes it
+
+#### Scenario: The inbound Authorization is removed only when no owning unit forwards it
+
+- GIVEN a route whose credential units include one that forwards `Authorization` and one that does not
+- WHEN a request carries `Authorization`
+- THEN the backend SHALL read it, because one owning unit forwards it
+- AND WHEN every owning unit refuses to forward it, the backend SHALL NOT read it
+
+#### Scenario: A route's response rule sets over the gateway's own policy header
+
+- GIVEN a route whose lifecycle makes the gateway announce `Deprecation`, and a `headers.response` unit that sets `Deprecation`
+- WHEN the answer is written
+- THEN the caller SHALL read the rule's value, because the gateway writes its policy headers first and the rules after them
+
+#### Scenario: A backend token endpoint that refuses names its status
+
+- GIVEN an `oauth2-client-credentials` unit whose token endpoint answers a status that is not a success
+- WHEN a request needs a token
+- THEN the gateway SHALL answer `503` with the detail `could not obtain a backend token: the token endpoint returned HTTP <status>`
+
+#### Scenario: A bodyless answer keeps the origin's headers
+
+- GIVEN an origin that answers `204`, `205` or `304`
+- WHEN the answer is passed through
+- THEN the caller SHALL read the origin's headers and an empty body, and a `205` with no `Content-Length` SHALL NOT be given a length of `0`
+
+#### Scenario: A zero cache TTL answers a miss and keeps nothing
+
+- GIVEN a cache unit whose `ttlSec` is `0`
+- WHEN a cacheable request is answered
+- THEN the answer SHALL carry `x-cache: miss` and the next identical request SHALL reach the origin
+
 #### Scenario: A header rule names the request identifier
 
 - GIVEN a `headers.request` or `headers.response` unit that sets, appends, skips or removes

@@ -91,6 +91,22 @@ const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const KAFKA_RECORD: &[u8] = b"{\"value\":{\"type\":\"JSON\",\"data\":";
 const KAFKA_END: &[u8] = b"}}";
 
+/// The gateway's policy headers (rate, lifecycle,
+/// CORS, deprecation) are written first and the route's `headers.response` rules after them, so a rule's `set`
+/// wins and a rule's `remove` takes a policy header away. The policy headers are drained out of `policy`, so
+/// the caller does not write them a second time; `Vary` is appended, as it always was.
+fn with_policy_headers(
+    headers: &mut HeaderMap,
+    policy: &mut HeaderMap,
+    rules: impl FnOnce(&mut HeaderMap),
+) {
+    if let Some(vary) = policy.remove(header::VARY) {
+        headers.append(header::VARY, vary);
+    }
+    headers.extend(std::mem::take(policy));
+    rules(headers);
+}
+
 fn full(bytes: Bytes) -> Body {
     Full::new(bytes)
         .map_err(|never| match never {})
@@ -1098,10 +1114,9 @@ impl Gateway {
                     .insert(header::CONNECTION, HeaderValue::from_static("close"));
             }
         }
-        if let Some(vary) = policy_headers.remove(header::VARY) {
-            result.headers_mut().append(header::VARY, vary);
-        }
-        result.headers_mut().extend(policy_headers);
+        // Answers that never reached a route's response rules (problems, refusals) take the policy headers here.
+        // An answer that did was written with them already, by `with_policy_headers`, which drained them.
+        with_policy_headers(result.headers_mut(), &mut policy_headers, |_| {});
         result.headers_mut().insert(&REQUEST_ID, id);
         if let Some(completion) = observed.observe(&mut result) {
             return result.map(|body| completion.wrap(body));
@@ -1891,7 +1906,9 @@ impl Gateway {
             && let Some(mut reply) = config.cache.get(key)
         {
             observed.outcome("cache-hit");
-            rules.response.apply(reply.headers_mut(), &template_context);
+            with_policy_headers(reply.headers_mut(), policy_headers, |headers| {
+                rules.response.apply(headers, &template_context);
+            });
             return reply;
         }
         let mut exceeded = None;
@@ -1924,9 +1941,9 @@ impl Gateway {
                         empty
                     }
                 };
-                rules
-                    .response
-                    .apply(answer.headers_mut(), &template_context);
+                with_policy_headers(answer.headers_mut(), policy_headers, |headers| {
+                    rules.response.apply(headers, &template_context);
+                });
                 return answer;
             }
             // The tool's arguments become the request. An argument that cannot be sent faithfully is an
@@ -2170,10 +2187,13 @@ impl Gateway {
         ] {
             parts.headers.remove(key);
         }
-        if let Some(host) = parts.headers.remove(header::HOST) {
-            parts.headers.insert("x-forwarded-host", host);
-        }
-        // Bun: a trusted peer's chain gets the socket peer appended, so the backend reads
+        // X-Forwarded-Host is always written, empty when the caller sent no Host.
+        let host = parts
+            .headers
+            .remove(header::HOST)
+            .unwrap_or_else(|| HeaderValue::from_static(""));
+        parts.headers.insert("x-forwarded-host", host);
+        // A trusted peer's chain gets the socket peer appended, so the backend reads
         // `client, …, proxy`; otherwise the header is the socket address alone. A Unix-socket ingress has
         // no peer address, so the loopback fallback `IngressPeer::client_ip` uses stands in for it.
         let chain = if trusted_peer {
@@ -2198,28 +2218,35 @@ impl Gateway {
         if let Some(key) = &rules.subscription_key {
             key.scrub_headers(&mut parts.headers);
         }
-        if (rules.subscription_key.is_some() || admission.basic.is_some())
-            && !rules
-                .subscription_key
+        // The inbound Authorization is removed when a
+        // credential unit owns it and no owning unit forwards it. One forwarding unit keeps it for the backend.
+        let owns_authorization = rules.subscription_key.is_some()
+            || admission.basic.is_some()
+            || admission.jwt.is_some()
+            || admission.introspection.is_some();
+        let forwards_authorization = rules
+            .subscription_key
+            .as_ref()
+            .is_some_and(|key| key.forward)
+            || admission.basic.as_ref().is_some_and(|auth| auth.forward)
+            || admission.jwt.as_ref().is_some_and(|jwt| jwt.forward)
+            || admission
+                .introspection
                 .as_ref()
-                .is_some_and(|key| key.forward)
-            && !admission.basic.as_ref().is_some_and(|auth| auth.forward)
-        {
+                .is_some_and(|policy| policy.forward);
+        if owns_authorization && !forwards_authorization {
             parts.headers.remove(header::AUTHORIZATION);
         }
+        // Hardening (qualification spec, "Strip the route's own credential"): a JWT read from a custom header
+        // is the route's credential too, so it is stripped when the unit does not forward it. Bun leaves a custom
+        // header in place; the Authorization case is the rule above.
         if let Some(jwt) = &admission.jwt
             && !jwt.forward
+            && jwt.header != header::AUTHORIZATION
         {
             parts.headers.remove(&jwt.header);
         }
-        if admission
-            .introspection
-            .as_ref()
-            .is_some_and(|policy| !policy.forward)
-        {
-            parts.headers.remove(header::AUTHORIZATION);
-        }
-        // Bun's `mayCarryEncoding`. The caller's own Accept-Encoding goes on unchanged
+        // The caller's own Accept-Encoding goes on unchanged
         // only when the caller negotiated one and nothing here has to read the body; otherwise the
         // backend is asked for identity, which is how a proxy that must read the body asks for one it
         // can read (`outboundRequest`). A body the backend compresses anyway is decoded.
@@ -2405,9 +2432,9 @@ impl Gateway {
                         &mut response_issues,
                     )
                     .await?;
-                rules
-                    .response
-                    .apply(response.headers_mut(), &template_context);
+                with_policy_headers(response.headers_mut(), policy_headers, |headers| {
+                    rules.response.apply(headers, &template_context);
+                });
                 response.headers_mut().remove(header::CONTENT_LENGTH);
                 response
                     .headers_mut()
@@ -2437,9 +2464,9 @@ impl Gateway {
                     .cache_response(response, &config.cache, rule, key, rules.cap, budget)
                     .await?;
             }
-            rules
-                .response
-                .apply(response.headers_mut(), &template_context);
+            with_policy_headers(response.headers_mut(), policy_headers, |headers| {
+                rules.response.apply(headers, &template_context);
+            });
             Ok::<_, Failure>((response, Delivery::Http))
         };
         match tokio::time::timeout_at(deadline, exchange).await {
@@ -3021,18 +3048,22 @@ impl Gateway {
             }
         };
         let pool = self.bytes.clone();
-        let (bytes, transformed) = tokio::task::spawn_blocking(move || {
+        let coded = coding != ContentEncoding::Identity;
+        // (bytes, transformed, decoded). A body that cannot be converted is sent as it was read
+        // (rust-gateway-qualification, "A body the transform cannot read"): decoded when it was coded, so its Content-Encoding is dropped with the decoding
+        // the raw bytes as they arrived when the decoding itself failed.
+        let (bytes, transformed, decoded_body) = tokio::task::spawn_blocking(move || {
             let decoded = if coding == ContentEncoding::Identity {
                 original.clone()
             } else {
                 let Some(charge) = pool.try_charge(cap, budget) else {
-                    return (original, false);
+                    return (original, false, false);
                 };
                 let Some(_scratch) = pool.try_charge(coding.scratch(), budget) else {
-                    return (original, false);
+                    return (original, false, false);
                 };
                 let Ok(bytes) = coding.decompress(&original, cap) else {
-                    return (original, false);
+                    return (original, false, false);
                 };
                 Bytes::from_owner(ChargedBytes {
                     bytes,
@@ -3044,14 +3075,14 @@ impl Gateway {
                 .saturating_mul(8)
                 .saturating_add(transform.elements.min(length / 4).saturating_mul(512));
             let Some(charge) = pool.try_charge(reserve, budget) else {
-                return (original, false);
+                return (decoded, false, coded);
             };
             let Some(converted) = transform
                 .convert(&decoded)
                 .and_then(|value| serde_json::to_vec(&value).ok())
                 .filter(|bytes| bytes.len() <= cap)
             else {
-                return (original, false);
+                return (decoded, false, coded);
             };
             (
                 Bytes::from_owner(ChargedBytes {
@@ -3059,6 +3090,7 @@ impl Gateway {
                     _charge: charge,
                 }),
                 true,
+                coded,
             )
         })
         .await
@@ -3075,6 +3107,11 @@ impl Gateway {
             for name in ["etag", "content-md5", "content-digest"] {
                 parts.headers.remove(name);
             }
+        } else if decoded_body {
+            parts
+                .headers
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+            parts.headers.remove(header::CONTENT_ENCODING);
         }
         Ok(Response::from_parts(parts, full(bytes)))
     }

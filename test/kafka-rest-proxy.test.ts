@@ -13,7 +13,8 @@ import {
   topicSchemaError,
 } from "../shared/kafka-proxy.ts";
 import { KafkaRest, startKafkaRest } from "../tools/kafka-rest/server.ts";
-import { activeSubscription, makeCp, makeDp, serveCp, type TestCp } from "./helpers.ts";
+import { activeSubscription, makeCp, makeDp, poll, serveCp, type TestCp } from "./helpers.ts";
+import { FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
 import { generateCertificate } from "./x509.ts";
 
 /**
@@ -50,8 +51,31 @@ afterEach(() => {
   cp.close();
 });
 
-async function certificate(cookie: string, environment = "test") {
-  const generated = generateCertificate({ cn: "orders-producer" });
+/**
+ * A producer certificate generated once and kept, so the fixture's document is the same every run.
+ */
+const FIXTURE_CERT = {
+  certPem: `-----BEGIN CERTIFICATE-----
+MIIBRzCB76ADAgECAgEBMAoGCCqGSM49BAMCMC4xEjAQBgNVBAoMCWFwaW0tdGVz
+dDEYMBYGA1UEAwwPb3JkZXJzLXByb2R1Y2VyMB4XDTI2MTIwOTA5NTU0MloXDTQ2
+MTIwNDEwNTU0MlowLjESMBAGA1UECgwJYXBpbS10ZXN0MRgwFgYDVQQDDA9vcmRl
+cnMtcHJvZHVjZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAR4pi+Y3La33Y+Y
+JY1+PKRd8C54MOFrUmw8KDq/QOS8fVYASntSZDwZ+bJTIDplZAxrQH5UQetOPcSJ
+bdv7vSvoMAoGCCqGSM49BAMCA0cAMEQCIFnmvk2yob6znPT1LMxhllRrm/IVvasc
+XsZtQ0U8E7qYAiBuFfxLdUYfSe1fNVzwny+4mGBg4yXlZboUPPpiSmci5g==
+-----END CERTIFICATE-----`,
+  keyPem: `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg3/8udM0s/L0PjakE
+bfu8Z5vJVOUuXNSJbk7RX9WTUuWhRANCAAR4pi+Y3La33Y+YJY1+PKRd8C54MOFr
+Umw8KDq/QOS8fVYASntSZDwZ+bJTIDplZAxrQH5UQetOPcSJbdv7vSvo
+-----END PRIVATE KEY-----`,
+};
+
+async function certificate(
+  cookie: string,
+  environment = "test",
+  generated: { certPem: string; keyPem: string } = generateCertificate({ cn: "orders-producer" }),
+) {
   const response = await cp.call("POST", "/api/certificates", {
     cookie,
     body: {
@@ -432,5 +456,54 @@ describe("what only the platform writes", () => {
     } finally {
       w.stop();
     }
+  });
+});
+
+describe("the fixtures the Rust gateway loads", () => {
+  test("kafka.json is what this control plane produces", async () => {
+    const alice = await cp.login("alice");
+    const pavel = await cp.login("pavel");
+    const clara = await cp.login("clara");
+    // The gateway's own address is the one the topic's API calls. The Rust test has one plane and one
+    // origin, so both hops land on the origin: the topic API's hop is checked there, and the two-hop
+    // chain stays in the bun case below.
+    cp.app.db.run("UPDATE target SET public_url = ?, intranet_url = NULL WHERE environment = 'test'", [FIXTURE_ORIGIN]);
+    await sharedProxy(alice, FIXTURE_ORIGIN, "test");
+    const certificateId = await certificate(pavel, "test", FIXTURE_CERT);
+    const topicId = await topic(pavel, { certificateId });
+    const resourceId = await topicApi(pavel, topicId);
+    const product = cp.app.db
+      .query<{ product_id: string }, [string]>("SELECT product_id FROM product_member WHERE resource_id = ?")
+      .get(resourceId)!.product_id;
+    const subscription = await activeSubscription(cp, clara, product, "application_orders", "test");
+    const testToken = cp.instances.find((i) => i.environment === "test")!.token;
+    const { config } = await poll(cp, { token: testToken, name: "kafka-1" });
+    if (!config) throw new Error("the control plane did not answer a full poll");
+    const norm = new Normaliser();
+    norm.key(subscription.primaryKey, "sk_dev_fixture_kafka_consumer");
+    // The platform's key travels as a raw secret in the document (`secrets`), not as a hash, so it is
+    // replaced as text: the fixture carries the same name in every run.
+    const platformKey = platformKafkaKey(cp.app.db, cp.app.kek, "test")!;
+    norm.key(platformKey, "sk_test_fixture_kafka_platform");
+    // Before `norm.document`, which computes the digest: the digest must be over the fixture's text.
+    const raw = JSON.parse(JSON.stringify(config).replaceAll(platformKey, "sk_test_fixture_kafka_platform"));
+    await writeFixture("kafka", norm.document(raw as Record<string, unknown>));
+
+    // The compiled schema the topic's API references, as the control plane stores it: the gateway
+    // fetches it by digest and checks the digest of these exact bytes.
+    const instance = cp.instances.find((candidate) => candidate.environment === "test")!;
+    const artifacts: Record<string, string> = {};
+    const digests = new Set<string>();
+    for (const route of config.routes as unknown as { artifacts?: { digest: string }[] }[]) {
+      for (const reference of route.artifacts ?? []) digests.add(reference.digest);
+    }
+    for (const digest of [...digests].sort()) {
+      const response = await cp.call("GET", `/api/gateway/artifacts/${digest}`, {
+        headers: { authorization: `Bearer ${instance.token}` },
+      });
+      if (!response.ok) throw new Error(`artifact ${digest}: ${response.status}`);
+      artifacts[digest] = await response.text();
+    }
+    await writeFixture("kafka_artifacts", artifacts);
   });
 });

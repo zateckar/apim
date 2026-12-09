@@ -141,6 +141,8 @@ struct FakeState {
     phase: usize,
     refusal: Option<(u16, String, String)>,
     polls: Vec<Value>,
+    /// The stored text of each artifact, by digest, as the control plane serves it.
+    artifacts: std::collections::HashMap<String, String>,
 }
 
 impl FakeControl {
@@ -214,6 +216,14 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
         != Some(CONTROL_AUTH.as_bytes())
     {
         return response(Status::UNAUTHORIZED, "application/json", "{}".into());
+    }
+    if let Some(digest) = request.uri().path().strip_prefix("/api/gateway/artifacts/") {
+        // Served as stored: the gateway checks the digest of these exact bytes.
+        let state = state.lock().unwrap();
+        return match state.artifacts.get(digest) {
+            Some(text) => response(Status::OK, "application/json", text.clone().into()),
+            None => response(Status::NOT_FOUND, "application/json", "{}".into()),
+        };
     }
     if request.uri().path() != "/api/gateway/poll" {
         return response(Status::NOT_FOUND, "application/json", "{}".into());
@@ -669,5 +679,108 @@ impl Plane {
     pub(crate) async fn health(&self) -> Value {
         // Not `get`: that prefixes the fixture domain, and `/healthz` is answered at the root.
         call(self.address, "GET", "/healthz", &[], "").await.json()
+    }
+}
+
+impl Backend {
+    /// A backend whose answer is a whole response, for the cases that shape one: headers of its own, a
+    /// compressed body, a stream that fails or never ends. [`Backend::start`] answers with one status,
+    /// one media type and one body, which cannot say any of that.
+    pub(crate) async fn full(
+        answer: impl Fn(&Seen) -> Response<Body> + Clone + Send + 'static,
+    ) -> Self {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (addr, server) = local_http({
+            let seen = seen.clone();
+            move |request: Request<Incoming>, _| {
+                let (seen, answer) = (seen.clone(), answer.clone());
+                async move {
+                    let (parts, mut incoming) = request.into_parts();
+                    let body = collect(&mut incoming, 8 << 20, true)
+                        .await
+                        .unwrap_or_default();
+                    let target = parts
+                        .uri
+                        .path_and_query()
+                        .map_or("/", |value| value.as_str())
+                        .to_owned();
+                    let entry = Seen {
+                        method: parts.method.to_string(),
+                        target,
+                        headers: parts.headers,
+                        body,
+                    };
+                    seen.lock().unwrap().push(entry.clone());
+                    answer(&entry)
+                }
+            }
+        })
+        .await;
+        Self {
+            addr,
+            seen,
+            _server: server,
+        }
+    }
+}
+
+impl Plane {
+    /// [`Plane::start`] with the gateway configured first, for what a test sets on the struct before
+    /// the first request: the trusted proxies a caller's address and certificate headers depend on.
+    pub(crate) async fn start_configured(
+        texts: &[&str],
+        backend: SocketAddr,
+        configure: impl FnOnce(&mut Gateway),
+    ) -> Self {
+        let documents: Vec<Value> = texts.iter().map(|text| fixture(text, backend)).collect();
+        let fake = FakeControl::start(documents.clone()).await;
+        let mut gateway = test_gateway("data-plane").build();
+        configure(&mut gateway);
+        let gateway = Arc::new(gateway);
+        // As `main` does: the control client is told a trusted proxy verifies certificates.
+        // One poll status shared by the poll and `/healthz`, as `main` wires them.
+        let control = fake
+            .control("data-plane")
+            .with_client_certificates(!gateway.trusted_proxies.is_empty())
+            .with_status(gateway.poll.clone());
+        let (address, listener) = listen(gateway.clone()).await;
+        Self {
+            gateway,
+            control: Some(control),
+            fake,
+            address,
+            documents,
+            _listener: listener,
+        }
+    }
+}
+
+/// Serves `gateway` as though every connection came from `peer`: a caller's address for a test,
+/// without a socket bound to that address. Trusted-proxy and allowlist cases need both kinds of peer.
+pub(crate) async fn listen_as(gateway: Arc<Gateway>, peer: std::net::IpAddr) -> SocketAddr {
+    local_http(move |request, _| {
+        let gateway = gateway.clone();
+        async move { gateway.handle(request, IngressPeer::Tcp(peer)).await }
+    })
+    .await
+    .0
+}
+
+impl FakeControl {
+    /// The artifacts this control plane serves, by digest, as their stored text. A digest it does not
+    /// hold is a 404, as the control plane answers one it does not store.
+    pub(crate) fn serve_artifacts(&self, artifacts: &Value) {
+        let mut state = self.state.lock().unwrap();
+        state.artifacts = artifacts
+            .as_object()
+            .expect("artifacts are an object of digest to text")
+            .iter()
+            .map(|(digest, text)| {
+                (
+                    digest.clone(),
+                    text.as_str().expect("artifact text").to_owned(),
+                )
+            })
+            .collect();
     }
 }

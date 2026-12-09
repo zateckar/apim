@@ -1,7 +1,10 @@
+mod credentials;
 mod data_plane;
 mod harness;
+mod kafka;
 mod migration;
-
+mod policies;
+mod versioning;
 pub(crate) use harness::*;
 
 use super::*;

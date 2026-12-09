@@ -2,15 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { decrypt } from "../control-plane/src/crypto.ts";
 import { credentialVault } from "../control-plane/src/credentials.ts";
 import { validateDocument } from "../shared/policy.ts";
-import {
-  makeCp,
-  makeDp,
-  publishApi,
-  serveCp,
-  startBackend,
-  type TestCp,
-} from "./helpers.ts";
-import type { DataPlane } from "../data-plane/src/server.ts";
+import { makeCp, poll, publishApi, startBackend, type TestCp } from "./helpers.ts";
+import { FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
 
 /**
  * `app-credentials`: the secrets an application keeps for itself.
@@ -215,16 +208,17 @@ describe("resolving a reference", () => {
 // --------------------------------------------------------------------------- end to end
 
 describe("a route using an application's own credential", () => {
-  test("the gateway checks against it, and the document carries the reference rather than the value", async () => {
+  // The gateway's half (401 without the password, 200 with it) is in
+  // `data-plane-rust/src/tests/credentials.rs`, on the document the next test writes.
+  test("the document carries the reference rather than the value, and a credential a route names cannot be deleted", async () => {
     const pavel = await cp.login("pavel");
     await add(pavel, { name: "orders-basic", kind: "basic", principal: "alice", secret: "s3cret" });
 
     const backend = startBackend(() => Response.json({ ok: true }));
-    const cpServer = serveCp(cp);
-    let dp: DataPlane | null = null;
     try {
-      const api = await publishApi(cp, {
+      await publishApi(cp, {
         backendUrl: backend.url,
+        basePath: "/cred",
         policy: {
           rewrite: { stripBasePath: true },
           "auth.basic": {
@@ -233,24 +227,11 @@ describe("a route using an application's own credential", () => {
           },
         },
       });
-      dp = makeDp(cpServer.url, cp.token, cp.dir, { name: "cred-e2e" });
-      await dp.start();
-      if (!dp.client.table) throw new Error(`did not activate: ${dp.client.activationBlocked}`);
-
-      const call = (authorization?: string) =>
-        dp!.fetchHttp(
-          new Request(`http://gw${api.basePath}/pet`, {
-            headers: authorization ? { authorization } : {},
-          }),
-          "127.0.0.1",
-        );
-
-      expect((await call()).status).toBe(401);
-      expect((await call(`Basic ${btoa("alice:wrong")}`)).status).toBe(401);
-      expect((await call(`Basic ${btoa("alice:s3cret")}`)).status).toBe(200);
+      const { config } = await poll(cp);
+      if (!config) throw new Error("the control plane did not answer a full poll");
 
       // The policy carries the name; the document carries a hash; neither carries the password.
-      const table = JSON.stringify(dp.client.table);
+      const table = JSON.stringify(config);
       expect(table).toContain("app:application_platform:orders-basic");
       expect(table).not.toContain("s3cret");
 
@@ -264,10 +245,27 @@ describe("a route using an application's own credential", () => {
       expect(detail).toContain("auth.basic");
       expect(detail).toContain("change those policies first");
     } finally {
-      dp?.stop();
-      cpServer.stop();
       backend.stop();
     }
+  });
+
+  test("credentials.json is what this control plane produces", async () => {
+    const pavel = await cp.login("pavel");
+    await add(pavel, { name: "orders-basic", kind: "basic", principal: "alice", secret: "s3cret" });
+    const api = await publishApi(cp, {
+      backendUrl: `${FIXTURE_ORIGIN}/cred`,
+      name: "cred",
+      basePath: "/cred",
+      policy: {
+        rewrite: { stripBasePath: true },
+        "auth.basic": { credentialRef: "app:application_platform:orders-basic", realm: "orders" },
+      },
+    });
+    const { config } = await poll(cp);
+    if (!config) throw new Error("the control plane did not answer a full poll");
+    const norm = new Normaliser();
+    norm.key(api.key!, "sk_dev_fixture_credentials");
+    await writeFixture("credentials", norm.document(config as unknown as Record<string, unknown>));
   });
 
   test("a credential nothing names can be deleted", async () => {

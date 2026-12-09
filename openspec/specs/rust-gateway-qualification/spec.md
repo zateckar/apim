@@ -16,6 +16,7 @@ The Rust gateway SHALL offer direct TLS when supplied local server credentials a
 - **GIVEN** the operator supplies a local certificate chain and its private key
 - **WHEN** a client connects to that listener
 - **THEN** the gateway SHALL negotiate TLS 1.3 and serve HTTP/2 or HTTP/1.1
+- **AND** a client that offers no TLS 1.3 SHALL be refused at the handshake with a `protocol_version` alert: the listener offers TLS 1.3 alone, so no TLS 1.2 suite, CBC or otherwise, is ever negotiated (`edge_tls.rs`; measured by `realworld/tls-check.sh`). Origin and control-plane legs still offer TLS 1.2 and 1.3
 - **AND** if the operator supplies a client CA bundle the gateway SHALL verify a presented certificate against that bundle at the handshake and SHALL refuse a connection without one, unless `DP_TLS_CLIENT_CERT` is `optional`
 - **AND** verified socket provenance SHALL determine the HTTPS scheme and client address without trusting forwarded assertions
 

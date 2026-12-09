@@ -19,6 +19,13 @@ export const ORIGIN_B = process.env.RW_ORIGIN_B ?? "http://rw-origin-b:19083";
 export const ORIGIN_A_TLS = process.env.RW_ORIGIN_A_TLS ?? "https://rw-origin-a:8443";
 /** A port nothing listens on, on a host that exists: a connect failure, not a DNS one. */
 export const ORIGIN_DEAD = process.env.RW_ORIGIN_DEAD ?? "http://rw-origin-a:19099";
+/**
+ * An origin on another host, behind its own TLS (realworld/deploy-origin.sh on alpha): the only
+ * backend the estate reaches across a real network rather than loopback. Unset, the remote profiles
+ * fall back to the local TLS origin so the estate still builds on one machine.
+ */
+export const ORIGIN_REMOTE = process.env.RW_ORIGIN_REMOTE ?? ORIGIN_A_TLS;
+const REMOTE_NAME = process.env.RW_ORIGIN_REMOTE_NAME ?? "rw-origin-a";
 
 export const PUBLISHER_APP = "rw_platform";
 export const CONSUMER_APP = "rw_consumer";
@@ -171,8 +178,9 @@ export function restSpec(title: string, operations: number) {
   return { openapi: "3.0.3", info: { title, version: "1.0.0" }, paths, components: { schemas: { Issue: ISSUE } } };
 }
 
-export function wsdl(operations: number, address: string): string {
-  const names = ["Read", ...Array.from({ length: Math.max(0, operations - 1) }, (_, i) => `Action${i + 1}`)];
+/** `extra` names operations beyond the numbered ones: the churn adds one per SOAP revision. */
+export function wsdl(operations: number, address: string, extra: string[] = []): string {
+  const names = ["Read", ...Array.from({ length: Math.max(0, operations - 1) }, (_, i) => `Action${i + 1}`), ...extra];
   const el = (name: string) =>
     `<xsd:element name="${name}"><xsd:complexType><xsd:sequence><xsd:element name="value" type="xsd:string"/></xsd:sequence></xsd:complexType></xsd:element>`;
   return `<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:tns="${SOAP_NS}" targetNamespace="${SOAP_NS}" name="RwService">
@@ -185,7 +193,7 @@ export function wsdl(operations: number, address: string): string {
   <service name="RwService"><port name="RwPort" binding="tns:RwBinding"><soap:address location="${address}"/></port></service></definitions>`;
 }
 
-const soapRequest = (operation: string, inner: string) =>
+export const soapRequest = (operation: string, inner: string) =>
   `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="${SOAP_NS}"><s:Body><m:${operation}Request>${inner}</m:${operation}Request></s:Body></s:Envelope>`;
 
 // ------------------------------------------------------------------------------------------- units
@@ -221,7 +229,7 @@ export const PROFILES: Profile[] = [
   {
     name: "rest-plain",
     kind: "rest",
-    count: 90,
+    count: 65,
     policy: () => strip,
     binding: () => url(ORIGIN_A),
     call: (id) => get(`/fast?${REALISTIC}`, { status: [200], headers: { ...evidence("/fast"), "x-rw-echo-id": id } }),
@@ -468,6 +476,22 @@ export const PROFILES: Profile[] = [
     policy: () => strip,
     binding: (ctx) => ({ pool: [{ url: ORIGIN_A_TLS }], rule: "failover", clientCertRef: ctx.clientCertId }),
     call: () => get("/mtls-only", { status: [200], headers: { "x-rw-transport": "mtls", "x-rw-client-cert": "apim-gateway-client" } }),
+  },
+  {
+    name: "rest-remote-tls",
+    kind: "rest",
+    count: 15,
+    policy: () => ({ ...strip, timeoutMs: 5000 }),
+    binding: () => url(ORIGIN_REMOTE),
+    call: () => get(`/tls?${REALISTIC}`, { status: [200, 504], headers: { "x-rw-transport": "tls", "x-rw-origin": REMOTE_NAME } }),
+  },
+  {
+    name: "rest-remote-mtls",
+    kind: "rest",
+    count: 10,
+    policy: () => ({ ...strip, timeoutMs: 5000 }),
+    binding: (ctx) => ({ pool: [{ url: ORIGIN_REMOTE }], rule: "failover", clientCertRef: ctx.clientCertId }),
+    call: () => get("/mtls-only", { status: [200], headers: { "x-rw-transport": "mtls", "x-rw-client-cert": "apim-gateway-client", "x-rw-origin": REMOTE_NAME } }),
   },
   {
     name: "rest-guards",

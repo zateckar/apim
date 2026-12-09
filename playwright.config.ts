@@ -19,6 +19,12 @@ import { defineConfig, devices } from "@playwright/test";
 
 const BASE_URL = process.env.E2E_BASE_URL ?? "http://localhost:8080";
 const isCI = Boolean(process.env.CI);
+/**
+ * A test host behind a private CA (the real-world estate's NGINX). Plain http is no substitute: with
+ * an https PUBLIC_URL the session cookie is Secure and never comes back over http, so the browser
+ * stays anonymous. Opt-in only, and the suite is read-only.
+ */
+const IGNORE_HTTPS_ERRORS = process.env.E2E_IGNORE_HTTPS_ERRORS === "1";
 
 export default defineConfig({
   testDir: "./e2e",
@@ -34,6 +40,7 @@ export default defineConfig({
   globalSetup: "./e2e/global-setup.ts",
   use: {
     baseURL: BASE_URL,
+    ignoreHTTPSErrors: IGNORE_HTTPS_ERRORS,
     storageState: ".data/playwright-session.json",
     trace: "retain-on-failure",
     screenshot: "only-on-failure",

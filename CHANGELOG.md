@@ -36,6 +36,10 @@ Changed:
 - A rule, precondition or authentication unit that names the hop's own framing or encoding header
   is refused when it is saved, not when the configuration reaches a gateway.
 - A passthrough combination the gateway cannot serve is refused when it is saved.
+- `auth.basic` beside `auth.introspection`, or beside an `auth.jwt` that reads `Authorization`, is
+  refused when it is saved: a request carries one `Authorization`, so no caller could pass both.
+- The policy editor warns when a **Response cache** can never answer because an authentication unit
+  makes every request private.
 - A client identity over an origin that is not HTTPS, a non-base64 backend signing key, and a
   `kafkaProduce` operation that is not a POST with a `{topic}` are refused when they are saved.
 - The container images are built for amd64 only.

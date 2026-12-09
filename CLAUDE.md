@@ -122,7 +122,8 @@ The smoke suite needs a browser once (`bunx playwright install chromium`) and a 
 signs in through `dev` or `local` — never OIDC — and is **read-only**: it navigates and asserts,
 and nothing in it publishes, promotes, subscribes or deletes, because the stack it runs against is
 usually shared. Behaviour that has to change something belongs in `test/`, against a control plane
-the test owns. Point it elsewhere with `E2E_BASE_URL`, `E2E_USER` and `E2E_PASSWORD`.
+the test owns. Point it elsewhere with `E2E_BASE_URL`, `E2E_USER` and `E2E_PASSWORD`, and add
+`E2E_IGNORE_HTTPS_ERRORS=1` for a host behind a private CA (the real-world estate).
 
 ## House rules
 

@@ -15,11 +15,19 @@
  *   rotate      the consumer rotates a key; the old one stops working, the new one starts
  *   retire      an API is withdrawn from dev and deleted; it then 404s
  *   settings    an administrator turns Server-Timing on for dev, sees it, turns it off
+ *   soap        a SOAP revision adds an operation; it is refused until released, then answers
+ *   mcp         the REST API behind a generated MCP server gains a parameter; the server is
+ *               regenerated and released, and tools/list then carries it
+ *
+ * policy and backend pick their API from every kind the estate holds — REST, SOAP, SSE, an NDJSON
+ * token stream and MCP passthrough — and probe it with that profile's own request, so a change is
+ * seen through the protocol the API speaks rather than through a REST GET.
  */
 import { readFileSync } from "node:fs";
 import { Client } from "./client.ts";
 import { admin, context, ENVIRONMENTS, person, release, saveState, setUnits, subscribeOne, type EstateApi, type State } from "./estate.ts";
-import { KEY_HEADER, PROFILES, PUBLISHER_APP, restSpec } from "./profiles.ts";
+import { SOAP_NS } from "./origin.ts";
+import { KEY_HEADER, ORIGIN_A, ORIGIN_B, PROFILES, PUBLISHER_APP, restSpec, soapRequest, wsdl, type Credentials } from "./profiles.ts";
 
 const GATEWAY = process.env.RW_GATEWAY_URL ?? "https://localhost/dev";
 /** Where test and prod are called: `<base>/<environment>`. */
@@ -97,6 +105,21 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       headers: { [KEY_HEADER]: keyOf(api, environment), "x-rw-id": `churn-${Date.now()}-${Math.random()}`, ...headers },
     });
 
+  /** The API's own kind of request (a SOAP envelope, a JSON-RPC call, a stream), from its profile. */
+  const none: Credentials = { basic: "", jwtValid: "", jwtExpired: "" };
+  const speak = async (api: EstateApi, environment = "dev") => {
+    const c = PROFILES.find((p) => p.name === api.profile)!.call(`churn-${Date.now()}-${Math.random()}`, none);
+    const response = await call(`${environment === "dev" ? GATEWAY : `${GATEWAY_BASE}/${environment}`}${api.basePath}${c.path}`, {
+      method: c.method,
+      body: c.body,
+      headers: { [KEY_HEADER]: keyOf(api, environment), ...c.headers },
+    });
+    // Read to the end, so a stream's answer is judged whole and its connection returned.
+    const body = await response.text();
+    return new Response(body, { status: response.status, headers: response.headers });
+  };
+  const anyOf = (...profiles: string[]) => pick(profiles[Math.floor(Math.random() * profiles.length)]!) ?? pick(profiles[0]!)!;
+
   // Salted per run: an unsalted counter restarts at 1 in every run, so round 4 sent rw-0948 the
   // exact spec round 3 had released as its r2, the control plane rightly answered with that r2, and
   // the operation "served before its release" had been served since round 3 (2026-12-08).
@@ -104,7 +127,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
   let n = 0;
   const actions: Record<string, () => Promise<Omit<ActionResult, "action" | "ok" | "apiMs"> & { apiMs: number }>> = {
     async policy() {
-      const api = pick("rest-plain")!;
+      const api = anyOf("rest-plain", "soap-plain", "sse", "rest-ndjson", "mcp-passthrough");
       const marker = `churn-${salt}-${++n}`;
       flux.enter(api.id);
       try {
@@ -112,7 +135,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
         await setUnits(publisher, api.id, "dev", { "headers.response": { set: { "x-rw-churn": marker } } });
         await publisher.post(`/api/resources/${api.id}/releases`, { revision: api.released.dev, environment: "dev" }).catch(() => {});
         const apiMs = Date.now() - t0;
-        const propagationMs = await propagated(`header ${marker} on ${api.name}`, () => gw(api, "/fast"), (r) => r.headers.get("x-rw-churn") === marker);
+        const propagationMs = await propagated(`header ${marker} on ${api.name}`, () => speak(api), (r) => r.headers.get("x-rw-churn") === marker);
         return { api: api.name, apiMs, propagationMs };
       } finally {
         flux.leave(api.id);
@@ -141,18 +164,21 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       }
     },
     async backend() {
-      const api = pick("rest-roundrobin")!;
+      const api = anyOf("rest-roundrobin", "soap-plain", "mcp-passthrough", "sse-llm");
       const profile = PROFILES.find((p) => p.name === api.profile)!;
+      // The same behaviour on the other origin: a SOAP or MCP binding carries the origin's path.
+      const suffix = api.kind === "soap" ? "/soap" : api.profile === "mcp-passthrough" ? "/mcp" : "";
       flux.enter(api.id);
       try {
         const t0 = Date.now();
-        await publisher.put(`/api/resources/${api.id}/binding`, { environment: "dev", urls: [process.env.RW_ORIGIN_B ?? "http://rw-origin-b:19083"] });
+        await publisher.put(`/api/resources/${api.id}/binding`, { environment: "dev", urls: [`${ORIGIN_B}${suffix}`] });
         await publisher.post(`/api/resources/${api.id}/releases`, { revision: api.released.dev, environment: "dev" }).catch(() => {});
         const apiMs = Date.now() - t0;
-        const propagationMs = await propagated(`${api.name} narrowed to b`, () => gw(api, "/fast"), (r) => r.headers.get("x-rw-origin") === "rw-origin-b", 8);
+        const propagationMs = await propagated(`${api.name} moved to b`, () => speak(api), (r) => r.status < 300 && r.headers.get("x-rw-origin") === "rw-origin-b", 8);
         await publisher.put(`/api/resources/${api.id}/binding`, { environment: "dev", ...profile.binding(context(state, "dev")) });
         await publisher.post(`/api/resources/${api.id}/releases`, { revision: api.released.dev, environment: "dev" }).catch(() => {});
-        await propagated(`${api.name} restored`, () => gw(api, "/fast"), () => true, 1);
+        const back = profile.name === "rest-roundrobin" ? () => true : (r: Response) => r.headers.get("x-rw-origin") !== "rw-origin-b";
+        await propagated(`${api.name} restored`, () => speak(api), back, profile.name === "rest-roundrobin" ? 1 : 4);
         return { api: api.name, apiMs, propagationMs };
       } finally {
         flux.leave(api.id);
@@ -257,6 +283,63 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       saveState(state);
       return { api: api.name, apiMs, propagationMs };
     },
+    async soap() {
+      const api = pick("soap-plain")!;
+      const operation = `Churn${salt}${++n}`;
+      flux.enter(api.id);
+      try {
+        const t0 = Date.now();
+        const revision = await publisher.post<{ rev: number }>(`/api/resources/${api.id}/revisions`, { spec: wsdl(api.operations, `${ORIGIN_A}/soap`, [operation]) });
+        const invoke = () =>
+          call(`${GATEWAY}${api.basePath}`, {
+            method: "POST",
+            headers: { [KEY_HEADER]: keyOf(api), "content-type": "text/xml; charset=utf-8", soapaction: `"${SOAP_NS}:${operation}"` },
+            body: soapRequest(operation, "<m:value>churn</m:value>"),
+          });
+        const before = await invoke();
+        await before.arrayBuffer();
+        await release(publisher, api.id, revision.rev, "dev");
+        api.released.dev = revision.rev;
+        const apiMs = Date.now() - t0;
+        if (before.status === 200) throw new Error(`${operation} answered 200 before r${revision.rev} was released`);
+        const propagationMs = await propagated(`${operation} on ${api.name}`, invoke, (r, body) => r.status === 200 && body.includes(`${operation}Response`));
+        return { api: api.name, apiMs, propagationMs };
+      } finally {
+        flux.leave(api.id);
+      }
+    },
+    async mcp() {
+      const api = pick("mcp-from-rest");
+      if (!api) return { apiMs: 0 };
+      const server = await publisher.get<{ generatedFrom?: { resourceId: string } }>(`/api/resources/${api.id}`);
+      const restId = server.generatedFrom?.resourceId;
+      if (!restId) throw new Error(`${api.name} does not say which REST API it was generated from`);
+      const param = `churn${salt}${++n}`;
+      flux.enter(api.id);
+      try {
+        const t0 = Date.now();
+        const spec = restSpec("Real-world items REST", 14) as { paths: Record<string, { get?: { parameters: unknown[] } }> };
+        spec.paths["/items/{id}"]!.get!.parameters.push({ name: param, in: "query", required: false, schema: { type: "string" } });
+        await publisher.post(`/api/resources/${restId}/revisions`, { spec });
+        const regenerated = await publisher.post<{ rev: number; unchanged?: boolean }>(`/api/resources/${api.id}/regenerate`);
+        if (regenerated.unchanged) throw new Error(`regenerating ${api.name} after a new parameter changed nothing`);
+        const toolsList = () =>
+          call(`${GATEWAY}${api.basePath}`, {
+            method: "POST",
+            headers: { [KEY_HEADER]: keyOf(api), "content-type": "application/json", accept: "application/json, text/event-stream" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+          });
+        const before = await (await toolsList()).text();
+        await release(publisher, api.id, regenerated.rev, "dev");
+        api.released.dev = regenerated.rev;
+        const apiMs = Date.now() - t0;
+        if (before.includes(param)) throw new Error(`tools/list offered ${param} before r${regenerated.rev} was released`);
+        const propagationMs = await propagated(`${param} in ${api.name}'s tools`, toolsList, (r, body) => r.status === 200 && body.includes(param));
+        return { api: api.name, apiMs, propagationMs };
+      } finally {
+        flux.leave(api.id);
+      }
+    },
     async settings() {
       const api = pick("rest-plain")!;
       const t0 = Date.now();
@@ -271,7 +354,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
     },
   };
 
-  const order = (process.env.RW_CHURN_ACTIONS ?? "policy,revision,backend,rotate,settings,promote,version,retire").split(",");
+  const order = (process.env.RW_CHURN_ACTIONS ?? "policy,revision,backend,soap,rotate,mcp,settings,promote,policy,version,backend,retire").split(",");
   let i = 0;
   while (!stop.stopped) {
     const action = order[i++ % order.length]!;

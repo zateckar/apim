@@ -580,6 +580,49 @@ The combinations that run are these, and SHALL NOT be refused:
 - WHEN it is validated
 - THEN it SHALL be refused with "cache cannot be attached"
 
+### Requirement: Refuse two authentication units that no request can both satisfy
+
+Every attached authentication unit SHALL pass for a request to be served, and a request carries one
+`Authorization` value. `auth.basic` reads it as `Basic`; `auth.introspection` always reads it as a
+bearer token, and `auth.jwt` does unless its `headerName` names another header. The effective
+document SHALL therefore be refused when `auth.basic` is active beside `auth.introspection`, or beside
+an `auth.jwt` whose `headerName` is absent or `Authorization` in any case — a route that would refuse
+every caller while looking configured. `auth.jwt` and `auth.introspection` beside each other check one
+bearer token twice and SHALL be accepted.
+
+#### Scenario: Basic and a bearer unit share Authorization
+
+- GIVEN `auth.basic` and either `auth.introspection` or an `auth.jwt` with no `headerName`
+- WHEN the document is validated, on any write path or with the environment's global tier merged in
+- THEN it SHALL be refused, naming both units and the `Authorization` header
+
+#### Scenario: The token has its own header
+
+- GIVEN `auth.basic` beside `auth.jwt` whose `headerName` is `X-Token`
+- WHEN the document is validated
+- THEN it SHALL be accepted, and a caller sending both credentials SHALL pass both
+
+#### Scenario: One of the pair is switched off
+
+- GIVEN the pair, with one of them listed in `disabled`
+- WHEN the document is validated
+- THEN it SHALL be accepted, because only the active document runs
+
+### Requirement: Say when a cache can never answer
+
+The gateway bypasses its cache for an exchange carrying `Authorization` or a verified client
+certificate, and for a subscription key it forwards (`data-plane-gateway`, "An exchange requires
+private handling…"). A `cache` unit beside `auth.basic`, `auth.introspection`, `auth.jwt` on the
+`Authorization` header, `auth.mtls`, or an `auth.subscriptionKey` with `forwardCredentials` therefore
+never serves a hit.
+
+#### Scenario: A cache beside a unit that makes every exchange private
+
+- GIVEN a document with `cache` and one of those units
+- WHEN it is linted
+- THEN a warning SHALL say the cache will never answer and name the unit that makes it so
+- AND the document SHALL still be accepted, as every lint finding is
+
 ### Requirement: Accept a transform that changes nothing
 
 A `transform` unit whose `request` and `response` are each absent or `none` SHALL be accepted on every

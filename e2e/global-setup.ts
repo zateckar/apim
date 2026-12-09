@@ -22,7 +22,8 @@ export default async function globalSetup(config: FullConfig) {
   const user = process.env.E2E_USER ?? "alice";
   const password = process.env.E2E_PASSWORD;
 
-  const api = await request.newContext({ baseURL });
+  const ignoreHTTPSErrors = process.env.E2E_IGNORE_HTTPS_ERRORS === "1";
+  const api = await request.newContext({ baseURL, ignoreHTTPSErrors });
   let providers: string[];
   try {
     const response = await api.get("/api/auth/providers");
@@ -65,7 +66,7 @@ export default async function globalSetup(config: FullConfig) {
   // same format a browser context reads — so one round trip here is worth twelve sign-ins later.
   // Opening a browser once proves the state is usable before any spec depends on it.
   const browser = await chromium.launch();
-  const context = await browser.newContext({ baseURL, storageState: STATE });
+  const context = await browser.newContext({ baseURL, storageState: STATE, ignoreHTTPSErrors });
   const page = await context.newPage();
   await page.goto("/");
   const me = await page.request.get("/api/me");

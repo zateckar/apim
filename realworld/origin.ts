@@ -341,6 +341,9 @@ function serve() {
     https.listen(tlsPort, process.env.RW_BIND ?? "0.0.0.0");
     console.log(`[origin] https on ${tlsPort}`);
   }
+  // PID 1 in its container: without a handler SIGTERM is ignored, and every redeploy waited out
+  // podman's ten seconds before the kill. The origin holds no state worth draining.
+  for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => process.exit(0));
 }
 
 if (import.meta.main) serve();

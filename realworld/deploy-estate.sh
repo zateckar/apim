@@ -5,7 +5,7 @@
 # names would not resolve between containers, and loopback ports are what a single-host lab is.
 #
 #   sudo bash /opt/rw/repo/realworld/deploy-estate.sh up        # everything, idempotent
-#   sudo bash /opt/rw/repo/realworld/deploy-estate.sh gateways  # recreate the gateway replicas only
+#   sudo bash /opt/rw/repo/realworld/deploy-estate.sh gateways [name]  # recreate the replicas, or one
 #   sudo bash /opt/rw/repo/realworld/deploy-estate.sh status
 #   sudo bash /opt/rw/repo/realworld/deploy-estate.sh down      # containers; state volumes kept
 #   sudo bash /opt/rw/repo/realworld/deploy-estate.sh wipe      # and the state
@@ -13,12 +13,16 @@
 #
 # Expects /opt/rw/repo/{realworld,shared} (the harness and what it imports) and /opt/rw/pki (from
 # realworld/pki.sh). CP_IMAGE / GW_IMAGE override the images, e.g. a locally built candidate.
+# RW_ORIGIN_REMOTE (with RW_ORIGIN_REMOTE_NAME, the origin's RW_ORIGIN_NAME) points the remote
+# profiles at an origin on another host, e.g. https://alpha.northeurope.cloudapp.azure.com:8443.
 # EDGE_CLIENT_CA=1 verifies client certificates on the edge listener (EDGE_CLIENT_CERT=optional by
 # default, so key-only callers still connect); EDGE_KEY_EXCHANGE picks the TLS groups.
 #
 # A full round, after `up`:
 #   run realworld/estate.ts setup | publish | subscribe   (RW_FEATURES=mcp-from-rest where supported)
 #   run realworld/gw.ts verify                            gateway management, TLS, mTLS, telemetry
+#   run realworld/combos.ts                               every pair of policy units; limits; global tier
+#   bash realworld/tls-check.sh (on the host, not `run`)  key exchange incl. X25519MLKEM768, per policy
 #   RW_RPS=100 RW_DURATION_SEC=300 run realworld/load.ts [--churn]
 #   run realworld/tidy.ts                                 what a failed publish left behind
 set -euo pipefail
@@ -130,14 +134,17 @@ harness() {
     -e RW_GATEWAY_URL=https://localhost/dev -e RW_EDGE_URL=https://localhost:8443 -e RW_EDGE_PUBLIC_URL="https://$HOST:8443" \
     -e RW_ORIGIN_A=http://127.0.0.1:19083 -e RW_ORIGIN_B=http://127.0.0.1:19084 -e RW_ORIGIN_A_TLS=https://127.0.0.1:18443 \
     -e RW_ORIGIN_DEAD=http://127.0.0.1:19099 -e RW_ORIGIN_AUDIT_URL=http://127.0.0.1:19083 \
-    $(env | grep -E '^RW_(RPS|DURATION_SEC|MAX_IN_FLIGHT|COUNT|WORKERS|CHURN_[A-Z_]+|RUN_ID|REPORT|LOAD_ENV|FEATURES|GATEWAY_URL)=' | sed 's/^/-e /') \
+    -e RW_ORIGIN_REMOTE="${RW_ORIGIN_REMOTE:-https://127.0.0.1:18443}" -e RW_ORIGIN_REMOTE_NAME="${RW_ORIGIN_REMOTE_NAME:-rw-origin-a}" \
+    $(env | grep -E '^RW_(RPS|DURATION_SEC|MAX_IN_FLIGHT|COUNT|WORKERS|CHURN_[A-Z_]+|COMBOS_[A-Z_]+|KEEP|RUN_ID|REPORT|LOAD_ENV|FEATURES|GATEWAY_URL|REPLICA_URL)=' | sed 's/^/-e /') \
     "$BUN_IMAGE" bun "$@"
 }
 
 gateways() {
+  local only=${1:-}
   pull "$GW_IMAGE"
   for spec in "${REPLICAS[@]}"; do
     read -r name environment port tls <<<"$spec"
+    [[ -n $only && $name != "$only" ]] && continue
     if [[ ! -s $RW/secrets/$name ]]; then echo "!! no token for $name; run provision" >&2; return 1; fi
     # The image runs as an unprivileged user and the harness wrote the token as root. A lab
     # shortcut: the directory above is 0700, so the file being world-readable exposes nothing.
@@ -183,7 +190,7 @@ case ${1:-status} in
     config; origins; control_plane; front
     harness realworld/gw.ts provision
     gateways; sleep 5; status ;;
-  gateways) gateways; sleep 5; status ;;
+  gateways) gateways "${2:-}"; sleep 5; status ;;
   cp) control_plane ;;
   origins) config; origins ;;
   status) status ;;

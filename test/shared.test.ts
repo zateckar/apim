@@ -165,6 +165,42 @@ describe("policy validator", () => {
       validateDocument({ rateLimit, "auth.subscriptionKey": { in: "header", name: "X-Api-Key" } }),
     ).toEqual([]);
   });
+
+  /*
+   * Every attached auth unit must pass, and a request has one Authorization value: Basic beside a
+   * bearer scheme on that header is a route that refuses everyone (realworld/combos.ts, 2026-12-09).
+   */
+  test("auth.basic beside a bearer unit on Authorization is refused; on its own header it composes", () => {
+    const basic = { credentialRef: "app:billing:basic-creds", realm: "api" };
+    expect(validateDocument({ "auth.basic": basic, "auth.jwt": { issuerRef: "rw" } }).join()).toContain(
+      "auth.basic and auth.jwt both read the Authorization header",
+    );
+    expect(
+      validateDocument({ "auth.basic": basic, "auth.jwt": { issuerRef: "rw", headerName: "authorization" } }).join(),
+    ).toContain("both read the Authorization header");
+    expect(validateDocument({ "auth.basic": basic, "auth.introspection": { issuerRef: "rw" } }).join()).toContain(
+      "auth.basic and auth.introspection both read the Authorization header",
+    );
+    expect(validateDocument({ "auth.basic": basic, "auth.jwt": { issuerRef: "rw", headerName: "X-Token" } })).toEqual([]);
+    // The same bearer token checked twice is a legitimate pair.
+    expect(validateDocument({ "auth.jwt": { issuerRef: "rw" }, "auth.introspection": { issuerRef: "rw" } })).toEqual([]);
+    // A switched-off unit does not run, so it cannot conflict.
+    expect(
+      validateDocument({ "auth.basic": basic, "auth.introspection": { issuerRef: "rw" }, disabled: ["auth.introspection"] }),
+    ).toEqual([]);
+  });
+
+  test("a cache beside a unit that makes every exchange private is linted as never answering", () => {
+    const cache = { ttlSec: 60, varyBySubscription: true, downstream: "private" };
+    const never = (doc: Record<string, unknown>) => lintDocument(doc).some((w) => w.includes("cache will never answer"));
+    expect(never({ cache, "auth.basic": { credentialRef: "app:a:b" } })).toBe(true);
+    expect(never({ cache, "auth.introspection": { issuerRef: "rw" } })).toBe(true);
+    expect(never({ cache, "auth.jwt": { issuerRef: "rw" } })).toBe(true);
+    expect(never({ cache, "auth.mtls": { allowedIssuers: ["CN=ca"] } })).toBe(true);
+    expect(never({ cache, "auth.subscriptionKey": { in: "header", name: "X-Api-Key", forwardCredentials: true } })).toBe(true);
+    expect(never({ cache, "auth.jwt": { issuerRef: "rw", headerName: "X-Token" } })).toBe(false);
+    expect(never({ cache, "auth.subscriptionKey": { in: "header", name: "X-Api-Key" } })).toBe(false);
+  });
 });
 
 /*
@@ -565,3 +601,4 @@ describe("key hashing and CIDRs", () => {
     expect(ipInCidr("2001:db8::1", "10.0.0.0/8")).toBe(false);
   });
 });
+

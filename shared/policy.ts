@@ -1589,6 +1589,26 @@ export function validateDocument(
     );
   }
 
+  // Every attached auth unit must pass (the gateway checks them in turn and the first refusal
+  // answers), and a request carries one Authorization value. auth.basic wants it to say Basic;
+  // auth.introspection, and auth.jwt on its default header, want Bearer. Beside each other no request
+  // can satisfy both, and the route refuses every caller while looking configured. The real-world
+  // combination run published both and got a 401 for every call (realworld/combos.ts, 2026-12-09).
+  if (doc["auth.basic"] !== undefined) {
+    if (jwtOnAuthorization(doc)) {
+      errors.push(
+        "auth.basic and auth.jwt both read the Authorization header, and a request carries only one, so " +
+          "no caller could pass both: give auth.jwt its own headerName, or attach only one of them",
+      );
+    }
+    if (doc["auth.introspection"] !== undefined) {
+      errors.push(
+        "auth.basic and auth.introspection both read the Authorization header, and a request carries " +
+          "only one, so no caller could pass both: attach only one of them",
+      );
+    }
+  }
+
   const errorFormat = doc.errorFormat as ErrorFormatUnit | undefined;
   if (errorFormat && opts.kind !== undefined) {
     if (errorFormat.shape === "soap-fault" && opts.kind !== "soap") {
@@ -1695,6 +1715,11 @@ export function validateDocument(
   return errors;
 }
 
+function jwtOnAuthorization(doc: Record<string, unknown>): boolean {
+  const jwt = doc["auth.jwt"] as JwtAuthUnit | undefined;
+  return jwt !== undefined && (jwt.headerName ?? "Authorization").toLowerCase() === "authorization";
+}
+
 /**
  * Advisory findings about a document that is nonetheless *valid*. Never blocks a write — every one
  * of them is a judgement that depends on traffic the control plane cannot see.
@@ -1740,6 +1765,31 @@ export function lintDocument(
       "This route caches without varying by subscription, so one consumer's response can be served " +
         "to another. Right for public reference data, wrong for anything else.",
     );
+  }
+
+  // The gateway bypasses its cache for a request carrying Authorization or a verified client
+  // certificate, and for a forwarded subscription key (data-plane-gateway, "An exchange requires
+  // private handling…"). Beside a unit that demands one of those on every accepted request, the
+  // cache never answers — silently, which is how the combination run found it (2026-12-09).
+  if (cache) {
+    const subscriptionKey = doc["auth.subscriptionKey"] as { forwardCredentials?: boolean } | undefined;
+    const why = doc["auth.basic"] !== undefined
+      ? "auth.basic makes every accepted request carry Authorization"
+      : doc["auth.introspection"] !== undefined
+        ? "auth.introspection makes every accepted request carry Authorization"
+        : jwtOnAuthorization(doc)
+          ? "auth.jwt on the Authorization header makes every accepted request carry it"
+          : doc["auth.mtls"] !== undefined
+            ? "auth.mtls makes every accepted request carry a client certificate"
+            : subscriptionKey?.forwardCredentials
+              ? "auth.subscriptionKey forwards the caller's key to the backend"
+              : null;
+    if (why) {
+      warnings.push(
+        `This route's cache will never answer: ${why}, and the gateway does not cache a private ` +
+          "exchange. Remove the cache, or authenticate with something the cache can serve.",
+      );
+    }
   }
 
   const jwt = doc["auth.jwt"] as JwtAuthUnit | undefined;

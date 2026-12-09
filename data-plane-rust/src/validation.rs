@@ -40,64 +40,83 @@ impl SoapVersion {
 type Invalid = &'static str;
 type Result<T> = std::result::Result<T, Invalid>;
 
+/// The body child of a SOAP envelope, read from a prefix the way Bun's bounded scan reads it
+/// (`shared/xml.ts`, `scanEnvelope`). `Ok(None)` means the prefix ended before a body child, or the markup
+/// is not well-formed yet, which is the caller's to decide. `Err` carries the sentence Bun's scanner
+/// throws (`pipeline/operation.ts`, "the SOAP envelope was rejected: <message>").
+///
+/// The element and nesting ceilings are Bun's: a start tag that is the `max_elements`-th is refused, and an
+/// element nested deeper than `max_depth` (the root is depth 0) is refused. Siblings of `Body` are not
+/// refused: Bun ignores them, and so does the scan.
 pub fn soap_element(
     bytes: &[u8],
     version: SoapVersion,
     max_depth: usize,
     max_elements: usize,
-) -> Result<Option<String>> {
+) -> std::result::Result<Option<String>, String> {
     let mut reader = NsReader::from_reader(bytes);
     reader.config_mut().expand_empty_elements = true;
     let mut depth = 0;
     let mut elements = 0;
-    let mut header_seen = false;
     let mut body = false;
     loop {
-        let initial = reader.buffer_position() == 0;
         let (namespace, event) = match reader.read_resolved_event() {
             Ok(value) => value,
             Err(quick_xml::Error::Syntax(_)) => return Ok(None),
-            Err(_) => return Err("malformed SOAP envelope"),
+            Err(_) => return Err("malformed SOAP envelope".to_owned()),
         };
         match event {
             Event::Start(start) => {
                 elements += 1;
-                if elements > max_elements || depth >= max_depth {
-                    return Err("SOAP structure exceeds configured limits");
+                if elements > max_elements {
+                    return Err(format!("document has more than {max_elements} elements"));
                 }
                 let namespace = match namespace {
-                    ResolveResult::Bound(ref uri) => {
-                        str::from_utf8(uri.as_ref()).map_err(|_| "invalid SOAP namespace")?
-                    }
+                    ResolveResult::Bound(ref uri) => str::from_utf8(uri.as_ref())
+                        .map_err(|_| "invalid SOAP namespace".to_owned())?,
                     ResolveResult::Unbound => "",
-                    ResolveResult::Unknown(_) => return Err("unbound SOAP prefix"),
+                    ResolveResult::Unknown(_) => return Err("unbound SOAP prefix".to_owned()),
                 };
                 let local = start.local_name();
-                let local = str::from_utf8(local.as_ref()).map_err(|_| "invalid SOAP name")?;
-                match (depth, namespace == version.namespace(), local) {
-                    (0, true, "Envelope") if elements == 1 => (),
-                    (0, _, _) => return Err("expected SOAP Envelope"),
-                    (1, true, "Header") if !header_seen && !body => header_seen = true,
-                    (1, true, "Body") if !body => body = true,
-                    (1, _, _) => return Err("expected SOAP Body"),
-                    (2, _, _) if body => {
-                        return Ok(Some(if namespace.is_empty() {
-                            local.to_owned()
-                        } else {
-                            format!("{{{namespace}}}{local}")
-                        }));
+                let local =
+                    str::from_utf8(local.as_ref()).map_err(|_| "invalid SOAP name".to_owned())?;
+                if depth > max_depth {
+                    return Err(format!("document nested deeper than {max_depth} elements"));
+                }
+                let soap = namespace == SOAP11 || namespace == SOAP12;
+                if depth == 0 {
+                    if !soap {
+                        return Err(format!(
+                            "the root element is {{{namespace}}}{local}, not a SOAP Envelope"
+                        ));
                     }
-                    _ => (),
+                    if local != "Envelope" {
+                        return Err(format!("expected a SOAP Envelope, found {local}"));
+                    }
+                    // Bun accepts either SOAP version and checks the route's version against the operation
+                    // it finds. Rust refuses the other version here, in words of its own.
+                    if namespace != version.namespace() {
+                        return Err(
+                            "expected a SOAP Envelope in the SOAP version the route declares"
+                                .to_owned(),
+                        );
+                    }
+                }
+                if depth == 1 && !body && namespace == version.namespace() && local == "Body" {
+                    body = true;
+                } else if depth == 2 && body {
+                    return Ok(Some(if namespace.is_empty() {
+                        local.to_owned()
+                    } else {
+                        format!("{{{namespace}}}{local}")
+                    }));
                 }
                 depth += 1;
             }
-            Event::End(_) if depth > 1 && !body => depth -= 1,
-            Event::Text(text) if (depth > 1 && !body) || text.iter().copied().all(whitespace) => (),
-            Event::CData(_) | Event::GeneralRef(_) if depth > 1 && !body => (),
-            Event::Comment(_) => (),
-            Event::Decl(_) if initial => (),
+            Event::End(_) => depth = depth.saturating_sub(1),
             Event::Eof => return Ok(None),
-            _ => return Err("unsupported SOAP markup before the operation"),
+            // Text, comments, declarations and processing instructions carry no element, so the scan skips them.
+            _ => (),
         }
     }
 }

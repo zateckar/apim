@@ -75,22 +75,11 @@ const PLANES: Record<string, Plane> = {
     },
   },
   /**
-   * Short since v6, and the count is the assertion: everything the gateway used to be told about
-   * its own ceilings is the control plane's now and travels in the configuration document, so what
-   * is left here is what a process needs before it can poll. `test/gateway-settings.test.ts` holds
-   * the other half — which settings exist, and that the poll interval is not one of them.
+   * The gateway. Short since v6: everything it used to be told about its own ceilings is the control
+   * plane's now and travels in the configuration document, so what is left here is what a process
+   * needs before it can poll. `test/gateway-settings.test.ts` holds the other half — which settings
+   * exist, and that the poll interval is not one of them.
    */
-  "data plane": {
-    file: "docker-compose.data-plane-bun.yml",
-    sources: ["data-plane/src/server.ts"],
-    atLeast: 12,
-    notInCompose: {
-      GATEWAY_TOKEN: "the token as a value; the documented path is GATEWAY_TOKEN_FILE, because an " +
-        "environment variable is visible to every process in the container and `docker inspect` prints it",
-      GATEWAY_CONFIG_CACHE: "set by the image, inside the volume",
-      GATEWAY_ARTIFACT_CACHE: "set by the image, inside the volume",
-    },
-  },
   "Rust data plane": {
     file: "docker-compose.data-plane.yml",
     sources: ["data-plane-rust/src/main.rs", "data-plane-rust/src/key_exchange.rs"],
@@ -131,9 +120,6 @@ describe("the compose files and the environment contract", () => {
     });
 
     test(`${plane}: ${file} names nothing it does not read`, () => {
-      // BUN_CONFIG_MAX_HTTP_REQUESTS is read by `assertOutboundCeiling` from a defaulted parameter
-      // rather than from `process.env` directly, so the extractor sees it through `env.X`; anything
-      // else here would be a variable the process ignores.
       const unused = [...declared].filter((name) => !reads.has(name));
       expect(unused.sort()).toEqual([]);
     });
@@ -151,7 +137,7 @@ describe("the compose files and the environment contract", () => {
     });
   }
 
-  test("all three files pull the published image", () => {
+  test("both files pull the published image", () => {
     // A `build:` section makes `docker compose up` build from a checkout when the image is not
     // already local, which is a different activity with different inputs — and the reason the
     // documented path used to need one. The images are what a deployment consumes.
@@ -162,21 +148,19 @@ describe("the compose files and the environment contract", () => {
     }
   });
 
-  test("default deployments use Rust with full coverage and Bun has a separate image", () => {
+  test("the default gateway deployment is Rust with full coverage", () => {
     const rust = read(PLANES["Rust data plane"]!.file);
-    const bun = read(PLANES["data plane"]!.file);
     expect(rust).toContain("image: ghcr.io/zateckar/apim/data-plane-rust:");
     expect(rust).toContain('APIM_RUST_REQUIRE_FULL_COVERAGE: "1"');
-    expect(bun).toContain("image: ghcr.io/zateckar/apim/data-plane:");
     expect(read(".github/workflows/images.yml")).toContain("plane: data-plane-rust");
   });
 
   test("the gateway repeats a default for every number it reads", () => {
-    // `Number("")` is 0, not the default, and compose substitutes an empty string for an unset
-    // variable — so a bare passthrough of an integer would hand the gateway a zero ceiling. The
-    // control plane reads its integers with `intFromEnv`, which treats `""` as absent, and does not
-    // need this.
-    const source = read(PLANES["data plane"]!.file);
+    // Compose substitutes an empty string for an unset variable, and the gateway refuses to start on
+    // a value it cannot parse — so a bare passthrough of an integer would stop the gateway at
+    // startup. The control plane reads its integers with `intFromEnv`, which treats `""` as absent,
+    // and does not need this.
+    const source = read(PLANES["Rust data plane"]!.file);
     const bare = [...source.matchAll(/^ {6}([A-Z][A-Z0-9_]*): \$\{[A-Z_]+:-\}$/gm)].map((m) => m[1]!);
     // The ones safe to pass straight through are read as a comparison or split on commas, never as
     // a number.
@@ -184,18 +168,16 @@ describe("the compose files and the environment contract", () => {
       // A path, read as a string, where empty means "write to stdout instead" — so the empty
       // string compose substitutes is the documented default rather than a broken number.
       "DP_ACCESS_LOG_PATH",
-      "DP_REUSE_PORT",
       "TRUSTED_PROXY_CIDRS",
       "TRUSTED_PROXY_CLIENT_CERT_HEADERS",
-      "TRUST_SYSTEM_ROOTS",
     ]);
   });
 
   test("no variable a gateway setting replaced is still offered in the gateway's compose file", () => {
-    // The refusal in `loadDpConfig` catches an operator's own file at startup; this catches ours
-    // before it ships. A file that still offered MAX_BODY_BYTES would be a file that cannot bring
-    // a gateway up, which is a worse failure than either the old behaviour or the new one.
-    const declared = composeEnv(read(PLANES["data plane"]!.file));
+    // The gateway refuses a retired variable at startup, which catches an operator's own file; this
+    // catches ours before it ships. A file that still offered MAX_BODY_BYTES would be a file that
+    // cannot bring a gateway up, which is a worse failure than either the old behaviour or the new one.
+    const declared = composeEnv(read(PLANES["Rust data plane"]!.file));
     // The two removed outright are checked too: they are in no table any more, and a compose file
     // offering either would be a file that cannot bring the gateway up (main.rs REMOVED_VARIABLES).
     const retired = [

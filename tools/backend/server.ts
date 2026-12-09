@@ -426,8 +426,7 @@ interface SocketData {
 
 /**
  * The upgrade is handled here rather than in `PetstoreBackend.fetch`, because completing one needs
- * the `Server` object and a handler that returns a `Response` cannot have it — the same split the
- * gateway itself makes between its pipeline and `startDataPlane`.
+ * the `Server` object and a handler that returns a `Response` cannot have it.
  */
 export function startBackend(backend: PetstoreBackend) {
   return Bun.serve<SocketData, never>({

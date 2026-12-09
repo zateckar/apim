@@ -977,7 +977,7 @@ async fn a_compressed_body_is_forwarded_in_the_encoding_the_origin_chose_with_it
 }
 
 /// The `Vary` half of a carried-through encoding (openspec data-plane-gateway, "Carry a compressed
-/// response through untouched"; Bun adds it in data-plane/src/pipeline/response.ts `backendHeaders`).
+/// response through untouched"; the backend headers rule adds it).
 #[tokio::test]
 async fn a_compressed_body_carries_accept_encoding_in_vary() {
     let (plane, _backend, _) = estate(&[POLICIES]).await;
@@ -1101,7 +1101,7 @@ async fn a_path_the_definition_does_not_declare_is_refused_not_proxied() {
     assert!(to(&backend, "declared").is_empty());
 }
 
-/// The refusal's wording, as Bun words it (data-plane/src/pipeline/operation.ts:180): the method and the
+/// The refusal's wording, as the qualification contract words it: the method and the
 /// path the caller sent, "is not an operation this API declares". Every protocol says it, with its own
 /// subject: a path, a JSON-RPC selector, a SOAP body element.
 #[tokio::test]
@@ -1508,7 +1508,7 @@ async fn a_body_that_is_not_json_is_415_and_one_that_does_not_parse_is_400() {
 }
 
 /// The 415's detail names what the route accepts. Bun says "accepts application/json"
-/// (data-plane/src/pipeline/upstream.ts:131); Rust answers a bare title (data-plane-rust/src/main.rs:1558-1561).
+/// (the qualification contract); Rust answers a bare title (data-plane-rust/src/main.rs:1558-1561).
 #[tokio::test]
 async fn a_kafka_refusal_names_what_it_wants() {
     let (plane, _backend, _) = estate(&[POLICIES]).await;
@@ -1574,7 +1574,7 @@ async fn an_operation_with_no_topic_is_refused_by_the_gateway_and_never_reaches_
     assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(to(&backend, "kafka").is_empty());
 }
-// ------------------------------------------------ parity: refusal wording (identity.ts, inbound.ts)
+// ------------------------------------------------ parity: refusal wording (inbound path)
 
 /// The `detail` of a problem answer. The sentences are the operator-facing contract, so the tests read
 /// the field rather than match a JSON-escaped substring.
@@ -1585,7 +1585,7 @@ fn detail_of(answer: &Answer) -> String {
         .unwrap_or_default()
 }
 
-/// `identity.ts` `verifyBasic`: a missing Basic header and a wrong secret are two sentences, and both carry
+/// `verifyBasic`: a missing Basic header and a wrong secret are two sentences, and both carry
 /// the challenge.
 #[tokio::test]
 async fn basic_refusals_are_worded_as_bun_words_them() {
@@ -1601,7 +1601,7 @@ async fn basic_refusals_are_worded_as_bun_words_them() {
     assert_eq!(detail_of(&refused), "invalid credentials");
 }
 
-/// `inbound.ts` (`!token`) and `identity.ts` `GENERIC`: no bearer token is a different refusal from a token the
+/// `!token` and `GENERIC`: no bearer token is a different refusal from a token the
 /// verifier does not accept, and neither names the check that failed.
 #[tokio::test]
 async fn a_missing_bearer_token_is_required_and_a_malformed_one_is_not_accepted() {
@@ -1620,7 +1620,7 @@ async fn a_missing_bearer_token_is_required_and_a_malformed_one_is_not_accepted(
     assert!(to(&backend, "jwt-scope").is_empty());
 }
 
-/// `identity.ts` `verifyJwt` names the first required scope the token lacks; `operation.ts` names the
+/// `verifyJwt` names the first required scope the token lacks; the operation names the
 /// operation's own scope in its own sentence.
 #[tokio::test]
 async fn a_missing_scope_is_named_and_an_operation_scope_names_its_scope() {
@@ -1653,7 +1653,7 @@ async fn a_missing_scope_is_named_and_an_operation_scope_names_its_scope() {
     );
 }
 
-/// `identity.ts` `IntrospectionCache.check`: an inactive token and a provider that could not be asked are
+/// `IntrospectionCache.check`: an inactive token and a provider that could not be asked are
 /// different refusals, and both are 401.
 #[tokio::test]
 async fn an_inactive_token_is_not_active_and_an_unreachable_provider_is_not_introspected() {
@@ -1674,7 +1674,7 @@ async fn an_inactive_token_is_not_active_and_an_unreachable_provider_is_not_intr
     assert!(to(&backend, "introspect-dead").is_empty());
 }
 
-/// `identity.ts` `verifyMtls`: each refusal names what it refused, in Bun's words, and an untrusted peer's
+/// `verifyMtls`: each refusal names what it refused, in Bun's words, and an untrusted peer's
 /// certificate headers are not evidence at all.
 #[tokio::test]
 async fn client_certificate_refusals_are_worded_as_bun_words_them() {

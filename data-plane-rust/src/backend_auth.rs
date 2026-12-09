@@ -28,9 +28,9 @@ use time::{
 };
 use tokio::time::Instant;
 
-/// Bun's sentences for a backend credential that did not produce a credential (backend-auth.ts,
-/// `applyBackendAuth`). A reply that is not a success names its status (`the token endpoint returned HTTP <status>`);
-/// a fetch that never got a reply is worded as below, since the runtime's own transport text is not Bun's.
+/// The sentences for a backend credential that did not produce a credential (pplyBackendAuth). A reply that is not
+/// a success names its status (	he token endpoint returned HTTP <status>); a fetch that never got a reply is worded
+/// as below, since the runtime's own transport text is not the gateway's to repeat.
 const UNAVAILABLE: &str =
     "could not obtain a backend token: the token endpoint could not be reached";
 const NO_ACCESS_TOKEN: &str =
@@ -89,7 +89,7 @@ pub type TokenClients = HashMap<(String, String), Arc<TokenClient>>;
 pub struct OAuth {
     client: Option<Arc<TokenClient>>,
     invalidate_on: Vec<Status>,
-    /// The sentence for a provider the configuration does not hold (backend-auth.ts, `applyBackendAuth`).
+    /// The sentence for a provider the configuration does not hold (`applyBackendAuth`).
     refusal: String,
 }
 
@@ -240,7 +240,7 @@ pub enum BackendAuth {
     Header {
         name: HeaderName,
         value: Option<HeaderValue>,
-        /// Bun's sentence when the registered credential is absent (backend-auth.ts).
+        /// Bun's sentence when the registered credential is absent.
         refusal: String,
     },
     Query {

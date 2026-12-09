@@ -37,9 +37,6 @@ export const TEMPLATE_VARS = [
 /** Families whose tail is contract- or request-supplied. */
 export const TEMPLATE_PREFIXES = ["path.", "query.", "jwt.claim."] as const;
 
-/** Keyed by variable name, including the prefixed families, which are resolved at request time. */
-export type TemplateContext = Record<string, string | undefined>;
-
 const PLACEHOLDER = /\$\{([^}]*)\}/g;
 const KNOWN = new Set<string>(TEMPLATE_VARS);
 
@@ -76,33 +73,4 @@ export function templateErrorsDeep(value: unknown, where: string): string[] {
     );
   }
   return [];
-}
-
-export function render(input: string, ctx: TemplateContext): string {
-  return input.replace(PLACEHOLDER, (whole, rawName: string) => {
-    const name = rawName.trim();
-    if (!isKnown(name)) return whole;
-    return ctx[name] ?? "";
-  });
-}
-
-export function renderDeep<T>(value: T, ctx: TemplateContext): T {
-  if (typeof value === "string") return render(value, ctx) as unknown as T;
-  if (Array.isArray(value)) return value.map((v) => renderDeep(v, ctx)) as unknown as T;
-  if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[render(k, ctx)] = renderDeep(v, ctx);
-    }
-    return out as unknown as T;
-  }
-  return value;
-}
-
-export function baseContext(now = new Date()): TemplateContext {
-  return {
-    "now.iso8601": now.toISOString(),
-    "now.rfc1123": now.toUTCString(),
-    "now.epoch": String(Math.floor(now.getTime() / 1000)),
-  };
 }

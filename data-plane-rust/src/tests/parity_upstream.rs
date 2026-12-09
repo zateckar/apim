@@ -1,5 +1,5 @@
 //! The parity-sweep-3 family: the answers the gateway writes around a backend exchange, and the headers it
-//! gives the backend. Each test cites the Bun file it holds the Rust gateway to (`data-plane/src`), and
+//! gives the backend. Each test cites the Bun source it holds the Rust gateway to, and
 //! `.data/parity-sweep-3.md` has the full table. Where the qualification spec records a difference as Rust's
 //! own, the test asserts Rust's answer and says so in its comment.
 
@@ -11,7 +11,7 @@ use hyper::Method;
 
 const BASELINE: &str = include_str!("../testdata/data_plane.json");
 
-/// `pipeline/upstream.ts` (`x-forwarded-for`): behind a trusted proxy the chain the proxy sent is kept and the
+/// `x-forwarded-for`: behind a trusted proxy the chain the proxy sent is kept and the
 /// socket peer is appended, so the backend reads `client, …, proxy`. The data-plane-gateway spec, "A caller
 /// sends the forwarding and trace headers", now states this.
 #[tokio::test]
@@ -41,7 +41,7 @@ async fn a_trusted_proxys_forwarded_chain_is_kept_and_its_peer_appended() {
     );
 }
 
-/// `respond.ts` (`gatewayError`): a problem the gateway writes carries the content type, the request id and
+/// `gatewayError`: a problem the gateway writes carries the content type, the request id and
 /// the five body fields, and no `Cache-Control`. The gateway used to stamp `no-store` on every one of them.
 #[tokio::test]
 async fn a_problem_the_gateway_writes_carries_no_cache_control() {
@@ -59,7 +59,7 @@ async fn a_problem_the_gateway_writes_carries_no_cache_control() {
     assert!(backend.requests().is_empty());
 }
 
-/// `backend-auth.ts` (`applyBackendAuth`): a registered credential, token provider or HMAC scheme that is not
+/// `applyBackendAuth`: a registered credential, token provider or HMAC scheme that is not
 /// configured is a 503 that names the reference, in the sentence Bun writes for it.
 #[test]
 fn a_missing_registered_credential_is_refused_by_name_in_bun_words() {
@@ -105,7 +105,7 @@ fn a_missing_registered_credential_is_refused_by_name_in_bun_words() {
     );
 }
 
-/// `backend-auth.ts` (`applyBackendAuth`): a token the provider cannot issue is a 503 in Bun's sentence, and
+/// `applyBackendAuth`: a token the provider cannot issue is a 503 in Bun's sentence, and
 /// a token provider the configuration does not hold is refused by name. The retry hold the gateway keeps
 /// after a failed fetch repeats the same sentence, so a caller reads one answer whichever attempt it hit.
 #[tokio::test]

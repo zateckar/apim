@@ -173,7 +173,6 @@ fn default_jwks_refetch() -> u64 {
 #[derive(Deserialize)]
 struct Limits {
     xml: XmlLimits,
-    validation: BodyLimit,
 }
 
 #[derive(Deserialize)]
@@ -192,12 +191,6 @@ fn default_xml_prefix() -> usize {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct BodyLimit {
-    max_body_bytes: usize,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct WireRoute {
     kind: String,
     host: String,
@@ -206,6 +199,7 @@ struct WireRoute {
     resource_id: String,
     resource_name: Option<String>,
     api_version: Option<String>,
+    revision_id: Option<String>,
     rev: Option<u64>,
     #[serde(default)]
     lifecycle: String,
@@ -261,7 +255,7 @@ pub struct SubscriptionKey {
     source: KeySource,
     /// The parameter's name as the control plane wrote it. The header form is lowercased inside
     /// `HeaderName`, but the refusal names it the way the operator did, as Bun's does
-    /// (`data-plane/src/pipeline/inbound.ts`, "a subscription key is required in the X-Api-Key header").
+    /// (rust-gateway-qualification, "a subscription key is required in the X-Api-Key header").
     name: String,
     pub forward: bool,
     products: Vec<String>,
@@ -856,6 +850,10 @@ pub struct Route {
     pub log: Arc<RouteLog>,
 }
 
+/// The two ceilings a body is refused under, worded as Bun words them (`pipeline/inbound.ts`, step 3).
+pub const CAP_OWNER_GATEWAY: &str = "this gateway's ceiling";
+pub const CAP_OWNER_ROUTE: &str = "this route's validate.always ceiling";
+
 pub struct RouteRules {
     pub resource_id: String,
     pub subscriber_limits: SubscriberLimits,
@@ -868,6 +866,8 @@ pub struct RouteRules {
     pub request: Headers,
     pub response: Headers,
     pub cap: usize,
+    /// Which ceiling `cap` is, named as Bun names it when it refuses a declared body over it (inbound.ts).
+    pub cap_owner: &'static str,
     pub media: Vec<String>,
     pub strip_base: bool,
     pub rewrite_path: Option<String>,
@@ -1439,11 +1439,13 @@ impl WireRoute {
         ) {
             return Err("unsupported duplicate JSON key policy");
         }
+        // Bun's ceiling (inbound.ts, step 3): the route's `always` value under the gateway's. The control plane
+        // already clamped `always` to `limits.validation` when it built the document (config-build.ts), and Bun
+        // reads that limit nowhere at request time, so it is not read here either.
         let mut cap = policy
             .always
             .max_body_bytes
-            .min(doc.settings.max_body_bytes)
-            .min(doc.limits.validation.max_body_bytes);
+            .min(doc.settings.max_body_bytes);
         if self.kind == "soap" {
             if self.soap_version().is_none() {
                 return Err("unsupported SOAP version");
@@ -1681,6 +1683,11 @@ impl WireRoute {
             request: pre.request,
             response: pre.response,
             cap: pre.cap,
+            cap_owner: if pre.policy.always.max_body_bytes < doc.settings.max_body_bytes {
+                CAP_OWNER_ROUTE
+            } else {
+                CAP_OWNER_GATEWAY
+            },
             json_scan: (self.kind == "rest" || rpc.is_some())
                 .then(|| {
                     Validation::json_structure(
@@ -1700,7 +1707,7 @@ impl WireRoute {
             transform: pre.transform,
             kafka_cluster: pre.kafka_cluster,
             soap_prefix: (self.kind == "soap").then_some((
-                doc.limits.xml.max_prefix_bytes.min(pre.cap),
+                doc.limits.xml.max_prefix_bytes,
                 doc.limits.xml.max_depth,
                 pre.policy
                     .always
@@ -2026,6 +2033,18 @@ fn wire_mismatch(content_type: &str, body: &[u8]) -> Option<String> {
     ))
 }
 
+/// A `401` or `403` on an artifact or certificate fetch refuses that asset, not the instance. Only the poll
+/// revokes an instance (Bun config-client.ts, which reads 401/403 from the poll alone); mapping it to
+/// `Revoked` here would decommission a gateway for one schema the control plane will not hand over.
+fn asset_refusal(error: ControlError) -> ControlError {
+    match error {
+        ControlError::Revoked => {
+            ControlError::retry("the control plane refused this asset (401 or 403)")
+        }
+        other => other,
+    }
+}
+
 // The control plane refused the poll before applying it: revoked, or an HTTP error status. A
 // timeout or a dropped connection is not one of these, because the deltas may already be applied.
 fn refused_before_apply(error: &ControlError) -> bool {
@@ -2064,7 +2083,7 @@ pub struct PollView {
 
 impl PollStatus {
     /// The poll interval, from which "stale" is judged: three intervals, and at least ten seconds,
-    /// as the Bun gateway judges it (`data-plane/src/server.ts`, `health`).
+    /// as the gateway judges it (rust-gateway-qualification, the `/healthz` requirements).
     pub fn set_interval(&self, interval: Duration) {
         if let Ok(mut stale_after) = self.stale_after.lock() {
             *stale_after = Some((interval * 3).max(Duration::from_secs(10)));
@@ -2388,7 +2407,8 @@ impl Control {
                 full(bytes::Bytes::new()),
                 ARTIFACT_LIMIT,
             )
-            .await?
+            .await
+            .map_err(asset_refusal)?
         };
         if format!("{:x}", Sha256::digest(&bytes)) != hash {
             return Err(ControlError::retry("artifact digest mismatch"));
@@ -2429,9 +2449,24 @@ impl Control {
                 full(bytes::Bytes::new()),
                 1 << 20,
             )
-            .await?
+            .await
+            .map_err(asset_refusal)?
         };
-        let material = serde_json::from_slice(&bytes)
+        // Checked on every read, as Bun's `ArtifactCache.certificate` does: the thumbprint is what the
+        // cache is keyed by, so a response that names another one is refused rather than held under this one.
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| ControlError::retry("invalid client identity response"))?;
+        let stated = value
+            .get("thumbprint")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if stated != reference.thumbprint {
+            return Err(ControlError::retry(format!(
+                "certificate {id} arrived with thumbprint {stated}, expected {}",
+                reference.thumbprint
+            )));
+        }
+        let material = serde_json::from_value(value)
             .map_err(|_| ControlError::retry("invalid client identity response"))?;
         if self.cache.is_some() && saved.is_none() {
             assets.insert(identity_key, bytes);
@@ -2527,7 +2562,7 @@ impl Control {
         // The control plane answered with a body: from here on a failure is a document refused.
         self.answered = true;
         let envelope: Envelope<'_> = serde_json::from_slice(&bytes).map_err(ControlError::retry)?;
-        // Accepted: what this report carried is taken back, and no more (Bun config-client.ts,
+        // Accepted: what this report carried is taken back, and no more (Bun,
         // `acknowledge(sentValidation)`).
         if let Some(counted) = validation_sent {
             self.validation_acked = counted;
@@ -2818,6 +2853,7 @@ impl Control {
                             name: route.resource_name.clone(),
                             version: route.api_version.clone(),
                             rev: route.rev,
+                            revision_id: route.revision_id.clone(),
                             query_key: route
                                 .policy
                                 .get("auth.subscriptionKey")

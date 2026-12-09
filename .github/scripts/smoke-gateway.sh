@@ -15,7 +15,7 @@
 # environment defaults produce a process that runs.
 set -euo pipefail
 
-IMAGE="${1:?usage: smoke-data-plane.sh <image>}"
+IMAGE="${1:?usage: smoke-gateway.sh <image>}"
 NAME="apim-smoke-dp"
 
 # Only if the container was ever created: the first check below runs before it exists, and a

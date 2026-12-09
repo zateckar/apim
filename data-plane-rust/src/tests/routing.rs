@@ -1,5 +1,5 @@
 //! The routing family: which published route a request reaches, and what the backend is sent. These are
-//! the rules `test/route-table.test.ts` and the routing half of `test/shared.test.ts` asserted against the
+//! the rules the routing half of `test/shared.test.ts` asserted against the
 //! Bun route table and helpers, which are being deleted: host precedence, root fallback and segment
 //! boundaries; base-path stripping; the backend join; the template variables; and the client address a
 //! trusted proxy chain resolves to.

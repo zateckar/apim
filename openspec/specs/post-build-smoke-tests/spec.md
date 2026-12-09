@@ -184,7 +184,7 @@ something belongs in `test/`, against a control plane the test owns.
 
 - GIVEN the repository
 - WHEN the test commands are listed
-- THEN `bun test` SHALL cover the two planes and `shared/`, `bun run test:ui` the interface's
+- THEN `bun test` SHALL cover the control plane and `shared/`, `cargo test` the gateway, `bun run test:ui` the interface's
   decisions, and `bun run test:e2e` this suite
 - AND the suite's output SHALL be written under the repository's own data directory rather than
   beside the source

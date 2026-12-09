@@ -32,6 +32,7 @@ pub struct RouteLog {
     pub name: Option<String>,
     pub version: Option<String>,
     pub rev: Option<u64>,
+    pub revision_id: Option<String>,
     pub capture_until: Option<OffsetDateTime>,
     pub query_key: Option<String>,
 }
@@ -115,7 +116,7 @@ fn origin_text(uri: &Uri) -> Option<String> {
     }
 }
 
-/// A transport failure in Bun's two words (`data-plane/src/pipeline/proxy.ts`, `catch (err)`). `message` is
+/// A transport failure in the two words the access line and the 502 share. `message` is
 /// the error's own message, which is all the 502 names. `cause` is the one error beneath it, which only the
 /// access line's `error` adds: Bun writes `error.message` and then `cause.message`, and goes no further down.
 /// A TLS failure usually arrives as such a wrapper, whose cause is the reason.
@@ -167,7 +168,7 @@ struct Trace {
     flags: String,
 }
 
-/// W3C Trace Context on the one hop this gateway is, as `data-plane/src/trace.ts` does it. Made for
+/// W3C Trace Context on the one hop this gateway is (rust-gateway-qualification, the trace requirements). Made for
 /// every request, logged or not: the backend is always handed a `traceparent` naming this hop, so the
 /// access line's ids are the ones the backend saw.
 impl Trace {
@@ -327,13 +328,13 @@ impl Exchange {
     }
 
     /// A failure before any backend was reached, in words: the 502 says it could not reach the backend
-    /// (proxy.ts, `could not reach the backend: ...`), and the line says the same words.
+    /// (`could not reach the backend: ...`), and the line says the same words.
     pub fn transport_reason(&mut self, text: String) {
         self.transport_log = Some(text.clone());
         self.transport = Some(format!("could not reach the backend: {text}"));
     }
 
-    /// A backend attempt that failed in the transport, as Bun's `catch` writes it (proxy.ts). The 502's
+    /// A backend attempt that failed in the transport, as Bun's `catch` writes it. The 502's
     /// detail and the 5xx body are `could not reach the backend: <message>`. The access line's `error` is the
     /// message, the one cause beneath it, and the backend origin, which Bun's logged failure names too.
     pub fn transport_failed(&mut self, transport: Transport, uri: &Uri) {
@@ -351,7 +352,7 @@ impl Exchange {
     }
 
     /// A breaker refused an origin before any attempt was made. The last refusal is the pool's answer,
-    /// in Bun's sentence and with the origin it names (proxy.ts, `lastError`).
+    /// in Bun's sentence and with the origin it names (`lastError`).
     pub fn breaker_refused(&mut self, uri: &Uri) {
         let origin = origin_text(uri);
         self.transport = origin
@@ -367,7 +368,7 @@ impl Exchange {
     }
 
     /// The `backend` field Bun adds to a 502 or 504 it writes once a backend was tried
-    /// (`data-plane/src/pipeline/proxy.ts`). Null when no backend was reached.
+    /// (rust-gateway-qualification, the 502 and 504 requirements). Null when no backend was reached.
     pub fn backend_extra(&self) -> Value {
         self.origin
             .as_ref()
@@ -376,7 +377,7 @@ impl Exchange {
 
     /// A backend that did not answer within `after`, in the words a transport failure uses.
     pub fn backend_timeout(&mut self, after: Duration) {
-        // The 504's sentence (proxy.ts) is the body; the line's `error` adds the backend it was waiting on.
+        // The 504's sentence is the body; the line's `error` adds the backend it was waiting on.
         let text = format!("the backend did not respond within {}ms", after.as_millis());
         self.transport_log = Some(match self.origin.as_deref() {
             Some(origin) => format!("{text} (backend {origin})"),
@@ -431,7 +432,7 @@ impl Exchange {
     }
 
     /// Whether this exchange is capturing its bodies. A captured body has to be read, so the backend
-    /// is asked for identity and a compressed answer is decoded (`mayCarryEncoding`, upstream.ts).
+    /// is asked for identity and a compressed answer is decoded (`mayCarryEncoding`).
     pub fn capturing(&self) -> bool {
         self.capture
     }
@@ -511,7 +512,7 @@ impl Exchange {
     }
 
     /// Whether the backend answered with a status line. A failure after that is the response's, not the
-    /// attempt's: Bun answers it as `failedBody` does (response.ts), not as a transport failure.
+    /// attempt's: Bun answers it as `failedBody` does, not as a transport failure.
     pub fn backend_answered(&self) -> bool {
         self.backend.is_some_and(|(_, _, status)| status.is_some())
     }
@@ -613,7 +614,7 @@ impl Exchange {
             "schema": detail.schema, "resourceId": route.map(|route| &route.id),
             "resourceName": route.and_then(|route| route.name.as_deref()),
             "apiVersion": route.and_then(|route| route.version.as_deref()),
-            "rev": route.and_then(|route| route.rev), "revisionId": Value::Null,
+            "rev": route.and_then(|route| route.rev), "revisionId": route.and_then(|route| route.revision_id.as_deref()),
             "environment": log.environment, "operationId": self.operation,
             "subscriptionId": (!self.subscription.is_empty()).then_some(&self.subscription),
             "applicationId": self.application, "errors": detail.issues, "truncated": detail.truncated,

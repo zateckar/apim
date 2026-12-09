@@ -148,20 +148,19 @@ impl Output {
                 writer,
                 bytes: size,
             } => {
+                // accesslog.ts `rotate`: the file is reopened whatever the renames did, and the line is
+                // written anyway. A failed rotation is reported, not a reason to drop the line; before this
+                // the `?` on the renames skipped the write, so a rotation that kept failing lost every line.
+                let mut rotation = Ok(());
                 if *size >= line.max_bytes as u64 {
                     writer.flush()?;
-                    if line.keep > 0 {
-                        for n in (1..line.keep).rev() {
-                            rename_if_present(&generation(path, n), &generation(path, n + 1))?;
-                        }
-                        rename_if_present(path, &generation(path, 1))?;
-                    }
-                    *writer = open(path, line.keep == 0)?;
+                    rotation = rotate(path, line.keep);
+                    *writer = open(path, false)?;
                     *size = writer.get_ref().metadata()?.len();
                 }
                 writer.write_all(&bytes)?;
                 *size += bytes.len() as u64;
-                Ok(())
+                rotation
             }
         }
     }
@@ -184,6 +183,16 @@ fn open(path: &Path, truncate: bool) -> io::Result<BufWriter<File>> {
         .truncate(truncate)
         .open(path)?;
     Ok(BufWriter::with_capacity(FILE_BUFFER, file))
+}
+
+/// `access.log` → `access.log.1` → … → `access.log.<keep>`, the oldest overwritten. With `keep: 0` the
+/// live file is still renamed to `.1`, as `accesslog.ts` does; a rename rather than a truncate is what
+/// the shipper needs (data-plane-gateway, "The file reaches its rotation size").
+fn rotate(path: &Path, keep: usize) -> io::Result<()> {
+    for n in (1..keep).rev() {
+        rename_if_present(&generation(path, n), &generation(path, n + 1))?;
+    }
+    rename_if_present(path, &generation(path, 1))
 }
 
 fn generation(path: &Path, n: usize) -> PathBuf {

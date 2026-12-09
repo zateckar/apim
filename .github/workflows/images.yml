@@ -39,8 +39,6 @@ jobs:
         include:
           - plane: control-plane
             dockerfile: docker/control-plane.Dockerfile
-          - plane: data-plane
-            dockerfile: docker/data-plane.Dockerfile
           - plane: data-plane-rust
             dockerfile: docker/data-plane-rust.Dockerfile
 
@@ -86,10 +84,10 @@ jobs:
         run: bash .github/scripts/smoke-control-plane.sh apim-control-plane:smoke
 
       - name: Smoke-test the gateway
-        if: matrix.plane != 'control-plane'
+        if: matrix.plane == 'data-plane-rust'
         env:
           SMOKE_IMAGE: apim-${{ matrix.plane }}:smoke
-        run: bash .github/scripts/smoke-data-plane.sh "$SMOKE_IMAGE"
+        run: bash .github/scripts/smoke-gateway.sh "$SMOKE_IMAGE"
 
       - name: Build and push
         id: push

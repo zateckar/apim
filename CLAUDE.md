@@ -5,8 +5,9 @@ There is no Azure API Management anywhere in this system: the control plane owns
 and a fleet of data-plane gateways polls it, applies one complete configuration document, and
 never decides anything.
 
-TypeScript on [Bun](https://bun.sh), no runtime dependencies in the two planes, one embedded
-SQLite file. React + Vite for the portal.
+TypeScript on [Bun](https://bun.sh) for the control plane, with no runtime dependencies there, and
+one embedded SQLite file. The gateway is Rust (Tokio, hyper, rustls) in `data-plane-rust/`, the only
+gateway this repository ships. React + Vite for the portal.
 
 ## `openspec/` is the behavioural source of truth
 
@@ -49,10 +50,9 @@ control-plane/  API, SQLite, migrations, promotion, jobs, telemetry and quota ag
                 config build, gateway settings, artifact compiler, discovery, catalog search,
                 certificates, trust anchors, the playground, the dashboard, authentication and
                 the directory
-data-plane/     config poll, route table, the request pipeline, validation, rate limit, quota,
-                backend pool and breaker, response cache, stream registry, counters, trust store
-data-plane-rust/ the production gateway: the same config contract in Rust (Tokio, hyper, rustls);
-                its own `cargo test`; data-plane/ remains only until the tests move to it
+data-plane-rust/ the gateway: the config contract, poll, route table, the request pipeline, validation,
+                rate limit, quota, backend pool and breaker, response cache, stream registry, counters and
+                trust store, in Rust (Tokio, hyper, rustls); its own `cargo test`
 ui/             React + Vite SPA, served by the control plane
                 ui/src/App.tsx        signing in, and the session every screen is handed
                 ui/src/lib/routes.ts  the one route table: every address, title, purpose, nav entry
@@ -64,7 +64,7 @@ ui/             React + Vite SPA, served by the control plane
 docker/         one Dockerfile per plane; one docker-compose.<plane>.yml each, at the root
 tools/          the local upstreams (REST/SOAP/SSE/WebSocket, MCP, A2A, Kafka REST)
 scripts/        seed · stack · demo · mint-instance
-test/           bun test — control plane, data plane, shared
+test/           bun test — control plane and shared
 ui/test/        bun test — the parts of the interface that are decisions rather than markup
 lifecycle/       bun test in a container — every lifecycle step through the management API, on the
                 Rust gateway behind NGINX (`bash scripts/lifecycle.sh`)
@@ -108,11 +108,12 @@ Seeds the database and starts the whole estate; the portal is at <http://localho
 with `-Status`; configuration changes need a `-Down` / `-Up` cycle.
 
 ```bash
-bun test          # control plane, data plane, shared
+bun test          # control plane and shared
 bun run test:ui   # the interface's decision tables and source-level rules
 bun run test      # both, in that order
 bun run typecheck # both projects
 bun run test:e2e  # Playwright smoke tests against a running stack
+cargo test --locked --release --manifest-path data-plane-rust/Cargo.toml  # the gateway (Rust 1.100.1, as CI)
 bun run test:lifecycle  # the API lifecycle on Rust behind NGINX; Linux + Docker (the WSL lab)
 bun run build:ui  # enough on its own for a change to the interface — no stack cycle needed
 ```
@@ -125,7 +126,7 @@ the test owns. Point it elsewhere with `E2E_BASE_URL`, `E2E_USER` and `E2E_PASSW
 
 ## House rules
 
-- **No runtime dependencies in `control-plane/` or `data-plane/`.** Bun's standard library and
+- **No runtime dependencies in `control-plane/`.** Bun's standard library and
   `shared/` only. The UI may take browser dependencies.
 - **No Azure.** No ARM shapes, no policy XML, no APIM revision semantics, no Key Vault. The six
   external systems (Kafka, SkoNET, email, LdapWS, FixMe, LeanIX) and ELK log search are native
@@ -136,7 +137,8 @@ the test owns. Point it elsewhere with `E2E_BASE_URL`, `E2E_USER` and `E2E_PASSW
   each file's header names the statements it covers. Adding, removing or changing one of those
   statements — an `UPDATE … SET state`, its `WHERE` guard, an insert with an initial state, the
   order of statements inside the transaction that does it, an `await` between a check and the write
-  it guards, or a method of `CircuitBreaker` or `ConfigClient.pollOnce` — means updating the model
+  it guards, or a method of the gateway's `Breaker` (`data-plane-rust/src/origin_pool.rs`) or of `Control::poll` and
+  `Control::poll_document` (`data-plane-rust/src/config.rs`) — means updating the model
   in the same change and running `cd formal && lake
   build`. A proof that no longer goes through is a finding: fix the code, or say in the model why
   the property changed. A new state machine whose mistakes would not show up in a single request

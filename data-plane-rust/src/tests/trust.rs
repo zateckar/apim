@@ -10,12 +10,12 @@ use super::*;
 use rcgen::SanType;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-const TRUST: &str = include_str!("../testdata/trust.json");
+pub(crate) const TRUST: &str = include_str!("../testdata/trust.json");
 /// The consumer's subscription key, as the fixture names it, and the route's path through the gateway.
 const HELD: &str = "sk_dev_fixture_trust";
 const PATH: &str = "/trust/store/inventory";
 
-fn loopback() -> Vec<SanType> {
+pub(crate) fn loopback() -> Vec<SanType> {
     vec![SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST))]
 }
 
@@ -26,7 +26,7 @@ fn other_name() -> Vec<SanType> {
 }
 
 /// A TLS origin of `names` that `authority` issued, answering 200, and the pin for its leaf.
-async fn origin(
+pub(crate) async fn origin(
     authority: &TestAuthority,
     names: Vec<SanType>,
     client_roots: Option<rustls::RootCertStore>,
@@ -39,7 +39,7 @@ async fn origin(
 }
 
 /// `trust.json` aimed at `origin`, carrying no anchor: the default verification, against nothing.
-fn document_at(origin: SocketAddr) -> Value {
+pub(crate) fn document_at(origin: SocketAddr) -> Value {
     let text = TRUST.replace(FIXTURE_TLS_ORIGIN, &format!("https://{origin}"));
     sealed(serde_json::from_str(&text).expect("a fixture is JSON"))
 }
@@ -52,13 +52,13 @@ fn with_tls(mut document: Value, tls: Value) -> Value {
 }
 
 /// An instant `seconds` from now, as the document states one (`expiresAt`, `notAfter`).
-fn in_seconds(seconds: i64) -> String {
+pub(crate) fn in_seconds(seconds: i64) -> String {
     (time::OffsetDateTime::now_utc() + time::Duration::seconds(seconds))
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap()
 }
 
-async fn status(plane: &Plane) -> Status {
+pub(crate) async fn status(plane: &Plane) -> Status {
     plane.get(PATH, &[("X-Api-Key", HELD)]).await.status
 }
 

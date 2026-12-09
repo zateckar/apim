@@ -204,10 +204,3 @@ function toolCallSchema(tool: McpTool): Record<string, unknown> {
     },
   });
 }
-
-/** Resolves a JSON-RPC body to an operation id: the method, or the tool it names. */
-export function selectorFor(method: string, params: unknown): string {
-  if (method !== "tools/call") return method;
-  const name = (params as { name?: unknown } | undefined)?.name;
-  return typeof name === "string" ? toolSelector(name) : "tools/call";
-}

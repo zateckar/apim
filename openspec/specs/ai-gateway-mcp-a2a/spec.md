@@ -96,7 +96,7 @@ variant uses and letting the rest of the spine work unchanged.
   - `-32600` for JSON that is not a single request, such as a batch or a missing `"jsonrpc": "2.0"`
   - `-32602` for a request whose `params` fail validation
   - `-32601` for a method or tool the API does not declare
-- AND the message SHALL name what was refused, in the words the Bun gateway uses (`shared/jsonrpc.ts`):
+- AND the message SHALL name what was refused, in these words:
   a batch as "batched JSON-RPC requests are not accepted", a body that is not an object as "expected a
   JSON-RPC request object", a `jsonrpc` member that is not `"2.0"` as `expected "jsonrpc": "2.0"`, a
   missing method as "expected a method name", and an undeclared method or tool by its selector

@@ -5,7 +5,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DataPlane, loadDpConfig, type DpConfigOverrides } from "../data-plane/src/server.ts";
 import { CONFIG_VERSION, type GatewayConfig } from "../shared/config-doc.ts";
 import { domainPrefix } from "../shared/domains.ts";
 import type { GatewaySettings } from "../shared/gateway-settings.ts";
@@ -216,26 +215,6 @@ export async function poll(cp: TestCp, options: PollOptions = {}) {
   const payload =
     response.status === 200 ? ((await response.json()) as PollResponse) : null;
   return { response, payload, config: (payload?.config ?? null) as GatewayConfig | null };
-}
-
-/** A data plane wired to a control plane over HTTP, with its own telemetry and cache file. */
-export function makeDp(cpUrl: string, token: string, dir: string, overrides: DpConfigOverrides = {}) {
-  return new DataPlane(
-    loadDpConfig({
-      port: 0,
-      name: overrides.name ?? "test-1",
-      cpUrl,
-      token,
-      cachePath: join(dir, `dp-${overrides.name ?? "test-1"}-config.json`),
-      // Inside the per-test temp directory: the artifact cache is persistent by design, so a
-      // shared path would carry one test's compiled schemas into the next one's assertions.
-      artifactCachePath: join(dir, `dp-${overrides.name ?? "test-1"}-artifacts`),
-      pollIntervalMs: 50,
-      trustedProxyCidrs: [],
-      quiet: true,
-      ...overrides,
-    }),
-  );
 }
 
 /**

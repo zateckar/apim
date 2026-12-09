@@ -201,7 +201,7 @@ A configuration SHALL NOT be activated unless everything it needs is already hel
 #### Scenario: A route this instance cannot answer is refused, not forwarded
 
 - GIVEN a route carrying `mcp.generated` (`mcp-from-rest`) on an instance that does not answer
-  generated servers itself, which is the Bun data plane
+  generated servers itself
 - WHEN a request arrives for it
 - THEN the instance SHALL refuse it `503` as a route that requires a different gateway
 - AND it SHALL NOT forward the JSON-RPC call to the backend, because the backend would answer a
@@ -248,7 +248,7 @@ A configuration SHALL NOT be activated unless everything it needs is already hel
 - AND `served` SHALL count every request the gateway answered, whatever telemetry is set to, while
   `requestsTotal` SHALL count only the requests telemetry records, so it is zero with telemetry
   switched off
-- AND a field with no counterpart in this runtime (the Bun heap and DNS cache, the concurrency gauge,
+- AND a field with no counterpart in this runtime (the runtime's heap and DNS cache, the concurrency gauge,
   the artifact cache) SHALL be absent rather than reported as zero
 
 #### Scenario: An HTTP/1.0 probe omits Host
@@ -905,7 +905,7 @@ whoever sent the request — and it is the default unless the process says other
   with the copy read beside it and charged to the body-buffer budget; with no budget left the
   sample SHALL be dropped and counted, never the request
 - AND a cache miss whose body is too large to inspect SHALL be passed through to the caller unstored,
-  and counted as a sample dropped, as a sample the budget refused is (`response.ts`)
+  and counted as a sample dropped, as a sample the budget refused is
 - AND a body over the cap SHALL be refused `413` exactly as in enforcing mode, and SHALL NOT reach
   the backend as an empty body
 
@@ -923,6 +923,8 @@ whoever sent the request — and it is the default unless the process says other
 - WHEN a window closes
 - THEN counters SHALL be reported per series, bounded by the `telemetryMaxSeries` and
   `telemetryMaxWindowsPerReport` settings, and the whole report by `MAX_REPORT_BYTES`
+- AND `telemetryMaxSeries` SHALL bound the series held across every window not yet acknowledged, not
+  each window alone; a series past it folds into the overflow series and counts toward `droppedSeries`
 - AND an outcome SHALL distinguish served, refused by the gateway, and failed upstream
 - AND the `telemetry` setting SHALL be able to switch counting off for a gateway, which blanks the
   Telemetry view for it and hands the response body through rather than pulling it through a
@@ -1263,7 +1265,9 @@ with the same five fields, and the sentence a human reads SHALL say what was ref
 - WHEN it is rotated
 - THEN the file SHALL be **renamed** and a new one opened, keeping `accessLogKeep` generations
 - AND it SHALL NOT be truncated in place, because a tailing shipper loses whatever it had not read
-- AND a failed rotation SHALL reopen the file anyway, so a rotation problem never becomes a logging
-  outage
+- AND with `accessLogKeep` at `0` the live file SHALL still be renamed to a single generation, as the
+  Bun gateway does, and not truncated
+- AND a failed rotation SHALL reopen the file anyway, and the line that triggered it SHALL still be
+  written, so a rotation problem never becomes a logging outage
 - AND one path SHALL serve one instance: two gateways sharing a path would interleave their buffers
   and race each other's rotation

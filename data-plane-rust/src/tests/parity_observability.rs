@@ -1,0 +1,200 @@
+//! Parity of what operators and the control plane read, held to the Bun gateway field by field: the access
+//! line (`data-plane/src/accesslog.ts`, `pipeline/exchange.ts` `writeLog`), the telemetry the poll carries
+//! (`telemetry.ts`, `shared/telemetry.ts`), and the artifact and certificate channel (`artifacts.ts`). The
+//! table that records every row is `.data/parity-sweep-4.md`; each case below names the row it pins.
+
+use super::trust::{TRUST, in_seconds, loopback, origin};
+use super::*;
+use crate::telemetry::{Key, Sample, Telemetry};
+use time::OffsetDateTime;
+
+const ARTIFACTS_V1: &str = include_str!("../testdata/artifacts_v1.json");
+
+fn at(seconds: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(seconds).unwrap()
+}
+
+fn sample(
+    resource: &str,
+    outcome: &'static str,
+    duration_us: u64,
+    backend_us: Option<u64>,
+) -> Sample {
+    Sample {
+        key: Key {
+            resource_id: resource.into(),
+            outcome,
+            status: 200,
+            ..Key::default()
+        },
+        duration: std::time::Duration::from_micros(duration_us),
+        backend: backend_us.map(std::time::Duration::from_micros),
+        bytes_in: 1,
+        bytes_out: 2,
+    }
+}
+
+/// Every series row of a report, across its windows.
+fn rows(report: &Value) -> Vec<Value> {
+    report["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|window| window["series"].as_array().unwrap().clone())
+        .collect()
+}
+
+/// telemetry.ts: `stream-closed` counts toward requests, bytes and total latency, and is absent from both
+/// attributions. Rust counted it in `gatewayBuckets` and `backendMsSum` before this case (parity row
+/// "stream-closed attribution").
+#[test]
+fn a_stream_counts_toward_total_latency_but_not_either_attribution() {
+    let telemetry = Telemetry::default();
+    telemetry.record(
+        sample("socket", "stream-closed", 2_000_000, Some(700)),
+        at(60),
+        100,
+        5,
+    );
+    let report = telemetry.report(at(120), 5, 2048).value;
+    let row = &rows(&report)[0];
+    assert_eq!(row["count"], 1);
+    assert_eq!(row["bytesOut"], 2);
+    // 2000 ms sits in the 2500 ms bucket (index 12) of the total-latency histogram...
+    assert_eq!(row["buckets"][12], 1, "{row}");
+    // ...and in neither attribution.
+    assert!(
+        row["gatewayBuckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n == 0),
+        "{row}"
+    );
+    assert_eq!(row["backendCount"], 0);
+    assert_eq!(row["backendMsSum"], 0.0);
+}
+
+/// telemetry.ts `seriesCount`: the series ceiling is on everything held, not per minute. A per-minute
+/// ceiling let `max_windows x max_series` series reach one report (parity row "series ceiling").
+#[test]
+fn the_series_ceiling_holds_across_minutes_as_bun_holds_it() {
+    let telemetry = Telemetry::default();
+    telemetry.record(sample("a", "ok", 100, None), at(60), 2, 5);
+    telemetry.record(sample("b", "ok", 100, None), at(60), 2, 5);
+    // A third series in a later minute: two series are already held, so it folds into the overflow row.
+    telemetry.record(sample("c", "ok", 100, None), at(120), 2, 5);
+    let report = telemetry.report(at(180), 5, 2048).value;
+    assert_eq!(report["droppedSeries"], 1, "{report}");
+    let folded: Vec<Value> = rows(&report)
+        .into_iter()
+        .filter(|row| row["outcome"] == "overflow")
+        .collect();
+    assert_eq!(folded.len(), 1, "{report}");
+    assert_eq!(folded[0]["count"], 1);
+    assert!(
+        rows(&report).iter().all(|row| row["resourceId"] != "c"),
+        "{report}"
+    );
+}
+
+/// artifacts.ts `download`: an artifact the control plane refuses with 401 or 403 leaves the document blocked
+/// and the instance's enrolment intact. Rust read the refusal as a revocation and decommissioned the gateway (parity
+/// row "asset refusal"). Only the poll revokes an instance (config-client.ts).
+#[tokio::test]
+async fn a_refused_artifact_blocks_the_document_and_does_not_revoke_the_instance() {
+    let backend = Backend::echo().await;
+    let mut plane = Plane::start(&[ARTIFACTS_V1], backend.addr).await;
+    plane.fake.refuse_assets(403);
+    assert!(plane.poll().await.is_err());
+    assert!(plane.gateway.active.load_full().is_none());
+    let health = plane.health().await;
+    assert!(!health["activationBlocked"].is_null(), "{health}");
+    assert_eq!(health["decommissioned"], false, "{health}");
+}
+
+/// artifacts.ts `certificate`: a client identity whose thumbprint is not the one the document names is
+/// refused, as a missing one is, rather than held under the name it was asked for (parity row "certificate
+/// thumbprint"). The identity itself is a valid one, so before the check the origin would have accepted it.
+#[tokio::test]
+async fn a_client_identity_with_another_thumbprint_is_not_presented() {
+    let server = TestAuthority::new("corp-root");
+    let client_root = TestAuthority::new("client-root");
+    let intermediate = client_root.subordinate("client-intermediate");
+    let (mutual, _) = origin(&server, loopback(), Some(client_root.roots())).await;
+    let identity = intermediate.client_identity("cert_gateway_client", "gateway-client");
+    let mut bound = fixture_tls(TRUST, mutual, &server);
+    bound["routes"][0]["backend"]["clientCertRef"] = json!("cert_gateway_client");
+    bound["certificates"] = json!([{
+        "id": "cert_gateway_client",
+        "name": "gateway-client",
+        "thumbprint": identity["thumbprint"],
+        "notAfter": in_seconds(3600),
+    }]);
+    let mut other = identity.clone();
+    other["thumbprint"] = json!("00".repeat(32));
+    let mut plane = Plane::start_documents(vec![sealed(bound)], |_| {}).await;
+    plane
+        .fake
+        .serve_certificates(&json!({ "cert_gateway_client": other }));
+    // Refused at activation, as a missing identity is: the document does not serve, and the reason is reported.
+    assert!(plane.poll().await.is_err());
+    assert!(plane.gateway.active.load_full().is_none());
+    assert!(!plane.health().await["activationBlocked"].is_null());
+}
+
+/// accesslog.ts `rotate`: a rotation that fails is reported, the file is reopened, and the line is still
+/// written (data-plane-gateway, "The file reaches its rotation size"). A directory where the first
+/// generation belongs makes the rename fail on Unix. Before this the `?` on the rename skipped the write,
+/// so every line after the threshold was dropped for as long as rotation kept failing (parity row "log
+/// rotation failure").
+#[tokio::test]
+async fn a_failed_rotation_is_reported_and_the_lines_are_still_written() {
+    let dir = scratch_path("rotation-fails");
+    let path = dir.join("access.log");
+    std::fs::create_dir_all(dir.join("access.log.1")).unwrap();
+    std::fs::write(dir.join("access.log.1").join("blocker"), "x").unwrap();
+    let (log, _drain) = crate::access_log::Log::spawn(Some(path.clone())).unwrap();
+    for n in 0..20 {
+        let permit = log.reserve().await.unwrap();
+        permit.send(crate::access_log::Line {
+            value: json!({"n": n, "filler": "x".repeat(64)}),
+            max_bytes: 512,
+            keep: 1,
+        });
+    }
+    eventually(async || {
+        std::fs::read_to_string(&path).is_ok_and(|text| text.lines().count() == 20)
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// accesslog.ts `rotate` with `accessLogKeep: 0`: the live file is renamed to `.1` and nothing older is
+/// kept, which is what the Bun gateway does. Truncating it in place is what the spec forbids (parity row
+/// "log rotation keep zero").
+#[tokio::test]
+async fn keep_zero_renames_the_live_file_to_one_generation_and_does_not_truncate() {
+    let dir = scratch_path("rotation-keep-zero");
+    let path = dir.join("access.log");
+    let (log, _drain) = crate::access_log::Log::spawn(Some(path.clone())).unwrap();
+    for n in 0..20 {
+        let permit = log.reserve().await.unwrap();
+        permit.send(crate::access_log::Line {
+            value: json!({"n": n, "filler": "x".repeat(64)}),
+            max_bytes: 512,
+            keep: 0,
+        });
+    }
+    eventually(async || log.lines.load(std::sync::atomic::Ordering::Relaxed) == 20).await;
+    assert!(dir.join("access.log.1").exists());
+    assert!(!dir.join("access.log.2").exists());
+    let newest_in = |file: &std::path::Path| {
+        std::fs::read_to_string(file)
+            .unwrap_or_default()
+            .lines()
+            .any(|line| serde_json::from_str::<Value>(line).unwrap()["n"] == 19)
+    };
+    assert!(newest_in(&path) || newest_in(&dir.join("access.log.1")));
+    let _ = std::fs::remove_dir_all(&dir);
+}

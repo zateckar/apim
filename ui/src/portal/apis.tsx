@@ -9,6 +9,7 @@ import type { Session } from "../App";
 import { api, type Locality } from "../api";
 import {
   Action,
+  type Async,
   CopyButton,
   EmptyState,
   ChoiceField,
@@ -1780,6 +1781,13 @@ function PromoteDialog({
     (there.data?.settings?.gateways?.length
       ? [...there.data.settings.gateways]
       : localities.map((l) => l.name));
+  // What the promotion would change in the stage it goes to, read before the publisher confirms it.
+  // Promote waits for this read, but when the read fails it stays allowed with a warning: the preview
+  // is advice, and the promotion still refuses on its own checks when it is sent.
+  const changes = useAsync(
+    () => api.get<PromotionPreview>(`/api/resources/${resourceId}/promotion-preview?to=${to}`),
+    [resourceId, to],
+  );
 
   return (
     <Modal title={`Promote to ${envLabel(to)}`} close={close}>
@@ -1845,11 +1853,17 @@ function PromoteDialog({
             />
           </>
         )}
+        <PromotionChanges
+          to={to}
+          changes={changes}
+          targetUrl={targetUrl}
+          gateways={selected}
+        />
         <Notice kind="error">{w.error}</Notice>
         <div className="native-actions">
           <button
             className="btn primary"
-            disabled={w.busy || there.loading || !there.data || selected.length === 0}
+            disabled={w.busy || there.loading || !there.data || changes.loading || selected.length === 0}
           >
             {w.busy ? "Promoting…" : `Promote to ${envLabel(to)}`}
           </button>
@@ -1860,6 +1874,230 @@ function PromoteDialog({
       </form>
     </Modal>
   );
+}
+
+/** `GET /api/resources/:id/promotion-preview` — what promoting would change, as the server computes it. */
+interface PromotionPreview {
+  /** The stage the revision is carried from. */
+  from: string;
+  firstPromotion: boolean;
+  rev: { current: number | null; after: number };
+  definition: {
+    comparable: boolean;
+    reason?: string;
+    summary: { added: number; removed: number; changed: number; breaking: number };
+    operations: Array<{ operationId: string; change: string; breaking: boolean }>;
+    metadata: string[];
+  };
+  policy: {
+    added: Array<{ unit: string; title: string }>;
+    removed: Array<{ unit: string; title: string }>;
+    changed: Array<{ unit: string; title: string }>;
+  };
+  routing: {
+    host: { current: string | null; after: string };
+    basePath: { current: string | null; after: string };
+    backend: { current: string[] | null; after: string[] | null; enteredBelow: boolean };
+  };
+  gateways: { current: string[] | null };
+  differs: boolean;
+}
+
+/**
+ * "What changes in TEST": the promotion's effect on the stage it goes to, against what that stage
+ * serves now (api-versioning-and-stage, "Show what a promotion changes first"). The server answers
+ * for the definition, policy and address; the backend URL and the gateways are the dialog's own
+ * choices, so they are compared here against what the stage has.
+ */
+function PromotionChanges({
+  to,
+  changes,
+  targetUrl,
+  gateways,
+}: {
+  to: string;
+  changes: Async<PromotionPreview>;
+  /** The backend URL typed on this dialog, which replaces the stage's own when given. */
+  targetUrl: string;
+  /** The gateways the picker has selected, which are where the API will answer. */
+  gateways: string[];
+}) {
+  const name = envLabel(to);
+  const heading = <h4>What changes in {name}</h4>;
+  if (changes.error) {
+    return (
+      <section>
+        {heading}
+        <Notice kind="error">{changes.error}</Notice>
+        <Notice kind="warn">
+          The changes could not be read, so Promote goes ahead without showing them.
+        </Notice>
+        <button type="button" className="btn" onClick={changes.reload}>
+          Try again
+        </button>
+      </section>
+    );
+  }
+  const preview = changes.data;
+  if (!preview) {
+    return (
+      <section>
+        {heading}
+        <Skeleton rows={4} />
+      </section>
+    );
+  }
+
+  const { definition: d, policy: p, routing: r } = preview;
+  const gatewaysBefore = preview.gateways.current ?? [];
+  const sameGateways = sameSet(gateways, gatewaysBefore);
+  const nothingElse = !preview.differs && targetUrl === "" && sameGateways;
+  const backendBefore = r.backend.current;
+  const operationLimit = 8;
+  return (
+    <section>
+      {heading}
+      {preview.firstPromotion && (
+        <p className="hint">
+          This is the first promotion: {name} has never had this API, so everything below arrives.
+        </p>
+      )}
+      {nothingElse && (
+        <Notice kind="info">
+          {preview.rev.current === null || preview.rev.current === preview.rev.after
+            ? `Nothing differs: ${name} already serves revision ${preview.rev.after} with this definition, policy, address and gateways. Promoting again changes nothing.`
+            : `Nothing differs except the version: ${name} already serves this definition, policy, address and gateways, and promoting moves it from revision ${preview.rev.current} to ${preview.rev.after}.`}
+        </Notice>
+      )}
+      <div className="kv-list">
+        <div className="kv">
+          <span className="k">Revision</span>
+          <span className="v">
+            <Moves was={preview.rev.current === null ? null : `revision ${preview.rev.current}`} now={`revision ${preview.rev.after}`} />
+          </span>
+        </div>
+        <div className="kv">
+          <span className="k">Definition</span>
+          <span className="v">
+            {!d.comparable ? (
+              <span className="muted">{d.reason}</span>
+            ) : d.operations.length === 0 && d.metadata.length === 0 && !preview.firstPromotion ? (
+              <span className="muted">No change</span>
+            ) : (
+              <>
+                <span>
+                  {d.summary.added} added, {d.summary.removed} removed, {d.summary.changed} changed
+                  {d.summary.breaking > 0 && ` (${d.summary.breaking} breaking)`}
+                </span>
+                <ul className="small">
+                  {d.operations.slice(0, operationLimit).map((op) => (
+                    <li key={op.operationId}>
+                      <span className="mono">{op.operationId}</span> {op.change}
+                      {op.breaking && (
+                        <>
+                          {" "}
+                          <span className="chip err small">breaking</span>
+                        </>
+                      )}
+                    </li>
+                  ))}
+                  {d.operations.length > operationLimit && (
+                    <li className="muted">and {d.operations.length - operationLimit} more</li>
+                  )}
+                </ul>
+                {d.metadata.length > 0 && (
+                  <span className="muted small">Also changes: {d.metadata.join(", ")}.</span>
+                )}
+              </>
+            )}
+          </span>
+        </div>
+        <div className="kv">
+          <span className="k">Policy</span>
+          <span className="v">
+            {p.added.length + p.changed.length + p.removed.length === 0 ? (
+              <span className="muted">No policy change</span>
+            ) : (
+              <>
+                {p.added.length > 0 && <div>Added: {unitTitles(p.added)}</div>}
+                {p.changed.length > 0 && <div>Changed: {unitTitles(p.changed)}</div>}
+                {p.removed.length > 0 && (
+                  <div>
+                    Removed: {unitTitles(p.removed)}{" "}
+                    <span className="muted small">
+                      ({name} drops them because {envLabel(preview.from)} no longer has them)
+                    </span>
+                  </div>
+                )}
+              </>
+            )}
+          </span>
+        </div>
+        <div className="kv">
+          <span className="k">Base path</span>
+          <span className="v">
+            <Moves was={r.basePath.current} now={r.basePath.after} />
+          </span>
+        </div>
+        <div className="kv">
+          <span className="k">Host</span>
+          <span className="v">
+            <Moves was={r.host.current} now={r.host.after} />
+          </span>
+        </div>
+        <div className="kv">
+          <span className="k">Backend</span>
+          <span className="v">
+            {!r.backend.enteredBelow ? (
+              <Moves was={backendBefore?.join(", ") ?? null} now={r.backend.after?.join(", ") ?? null} />
+            ) : targetUrl !== "" ? (
+              <Moves was={backendBefore?.join(", ") ?? null} now={targetUrl} />
+            ) : preview.firstPromotion ? (
+              <span className="muted">Set by the backend URL above, which is required</span>
+            ) : (
+              <span>
+                Kept: <span className="mono">{backendBefore?.join(", ") ?? "none set"}</span>
+              </span>
+            )}
+          </span>
+        </div>
+        <div className="kv">
+          <span className="k">Gateways</span>
+          <span className="v">
+            {preview.gateways.current === null ? (
+              <span>
+                Answers on <span className="mono">{gateways.join(", ") || "no gateway"}</span> (not
+                published there yet)
+              </span>
+            ) : (
+              <Moves was={gatewaysBefore.join(", ")} now={gateways.join(", ")} />
+            )}
+          </span>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/** A value on its way from one thing to another, or just what it is when nothing moves. */
+function Moves({ was, now }: { was: string | null; now: string | null }) {
+  if (was === now) return <span className="mono">{now ?? "none"}</span>;
+  return (
+    <span>
+      <span className="mono">{was ?? "none yet"}</span> → <span className="mono">{now ?? "none"}</span>
+    </span>
+  );
+}
+
+function unitTitles(units: Array<{ title: string }>): string {
+  return units.map((unit) => unit.title).join(", ");
+}
+
+/** Order-insensitive equality of two gateway name lists. */
+function sameSet(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  const sorted = (list: string[]) => [...list].sort().join("\n");
+  return sorted(a) === sorted(b);
 }
 
 /**

@@ -1,5 +1,8 @@
-import { validateDocument, validateUnit, POLICY_UNITS } from "../../../shared/policy.ts";
+import { UNIT_CATALOGUE, validateDocument, validateUnit, POLICY_UNITS } from "../../../shared/policy.ts";
 import type { ReleaseDryRun, ReleasePlan } from "../../../shared/promotion.ts";
+import { diffModels } from "../../../shared/diff.ts";
+import { digestOf } from "../../../shared/canonical.ts";
+import type { ApiModel } from "../../../shared/types.ts";
 import { writeAudit } from "../audit.ts";
 import { policyFor } from "../config-build.ts";
 import { newId, nowIso } from "../db.ts";
@@ -24,9 +27,16 @@ import {
   Router,
   type Ctx,
 } from "../router.ts";
-import { assertEnvironment, getResource, resourceOwner } from "./common.ts";
+import { assertEnvironment, getResource, resourceOwner, type ResourceRow } from "./common.ts";
 import { latestOperations } from "./resources.ts";
-import { globalOverrideRefusal, globalUnitChanges, inheritedUnits } from "../globals.ts";
+import { currentSnapshot } from "../operations.ts";
+import { managedUnitsFor, topicApiBinding } from "../kafka-proxy.ts";
+import {
+  effectiveDocument,
+  globalOverrideRefusal,
+  globalUnitChanges,
+  inheritedUnits,
+} from "../globals.ts";
 
 /**
  * Promotion endpoints (design section 6.2, 6.3, 6.4).
@@ -72,6 +82,187 @@ function persistPlan(ctx: Ctx, plan: ReleasePlan, actor: string): { id: string; 
     [id, plan.resourceId, plan.revisionId, plan.to, JSON.stringify(plan), digest, actor, nowIso()],
   );
   return { id, digest };
+}
+
+/**
+ * What a promotion into `environment` would change, computed the way `POST /api/resources/:id/promote`
+ * would queue it and never queued (api-versioning-and-stage, "Show what a promotion changes first").
+ *
+ * It reads the same things the spine reads: the predecessor's snapshot is what is carried, the
+ * target's own snapshot is what it is compared with, and the policy follows `promoteResource`'s rule.
+ * It deliberately does not repeat the refusals the promotion makes (a route another API already
+ * holds, a path a pending operation reserves): those are answered when the promotion is sent, and
+ * repeating them here would be a second copy of rules that can drift. A Kafka-topic API's backend
+ * is read through `topicApiBinding`, so a topic the stage does not have is refused here too.
+ *
+ * The one-line reason for the policy rule: `/promote` rewrites the target's policy rows from the
+ * document it carries, so a unit the predecessor no longer has is removed there, unlike the
+ * release path in `promotion.ts`, which never removes a unit. The preview shows what `/promote` does.
+ */
+export function promotionPreview(ctx: Ctx, row: ResourceRow, environment: string) {
+  const db = ctx.app.db;
+  const chain = ctx.app.config.promotionChain;
+  const index = chain.indexOf(environment);
+  if (index < 1) {
+    throw badRequest(`nothing is promoted into ${environment.toUpperCase()}: it is the first stage of the chain`);
+  }
+  const sourceEnvironment = chain[index - 1]!;
+  const source = currentSnapshot(ctx, row.id, sourceEnvironment);
+  if (!source) throw conflict(`publish to ${sourceEnvironment.toUpperCase()} first`);
+  const target = currentSnapshot(ctx, row.id, environment);
+  const first = target === null;
+
+  // promoteResource's rule: a stage with a unit of its own keeps its whole document; any other takes
+  // the predecessor's. The platform's own units are laid over either, as `settings` does.
+  const ownPolicy = Boolean(
+    db
+      .query("SELECT 1 FROM policy_entry WHERE resource_id = ? AND environment = ? AND origin = 'local' LIMIT 1")
+      .get(row.id, environment),
+  );
+  const carried = (ownPolicy ? effectiveDocument(db, row.id, environment) : source.policy) as Record<string, unknown>;
+  const nextPolicy = effectiveDocument(
+    db,
+    row.id,
+    environment,
+    new Map(Object.entries({ ...carried, ...(managedUnitsFor(row) ?? {}) })),
+  ) as Record<string, unknown>;
+  const servedPolicy = effectiveDocument(db, row.id, environment) as Record<string, unknown>;
+  const policy = { added: [] as PreviewUnit[], removed: [] as PreviewUnit[], changed: [] as PreviewUnit[] };
+  for (const unit of [...new Set([...Object.keys(servedPolicy), ...Object.keys(nextPolicy)])].sort()) {
+    const was = servedPolicy[unit];
+    const now = nextPolicy[unit];
+    const named = { unit, title: unitTitle(unit) };
+    if (was === undefined && now !== undefined) policy.added.push(named);
+    else if (was !== undefined && now === undefined) policy.removed.push(named);
+    else if (digestOf(was) !== digestOf(now)) policy.changed.push(named);
+  }
+
+  // The definition: the predecessor's revision is what gets carried, so that is the "after" side.
+  const revisionOf = (id: string) =>
+    db
+      .query<{ id: string; rev: number; model: string; pruned_at: string | null }, [string]>(
+        "SELECT id, rev, model, pruned_at FROM revision WHERE id = ?",
+      )
+      .get(id);
+  const carriedRevision = revisionOf(source.revisionId);
+  if (!carriedRevision) throw notFound(`no revision ${source.revisionId} for ${sourceEnvironment.toUpperCase()}`);
+  const servedRevision = target ? revisionOf(target.revisionId) : null;
+  let definition: PreviewDefinition;
+  if (servedRevision && servedRevision.id === carriedRevision.id) {
+    definition = { comparable: true, summary: NO_CHANGE, operations: [], metadata: [] };
+  } else if (servedRevision?.pruned_at || carriedRevision.pruned_at) {
+    // The tombstone rule from `GET /api/revisions/:id/diff`: an empty answer would be a lie here.
+    const pruned = servedRevision?.pruned_at ? servedRevision : carriedRevision;
+    definition = {
+      comparable: false,
+      reason: `revision ${pruned.rev} was pruned, so its definition is no longer stored and cannot be compared`,
+      summary: NO_CHANGE,
+      operations: [],
+      metadata: [],
+    };
+  } else {
+    // A stage that has never had the API compares with nothing, so every operation arrives.
+    const diff = diffModels(
+      servedRevision ? (JSON.parse(servedRevision.model) as ApiModel) : EMPTY_MODEL,
+      JSON.parse(carriedRevision.model) as ApiModel,
+    );
+    definition = {
+      comparable: true,
+      summary: diff.summary,
+      operations: diff.operations.map((op) => ({
+        operationId: op.operationId,
+        change: op.change,
+        breaking: op.breaking,
+        rule: op.rule,
+        method: op.method,
+        path: op.path,
+        tooLargeToDiff: op.tooLargeToDiff,
+      })),
+      metadata: first ? [] : diff.metadata.map((entry) => entry.field),
+    };
+  }
+
+  // Routing: the target keeps its own host, base path and backend, and a first promotion takes the
+  // predecessor's address and asks for a backend. A Kafka-topic API's backend is its topic's proxy.
+  const backend = row.kafka_topic
+    ? {
+        current: target ? poolUrls(target.backend) : null,
+        after: topicApiBinding(db, row, environment).urls,
+        enteredBelow: false,
+      }
+    : {
+        current: target ? poolUrls(target.backend) : null,
+        // Null here means "the URL entered on the dialog", which the server cannot know.
+        after: target ? poolUrls(target.backend) : null,
+        enteredBelow: true,
+      };
+  const routing = {
+    host: { current: target?.host ?? null, after: target?.host ?? source.host },
+    basePath: { current: target?.basePath ?? null, after: target?.basePath ?? source.basePath },
+    backend,
+  };
+
+  const differs =
+    first ||
+    !definition.comparable ||
+    definition.operations.length > 0 ||
+    definition.metadata.length > 0 ||
+    policy.added.length + policy.removed.length + policy.changed.length > 0 ||
+    routing.host.current !== routing.host.after ||
+    routing.basePath.current !== routing.basePath.after ||
+    (!backend.enteredBelow && digestOf(backend.current) !== digestOf(backend.after));
+
+  return {
+    environment,
+    from: sourceEnvironment,
+    firstPromotion: first,
+    rev: { current: servedRevision?.rev ?? null, after: carriedRevision.rev },
+    definition,
+    policy,
+    routing,
+    // The picker below decides the gateways, so the server only says where the API is now.
+    gateways: { current: target?.gateways ?? null },
+    // Whether anything the server can see differs. The dialog adds a backend URL typed on it and a
+    // gateway picked on it before it says "nothing differs".
+    differs,
+  };
+}
+
+interface PreviewUnit {
+  unit: string;
+  title: string;
+}
+
+interface PreviewDefinition {
+  comparable: boolean;
+  reason?: string;
+  summary: { added: number; removed: number; changed: number; breaking: number };
+  operations: Array<{
+    operationId: string;
+    change: string;
+    breaking: boolean;
+    rule?: string;
+    method?: string;
+    path?: string;
+    tooLargeToDiff?: boolean;
+  }>;
+  metadata: string[];
+}
+
+const NO_CHANGE = { added: 0, removed: 0, changed: 0, breaking: 0 };
+const EMPTY_MODEL = { operations: [] } as unknown as ApiModel;
+
+/** The title the policy editor shows for a unit, so the preview names it the way the page does. */
+function unitTitle(unit: string): string {
+  return UNIT_CATALOGUE.find((entry) => entry.key === unit)?.title ?? unit;
+}
+
+/** The URLs a backend binding points at, in the order its pool lists them; null when it has none. */
+function poolUrls(backend: Record<string, unknown> | undefined): string[] | null {
+  const pool = backend?.pool;
+  if (!Array.isArray(pool)) return null;
+  const urls = pool.map((member) => String((member as { url?: unknown }).url ?? "")).filter(Boolean);
+  return urls.length > 0 ? urls : null;
 }
 
 export function registerPromotionRoutes(router: Router): void {
@@ -120,6 +311,18 @@ export function registerPromotionRoutes(router: Router): void {
         };
       }),
     });
+  });
+
+  /**
+   * What `POST …/promote` would change in the stage `to`, read before the publisher confirms it.
+   * A GET because it is a read: it persists nothing, unlike the dry run `?dryRun=1` on releases,
+   * which writes a `release_plan` row. Every application may read every API, so no owner rule.
+   */
+  router.add("GET", "/api/resources/:id/promotion-preview", READ, (ctx) => {
+    const row = getResource(ctx, ctx.params.id!);
+    const to = ctx.url.searchParams.get("to");
+    if (!to) throw badRequest("to: name the environment this would promote into");
+    return json(promotionPreview(ctx, row, assertEnvironment(ctx.app.config, to)));
   });
 
   router.add("GET", "/api/resources/:id/divergence", READ, (ctx) => {

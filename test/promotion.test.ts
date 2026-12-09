@@ -562,3 +562,95 @@ describe("copy-from and divergence (design section 6.3, 6.4)", () => {
     expect(byEnv.prod.hasRoute).toBe(false);
   });
 });
+
+describe("what a promotion changes, before it is confirmed (api-versioning-and-stage)", () => {
+  type Preview = {
+    firstPromotion: boolean;
+    rev: { current: number | null; after: number };
+    definition: { comparable: boolean; operations: Array<{ operationId: string; change: string }> };
+    policy: { added: Array<{ unit: string; title: string }>; removed: unknown[]; changed: Array<{ unit: string; title: string }> };
+    routing: { host: { current: string | null; after: string }; backend: { enteredBelow: boolean; current: string[] | null } };
+    differs: boolean;
+  };
+  const preview = async (cookie: string, resourceId: string, to: string) =>
+    cp.call("GET", `/api/resources/${resourceId}/promotion-preview?to=${to}`, { cookie });
+  const rowCount = (sql: string) => cp.app.db.query<{ n: number }, []>(sql).get()!.n;
+
+  test("a first promotion lists what arrives, and is read-only", async () => {
+    const api = await published();
+    const before = [
+      rowCount("SELECT COUNT(*) AS n FROM release_plan"),
+      rowCount("SELECT COUNT(*) AS n FROM operation"),
+      rowCount("SELECT COUNT(*) AS n FROM release"),
+    ];
+    await prepareEnvironment(cp, api.pavel, api.resourceId, "test", "/promo", BACKEND);
+
+    const response = await preview(api.pavel, api.resourceId, "test");
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as Preview;
+    expect(body.firstPromotion).toBe(true);
+    expect(body.rev).toEqual({ current: null, after: 1 });
+    expect(body.definition.comparable).toBe(true);
+    expect(body.definition.operations.length).toBeGreaterThan(0);
+    expect(body.definition.operations.every((op) => op.change === "added")).toBe(true);
+    expect(body.policy.added.map((u) => u.unit).sort()).toEqual(["auth.subscriptionKey", "timeoutMs"]);
+    expect(body.policy.added.find((u) => u.unit === "timeoutMs")!.title).toBe("Timeout");
+    expect(body.routing.host.current).toBeNull();
+    expect(body.routing.backend.enteredBelow).toBe(true);
+    expect(body.differs).toBe(true);
+
+    // A read: nothing about the promotion was written, not even the dry run's plan row.
+    expect([
+      rowCount("SELECT COUNT(*) AS n FROM release_plan"),
+      rowCount("SELECT COUNT(*) AS n FROM operation"),
+      rowCount("SELECT COUNT(*) AS n FROM release"),
+    ]).toEqual(before);
+  });
+
+  test("a policy the predecessor has since changed is listed by title as changed", async () => {
+    const api = await published();
+    await prepareEnvironment(cp, api.pavel, api.resourceId, "test", "/promo", BACKEND);
+    await promote(cp, api.pavel, api.resourceId, "test");
+    await cp.call("PUT", `/api/resources/${api.resourceId}/policy/units/timeoutMs`, {
+      cookie: api.pavel,
+      body: { value: 9999 },
+    });
+
+    const body = (await (await preview(api.pavel, api.resourceId, "test")).json()) as Preview;
+    expect(body.firstPromotion).toBe(false);
+    expect(body.rev).toEqual({ current: 1, after: 1 });
+    expect(body.policy.changed).toEqual([{ unit: "timeoutMs", title: "Timeout" }]);
+    expect(body.policy.added).toEqual([]);
+    expect(body.differs).toBe(true);
+  });
+
+  test("an identical promotion says nothing differs", async () => {
+    const api = await published();
+    await prepareEnvironment(cp, api.pavel, api.resourceId, "test", "/promo", BACKEND);
+    await promote(cp, api.pavel, api.resourceId, "test");
+
+    const body = (await (await preview(api.pavel, api.resourceId, "test")).json()) as Preview;
+    expect(body.firstPromotion).toBe(false);
+    expect(body.definition.operations).toEqual([]);
+    expect(body.policy).toEqual({ added: [], removed: [], changed: [] });
+    expect(body.routing.host.current).toBe(body.routing.host.after);
+    expect(body.differs).toBe(false);
+  });
+
+  test("DEV has no predecessor, so there is nothing to preview into it", async () => {
+    const api = await published();
+    const response = await preview(api.pavel, api.resourceId, "dev");
+    expect(response.status).toBe(400);
+    expect((await response.json()).detail).toContain("first stage of the chain");
+  });
+
+  test("a target stage's unknown environment is refused, and a missing one is named", async () => {
+    const api = await published();
+    expect((await preview(api.pavel, api.resourceId, "nowhere")).status).toBe(400);
+    const missing = await cp.call("GET", `/api/resources/${api.resourceId}/promotion-preview`, {
+      cookie: api.pavel,
+    });
+    expect(missing.status).toBe(400);
+    expect((await missing.json()).detail).toContain("name the environment");
+  });
+});

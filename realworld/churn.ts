@@ -69,18 +69,26 @@ const call = (url: string, init: RequestInit = {}) =>
   fetch(url, { ...init, signal: AbortSignal.timeout(20_000), // @ts-ignore Bun's fetch extension
     tls: CA ? { ca: CA } : undefined });
 
-/** Poll the gateway until `accept` holds `stable` times in a row: the change is the only answer. */
+/**
+ * Poll the gateway until `accept` holds `stable` times in a row: the change is the only answer.
+ * Returns when the confirming run began, not when it ended — eight reads of a three-second LLM
+ * stream are confirmation, and round 7 reported them as a 32 s propagation (2026-12-09).
+ */
 async function propagated(what: string, probe: () => Promise<Response>, accept: (r: Response, body: string) => boolean, stable = 4): Promise<number> {
   const started = Date.now();
   let streak = 0;
+  let streakFrom = 0;
   let last = "";
   while (Date.now() - started < PROPAGATION_TIMEOUT) {
     try {
+      const asked = Date.now();
       const response = await probe();
       const body = await response.text();
       last = `${response.status} ${body.slice(0, 120)}`;
-      streak = accept(response, body) ? streak + 1 : 0;
-      if (streak >= stable) return Date.now() - started;
+      if (accept(response, body)) {
+        if (streak++ === 0) streakFrom = asked;
+      } else streak = 0;
+      if (streak >= stable) return streakFrom - started;
     } catch (err) {
       last = String(err);
       streak = 0;

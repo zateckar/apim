@@ -169,8 +169,18 @@ async function publishCombo(publisher: Client, name: string, values: Record<stri
   return { name, id: resource.id, units: Object.keys(values), basePath, values };
 }
 
-async function probeCombo(c: Combo, key: string, creds: Awaited<ReturnType<typeof credentials>>) {
+async function probeCombo(c: Combo, key: string, creds: Awaited<ReturnType<typeof credentials>>, publisher: Client) {
   const has = (u: string) => c.units.includes(u);
+  // A request carrying Authorization is never cached (data-plane-gateway, "An exchange requires
+  // private handling…"), so beside auth.basic or auth.introspection the cache is bypassed — and the
+  // control plane says so on the policy read (api-policy-controls, "Say when a cache can never answer").
+  const bypassed = has("cache") && (has("auth.basic") || has("auth.introspection"));
+  if (has("cache")) {
+    const policy = await publisher.get<{ warnings: string[] }>(`/api/resources/${c.id}/policy?environment=${ENV}`);
+    const warned = policy.warnings.some((w) => w.includes("cache will never answer"));
+    record(c.name, c.units, bypassed ? "lint: the policy read warns the cache can never answer" : "lint: no never-answers warning for a cache that can",
+      warned === bypassed ? null : `warnings: ${JSON.stringify(policy.warnings).slice(0, 240)}`);
+  }
   const rid = () => `${SALT}-${Math.random().toString(36).slice(2, 10)}`;
   // Everything every present unit asks for.
   const full = (): Record<string, string> => ({
@@ -214,7 +224,7 @@ async function probeCombo(c: Combo, key: string, creds: Awaited<ReturnType<typeo
         ["quota", "x-quota-limit", "10000000"],
         ["headers.request", "x-rw-saw-x-rw-set-combo", "yes"],
         ["backendAuth", "x-rw-saw-x-rw-backend-key", /.+/],
-        ["cache", "x-cache", "miss"],
+        ["cache", "x-cache", bypassed ? null : "miss"],
         // The inbound credential never reaches the origin (pipeline order: stripping before backend auth).
         ["auth.basic", "x-rw-saw-authorization", null],
         ["auth.introspection", "x-rw-saw-authorization", null],
@@ -232,7 +242,7 @@ async function probeCombo(c: Combo, key: string, creds: Awaited<ReturnType<typeo
   }
 
   // S1b: the same URL again is a hit, carrying the stored answer's id.
-  if (has("cache") && s1.status === 200) {
+  if (has("cache") && !bypassed && s1.status === 200) {
     const again = await read(await gw(s1Base, c.basePath + s1Path, { headers: full() }));
     const echo = again.h.get("x-rw-echo-id");
     record(c.name, c.units, "cache: the repeat is a hit with the stored answer",
@@ -517,7 +527,7 @@ async function main() {
   const byName = new Map(combos.map((c) => [c.name, c]));
   const dedicated = Object.fromEntries(Object.keys(dedicatedValues).map((k) => [k, byName.get(`rw-combo-${SALT}-${k}`)!]));
   const general = combos.filter((c) => !Object.values(dedicated).includes(c));
-  await pool(general, 4, (c) => probeCombo(c, keys.primaryKey, creds));
+  await pool(general, 4, (c) => probeCombo(c, keys.primaryKey, creds, publisher));
   if (Object.values(dedicated).every(Boolean)) await limits(publisher, keys.primaryKey, dedicated);
   if (!pairsWith) await globalTier(root, state);
 

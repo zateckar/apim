@@ -12,6 +12,7 @@ mod incremental;
 mod kafka;
 mod mcp;
 mod migration;
+mod parity_sweep;
 mod policies;
 mod quota;
 mod routing;
@@ -48,12 +49,9 @@ async fn soap_twelve_reads_media_action_and_returns_versioned_faults() {
     );
     assert_eq!(
         declared_soap_action(SoapVersion::V12, &headers),
-        Ok("urn:test;a")
+        "urn:test;a"
     );
-    assert_eq!(
-        declared_soap_action(SoapVersion::V11, &headers),
-        Ok("other")
-    );
+    assert_eq!(declared_soap_action(SoapVersion::V11, &headers), "other");
     let fault = soap_fault(
         Status::BAD_REQUEST,
         SoapVersion::V12,

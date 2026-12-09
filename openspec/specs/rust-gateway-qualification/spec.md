@@ -287,6 +287,15 @@ The Rust gateway SHALL bound blocking request and response buffers and validate 
 - **AND** the decoded body SHALL be refused as too large as soon as it passes the route's inspection limit
 - **AND** the charge SHALL be reduced to the decoded bytes retained before validation and SHALL remain until the last downstream reference is released
 - **AND** any other decoding of a buffered body SHALL hold no more resident memory than its decoded length
+- **AND** a brotli or zstd body that ends inside its coding SHALL fail the read as a gzip or deflate body does, so the response is refused rather than completed with a partial body
+
+#### Scenario: A blocking response ends inside its coding or is larger than its cap
+
+- **GIVEN** a blocking response whose wire body ends before its coding does, or whose decoded or wire body exceeds the route's cap
+- **WHEN** the gateway reads it for validation
+- **THEN** a body that ends inside its coding SHALL be a `502` whose detail is "the backend's response body ended before it was complete", with outcome `upstream-error`
+- **AND** a response larger than the cap SHALL be a `502` whose detail is "the backend's response is larger than N bytes, so it could not be validated", with N the cap in bytes
+- **AND** a body whose read exceeds the route's deadline SHALL be a `504` whose detail is "the backend response body exceeded the deadline"
 
 #### Scenario: A client stops reading a response
 
@@ -592,6 +601,15 @@ namespace SHALL agree with the published binding version.
 - **WHEN** the declared action agrees with the operation selected from the envelope using the SOAPAction header for 1.1 or the media type action parameter for 1.2
 - **THEN** the gateway SHALL forward the inspected prefix and remaining body in order, enforcing the byte cap
 - **AND** a missing, mismatched or unsupported operation SHALL be rejected before proxying
+- **AND** a repeated SOAPAction header SHALL be read as its values joined with ", " (as Bun's `Headers.get` reads it), so a declared action that disagrees with the body is refused with a `400` whose detail is `the declared action "<declared>" disagrees with the body, which is <operation> (action "<bound>")`
+- **AND** a SOAP 1.2 declared action SHALL be the media type's `action` parameter, read as Bun reads it (quoted up to the next quote, or unquoted up to the next `;`, trimmed)
+
+#### Scenario: A WebSocket backend authenticated with OAuth
+
+- **GIVEN** a WebSocket route whose backend authentication is OAuth
+- **WHEN** the gateway opens the backend connection before answering `101`
+- **THEN** it SHALL obtain the token before the `101` and send it on the backend handshake, as an extra capability the Bun gateway does not have
+- **AND** a token that cannot be obtained SHALL be answered with a `503` whose detail is the token reason, before any `101` is written
 
 #### Scenario: An operation is rejected with a SOAP fault
 

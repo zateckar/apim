@@ -106,9 +106,6 @@ pub fn mark_gateway_error(
     response
 }
 
-/// A transport error and its causes, in words, for the access line's `error`: the same shape the
-/// Bun gateway writes (`data-plane/src/pipeline/proxy.ts`), with the backend origin appended by the
-/// caller. A TLS failure usually arrives as a wrapper whose `source` is the reason.
 /// The origin of a backend URI as Bun writes it (`scheme://authority`), so the two gateways' lines and
 /// bodies name a backend the same way.
 fn origin_text(uri: &Uri) -> Option<String> {
@@ -118,15 +115,30 @@ fn origin_text(uri: &Uri) -> Option<String> {
     }
 }
 
-pub fn error_text(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut text = error.to_string();
-    let mut cause = error.source();
-    while let Some(next) = cause {
-        text.push_str(": ");
-        text.push_str(&next.to_string());
-        cause = next.source();
+/// A transport failure in Bun's two words (`data-plane/src/pipeline/proxy.ts`, `catch (err)`). `message` is
+/// the error's own message, which is all the 502 names. `cause` is the one error beneath it, which only the
+/// access line's `error` adds: Bun writes `error.message` and then `cause.message`, and goes no further down.
+/// A TLS failure usually arrives as such a wrapper, whose cause is the reason.
+pub struct Transport {
+    message: String,
+    cause: Option<String>,
+}
+
+impl Transport {
+    pub fn of(error: &(dyn std::error::Error + 'static)) -> Self {
+        Self {
+            message: error.to_string(),
+            cause: error.source().map(|cause| cause.to_string()),
+        }
     }
-    text
+
+    /// A failure that is already a sentence, with no error beneath it.
+    pub fn words(message: String) -> Self {
+        Self {
+            message,
+            cause: None,
+        }
+    }
 }
 
 struct LogContext {
@@ -223,7 +235,7 @@ pub struct Exchange {
     backend: Option<(Instant, Option<Duration>, Option<Status>)>,
     origin: Option<String>,
     failure: Option<&'static str>,
-    /// What the last failed backend attempt, or the timeout, says in words (`error_text`).
+    /// The sentence the last failed backend attempt, or the timeout, gives the caller (the 502 or 504 detail).
     transport: Option<String>,
     /// The same words as the access line's `error` says them: a transport failure names its backend
     /// as Bun's logged failure does (`... (backend <origin>)`). The 5xx body keeps `transport` alone.
@@ -314,21 +326,28 @@ impl Exchange {
         });
     }
 
-    /// What a failed backend attempt says, in words, for `error` and for the body of a 5xx it
-    /// became. The last attempt's words stand, as they do in the Bun gateway.
+    /// A failure before any backend was reached, in words: the 502 says it could not reach the backend
+    /// (proxy.ts, `could not reach the backend: ...`), and the line says the same words.
     pub fn transport_reason(&mut self, text: String) {
         self.transport_log = Some(text.clone());
-        self.transport = Some(text);
+        self.transport = Some(format!("could not reach the backend: {text}"));
     }
 
-    /// A backend attempt that failed in the transport. The access line names the backend it failed
-    /// against, as Bun's logged failure does (proxy.ts, `logged.failure`); the answer's detail does not.
-    pub fn transport_failed(&mut self, text: String, uri: &Uri) {
+    /// A backend attempt that failed in the transport, as Bun's `catch` writes it (proxy.ts). The 502's
+    /// detail and the 5xx body are `could not reach the backend: <message>`. The access line's `error` is the
+    /// message, the one cause beneath it, and the backend origin, which Bun's logged failure names too.
+    pub fn transport_failed(&mut self, transport: Transport, uri: &Uri) {
+        let cause = transport
+            .cause
+            .map_or_else(String::new, |cause| format!(": {cause}"));
         self.transport_log = Some(match origin_text(uri) {
-            Some(origin) => format!("{text} (backend {origin})"),
-            None => text.clone(),
+            Some(origin) => format!("{}{cause} (backend {origin})", transport.message),
+            None => format!("{}{cause}", transport.message),
         });
-        self.transport = Some(text);
+        self.transport = Some(format!(
+            "could not reach the backend: {}",
+            transport.message
+        ));
     }
 
     /// A breaker refused an origin before any attempt was made. The last refusal is the pool's answer,
@@ -357,12 +376,12 @@ impl Exchange {
 
     /// A backend that did not answer within `after`, in the words a transport failure uses.
     pub fn backend_timeout(&mut self, after: Duration) {
-        let origin = self.origin.as_deref().unwrap_or("unknown");
-        let text = format!(
-            "the backend did not respond within {}ms (backend {origin})",
-            after.as_millis()
-        );
-        self.transport_log = Some(text.clone());
+        // The 504's sentence (proxy.ts) is the body; the line's `error` adds the backend it was waiting on.
+        let text = format!("the backend did not respond within {}ms", after.as_millis());
+        self.transport_log = Some(match self.origin.as_deref() {
+            Some(origin) => format!("{text} (backend {origin})"),
+            None => text.clone(),
+        });
         self.transport = Some(text);
     }
 
@@ -489,6 +508,12 @@ impl Exchange {
         // The origin as Bun writes it (`scheme://authority`), so the two gateways' lines agree, and so
         // a 502 or 504 body can name the backend whether or not the access log is on.
         self.origin = origin_text(uri);
+    }
+
+    /// Whether the backend answered with a status line. A failure after that is the response's, not the
+    /// attempt's: Bun answers it as `failedBody` does (response.ts), not as a transport failure.
+    pub fn backend_answered(&self) -> bool {
+        self.backend.is_some_and(|(_, _, status)| status.is_some())
     }
 
     pub fn upstream_status(&mut self, status: Status) {

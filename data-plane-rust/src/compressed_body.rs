@@ -340,17 +340,24 @@ impl StreamDecoder {
         }
     }
 
-    /// Ends the stream and returns what it still held. A gzip body cut short fails here.
+    /// Ends the stream and returns what it still held. A body cut short fails here, whatever the coding,
+    /// as gzip and deflate always did: a brotli stream that never reached its last block and a zstd frame
+    /// the body ended inside are both refused, so a truncated answer is not delivered as a complete one.
     fn finish(self) -> io::Result<Vec<u8>> {
         Ok(match self {
             Self::Gzip(decoder) => decoder.finish()?,
             Self::Deflate(decoder) => decoder.finish()?,
             Self::Brotli(mut decoder) => {
                 io::Write::flush(&mut decoder)?;
+                // `close` is the writer's own end-of-stream check: it reports input that stopped before the
+                // stream's final block, and is quiet after a complete one.
+                decoder.close()?;
                 std::mem::take(decoder.get_mut())
             }
             Self::Zstd(mut decoder) => {
-                io::Write::flush(&mut decoder)?;
+                // `do_finish` is the decoder's own check: it fails with "incomplete frame" when the input ends
+                // inside a frame. A flush alone does not look at that.
+                decoder.do_finish()?;
                 std::mem::take(decoder.get_mut())
             }
         })

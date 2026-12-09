@@ -1150,8 +1150,9 @@ with the same five fields, and the sentence a human reads SHALL say what was ref
 - WHEN the gateway answers for it
 - THEN a timeout SHALL be a `504` whose detail names the budget in milliseconds ("the backend did not
   respond within 60ms")
-- AND an unreachable backend SHALL be a `502` whose detail is "could not reach the backend" followed by
-  the transport's own reason
+- AND an unreachable backend SHALL be a `502` whose detail is "could not reach the backend: " followed by
+  the transport error's own message, and SHALL NOT repeat the error's cause chain (the access line carries
+  the cause beneath the message)
 - AND once a backend was tried, both SHALL carry the backend's origin as `backend`
 
 #### Scenario: The other error formats keep their shape

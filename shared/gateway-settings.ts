@@ -11,7 +11,7 @@
  * can apply it without restarting.** Anything a process must know before it can poll — its name,
  * its port, its token, where the control plane is, where its caches are — stays an environment
  * variable, because a setting that arrives over the poll cannot configure the poll that fetched it.
- * So does anything the runtime reads rather than the gateway (`BUN_CONFIG_*`), and so does the
+ * So does anything a runtime reads rather than the gateway, and so does the
  * trusted-proxy boundary: whether a header counts as an identity is a fact about the network in
  * front of one container, not a fleet policy, and getting it wrong is an authorization bypass.
  *

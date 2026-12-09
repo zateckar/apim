@@ -1,6 +1,6 @@
-//! Parity of what operators and the control plane read, held to the Bun gateway field by field: the access
-//! line (`data-plane/src/accesslog.ts`, `pipeline/exchange.ts` `writeLog`), the telemetry the poll carries
-//! (`telemetry.ts`, `shared/telemetry.ts`), and the artifact and certificate channel (`artifacts.ts`). The
+//! What operators and the control plane read, field by field: the access
+//! line, the telemetry the poll carries
+//! (`shared/telemetry.ts`), and the artifact and certificate channel. The
 //! table that records every row is `.data/parity-sweep-4.md`; each case below names the row it pins.
 
 use super::trust::{TRUST, in_seconds, loopback, origin};
@@ -44,7 +44,7 @@ fn rows(report: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// telemetry.ts: `stream-closed` counts toward requests, bytes and total latency, and is absent from both
+/// Telemetry: `stream-closed` counts toward requests, bytes and total latency, and is absent from both
 /// attributions. Rust counted it in `gatewayBuckets` and `backendMsSum` before this case (parity row
 /// "stream-closed attribution").
 #[test]
@@ -75,10 +75,10 @@ fn a_stream_counts_toward_total_latency_but_not_either_attribution() {
     assert_eq!(row["backendMsSum"], 0.0);
 }
 
-/// telemetry.ts `seriesCount`: the series ceiling is on everything held, not per minute. A per-minute
+/// The `seriesCount` bound: the series ceiling is on everything held, not per minute. A per-minute
 /// ceiling let `max_windows x max_series` series reach one report (parity row "series ceiling").
 #[test]
-fn the_series_ceiling_holds_across_minutes_as_bun_holds_it() {
+fn the_series_ceiling_holds_across_minutes() {
     let telemetry = Telemetry::default();
     telemetry.record(sample("a", "ok", 100, None), at(60), 2, 5);
     telemetry.record(sample("b", "ok", 100, None), at(60), 2, 5);
@@ -100,7 +100,7 @@ fn the_series_ceiling_holds_across_minutes_as_bun_holds_it() {
 
 /// artifacts.ts `download`: an artifact the control plane refuses with 401 or 403 leaves the document blocked
 /// and the instance's enrolment intact. Rust read the refusal as a revocation and decommissioned the gateway (parity
-/// row "asset refusal"). Only the poll revokes an instance (config-client.ts).
+/// row "asset refusal"). Only the poll revokes an instance.
 #[tokio::test]
 async fn a_refused_artifact_blocks_the_document_and_does_not_revoke_the_instance() {
     let backend = Backend::echo().await;
@@ -143,7 +143,7 @@ async fn a_client_identity_with_another_thumbprint_is_not_presented() {
     assert!(!plane.health().await["activationBlocked"].is_null());
 }
 
-/// accesslog.ts `rotate`: a rotation that fails is reported, the file is reopened, and the line is still
+/// Rotation: a rotation that fails is reported, the file is reopened, and the line is still
 /// written (data-plane-gateway, "The file reaches its rotation size"). A directory where the first
 /// generation belongs makes the rename fail on Unix. Before this the `?` on the rename skipped the write,
 /// so every line after the threshold was dropped for as long as rotation kept failing (parity row "log
@@ -170,8 +170,8 @@ async fn a_failed_rotation_is_reported_and_the_lines_are_still_written() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// accesslog.ts `rotate` with `accessLogKeep: 0`: the live file is renamed to `.1` and nothing older is
-/// kept, which is what the Bun gateway does. Truncating it in place is what the spec forbids (parity row
+/// Rotation with `accessLogKeep: 0`: the live file is renamed to `.1` and nothing older is
+/// kept, which is what rotation does. Truncating it in place is what the spec forbids (parity row
 /// "log rotation keep zero").
 #[tokio::test]
 async fn keep_zero_renames_the_live_file_to_one_generation_and_does_not_truncate() {
@@ -209,12 +209,12 @@ fn a_failing_sink_reports_its_errors_on_powers_of_two_only() {
     assert_eq!(reported, vec![1, 2, 4, 8, 16, 32, 64, 128, 256, 512]);
 }
 
-/// parity-sweep-4 row 32 (O4): `/healthz` carries `trustAnchors` and the validation gauges under Bun's field names
-/// (Bun `health`, server.ts). `validation` is what the next poll would carry, as Bun's
+/// parity-sweep-4 row 32 (O4): `/healthz` carries `trustAnchors` and the validation gauges under the field names
+/// (`health`). `validation` is what the next poll would carry, as the
 /// `ValidationCounterSet.snapshot()` is. `queueDepth` and `poolDropped` are absent: this runtime has no sampling
 /// pool (the spec's "absent rather than zero" rule).
 #[tokio::test]
-async fn healthz_reports_live_trust_anchors_and_the_validation_gauges_under_bun_names() {
+async fn healthz_reports_live_trust_anchors_and_the_validation_gauges_under_health_field_names() {
     let authority = TestAuthority::new("corp-root");
     let (address, _) = origin(&authority, loopback(), None).await;
     let document = fixture_tls(TRUST, address, &authority);
@@ -240,7 +240,7 @@ async fn healthz_reports_live_trust_anchors_and_the_validation_gauges_under_bun_
     assert_eq!(validation["rejected"], json!(0));
 }
 
-/// parity-sweep-4 row 26: a 413 halves the report byte budget to a 2 KiB floor (Bun `telemetry.ts` `halveBatch`
+/// parity-sweep-4 row 26: a 413 halves the report byte budget to a 2 KiB floor (`halveBatch`
 /// halves the window count). The reset on an accepted report is `Control::poll_document`; this pins the arithmetic.
 #[test]
 fn a_413_halves_the_report_budget_to_a_floor() {
@@ -253,8 +253,8 @@ fn a_413_halves_the_report_budget_to_a_floor() {
     assert_eq!(bytes, 2048);
 }
 
-/// parity-sweep-4 row 31 (startup): `TRUSTED_PROXY_CLIENT_CERT_HEADERS` pairs the Bun gateway skips without a word
-/// (`server.ts` `parseClientCertHeaders`: a pair with no key or no value is `continue`d) are refused here, along
+/// parity-sweep-4 row 31 (startup): `TRUSTED_PROXY_CLIENT_CERT_HEADERS` pairs that other runtimes skip without a word
+/// (a pair with no key or no value is skipped) are refused here, along
 /// with a duplicate header name. A misspelt or empty entry names its own mistake at startup instead of leaving
 /// the default in force. Hardening, recorded in openspec/specs/rust-gateway-qualification.
 #[test]
@@ -267,7 +267,7 @@ fn a_client_certificate_header_pair_that_names_nothing_is_refused_at_startup() {
     assert!(CertificateHeaders::from_env("").is_ok());
 }
 
-/// Parity row 17b (a retried success): the Bun gateway sets the failure of each failed attempt on the request and
+/// Parity row 17b (a retried success): each failed attempt's failure is set on the request and
 /// never clears it, so a 200 that a retry produced writes the first attempt's error. The Rust gateway writes the
 /// error of a failed request only (rust-gateway-qualification, "A retried success carries no error"). This pins
 /// the Rust reading: the first origin fails, the second answers, and the line is a 200 with no error.
@@ -317,8 +317,8 @@ async fn a_retried_success_writes_no_error_in_its_access_line() {
     assert!(line["error"].is_null(), "{line}");
 }
 
-/// Parity (access line `note`): the Bun gateway's `deny` passes the refusal's outcome as the note, and a
-/// precondition passes `precondition:<check>` (`pipeline/inbound.ts`, `checkNameOf`). A served answer has no note.
+/// Parity (access line `note`): a refusal passes its outcome as the note, and a
+/// precondition passes `precondition:<check>` (`checkNameOf`). A served answer has no note.
 #[tokio::test]
 async fn a_refusal_writes_its_outcome_or_its_precondition_as_the_note() {
     const BASELINE: &str = include_str!("../testdata/data_plane.json");

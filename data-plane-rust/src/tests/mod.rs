@@ -3,6 +3,7 @@ mod access_log;
 mod artifacts;
 mod backends;
 mod concurrency;
+mod control_loop;
 mod credentials;
 mod data_plane;
 mod fleet;
@@ -12,22 +13,21 @@ mod incremental;
 mod kafka;
 mod mcp;
 mod migration;
-mod parity_control;
-mod parity_observability;
-mod parity_streams;
-mod parity_sweep;
-mod parity_trace;
-mod parity_upstream;
+mod observability;
 mod policies;
 mod quota;
 mod routing;
 mod shutdown;
 mod soap;
+mod stream_contract;
 mod streaming;
 mod telemetry;
+mod trace_context;
 mod trust;
+mod upstream_contract;
 mod validation;
 mod versioning;
+mod wire_contract;
 
 pub(crate) use harness::*;
 
@@ -744,7 +744,7 @@ async fn a_rest_route_with_no_operations_forwards_everything_under_its_base_path
             text.contains("route=open"),
             "the route's request headers still apply: {text}"
         );
-        // The caller's id survives a rule on x-request-id, as it does in Bun.
+        // The caller's id survives a rule on x-request-id.
         assert!(text.contains("request-id=abc"), "{text}");
     }
 }
@@ -1795,7 +1795,7 @@ fn the_process_block_reports_uptime_from_startup() {
 }
 
 #[tokio::test]
-async fn healthz_reports_the_poll_and_the_process_the_bun_gateway_reports() {
+async fn healthz_reports_the_poll_and_the_process_fields() {
     let (origin, _seen) = flaky_origin(0).await;
     let address = gateway_serving(
         json_settings(1024),
@@ -2046,7 +2046,7 @@ async fn a_timed_out_attempt_counts_against_the_breaker_and_opens_it() {
 }
 
 #[tokio::test]
-async fn every_503_attempt_counts_against_the_breaker_as_bun_counts_it() {
+async fn every_503_attempt_counts_against_the_breaker() {
     let (origin, seen) = flaky_origin(usize::MAX).await;
     let address = gateway_serving(
         json_settings(1024),

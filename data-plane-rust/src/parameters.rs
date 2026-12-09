@@ -259,7 +259,7 @@ impl Parameters {
                     HeaderName::from_bytes(wire.name.as_bytes())
                         .map_err(|_| "invalid parameter header")?,
                 ),
-                // The Bun parameter validator accepts cookie declarations without enforcing them.
+                // The parameter validator accepts cookie declarations without enforcing them.
                 "cookie" => continue,
                 _ => return Err("unsupported parameter location"),
             };

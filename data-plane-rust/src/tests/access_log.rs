@@ -436,7 +436,7 @@ async fn a_backend_that_cannot_be_reached_writes_the_reason_and_the_gateway_sent
     // The message of the failure, which ends the investigation and is not the caller's data.
     assert!(error.len() > 10, "{error}");
     // A 5xx the gateway wrote carries its own sentence in the body field (`could not reach the
-    // backend: <message>`), and the line's `error` is the message alone, then the backend origin (`logged.failure`). Bun's body and `error` therefore differ by the sentence's prefix and by the origin.
+    // backend: <message>`), and the line's `error` is the message alone, then the backend origin (`logged.failure`). The body and `error` therefore differ by the sentence's prefix and by the origin.
     let body = line["responseBody"].as_str().unwrap();
     let message = body
         .strip_prefix("could not reach the backend: ")
@@ -450,8 +450,8 @@ async fn a_backend_that_cannot_be_reached_writes_the_reason_and_the_gateway_sent
     assert_eq!(line["responseBodyTruncated"], false);
 }
 
-/// The Bun gateway appends the backend origin to the reason, so the line says which backend failed, and
-/// Rust's does too (`exchange::Transport`, `transport_failed`). The qualification contract names the origin,
+/// A transport failure appends the backend origin to the reason, so the line says which backend failed, and
+/// the origin is carried by `exchange::Transport` and `transport_failed`. The qualification contract names the origin,
 /// `logged.failure`, where the origin is the last thing written.
 #[tokio::test]
 async fn the_unreachable_line_names_the_backend_origin_that_failed() {
@@ -494,7 +494,7 @@ async fn a_blocking_rejection_writes_a_validation_line_beside_the_request_line()
     assert_eq!(finding["mode"], "blocking");
     assert_eq!(finding["outcome"], "rejected");
     assert_eq!(finding["schema"], "request");
-    // The revision the route was published at, as the document names it (Bun `validation.failed`).
+    // The revision the route was published at, as the document names it (the `validation.failed` finding).
     let published = plane.documents[0]["routes"]
         .as_array()
         .unwrap()
@@ -539,7 +539,7 @@ async fn a_validation_line_names_at_most_five_findings() {
     let errors = finding["errors"].as_array().unwrap();
     assert_eq!(errors.len(), 5);
     // `truncated` is the validator's own word: it stops collecting at 20 findings, and five shown is
-    // not that. The Bun gateway writes the same (`errors: issues.slice(0, 5)`, `truncated: result.truncated`).
+    // not that. The gateway writes the same (`errors: issues.slice(0, 5)`, `truncated: result.truncated`).
     assert_eq!(finding["truncated"], false);
     assert!(!finding.to_string().contains("nope"));
 }

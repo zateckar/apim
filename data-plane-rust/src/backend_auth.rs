@@ -240,7 +240,7 @@ pub enum BackendAuth {
     Header {
         name: HeaderName,
         value: Option<HeaderValue>,
-        /// Bun's sentence when the registered credential is absent.
+        /// The sentence when the registered credential is absent.
         refusal: String,
     },
     Query {
@@ -560,8 +560,8 @@ mod grant_shape_tests {
     use serde_json::json;
 
     /// Hardening (qualification spec, "Apply registered credentials to backend attempts"): a token lives at most a
-    /// day however long the provider says, and a token that cannot be one header value is refused in Bun's
-    /// `no access_token` sentence (Bun accepts it; the gateway's shape check is the recorded difference).
+    /// day however long the provider says, and a token that cannot be one header value is refused with the
+    /// `no access_token` sentence (the gateway's shape check is a recorded difference: such a token is refused, not sent).
     #[test]
     fn a_token_lives_at_most_a_day_and_must_be_one_header_value() {
         let provider: Provider = serde_json::from_value(json!({

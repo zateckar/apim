@@ -107,7 +107,7 @@ pub fn mark_gateway_error(
     response
 }
 
-/// The origin of a backend URI as Bun writes it (`scheme://authority`), so the two gateways' lines and
+/// The origin of a backend URI as the access line writes it (`scheme://authority`), so the lines and
 /// bodies name a backend the same way.
 fn origin_text(uri: &Uri) -> Option<String> {
     match (uri.scheme_str(), uri.authority()) {
@@ -118,7 +118,7 @@ fn origin_text(uri: &Uri) -> Option<String> {
 
 /// A transport failure in the two words the access line and the 502 share. `message` is
 /// the error's own message, which is all the 502 names. `cause` is the one error beneath it, which only the
-/// access line's `error` adds: Bun writes `error.message` and then `cause.message`, and goes no further down.
+/// access line's `error` adds: the access line writes `error.message` and then `cause.message`, and goes no further down.
 /// A TLS failure usually arrives as such a wrapper, whose cause is the reason.
 pub struct Transport {
     message: String,
@@ -171,7 +171,7 @@ struct Trace {
 /// W3C Trace Context on the one hop this gateway is (rust-gateway-qualification, the trace requirements). Made for
 /// every request, logged or not: the backend is always handed a `traceparent` naming this hop, so the
 /// access line's ids are the ones the backend saw.
-/// A header as `Headers.get` reads it in the runtime Bun gateway runs on: every value of a repeated
+/// A header as `Headers.get` reads it: every value of a repeated
 /// name, joined with `, `. A repeated `traceparent` is therefore one malformed value, and a
 /// repeated `tracestate` is forwarded as the one value the caller sent.
 pub(crate) fn joined_header(headers: &HeaderMap, name: &str) -> Option<Vec<u8>> {
@@ -251,7 +251,7 @@ pub struct Exchange {
     /// The sentence the last failed backend attempt, or the timeout, gives the caller (the 502 or 504 detail).
     transport: Option<String>,
     /// The same words as the access line's `error` says them: a transport failure names its backend
-    /// as Bun's logged failure does (`... (backend <origin>)`). The 5xx body keeps `transport` alone.
+    /// as the logged failure does (`... (backend <origin>)`). The 5xx body keeps `transport` alone.
     transport_log: Option<String>,
     /// The sentence of the 5xx the gateway wrote for this request, if it wrote one.
     gateway: Option<String>,
@@ -349,9 +349,9 @@ impl Exchange {
         self.transport = Some(format!("could not reach the backend: {text}"));
     }
 
-    /// A backend attempt that failed in the transport, as Bun's `catch` writes it. The 502's
+    /// A backend attempt that failed in the transport, as the access line writes it. The 502's
     /// detail and the 5xx body are `could not reach the backend: <message>`. The access line's `error` is the
-    /// message, the one cause beneath it, and the backend origin, which Bun's logged failure names too.
+    /// message, the one cause beneath it, and the backend origin, which the logged failure names too.
     pub fn transport_failed(&mut self, transport: Transport, uri: &Uri) {
         let cause = transport
             .cause
@@ -367,7 +367,7 @@ impl Exchange {
     }
 
     /// A breaker refused an origin before any attempt was made. The last refusal is the pool's answer,
-    /// in Bun's sentence and with the origin it names (`lastError`).
+    /// in the gateway's sentence and with the origin it names (`lastError`).
     pub fn breaker_refused(&mut self, uri: &Uri) {
         let origin = origin_text(uri);
         self.transport = origin
@@ -382,7 +382,7 @@ impl Exchange {
         self.transport.as_deref()
     }
 
-    /// The `backend` field Bun adds to a 502 or 504 it writes once a backend was tried
+    /// The `backend` field added to a 502 or 504 once a backend was tried
     /// (rust-gateway-qualification, the 502 and 504 requirements). Null when no backend was reached.
     pub fn backend_extra(&self) -> Value {
         self.origin
@@ -459,7 +459,7 @@ impl Exchange {
                 HeaderValue::from_static("identity"),
             );
         }
-        // Bun always sets this, and deletes a `tracestate` it would not carry; the caller's
+        // The gateway always sets this, and deletes a `tracestate` it would not carry; the caller's
         // `traceparent` is replaced, never forwarded, because its parent id names the caller's hop.
         if let Some(trace) = &self.trace {
             let value = format!("00-{}-{}-{}", trace.id, trace.span, trace.flags);
@@ -469,7 +469,7 @@ impl Exchange {
             );
             let state = joined_header(headers, "tracestate");
             headers.remove("tracestate");
-            // Vendor data is carried as bytes: Bun forwards a UTF-8 value unchanged, and a value
+            // Vendor data is carried as bytes: a UTF-8 value is forwarded unchanged, and a value
             // that is not visible ASCII must not be dropped on the way through.
             if trace.parent.is_some()
                 && let Some(state) = state.and_then(|bytes| {
@@ -529,13 +529,13 @@ impl Exchange {
     pub fn upstream_attempt(&mut self, uri: &Uri) {
         self.backend
             .get_or_insert_with(|| (Instant::now(), None, None));
-        // The origin as Bun writes it (`scheme://authority`), so the two gateways' lines agree, and so
+        // The origin as the access line writes it (`scheme://authority`), so the lines agree, and so
         // a 502 or 504 body can name the backend whether or not the access log is on.
         self.origin = origin_text(uri);
     }
 
     /// Whether the backend answered with a status line. A failure after that is the response's, not the
-    /// attempt's: Bun answers it as `failedBody` does, not as a transport failure.
+    /// attempt's: it is answered as `failedBody`, not as a transport failure.
     pub fn backend_answered(&self) -> bool {
         self.backend.is_some_and(|(_, _, status)| status.is_some())
     }
@@ -652,9 +652,9 @@ impl Exchange {
         }
     }
 
-    /// The access line's `note`, as the Bun gateway wrote it. A stream gives its close reason and a precondition
-    /// its check. Every other refusal the gateway wrote itself carries its outcome, because the Bun gateway's
-    /// `deny` passes the outcome as the note. A served or proxied answer carries none. An interrupted response
+    /// The access line's `note`. A stream gives its close reason and a precondition
+    /// its check. Every other refusal the gateway wrote itself carries its outcome, as the refusal path does:
+    /// the refusal path passes the outcome as the note. A served or proxied answer carries none. An interrupted response
     /// body keeps the note it always had.
     fn note(&self, outcome: &str, error: bool) -> Option<String> {
         const SERVED: [&str; 5] = [
@@ -746,8 +746,8 @@ impl Exchange {
             if let Value::Object(extra) = extra {
                 values.extend(extra);
             }
-            // A WebSocket session's closure reason under the key Bun's stream line uses (data-plane/src/stream.ts,
-            // `closeReason`, at 01bef54). `note` carries the same reason; this adds the key a reader of Bun's line expects.
+            // A WebSocket session's closure reason under the key `closeReason`, the key a stream line carries,
+            // beside `note`, which holds the same reason.
             if let Some(reason) = self.stream_note {
                 values.insert("closeReason".into(), json!(reason));
             }

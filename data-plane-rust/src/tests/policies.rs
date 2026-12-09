@@ -413,6 +413,100 @@ async fn basic_forward_credentials_passes_the_header_on_when_the_route_opts_in()
     );
 }
 
+/// Sets `unit` on `route`'s policy in a fixture document, for [`mutated_plane`]: a route the fixture does
+/// not declare with the one unit a test needs, served the way any other route is.
+fn with_unit(document: &mut Value, route: &str, unit: &str, policy: Value) {
+    let api = document["routes"]
+        .as_array_mut()
+        .expect("routes are an array")
+        .iter_mut()
+        .find(|api| api["resourceName"] == route)
+        .expect("the fixture declares the route");
+    api["policy"][unit] = policy;
+}
+
+/// Two credential units on one route: Authorization reaches the backend when a unit that owns it forwards
+/// it, and is removed when none does (rust-gateway-qualification, "Strip the route's own credential").
+#[tokio::test]
+async fn a_forwarding_unit_keeps_authorization_and_no_forwarding_unit_removes_it() {
+    let hooks = Arc::new(Hooks::default());
+    let backend = origin(&hooks).await;
+    let basic = format!("Basic {}", STANDARD.encode("alice:s3cret"));
+    let key_unit = json!({"in": "header", "name": "X-Api-Key", "forwardCredentials": false});
+
+    // basic-fwd's basic unit forwards, so the subscription key beside it, which does not, keeps Authorization.
+    let mut plane = mutated_plane(POLICIES, backend.addr, |document| {
+        with_unit(
+            document,
+            "basic-fwd",
+            "auth.subscriptionKey",
+            key_unit.clone(),
+        )
+    })
+    .await;
+    assert!(plane.poll().await.unwrap());
+    let key = fixture_key("basic-fwd");
+    let answer = plane
+        .get(
+            "/basic-fwd/orders",
+            &[
+                ("authorization", basic.as_str()),
+                ("x-api-key", key.as_str()),
+            ],
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(
+        to(&backend, "basic-fwd")[0].header("authorization"),
+        Some(basic.as_str())
+    );
+
+    // basic's unit does not forward and neither does the key beside it, so the backend never sees Authorization.
+    let mut plane = mutated_plane(POLICIES, backend.addr, |document| {
+        with_unit(document, "basic", "auth.subscriptionKey", key_unit)
+    })
+    .await;
+    assert!(plane.poll().await.unwrap());
+    let key = fixture_key("basic");
+    let answer = plane
+        .get(
+            "/basic/orders",
+            &[
+                ("authorization", basic.as_str()),
+                ("x-api-key", key.as_str()),
+            ],
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert!(to(&backend, "basic")[0].header("authorization").is_none());
+}
+
+/// A JWT read from a custom header is the route's credential too, so it is stripped before the backend
+/// when the unit does not forward it (rust-gateway-qualification, "Strip the route's own credential").
+#[tokio::test]
+async fn a_custom_jwt_header_is_stripped_before_the_backend() {
+    let hooks = Arc::new(Hooks::default());
+    let backend = origin(&hooks).await;
+    let signer = Signer::new();
+    *hooks.jwks.lock().unwrap() = signer.jwks("k1");
+    let jwt_unit = json!({"issuerRef": "vwidp", "headerName": "x-token"});
+    let mut plane = mutated_plane(POLICIES, backend.addr, |document| {
+        with_unit(document, "jwt", "auth.jwt", jwt_unit)
+    })
+    .await;
+    assert!(plane.poll().await.unwrap());
+
+    let claims = json!({"iss": ISSUER, "sub": "u1", "exp": now() + 600});
+    let token = bearer(&signer.token("k1", "ES256", claims));
+    let answer = plane
+        .get("/jwt/orders", &[("x-token", token.as_str())])
+        .await;
+    assert_eq!(answer.status, StatusCode::OK);
+    let seen = to(&backend, "jwt");
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].header("x-token").is_none());
+}
+
 #[tokio::test]
 async fn jwt_accepts_a_valid_token_and_refuses_alg_none_and_a_header_naming_another_algorithm() {
     let (plane, backend, hooks) = estate(&[POLICIES]).await;
@@ -1105,7 +1199,7 @@ async fn a_path_the_definition_does_not_declare_is_refused_not_proxied() {
 /// path the caller sent, "is not an operation this API declares". Every protocol says it, with its own
 /// subject: a path, a JSON-RPC selector, a SOAP body element.
 #[tokio::test]
-async fn a_path_the_definition_does_not_declare_is_worded_as_bun_words_it() {
+async fn a_path_the_definition_does_not_declare_is_refused_with_its_sentence() {
     let (plane, _backend, _) = estate(&[POLICIES]).await;
     let undeclared = plane.get("/declared/order", &[]).await;
     assert!(text(&undeclared).contains("is not an operation this API declares"));
@@ -1287,7 +1381,7 @@ async fn hmac_sa_key_lite_signs_the_outbound_request() {
 /// operator's `sharedSecrets` value is checked at startup, and an application's HMAC key at write
 /// (validateIntegrations, credentials). A document that carries the plain text anyway is refused at
 /// compile (data-plane-rust backend_auth.rs, "invalid backend signing key"), so the route answers 503
-/// and its origin is never reached. Bun signed with whatever bytes a lenient decode yielded.
+/// and its origin is never reached. The gateway never signs a lenient decode.
 #[tokio::test]
 async fn a_backend_signing_key_that_is_not_base64_is_refused_and_the_origin_is_never_called() {
     let hooks = Arc::new(Hooks::default());
@@ -1507,7 +1601,7 @@ async fn a_body_that_is_not_json_is_415_and_one_that_does_not_parse_is_400() {
     assert!(to(&backend, "kafka-text").is_empty());
 }
 
-/// The 415's detail names what the route accepts. Bun says "accepts application/json"
+/// The 415's detail names what the route accepts. The sentence says "accepts application/json"
 /// (the qualification contract); Rust answers a bare title (data-plane-rust/src/main.rs:1558-1561).
 #[tokio::test]
 async fn a_kafka_refusal_names_what_it_wants() {
@@ -1537,7 +1631,7 @@ async fn a_kafka_refusal_names_what_it_wants() {
 /// write (api-policy-controls, "The route's contract has no topic"), so this is the gateway's own refusal
 /// of a document that carries it anyway: the operation is not served (data-plane-rust config.rs, a
 /// `kafkaProduce` operation must be a POST with a topic parameter), the route answers 503 rather than
-/// blaming the caller, and nothing reaches the proxy. Bun answered 500 route-misconfigured for the same
+/// blaming the caller, and nothing reaches the proxy. The gateway answers 500 route-misconfigured for the same
 /// document; the control plane now never writes it, so that answer is no longer a state a gateway reaches.
 #[tokio::test]
 async fn an_operation_with_no_topic_is_refused_by_the_gateway_and_never_reaches_the_proxy() {
@@ -1588,7 +1682,7 @@ fn detail_of(answer: &Answer) -> String {
 /// `verifyBasic`: a missing Basic header and a wrong secret are two sentences, and both carry
 /// the challenge.
 #[tokio::test]
-async fn basic_refusals_are_worded_as_bun_words_them() {
+async fn basic_refusals_have_the_gateway_sentences() {
     let (plane, _backend, _) = estate(&[POLICIES]).await;
     let anonymous = plane.get("/basic/orders", &[]).await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
@@ -1674,10 +1768,10 @@ async fn an_inactive_token_is_not_active_and_an_unreachable_provider_is_not_intr
     assert!(to(&backend, "introspect-dead").is_empty());
 }
 
-/// `verifyMtls`: each refusal names what it refused, in Bun's words, and an untrusted peer's
+/// `verifyMtls`: each refusal names what it refused, in the gateway's words, and an untrusted peer's
 /// certificate headers are not evidence at all.
 #[tokio::test]
-async fn client_certificate_refusals_are_worded_as_bun_words_them() {
+async fn client_certificate_refusals_have_the_gateway_sentences() {
     let hooks = Arc::new(Hooks::default());
     let backend = origin(&hooks).await;
     let mut plane = plane_configured(&[POLICIES], backend.addr, |gateway| {
@@ -1761,7 +1855,7 @@ async fn a_zero_ttl_answers_miss_and_keeps_nothing() {
 }
 
 /// Hardening (qualification spec, "Cache bounded REST responses within one snapshot"): a request that carries a
-/// body is never answered from the cache, so the origin sees each one. Bun would look a GET with a body up.
+/// body is never answered from the cache, so the origin sees each one. A GET with a body is never looked up.
 #[tokio::test]
 async fn a_get_that_carries_a_body_is_never_answered_from_the_cache() {
     let (plane, backend, _) = estate(&[POLICIES]).await;

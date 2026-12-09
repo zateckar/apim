@@ -1,5 +1,5 @@
-//! Parity of the control loop and the fleet quota, held to the Bun gateway's config client (`config-client.ts`)
-//! and quota store (`quota.ts`, `shared/quota.ts`): the timeouts, the answer a poll must carry, the cadence of
+//! The control loop and the fleet quota, held to the config client's behaviour
+//! and quota store (`shared/quota.ts`): the timeouts, the answer a poll must carry, the cadence of
 //! polls, the path a control plane under a prefix is reached at, the credential, and the aggregates a poll
 //! brings back. The table that records every row is `.data/parity-sweep-4c.md`; each case below names the row
 //! it pins.
@@ -44,9 +44,9 @@ async fn a_poll_answer_must_state_this_builds_wire_version() {
 }
 
 /// Row 30 (timeouts): a poll is abandoned after ten seconds and an artifact or certificate after thirty, the
-/// limits the Bun gateway's fetches carried.
+/// limits the fetches carried.
 #[test]
-fn the_poll_and_the_asset_fetches_have_the_bun_gateway_s_timeouts() {
+fn the_poll_and_the_asset_fetches_have_their_own_timeouts() {
     assert_eq!(POLL_TIMEOUT, Duration::from_secs(10));
     assert_eq!(ASSET_TIMEOUT, Duration::from_secs(30));
 }
@@ -79,7 +79,7 @@ fn polls_run_on_the_interval_grid_and_a_tick_inside_a_poll_is_skipped() {
     );
 }
 
-/// Row 30 (control plane under a path prefix, accepted as Bun accepts it): every request, the poll included, goes
+/// Row 30 (control plane under a path prefix, accepted): every request, the poll included, goes
 /// under the prefix, and a trailing slash in the setting does not double the separator.
 #[tokio::test]
 async fn a_control_plane_under_a_path_prefix_gets_every_request_under_it() {
@@ -141,7 +141,7 @@ fn the_control_plane_address_is_an_origin_under_an_optional_prefix() {
 }
 
 /// Row 30 (the credential): the token file is read when its variable is set, else the token variable is read.
-/// A token file variable that is set but empty is refused, where the Bun gateway read it as unset (hardening,
+/// A token file variable that is set but empty is refused rather than read as unset (hardening,
 /// rust-gateway-qualification).
 #[test]
 fn the_gateway_credential_is_the_token_file_when_it_is_set_and_an_empty_one_is_refused() {
@@ -166,7 +166,7 @@ fn the_gateway_credential_is_the_token_file_when_it_is_set_and_an_empty_one_is_r
 }
 
 /// Row 35 (fleet aggregates): a count for a window that starts after this gateway's clock is kept, because the
-/// control plane's clock can be ahead at a window boundary. The Bun gateway stored it at once.
+/// control plane's clock can be ahead at a window boundary. The count is stored at once.
 #[test]
 fn a_fleet_count_for_a_window_that_starts_after_this_clock_is_kept() {
     let period = 60_i64;

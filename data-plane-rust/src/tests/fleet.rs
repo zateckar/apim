@@ -1,6 +1,6 @@
 //! The fleet family: a revoked gateway instance fails closed while the rest of the fleet keeps serving.
 //! The document is the control plane's own answer, written by `test/fleet.test.ts` (`testdata/fleet.json`).
-//! The control plane's half (it refuses the revoked token and answers the live one) stays in bun.
+//! The control plane's half (it refuses the revoked token and answers the live one) stays on the control plane.
 
 use super::*;
 

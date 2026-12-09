@@ -286,7 +286,7 @@ async fn message_stream_without_passthrough_sse_is_refused_rather_than_buffered(
 }
 
 #[tokio::test]
-async fn message_stream_refusal_uses_bun_sentence() {
+async fn message_stream_refusal_uses_the_gateway_sentence() {
     let origin = Backend::full(fake_agent).await;
     let plane = served(origin.addr).await;
     let key = fixture_key("a2a");

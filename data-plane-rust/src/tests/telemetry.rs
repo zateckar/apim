@@ -171,7 +171,7 @@ async fn the_gateway_counts_what_it_serves_and_reports_one_series_per_exit() {
             .sum()
     };
     assert_eq!(outcome("ok"), 2.0);
-    // A missing key is one of the refusals, counted as "no-key" (the name the Bun gateway gives it).
+    // A missing key is one of the refusals, counted as "no-key" (the name the gateway gives it).
     assert_eq!(outcome("no-key"), 1.0);
     assert_eq!(outcome("no-route"), 1.0);
 

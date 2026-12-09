@@ -1076,8 +1076,6 @@ names it and the setting that replaced it.
 | `GATEWAY_CONFIG_CACHE` | `.data/dp-<name>-config.json` | what fail-static serves from |
 | `GATEWAY_ARTIFACT_CACHE` | `.data/dp-<name>-artifacts` | accepted and ignored: the gateway says at startup that it is ignored, and keeps each document's artifacts in the configuration cache |
 | `POLL_INTERVAL_SEC` | `5` (the Compose file and the gateway's default) | the one cadence that is not a central setting: it is the channel the settings arrive on, so a mistake in it slows down its own correction |
-| `BUN_CONFIG_MAX_HTTP_REQUESTS` | *(the runtime's)* | the outbound queue, read by the runtime. Startup refuses unless it is at least the `maxConcurrentRequests` setting, and a document that raises the setting past it is refused at activation rather than applied |
-| `BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS` | `30` | how long a backend's resolved address is reused. Read by the runtime, not by the gateway: it bounds how long traffic follows an address a backend has moved off. Each activation warms the new document's backend hostnames, so the lookup is normally off the request path |
 | `TRUSTED_PROXY_CIDRS` | *(none)* | who may set forwarding headers. Deliberately not a central setting: whether a header counts as an identity is a fact about the network in front of one container, and getting it wrong fleet-wide is an authorization bypass |
 | `TRUSTED_PROXY_CLIENT_CERT_HEADERS` | *(none)* | the headers a terminating proxy presents a client certificate in |
 | `TRUST_SYSTEM_ROOTS` | `1` | `0` trusts only the environment's live anchors; with none, the platform roots apply. Read by both gateways |

@@ -310,7 +310,7 @@ async fn read_soap_operation(
     cap: usize,
 ) -> Result<(Bytes, String), SoapFault> {
     let mut saved = BytesMut::new();
-    // Whether the prefix read so far holds the envelope's root: Bun's scanner refuses a prefix without one in its
+    // Whether the prefix read so far holds the envelope's root: The scanner refuses a prefix without one, in its
     // own words, before it looks for a body child (shared/xml.ts, `scanEnvelope`).
     let mut started = false;
     while let Some(frame) = body.frame().await {
@@ -355,7 +355,7 @@ async fn read_soap_operation(
     }
 }
 
-/// Why a SOAP operation could not be read from the prefix of its envelope (`pipeline/operation.ts`): the
+/// Why a SOAP operation could not be read from the prefix of its envelope: the
 /// body failed, the scanner refused the envelope, or the prefix ended before a body child.
 #[derive(Debug)]
 enum SoapFault {
@@ -515,7 +515,7 @@ struct Reply {
     /// Whether the caller negotiated an encoding and nothing on the response side has to read the
     /// body, so a compressed answer is carried through still encoded (`mayCarryEncoding` in
     /// the upstream request rules). When false a compressed answer is decoded here, as the
-    /// Bun runtime decodes it, because the caller did not ask to receive one.
+    /// runtime decodes it, because the caller did not ask to receive one.
     carry: bool,
 }
 
@@ -630,7 +630,7 @@ struct Gateway {
     in_flight: Arc<AtomicUsize>,
     peak_in_flight: AtomicUsize,
     /// Telemetry's own count: requests recorded while telemetry is on (`requestsTotal` on the poll
-    /// and `/healthz`). Zero while counting is off, as Bun's `telemetry.requestsTotal` is.
+    /// and `/healthz`). Zero while counting is off, as `telemetry.requestsTotal` is.
     requests_total: AtomicUsize,
     /// Every request this process answered, counted whether or not telemetry is on (`process.served`).
     served: AtomicUsize,
@@ -817,7 +817,7 @@ impl Gateway {
         // after an activation goes out at once instead of an interval later: one extra unchanged
         // poll per change, and every change converges one interval sooner.
         let acknowledge = Duration::from_millis(250).min(interval);
-        // Regular polls run on a grid of ticks from here, as the Bun gateway's interval timer did: a poll that
+        // Regular polls run on a grid of ticks from here, as the interval timer did: a poll that
         // outlasts a tick loses that tick instead of being followed at once by a second poll.
         let origin = Instant::now();
         loop {
@@ -878,7 +878,7 @@ impl Gateway {
                 Err(ControlError::Skew(reason)) => {
                     // The control plane speaks another wire version. Nothing it answers can be
                     // activated by this build, so what is serving is kept, and the reason goes out
-                    // on every poll and on /healthz until the build is upgraded (Bun's
+                    // on every poll and on /healthz until the build is upgraded (the
                     // `activationBlocked`). The next poll goes out at the interval, as for any
                     // refusal: the answer does not change until someone upgrades a side.
                     if reported.as_ref() != Some(&reason) {
@@ -928,9 +928,9 @@ impl Gateway {
     fn status(&self, snapshot: Option<&Snapshot>, ready: bool) -> Response<Body> {
         let eligible = snapshot.is_some_and(|cfg| !self.require_full_coverage || cfg.complete());
         let poll = self.poll.view();
-        // The fields the Bun gateway's `/healthz` carries that a consumer relies on: the control
+        // The fields `/healthz` carries that a consumer relies on: the control
         // plane's poll state, what this instance enforces, and the counters an operator reads first.
-        // Bun-runtime-only fields (heap, DNS cache) and Rust-absent ones (concurrency gauge, artifact
+        // Fields this runtime does not have (heap, DNS cache) and absent ones (concurrency gauge, artifact
         // cache) are not reported; see openspec/specs/data-plane-gateway/spec.md, "Health body".
         let blocked = self.coverage_block(snapshot).or(poll.refusal);
         let mut result = json!({"ok":eligible,"service":"data-plane","name":self.name,
@@ -986,7 +986,7 @@ impl Gateway {
             "observed": self.warning.observed.load(Relaxed),
             "sampleDropped": self.warning.dropped.load(Relaxed),
         });
-        // Bun `health()`: the live trust anchors, and the validation counters as the next poll would carry
+        // The health report: the live trust anchors, and the validation counters as the next poll would carry
         // them (`ValidationCounterSet.snapshot()` is the count not yet accepted). `queueDepth` and
         // `poolDropped` have no counterpart here (no sampling pool; the spec lists them as absent).
         let now = time::OffsetDateTime::now_utc();
@@ -1062,7 +1062,7 @@ impl Gateway {
                 settings.map_or(15, |settings| settings.telemetry_max_windows_per_report),
             )
         });
-        // Telemetry's count, which Bun takes only when it records the request (`telemetry.record`).
+        // Telemetry's count, which is taken only when the request is recorded (`telemetry.record`).
         if telemetry.is_some() {
             self.requests_total.fetch_add(1, Relaxed);
         }
@@ -1151,7 +1151,7 @@ impl Gateway {
         let request_id = id.to_str().unwrap_or_default();
         let Some(config) = config else {
             // No document: either this instance was decommissioned (its token revoked, which clears the
-            // snapshot) or it has never had one. Bun answers the two differently (`serve`).
+            // snapshot) or it has never had one. The two are answered differently (`serve`).
             if self.poll.view().decommissioned {
                 observed.outcome("decommissioned");
                 return problem(Status::SERVICE_UNAVAILABLE, REVOKED_DETAIL, request_id);
@@ -1212,7 +1212,7 @@ impl Gateway {
             .and_then(|rules| rules.admission.concurrency.as_ref());
         let Some(flight) = Charge::new(&self.in_flight, 1, config.settings.max_concurrent_requests)
         else {
-            // Bun's gate checks the route's own ceiling before the instance's (`tryAcquire`): a full route on a full instance is named as the route, which is the
+            // The gate checks the route's own ceiling before the instance's (`tryAcquire`): a full route on a full instance is named as the route, which is the
             // statement about that backend, not about the whole gateway.
             if let Some(gate) = concurrency.filter(|gate| gate.counter.load(Relaxed) >= gate.limit)
             {
@@ -1254,7 +1254,7 @@ impl Gateway {
                 &self.bytes,
             );
         }
-        // Bun's inbound step 3 (pipeline/inbound.ts): the declared length and the content type are read from the
+        // Inbound step 3: the declared length and the content type are read from the
         // headers before the IP allowlist, CORS and authentication, so a body refused for its size or type is
         // refused whoever sent it. A chunked body declares no length, and its streamed cap is enforced where it is read.
         if let Some(original) = input.as_mut() {
@@ -1264,7 +1264,7 @@ impl Gateway {
                     &too_large_declared(rules.cap, rules.cap_owner),
                 );
             }
-            // Bun's `hasBody` (pipeline/exchange.ts): a body on any method but GET and HEAD.
+            // Any method but GET and HEAD may carry a body.
             let has_body = !matches!(*request.method(), hyper::Method::GET | hyper::Method::HEAD)
                 && !original.is_end_stream();
             if has_body
@@ -1390,8 +1390,8 @@ impl Gateway {
             });
             return errors.detail_with(refusal.status, &refusal.detail, refusal.extra);
         }
-        // `trace.id` reads the header as sent, not as the trace context validated it: Bun's
-        // `traceIdOf` takes the second field of any value with three or more, so a version or span
+        // `trace.id` reads the header as sent, not as the trace context validated it. The
+        // the trace-id reader takes the second field of any value with three or more, so a version or span
         // it would not continue still names its trace in a template.
         let trace_id = exchange::joined_header(request.headers(), "traceparent")
             .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -1455,11 +1455,11 @@ impl Gateway {
         };
         let suffix = if suffix.is_empty() { "/" } else { suffix };
         let original = input.as_mut().expect("request body is available");
-        // Bun takes a request as a WebSocket upgrade only on a route that allows one and that asks for it with
-        // `Upgrade: websocket` (pipeline/upstream.ts, `upgradeFor`). Any other upgrade on a route without a
+        // A request is taken as a WebSocket upgrade only on a route that allows one and that asks for it with
+        // `Upgrade: websocket` . Any other upgrade on a route without a
         // WebSocket is refused (spec rust-gateway-qualification, "Forward explicitly unvalidated REST streams");
-        // on a WebSocket route another protocol is an ordinary request, as Bun has it. The handshake itself is
-        // checked once the ceiling has admitted it, below, as Bun's runtime checks it after `upgradeFor`.
+        // on a WebSocket route another protocol is an ordinary request. The handshake itself is
+        // checked once the ceiling has admitted it, below, after the ceiling admits it.
         let websocket_route = rules.streams.is_some_and(|rule| rule.websocket);
         if request.headers().contains_key(header::UPGRADE) && !websocket_route {
             return errors.problem(Status::BAD_REQUEST, "Unsupported protocol upgrade");
@@ -1550,7 +1550,7 @@ impl Gateway {
                     Err(message) => return errors.rpc(Status::BAD_REQUEST, -32600, message),
                 };
                 errors.id = call.id;
-                // Bun's order: an undeclared method is named before a stream is refused.
+                // Order: an undeclared method is named before a stream is refused.
                 let Some(found) = rules.rpc_operation(&call.selector) else {
                     observed.outcome("rpc-unknown-method");
                     return errors.problem(
@@ -1586,7 +1586,7 @@ impl Gateway {
                 Some(session)
             } else {
                 // Stateless: the server offers no stream to GET and no session to DELETE, and says so
-                // in Bun's words: the stream and the session end need `passthrough.sse`.
+                // in the gateway's words: the stream and the session end need `passthrough.sse`.
                 observed.outcome("no-route");
                 let message = if kind == rpc::Kind::Mcp
                     && matches!(
@@ -1648,7 +1648,7 @@ impl Gateway {
                 Ok(Err(SoapFault::Read(ReadError::Peer | ReadError::Budget))) => {
                     return errors.problem(Status::BAD_REQUEST, "Invalid SOAP operation envelope");
                 }
-                // Bun's two refusals while it reads the envelope (operation.ts): the scanner's, and the
+                // The two refusals while it reads the envelope: the scanner's, and the
                 // prefix that held no operation element. Both are `soap-mismatch`.
                 Ok(Err(SoapFault::Envelope(message))) => {
                     observed.outcome("soap-mismatch");
@@ -1672,12 +1672,12 @@ impl Gateway {
                 }
             };
             let op = rules.soap_operation(&element);
-            // Bun reads the declaration with `headers.get`, which joins repeated values, and compares it as
+            // The declaration is read with `headers.get`, which joins repeated values, and compared as
             // text (`actionAgrees`). A repeated header is therefore a disagreement, not a
             // separate refusal of its own.
             let declared = declared_soap_action(version, request.headers());
-            // An element the contract does not declare is named as Bun names it; an action
-            // that disagrees with a declared element is the SOAP mismatch, worded as Bun words it.
+            // An element the contract does not declare is named as the operation refusal names it; an action
+            // that disagrees with a declared element is the SOAP mismatch refusal.
             let Some(op) = op else {
                 observed.outcome("soap-mismatch");
                 return errors.problem(
@@ -1685,7 +1685,7 @@ impl Gateway {
                     &format!("the envelope body element {element} is not an operation of this API"),
                 );
             };
-            // Set before the refusal, as Bun sets `ex.operation` before it denies, so the line
+            // Set before the refusal, so the line
             // names the operation whose declaration disagreed.
             observed.operation(&op.id);
             let bound = op.action.as_deref().unwrap_or_default();
@@ -1785,7 +1785,7 @@ impl Gateway {
                 request.headers(),
                 &["application/json", "application/*+json"],
             ) {
-                // Bun's sentence, naming the media type the caller sent.
+                // The sentence names the media type the caller sent.
                 let media = request
                     .headers()
                     .get(header::CONTENT_TYPE)
@@ -1908,8 +1908,8 @@ impl Gateway {
                     return ceiling.refusal(&errors);
                 }
             };
-            // Bun answers a handshake its runtime refuses only after `upgradeFor` has admitted the stream
-            // (server.ts, `fetch`): the 400 names the passthrough, and nothing was registered.
+            // A handshake the runtime refuses is answered only after the upgrade has admitted the stream
+            // the 400 names the passthrough, and nothing was registered.
             let Some(upgrade) = streaming::Upgrade::request(&mut request) else {
                 return errors.problem(
                     Status::BAD_REQUEST,
@@ -2190,7 +2190,7 @@ impl Gateway {
         strip_hops(&mut parts.headers);
         self.cert_headers.strip(&mut parts.headers);
         // Read before the forwarding headers are cleared below: behind a trusted proxy the chain the proxy was
-        // given is kept, as Bun's outbound step keeps it (`x-forwarded-for`).
+        // given is kept, as the outbound step keeps it (`x-forwarded-for`).
         let inbound_chain = parts
             .headers
             .get("x-forwarded-for")
@@ -2256,7 +2256,7 @@ impl Gateway {
             parts.headers.remove(header::AUTHORIZATION);
         }
         // Hardening (qualification spec, "Strip the route's own credential"): a JWT read from a custom header
-        // is the route's credential too, so it is stripped when the unit does not forward it. Bun leaves a custom
+        // is the route's credential too, so it is stripped when the unit does not forward it. Other runtimes leave a custom
         // header in place; the Authorization case is the rule above.
         if let Some(jwt) = &admission.jwt
             && !jwt.forward
@@ -2268,7 +2268,7 @@ impl Gateway {
         // only when the caller negotiated one and nothing here has to read the body; otherwise the
         // backend is asked for identity, which is how a proxy that must read the body asks for one it
         // can read (`outboundRequest`). A body the backend compresses anyway is decoded.
-        // Bun gates on the cache unit and the method (`!(cacheUnit && isCacheable(req.method))`), not on whether
+        // The cache gate tests the cache unit and the method (`!(cacheUnit && isCacheable(req.method))`), not on whether
         // this exchange can use the cache: a POST on a cached route is still read, so it is asked for identity.
         let cacheable_here = (operation.cache.is_some() || rules.cache.is_some())
             && matches!(parts.method, hyper::Method::GET | hyper::Method::HEAD);
@@ -2293,12 +2293,12 @@ impl Gateway {
             }
         }
         rules.request.apply(&mut parts.headers, &template_context);
-        // After the request rules, as Bun's outbound step writes it: a rule on x-request-id cannot change
+        // After the request rules, as the outbound step writes it: a rule on x-request-id cannot change
         // the id the backend reads, and the caller's id is still the one the gateway keeps.
         parts.headers.insert(&REQUEST_ID, id.clone());
         let credential_query;
         let query = if let Some(auth) = &admission.backend_auth {
-            // The open operation of a route that declares no operations has no template; Bun signs the
+            // The open operation of a route that declares no operations has no template; the signature covers the
             // request's own relative path there (`operationTemplate`), so that is what it gets.
             let template = op
                 .method_template
@@ -2361,7 +2361,7 @@ impl Gateway {
             };
             observed.forwarded_headers(&mut parts.headers);
             if let Some((upgrade, rule, slots)) = websocket {
-                // Bun's order: the whole request side has run, the 101 is written,
+                // Order: the whole request side has run, the 101 is written,
                 // and only then is the backend opened. A backend that stalls or refuses is therefore the
                 // client's close (1011 `backend-timeout`, or 1000 `backend`), not a 504 or a 502. The
                 // backend is the first origin whose breaker is not refusing (`firstBackend`), and no probe
@@ -2568,8 +2568,8 @@ impl Gateway {
                     );
                 }
                 // A blocking response the instance cannot reserve room for. The 503 is the Rust gateway's, recorded in
-                // rust-gateway-qualification ("Blocking validation runs out of its shared buffering budget"), where Bun
-                // answers 502. The sentence is Bun's: the status is the recorded difference, the words are not.
+                // rust-gateway-qualification ("Blocking validation runs out of its shared buffering budget"), where the status differs:
+                // the other runtime answers 502. The sentence is the same: only the status is the recorded difference.
                 if matches!(cause, Failure::Budget) {
                     observed.outcome("validate-budget");
                     return errors.problem(
@@ -2592,7 +2592,7 @@ impl Gateway {
                     observed.outcome("validation-rejected");
                     return errors.validation(Status::BAD_GATEWAY, response_issues);
                 }
-                // A body that failed after the backend answered is the response's failure, which Bun words
+                // A body that failed after the backend answered is the response's failure, which is worded
                 // as `failedBody` does: the body ended before it was complete.
                 if observed.backend_answered() && matches!(cause, Failure::Body | Failure::Encoding)
                 {
@@ -2602,7 +2602,7 @@ impl Gateway {
                         "the backend's response body ended before it was complete",
                     );
                 }
-                // Bun's words for a transport failure: the sentence the exchange holds, which names the
+                // The words for a transport failure: the sentence the exchange holds, which names the
                 // transport's own message and nothing beneath it.
                 let detail = observed
                     .transport_text()
@@ -2728,7 +2728,7 @@ impl Gateway {
         last
     }
 
-    /// One attempt at one origin. The transport error goes to the exchange in Bun's two words, so the 502
+    /// One attempt at one origin. The transport error goes to the exchange in the exchange's two words, so the 502
     /// says it could not reach the backend and the access line can say why (`exchange::Transport`).
     async fn send_upstream(
         &self,
@@ -2793,7 +2793,7 @@ impl Gateway {
             if !issues.items.is_empty() {
                 return Err(Failure::Validation);
             }
-            // The headers stay as the backend wrote them, as Bun's leave them: only the body is
+            // The headers stay as the backend wrote them, and nothing is added to them: only the body is
             // dropped. A 205 with no declared length is not given a `Content-Length: 0` of the gateway's own.
             return Ok(Response::from_parts(parts, full(Bytes::new())));
         }
@@ -2919,7 +2919,7 @@ impl Gateway {
             parts
                 .headers
                 .insert("x-accel-buffering", HeaderValue::from_static("no"));
-            // A compressed answer the caller did not ask for is decoded as it streams, as the Bun runtime
+            // A compressed answer the caller did not ask for is decoded as it streams, as the runtime
             // decodes it (`mayCarryEncoding` is false). One the caller did ask for is carried through
             // still encoded, with framing that describes it and `Vary` naming the request header it was
             // chosen by (spec data-plane-gateway, "Carry a compressed response through untouched").
@@ -2971,7 +2971,7 @@ impl Gateway {
                 Ok(Response::from_parts(parts, full(bytes)))
             }
             // Too large, or no budget to read it: the answer is streamed whole and not stored, and the
-            // sample that would have been read is dropped and counted (Bun, the non-blocking
+            // sample that would have been read is dropped and counted (the non-blocking
             // `readResumable` limit, `sampleDropped`).
             Inspection::Passthrough(response) => {
                 self.warning.dropped.fetch_add(1, Relaxed);
@@ -3313,7 +3313,7 @@ fn negotiated_encoding(headers: &HeaderMap) -> bool {
 }
 
 /// Adds `Accept-Encoding` to `Vary` (spec data-plane-gateway, "Carry a compressed response through
-/// untouched"), so no intermediary serves one caller's encoding to another. Bun does the same in
+/// untouched"), so no intermediary serves one caller's encoding to another. The same is done in
 /// the backend response headers rule.
 fn vary_accept_encoding(headers: &mut HeaderMap) {
     let named = headers
@@ -3336,7 +3336,7 @@ fn media_type(headers: &HeaderMap) -> Option<&str> {
         .then(|| value.split(';').next().unwrap_or_default().trim())
 }
 
-/// Bun's `mediaTypeOf` (shared/soap.ts): the Content-Type's type and subtype, lowercased, with its parameters
+/// `mediaTypeOf` (shared/soap.ts): the Content-Type's type and subtype, lowercased, with its parameters
 /// dropped. Repeated headers are joined as `Headers.get` joins them, so they are read as one value. Empty when
 /// there is no Content-Type.
 fn media_of(headers: &HeaderMap) -> String {
@@ -3354,9 +3354,9 @@ fn media_of(headers: &HeaderMap) -> String {
         .to_ascii_lowercase()
 }
 
-/// Bun's `matchesMedia` (pipeline/wire.ts) over `media_of`: the media type against each pattern, both lowercased.
-/// A pattern is the type itself, `*/*`, `type/*`, or `type/*+suffix`, where the suffix is matched as Bun matches
-/// it (the media type ends with the suffix after its `+`). An absent media type matches nothing.
+/// `matchesMedia` over `media_of`: the media type against each pattern, both lowercased.
+/// A pattern is the type itself, `*/*`, `type/*`, or `type/*+suffix`, where the suffix is matched
+/// (the media type ends with the suffix after its `+`). An absent media type matches nothing.
 fn matches_media(headers: &HeaderMap, patterns: &[impl AsRef<str>]) -> bool {
     let media = media_of(headers);
     if media.is_empty() {
@@ -3445,8 +3445,8 @@ fn strip_hops(headers: &mut HeaderMap) {
     }
 }
 
-/// A gateway-written body. Bun's `gatewayError` writes no `Cache-Control`, so neither does this:
-/// an answer the gateway wrote is cacheable exactly as the reference gateway's is.
+/// A gateway-written body. The gateway's error body writes no `Cache-Control`, and neither does this:
+/// an answer the gateway wrote is cacheable exactly as an answer without the header is.
 fn response(code: Status, media: &'static str, bytes: Bytes) -> Response<Body> {
     let mut response = Response::new(full(bytes));
     *response.status_mut() = code;
@@ -3457,8 +3457,8 @@ fn response(code: Status, media: &'static str, bytes: Bytes) -> Response<Body> {
 }
 
 /// The `title` of every problem the gateway writes: the status-title table the qualification contract names,
-/// `STATUS_TITLES`), so a consumer reads the same words from either gateway. A status Bun does not name
-/// takes the standard reason, which Bun would have called "Error".
+/// `STATUS_TITLES`), so a consumer reads the same words whichever gateway answers. A status not in the table
+/// takes the standard reason rather than "Error".
 pub(crate) fn status_title(code: Status) -> &'static str {
     match code.as_u16() {
         400 => "Bad Request",
@@ -3485,7 +3485,7 @@ const REVOKED_DETAIL: &str =
 /// The answer an instance with no document and no cache gives (rust-gateway-qualification, the startup requirements).
 const NO_CONFIG_DETAIL: &str = "no gateway configuration yet: the control plane has not been reached and there is no cached config";
 
-/// One problem body, shaped as Bun's `gatewayError` writes it: `type`, `title`, `status`, `detail` and
+/// One problem body, shaped as `gatewayError` writes it: `type`, `title`, `status`, `detail` and
 /// `requestId`. API consumers read these bodies, so every gateway-written problem carries all five.
 pub(crate) fn problem(code: Status, detail: &str, request_id: &str) -> Response<Body> {
     problem_with(code, detail, request_id, Value::Null)
@@ -3494,7 +3494,7 @@ pub(crate) fn problem(code: Status, detail: &str, request_id: &str) -> Response<
 /// Ids for the answers a panic produced, which have no request id of their own to echo.
 static UNHANDLED: AtomicU64 = AtomicU64::new(1);
 
-/// Bun's uncaught-error answer (server.ts, `error`): a panic while a request is answered is a `500` in the
+/// The uncaught-error answer: a panic while a request is answered is a `500` in the
 /// problem format, with a generic sentence that says nothing of the panic, and an id that ties the answer to
 /// the line in the log that carries the message. Without this a panicking request is a dropped connection.
 pub(crate) async fn answered(answer: impl Future<Output = Response<Body>>) -> Response<Body> {
@@ -3512,8 +3512,8 @@ pub(crate) async fn answered(answer: impl Future<Output = Response<Body>>) -> Re
     }
 }
 
-/// `problem`, with the fields a refusal adds on top (Bun's `extra`: a rate limit's `limit`, a backend's
-/// `backend` origin). Extra fields follow the five, as they do in Bun's spread.
+/// `problem`, with the fields a refusal adds on top (`extra`: a rate limit's `limit`, a backend's
+/// `backend` origin). Extra fields follow the five, after the five, in the JSON body.
 pub(crate) fn problem_with(
     code: Status,
     detail: &str,
@@ -3538,9 +3538,9 @@ pub(crate) fn problem_with(
     )
 }
 
-/// Bun's words for a body that overran its cap while it was being read (`tooLarge`). The chunked case is the one a declared length cannot catch.
-/// A body that outgrew its cap while it was being read. Bun says only `(enforced while streaming)`
-/// (pipeline/exchange.ts); the gateway also names the owner of the cap, as the declared refusal does, so a
+/// Words for a body that overran its cap while it was being read (`tooLarge`). The chunked case is the one a declared length cannot catch.
+/// A body that outgrew its cap while it was being read. The other form says only `(enforced while streaming)`
+/// the gateway also names the owner of the cap, as the declared refusal does, so a
 /// caller learns which ceiling to raise. A deliberate difference, recorded in rust-gateway-qualification.
 pub(crate) fn too_large_while_streaming(cap: usize, owner: &str) -> String {
     format!("body larger than {cap} bytes (enforced while streaming; {owner})")
@@ -3563,7 +3563,7 @@ fn timed_out(errors: &rpc::Errors<'_>, observed: &Exchange, after: Duration) -> 
 }
 
 /// The answer to a deadline that passed. Before the backend answered, it is the attempt's: the 504 names
-/// its budget. After it, the time ran out on the response body, which Bun answers as its
+/// its budget. After it, the time ran out on the response body, which is answered as its
 /// `failedBody` does: a 504 with no backend field, and a sentence about the body.
 fn timed_out_or_body(
     errors: &rpc::Errors<'_>,
@@ -3580,7 +3580,7 @@ fn timed_out_or_body(
     timed_out(errors, observed, after)
 }
 
-/// The action a request declares, as Bun reads it (`declaredAction`): SOAP 1.1 takes the
+/// The action a request declares (`declaredAction`): SOAP 1.1 takes the
 /// SOAPAction header with its quotes taken off, SOAP 1.2 the `action` parameter of the media type. A
 /// repeated header is read joined by ", " as `Headers.get` reads it, and a value that is not text is read
 /// lossily, so it can only disagree with a binding. An absent declaration is the empty string, which is
@@ -3607,11 +3607,11 @@ fn declared_soap_action(version: SoapVersion, headers: &HeaderMap) -> String {
     media_type_action(&raw).unwrap_or_default()
 }
 
-/// The `action` parameter of a media type, found as Bun's expression finds it
+/// The `action` parameter of a media type, found as the expression finds it
 /// (`/;\s*action\s*=\s*("([^"]*)"|([^;]*))/i`): the first `;` after which the parameter
 /// name, `=` and their whitespace stand, then a quoted value closed by the next quote, or else everything
-/// up to the next `;`. The value is trimmed, as Bun trims it. A quote that never closes is therefore part of
-/// an unquoted value, which is what Bun does with it.
+/// up to the next `;`. The value is trimmed. A quote that never closes is therefore part of
+/// an unquoted value.
 fn media_type_action(media: &str) -> Option<String> {
     let is_space = |c: char| c.is_whitespace();
     for (index, _) in media.match_indices(';') {
@@ -3738,10 +3738,10 @@ fn process_stats() -> Value {
 }
 
 /// When this process started, forced in `main` so `uptimeSec` counts from startup, not from the
-/// first health check. The Bun gateway reports `process.uptime()` in the same way.
+/// first health check. Uptime is counted from this instant.
 static STARTED: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
 
-/// The settings the Bun gateway retired to the control plane (`shared/gateway-settings.ts`), with
+/// The settings retired to the control plane (`shared/gateway-settings.ts`), with
 /// the variable each was read from. The document carries them now, so a variable still set here
 /// would look like a limit this gateway enforces when it does not.
 const RETIRED_SETTINGS: &[(&str, &str)] = &[
@@ -3766,13 +3766,13 @@ const RETIRED_SETTINGS: &[(&str, &str)] = &[
 ];
 
 /// Variables whose settings were removed outright: no gateway reads them any longer, so there is no
-/// replacement to name. The Bun gateway was the only reader of both, until it was retired.
+/// replacement to name. The gateway was the only reader of both, until it was retired.
 const REMOVED_VARIABLES: &[(&str, &str)] = &[
     ("validateQueueDepth", "VALIDATE_QUEUE_DEPTH"),
     ("artifactCacheMaxBytes", "ARTIFACT_CACHE_MAX_BYTES"),
 ];
 
-/// The Bun gateway's `assertNoRetiredSettings`: a retired variable that is set refuses the start,
+/// The startup check (`assertNoRetiredSettings`): a retired variable that is set refuses the start,
 /// naming the variable and the setting that replaced it, so a fleet never serves with a limit its
 /// own compose file appears to set and does not. A removed variable refuses the same way, saying
 /// it is removed, for the same reason.
@@ -3848,7 +3848,7 @@ pub(crate) fn control_url(raw: &str) -> Result<(String, bool), &'static str> {
 
 /// How long the poll loop waits before its next poll, when its polls run on the grid of ticks that start
 /// at `origin` and step by `interval`. The tick that is next after `now` is the one kept: a tick that falls
-/// inside a poll is skipped, not sent late, which is how the Bun gateway's interval timer behaved.
+/// inside a poll is skipped, not sent late, which is how the interval timer behaves.
 pub(crate) fn next_poll_wait(origin: Instant, interval: Duration, now: Instant) -> Duration {
     let period = interval.as_nanos();
     if period == 0 {
@@ -3860,7 +3860,7 @@ pub(crate) fn next_poll_wait(origin: Instant, interval: Duration, now: Instant) 
 }
 
 /// The listener. `DP_REUSE_PORT=1` lets several instances share the port, the kernel spreading
-/// connections across them, as the Bun gateway's `reusePort` does.
+/// connections across them, as the socket option `SO_REUSEPORT` does.
 fn bind_listener(address: SocketAddr, reuse_port: bool) -> std::io::Result<TcpListener> {
     let socket = if address.is_ipv4() {
         TcpSocket::new_v4()?
@@ -3944,7 +3944,7 @@ async fn serve() -> Result<(), BoxError> {
     let run_id = fs::read_to_string("/proc/sys/kernel/random/uuid")?
         .trim()
         .to_owned();
-    // The Bun gateway's documented default (openspec/project.md, "Data Plane"); the Rust compose
+    // The documented default (openspec/project.md, "Data Plane"); the Rust compose
     // file passes its own value, so this only matters for a bare binary.
     let name = env::var("DP_NAME").unwrap_or_else(|_| "dev-1".into());
     if env::var_os("GATEWAY_ARTIFACT_CACHE").is_some_and(|path| !path.is_empty()) {
@@ -4012,7 +4012,7 @@ async fn serve() -> Result<(), BoxError> {
         );
     }
     let counters = Arc::new(subscription_limits::Counters::default());
-    // The configuration cache is on by default at the Bun gateway's path, so a restart while the
+    // The configuration cache is on by default at the documented path, so a restart while the
     // control plane is down still serves the last document that verified.
     let cache_path = env::var_os("GATEWAY_CONFIG_CACHE")
         .filter(|path| !path.is_empty())

@@ -320,6 +320,40 @@ async fn a_conforming_response_passes_through_untouched() {
     assert_eq!(answer.body.as_ref(), br#"{"orderId":"ord_9"}"#);
 }
 
+/// A blocking check reads the body whole before the caller sees it; the headers a consumer verifies the
+/// body with are the backend's own and go on unchanged.
+#[tokio::test]
+async fn a_validated_response_keeps_its_etag_and_digest_headers() {
+    let backend = Backend::full(|_| {
+        let mut reply = Response::new(full(Bytes::from_static(br#"{"orderId":"ord_9"}"#)));
+        let headers = reply.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        headers.insert(header::ETAG, HeaderValue::from_static("\"v7\""));
+        headers.insert(
+            "content-md5",
+            HeaderValue::from_static("Q2hlY2sgSW50ZWdyaXR5IQ=="),
+        );
+        headers.insert(
+            "content-digest",
+            HeaderValue::from_static("sha-256=:deadbeef:"),
+        );
+        reply
+    })
+    .await;
+    let plane = start(DOCUMENT, &backend).await;
+    let answer = order(&plane, "resp-good", VALID).await;
+    assert_eq!(answer.status, Status::OK);
+    assert_eq!(answer.header("etag"), Some("\"v7\""));
+    assert_eq!(
+        answer.header("content-md5"),
+        Some("Q2hlY2sgSW50ZWdyaXR5IQ==")
+    );
+    assert_eq!(answer.header("content-digest"), Some("sha-256=:deadbeef:"));
+}
+
 #[tokio::test]
 async fn warning_on_the_response_leaves_the_backends_body_exactly_as_it_was() {
     let backend = origin().await;

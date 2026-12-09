@@ -146,8 +146,8 @@ impl Cell {
         self.bytes_out = self.bytes_out.saturating_add(sample.bytes_out);
         self.buckets[bucket(duration)] += 1;
         // How long a WebSocket or SSE connection stayed open is neither this gateway's cost nor the backend's:
-        // it counts toward requests, bytes and total latency, and is absent from both attributions (Bun
-        // telemetry.ts, the same rule the backend clock follows).
+        // it counts toward requests, bytes and total latency, and is absent from both attributions (the
+        // same rule the backend clock follows).
         if stream_closed {
             return;
         }
@@ -198,7 +198,7 @@ impl Telemetry {
             _ => {}
         }
         let at = minute(at).max(state.sealed_before);
-        // The ceiling is on everything held, not per minute (Bun telemetry.ts `seriesCount`): a per-minute
+        // The ceiling is on everything held, not per minute (the `seriesCount` bound): a per-minute
         // ceiling let max_windows x max_series series reach one report.
         let held: usize = state.windows.values().map(HashMap::len).sum();
         let present = state

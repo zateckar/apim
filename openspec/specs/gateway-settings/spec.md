@@ -63,7 +63,7 @@ entry criterion for a key SHALL be that a live process can adopt a new value in 
 
 #### Scenario: A candidate value is a fact about one container rather than the fleet
 
-- GIVEN `BUN_CONFIG_MAX_HTTP_REQUESTS`, `TRUSTED_PROXY_CIDRS`,
+- GIVEN `TRUSTED_PROXY_CIDRS`,
   `TRUSTED_PROXY_CLIENT_CERT_HEADERS`, `TRUST_SYSTEM_ROOTS`, `DP_ACCESS_LOG_PATH` or
   `DP_REUSE_PORT`
 - WHEN it is considered for the settings table
@@ -260,37 +260,6 @@ what is in flight.
   which is the moment the difference matters
 - AND the poll SHALL carry the refusal rather than the block, because the control plane already
   knows what it resolved for that gateway and only needs to be told it was not taken
-
-### Requirement: Refuse a settings block this container cannot honour, without dying
-
-A central setting can name a number one container's runtime will not honour. That SHALL block
-activation rather than be applied, and SHALL be correctable centrally.
-
-#### Scenario: The concurrency ceiling exceeds the runtime's outbound queue
-
-- GIVEN a document whose `maxConcurrentRequests` is above this container's
-  `BUN_CONFIG_MAX_HTTP_REQUESTS`
-- WHEN it is received
-- THEN the document SHALL NOT be activated, whatever is already serving SHALL keep serving, and the
-  reason SHALL be reported as `activationBlocked` on the next poll
-- AND the reason SHALL name both numbers and say that the runtime's shared outbound queue would be
-  reached before the gateway's own ceiling, so a slow backend would be queued rather than shed
-- AND it SHALL be checked before any artifact is fetched, because downloading artifacts for a
-  document that is not going to serve is work done for nothing
-
-#### Scenario: The refusal is corrected
-
-- GIVEN an instance blocked this way, including one that has never activated anything
-- WHEN the setting is lowered centrally
-- THEN the next poll SHALL activate normally
-- AND the instance SHALL NOT exit, because unlike a missing trust boundary this resolves itself
-  from the control plane — an instance with nothing to serve waits rather than fails
-
-#### Scenario: The same pairing is checked at boot
-
-- GIVEN a starting settings block at startup
-- WHEN `BUN_CONFIG_MAX_HTTP_REQUESTS` is unset, malformed, or below `maxConcurrentRequests`
-- THEN startup SHALL fail naming the variable, the setting and the pairing
 
 ### Requirement: Carry settings through a control-plane outage
 

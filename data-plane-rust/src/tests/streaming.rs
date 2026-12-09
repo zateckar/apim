@@ -457,7 +457,7 @@ async fn the_instance_ceiling_names_the_instance() {
 }
 
 /// The demo backend's bounded event stream, against a Rust origin: three events arrive one by one
-/// and the stream ends when the origin is done. (The Bun test read the Bun petstore's `x-backend-
+/// and the stream ends when the origin is done. (The test reads the petstore's `x-backend-
 /// instance` header as well; that header is the demo's own and is not gateway behaviour.)
 #[tokio::test]
 async fn a_bounded_event_stream_arrives_event_by_event_and_closes_itself() {
@@ -524,7 +524,7 @@ async fn closed_with(socket: &mut WebSocketStream<TcpStream>) -> (u16, String) {
 
 #[tokio::test]
 async fn a_stalled_upstream_upgrade_is_answered_101_then_closes_1011_backend_timeout() {
-    // Bun writes the 101 as soon as the request side has run, and only then opens the backend. A backend
+    // The 101 is written as soon as the request side has run, and only then is the backend opened. A backend
     // that never releases its handshake therefore closes the client at the route's deadline, not with a
     // 504 (backend-integration-surface, "An upstream WebSocket handshake stalls").
     let (_release, gate) = watch::channel(false);
@@ -563,7 +563,7 @@ async fn a_backend_that_refuses_the_upgrade_closes_the_client_1000_backend_after
 
 #[tokio::test]
 async fn a_backend_that_cannot_be_reached_closes_the_client_1000_backend_after_the_101() {
-    // A port nothing listens on: the connection is refused, which Bun sees as the socket's error.
+    // A port nothing listens on: the connection is refused, which the gateway sees as the socket's error.
     let unreachable = {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         listener.local_addr().unwrap()
@@ -581,7 +581,7 @@ async fn a_backend_that_cannot_be_reached_closes_the_client_1000_backend_after_t
 
 #[tokio::test]
 async fn messages_sent_before_the_backend_opens_arrive_in_order_once_it_does() {
-    // Bun holds the client's messages until the backend is open (`fromClient`), then sends
+    // The client's messages are held until the backend is open, then sent
     // them on in the order they came.
     let (release, gate) = watch::channel(false);
     let origin = ws_origin(Some(gate)).await;
@@ -634,6 +634,65 @@ async fn a_client_that_floods_a_stalled_backend_is_closed_1013_before_it_opens()
         (1013, "backpressure".to_owned())
     );
     assert!(origin.received.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_is_closed_1013_after_the_send_wait() {
+    // The echo answers every message, and this client never reads them, so the reply backs up against its
+    // socket. The gateway waits ten seconds for the client to take the next message before it closes the
+    // client `1013 backpressure` (rust-gateway-qualification, "A WebSocket client that cannot keep up").
+    let origin = ws_origin(None).await;
+    let mut plane = Plane::start(&[STREAMING], origin.addr).await;
+    assert!(plane.poll().await.unwrap());
+    let address = ws_listener(&plane).await;
+    let key = fixture_key("ws-plain");
+    let mut socket = ws_connect(address, &at(&format!("/ws-plain/ws?key={key}")))
+        .await
+        .expect("the upgrade is accepted");
+
+    // 32 MiB in 64 KiB messages: far more than the two socket buffers hold, so the send wait is reached.
+    let payload = "x".repeat(64 << 10);
+    let started = std::time::Instant::now();
+    let _ = tokio::time::timeout(StdDuration::from_secs(60), async {
+        for _ in 0..512 {
+            if socket
+                .send(Message::Text(payload.clone().into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+    .await;
+    // Echoes queued before the close are still in the socket, so they are skipped. The gateway drops the
+    // socket while this client still has unread input, and the kernel can reset the connection before the
+    // client reads the close frame; that reset is the other way this end can look. Either way the tunnel
+    // ended after the send wait, which is what the timing check below pins.
+    let close = tokio::time::timeout(StdDuration::from_secs(60), async {
+        loop {
+            match socket.next().await {
+                Some(Ok(
+                    Message::Ping(_) | Message::Pong(_) | Message::Text(_) | Message::Binary(_),
+                )) => continue,
+                Some(Ok(Message::Close(Some(frame)))) => {
+                    break (u16::from(frame.code), frame.reason.to_string());
+                }
+                Some(Err(_)) | None => break (0, "reset".to_owned()),
+                other => panic!("expected the 1013 close or a reset, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the tunnel ends");
+    assert!(
+        close == (1013, "backpressure".to_owned()) || close.1 == "reset",
+        "closed with {close:?}"
+    );
+    assert!(
+        started.elapsed() >= StdDuration::from_secs(9),
+        "the close came before the send wait ran out"
+    );
 }
 
 #[tokio::test]
@@ -939,7 +998,7 @@ async fn shutdown_closes_every_open_stream_with_1000() {
     eventually(async || plane.gateway.streams.load(Relaxed) == 0).await;
 }
 
-// The Bun tests for a partly-written upgrade (a client sending 700 KiB while the backend's 101 is
+// The tests for a partly-written upgrade (a client sending 700 KiB while the backend's 101 is
 // pending, closed 1013 'backpressure') and for the upgrade's byte budget before the 101 are not
 // ported: Rust relays no client bytes before the backend has upgraded, so there is no pending
 // window to bound. The backpressure close after the 101 is the timed send in `Tunnel::run`.

@@ -1,5 +1,5 @@
 //! The qualification sweep: the answers the gateway writes that it must keep writing in
-//! the same status, title, detail and headers. Each test cites the Bun file and line it holds the Rust gateway
+//! the same status, title, detail and headers. Each test names the contract the Rust gateway is held
 //! to. Where the qualification spec records a difference as Rust's own, the test asserts Rust's answer and says
 //! so in its comment.
 
@@ -38,7 +38,7 @@ const SHARED: &str = "/it/operation/kafka-rest-proxy/v1";
 const VALID: &str = r#"{"sku":"ABC-1234","qty":2}"#;
 const GET_PET: &str = r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><tns:GetPetRequest xmlns:tns="urn:apim:petstore"><tns:petId>1</tns:petId></tns:GetPetRequest></s:Body></s:Envelope>"#;
 
-/// The brotli and zstd streams Bun's own zlib wrote for `plain_text()`, as hex.
+/// The brotli and zstd streams a reference zlib wrote for `plain_text()`, as hex.
 const BROTLI: &str = "1bef0fa004626b98ead1ad45984130f861e8e480fdff77c9f302c2c021708e754b183611e17c4f393826a289b958e80570b4fe874d0a1b43cab7d14afb0bd092b9f403f9131d004000";
 const ZSTD: &str = "28b52ffd60f00ee502009285121890292d06c07fb2ddc72d49db6f8a5d22d8dd65c4c5d8750e00b5dd7329d13e4c6454a69b5cdb51e8dc8bc11a8dbaba5c9a158b42b6b3ab1df2a48012e1440e46446ae0436024c376360400834fc30325082d50c359870205";
 
@@ -136,7 +136,7 @@ async fn streamed(
 
 // ------------------------------------------------------------------------------------------- SOAP
 
-/// Bun reads a repeated SOAPAction the way `Headers.get` joins it, and compares the joined text with the
+/// A repeated SOAPAction is read the way `Headers.get` joins it, and compares the joined text with the
 /// operation's action (the SOAP contract). Two declarations that agree
 /// with each other still disagree with the body, and the refusal names the joined text.
 #[tokio::test]
@@ -173,10 +173,10 @@ async fn a_repeated_soapaction_is_read_joined_and_refused_as_a_disagreement_with
 // ---------------------------------------------------------------- response-side validation buffer
 
 /// The response stage, both blocks. A blocking response larger than its cap is refused with a 502
-/// in Bun's words, and the cap is the route's: the always block's 1 MiB on this fixture, which is the lower of
+/// in the gateway's words, and the cap is the route's: the always block's 1 MiB on this fixture, which is the lower of
 /// the two limits the gateway applies. The response is never validated, so its body is not read as JSON.
 #[tokio::test]
-async fn a_blocking_response_larger_than_its_cap_is_a_502_in_bun_words() {
+async fn a_blocking_response_larger_than_its_cap_is_a_502() {
     let origin = raw_origin(answer_with(
         "application/json",
         None,
@@ -209,14 +209,14 @@ async fn a_blocking_response_larger_than_its_cap_is_a_502_in_bun_words() {
     assert_eq!(answer.json()["type"], "about:blank");
 }
 
-/// The response stage: the blocking response the budget cannot hold, worded as Bun words it. The
-/// status is 503, not Bun's 502: `openspec/specs/rust-gateway-qualification` ("Blocking validation runs out of
+/// The response stage: the blocking response the budget cannot hold, worded as the gateway words it. The
+/// status is 503, where the other runtime answers 502: `openspec/specs/rust-gateway-qualification` ("Blocking validation runs out of
 /// its shared buffering budget") records 503 for a request or a response, so the test asserts Rust's status.
 /// The budget is queue-less here, so a reservation that does not fit is refused at once; the production
 /// response queue would wait for the exchange deadline instead (`rust-gateway-qualification`, "Blocking
 /// validation memory is full when the origin answers").
 #[tokio::test]
-async fn a_blocking_response_the_budget_cannot_hold_is_a_503_in_bun_words() {
+async fn a_blocking_response_the_budget_cannot_hold_is_a_503() {
     let body = format!(r#"{{"orderId":"{}"}}"#, "x".repeat(1_900));
     let origin = raw_origin(answer_with("application/json", None, body.as_bytes())).await;
     let mut plane = Plane::start_configured(&[BUDGET], origin, |gateway| {
@@ -281,7 +281,7 @@ async fn an_unreachable_backend_names_the_transport_message_and_not_its_cause() 
 
 /// The validation stage reads a non-empty JSON body before anything else, so a malformed record is
 /// refused with that reader's words, `path: message`. Only an empty body reaches the upstream stage
-/// and gets "the request body is not acceptable JSON". Bun's `test/policies.test.ts:500-505` pins the same split.
+/// and gets "the request body is not acceptable JSON". `test/policies.test.ts:500-505` pins the same split.
 #[tokio::test]
 async fn a_malformed_produce_body_is_refused_by_the_reader_and_an_empty_one_as_not_acceptable_json()
 {
@@ -318,7 +318,7 @@ async fn a_malformed_produce_body_is_refused_by_the_reader_and_an_empty_one_as_n
 
 /// The response stage's `deliverStream` decodes a body the caller did not negotiate as it streams. A body that
 /// ends inside its coding fails the response, for every coding the gateway decodes: gzip always did, and brotli
-/// and zstd did not until this sweep. Bun's runtime rejects the same body read (`fetch` resolves with the
+/// and zstd did not until this sweep. The runtime rejects the same body read (`fetch` resolves with the
 /// headers and the body read rejects), so a cut stream is never delivered as complete.
 #[tokio::test]
 async fn a_compressed_body_cut_short_fails_the_response_in_every_coding() {
@@ -367,7 +367,7 @@ async fn a_compressed_body_cut_short_fails_the_response_in_every_coding() {
 }
 
 /// The response stage, both blocks. A blocking response that ends inside its coding is read by the
-/// gateway before it is validated, and the read fails: Bun answers 502 with the body sentence (`failedBody`).
+/// gateway before it is validated, and the read fails: the answer is 502 with the body sentence (`failedBody`).
 #[tokio::test]
 async fn a_blocking_response_cut_inside_its_coding_is_a_502_saying_the_body_ended() {
     let text = plain_text();

@@ -37,7 +37,7 @@ impl Retry {
             serde_json::from_value(raw.clone()).map_err(|_| "invalid retry policy")?;
         // `idempotentOnly: false` stays refused. The control plane refuses it at publish, and the
         // spec says a write is never replayed (rust-gateway-qualification, "a write SHALL NOT be
-        // replayed"), which the Bun gateway does not honour (`idempotentOnly !== false`).
+        // replayed"), which is not honoured elsewhere (`idempotentOnly !== false`).
         if wire.idempotent_only == Some(false)
             || !(1..=8).contains(&wire.attempts)
             || wire.on.is_empty()
@@ -153,8 +153,8 @@ impl Breaker {
     }
 
     /// `open` or `half-open` while the breaker refuses or probes the origin; `None` when closed.
-    /// Read by `/healthz`, which lists only the breakers that are not closed, as the Bun gateway
-    /// does (`shared/backend.ts`, `CircuitBreaker.snapshot`).
+    /// Read by `/healthz`, which lists only the breakers that are not closed, as the shared breaker's snapshot
+    /// does (`CircuitBreaker.snapshot` in `shared/backend.ts`).
     pub fn open_state(&self) -> Option<&'static str> {
         match self.state.lock().ok()?.mode {
             Mode::Closed => None,
@@ -179,7 +179,7 @@ impl Breaker {
     }
 
     /// How long until this breaker admits a probe again, while it refuses; `None` unless it is open.
-    /// Bun's `CircuitBreaker.reopensInMs`, which sets the Retry-After of a pool with nothing to try.
+    /// `CircuitBreaker.reopensInMs` (`shared/backend.ts`), which sets the Retry-After of a pool with nothing to try.
     pub fn reopens_in(&self) -> Option<Duration> {
         match self.state.lock().ok()?.mode {
             Mode::Open(since) => Some(

@@ -11,7 +11,7 @@ use std::{
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-// Match the depth bound of the compiled Bun artifact evaluator, and bound total branch work
+// Match the depth bound of the compiled artifact evaluator, and bound total branch work
 // separately from depth. A budget failure must propagate through negation and alternatives.
 const MAX_SCHEMA_DEPTH: usize = 64;
 const MAX_SCHEMA_VISITS: usize = 1_000_000;
@@ -1057,7 +1057,7 @@ mod tests {
 mod subset_tests {
     //! The JSON Schema runtime: what a compiled definition asserts about a value, the pointers it reports and
     //! the formats it checks. These are the runtime halves of `test/jsonschema.test.ts`. The control plane's
-    //! compilation (SchemaCompiler, OAS normalisation, $ref resolution, refusals) stays in bun.
+    //! compilation (SchemaCompiler, OAS normalisation, $ref resolution, refusals) stays on the control plane.
     use super::*;
     use serde_json::json;
 

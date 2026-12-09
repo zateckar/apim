@@ -46,7 +46,7 @@ use std::{
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Envelope<'a> {
-    /// The wire version the control plane speaks. Bun refuses an answer that does not state this
+    /// The wire version the control plane speaks. An answer that does not state this is refused
     /// build's version, so an answer that does not is not applied and no telemetry is taken back.
     #[serde(default)]
     wire_version: Option<u64>,
@@ -118,7 +118,7 @@ pub struct Settings {
 impl Settings {
     /// The settings this gateway enforces, under the names the fleet gives them
     /// (`shared/gateway-settings.ts`), for `/healthz`. Every key the document's `settings` block
-    /// carries is in force here: the two the Bun gateway alone enforced were removed from the
+    /// carries is in force here: the two settings with no counterpart in this runtime were removed from the
     /// table, so none is left out (openspec gateway-settings, "An instance reports what it is enforcing").
     pub fn in_force(&self) -> Value {
         json!({
@@ -144,19 +144,19 @@ impl Settings {
 fn default_telemetry_series() -> usize {
     2000
 }
-/// The report byte budget before any 413. A 413 halves it and an accepted poll restores it, as Bun's
-/// clearAccepted resets its window batch (telemetry.ts).
+/// The report byte budget before any 413. A 413 halves it and an accepted poll restores it, as `clearAccepted` does
+/// resets its window batch (`shared/telemetry.ts`).
 pub(crate) const DEFAULT_REPORT_BYTES: usize = 768 << 10;
 
-/// How long one poll may take before it is abandoned: ten seconds, as the Bun gateway's poll was.
+/// How long one poll may take before it is abandoned: ten seconds.
 pub(crate) const POLL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long one artifact or client-identity fetch may take: thirty seconds, as the Bun gateway's
-/// fetches were. Longer than the poll's, because a bundle is fetched whole and a slow link would
+/// How long one artifact or client-identity fetch may take: thirty seconds, which
+/// is longer than the poll's, because a bundle is fetched whole and a slow link would
 /// otherwise block the activation it belongs to.
 pub(crate) const ASSET_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// What a 413 leaves: half the budget, never below 2 KiB (Bun halveBatch halves the window count, floor 1).
+/// What a 413 leaves: half the budget, never below 2 KiB (the telemetry batch halving keeps at least one window).
 pub(crate) fn halved_report_bytes(bytes: usize) -> usize {
     (bytes / 2).max(2048)
 }
@@ -275,7 +275,7 @@ struct WireSubscriptionKey {
 pub struct SubscriptionKey {
     source: KeySource,
     /// The parameter's name as the control plane wrote it. The header form is lowercased inside
-    /// `HeaderName`, but the refusal names it the way the operator did, as Bun's does
+    /// `HeaderName`, but the refusal names it the way the operator did
     /// (rust-gateway-qualification, "a subscription key is required in the X-Api-Key header").
     name: String,
     pub forward: bool,
@@ -616,9 +616,9 @@ impl Headers {
 /// the backend believes the bytes are, away from what this gateway validated. The control plane
 /// refuses the same names at write time (`FRAMING_HEADERS` in shared/policy.ts).
 ///
-/// `content-type` and `x-request-id` are not here. Bun forwards and reads both, so a rule on either
-/// works as it does there: `x-request-id` is overwritten by the gateway's own id after the rules
-/// run, on the way out and back, exactly as Bun does (data-plane-gateway spec, "A caller sends the
+/// `content-type` and `x-request-id` are not here. The gateway forwards and reads both, so a rule on either
+/// works like this: `x-request-id` is overwritten by the gateway's own id after the rules
+/// run, on the way out and back (data-plane-gateway spec, "A caller sends the
 /// forwarding and trace headers").
 pub(crate) fn parse_header(name: &str) -> Result<HeaderName, &'static str> {
     let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| "invalid header name")?;
@@ -871,7 +871,7 @@ pub struct Route {
     pub log: Arc<RouteLog>,
 }
 
-/// The two ceilings a body is refused under, worded as Bun words them (`pipeline/inbound.ts`, step 3).
+/// The two ceilings a body is refused under, worded as the inbound check words them (step 3).
 pub const CAP_OWNER_GATEWAY: &str = "this gateway's ceiling";
 pub const CAP_OWNER_ROUTE: &str = "this route's validate.always ceiling";
 /// A SOAP route's cap is `limits.xml.maxBytes` when that is the smallest of the three ceilings (see the SOAP clamp
@@ -890,7 +890,7 @@ pub struct RouteRules {
     pub request: Headers,
     pub response: Headers,
     pub cap: usize,
-    /// Which ceiling `cap` is, named as Bun names it when it refuses a declared body over it (inbound.ts).
+    /// Which ceiling `cap` is, named as the inbound check names it when it refuses a declared body over it.
     pub cap_owner: &'static str,
     pub media: Vec<String>,
     pub strip_base: bool,
@@ -1173,8 +1173,8 @@ struct WireTransform {
 }
 
 /// The `transform` unit, as shared/policy.ts accepts it. `none` on either side is a no-op, and an
-/// absent key is `none`, so `{}` and `{"request":"none","response":"none"}` change nothing — as they
-/// change nothing in Bun, whose runtime reads `transform?.response ?? "none"` and never the request
+/// absent key is `none`, so `{}` and `{"request":"none","response":"none"}` change nothing. The
+/// reader takes `transform?.response ?? "none"` and never the request
 /// side. `soap-to-json` is the only transform there is, and only a SOAP route can carry it.
 fn transform_unit(
     raw: &Value,
@@ -1300,7 +1300,7 @@ impl WireRoute {
             origins.push(Origin { uri, breaker: None });
         }
         // Backend TLS is read only where a connection is made with TLS. An exception on a route with
-        // no HTTPS origin changes nothing, and Bun ignores it there as well.
+        // no HTTPS origin changes nothing, and it is ignored there as well.
         let tls = if origins
             .iter()
             .any(|origin| origin.uri.scheme_str() == Some("https"))
@@ -1428,10 +1428,10 @@ impl WireRoute {
             }
         }
         let policy: Policy = validate.ok_or("validation policy required")?;
-        // The passthrough combinations, as shared/policy.ts refuses them and Bun runs them. An upgrade is
+        // The passthrough combinations, as shared/policy.ts refuses them and the runtime still runs them. An upgrade is
         // a REST contract: on mcp, a2a and soap the GET that would upgrade is not a declared operation,
         // and after an upgrade no message is checked against the declared methods. An event stream is
-        // streamed unvalidated and uncached (Bun's `streamEvents` never stores), so a cache unit on any
+        // streamed unvalidated and uncached (`streamEvents` never stores), so a cache unit on any
         // operation would replay a finished body in place of a live stream. A SOAP route may stream
         // its answer like a REST one: its request is still enveloped, matched and validated first.
         let scoped_cache = self
@@ -1463,8 +1463,8 @@ impl WireRoute {
         ) {
             return Err("unsupported duplicate JSON key policy");
         }
-        // Bun's ceiling (inbound.ts, step 3): the route's `always` value under the gateway's. The control plane
-        // already clamped `always` to `limits.validation` when it built the document (config-build.ts), and Bun
+        // The ceiling (inbound step 3): the route's `always` value under the gateway's. The control plane
+        // already clamped `always` to `limits.validation` when it built the document (config-build.ts), and the runtime
         // reads that limit nowhere at request time, so it is not read here either.
         let mut cap = policy
             .always
@@ -1617,7 +1617,7 @@ impl WireRoute {
             })
             .collect();
         // A route that declares no operations is not an unsupported one. `all` over an empty list is
-        // vacuously true, so the check needs the emptiness test; Bun serves such a route, and so does
+        // vacuously true, so the check needs the emptiness test; such a route is served, as does
         // `RouteRules::operation` through `open` below.
         if !operations.is_empty() && operations.iter().all(|op| op.rules.is_err()) {
             return Err("no supported operation");
@@ -1667,9 +1667,9 @@ impl WireRoute {
             }),
         });
         // A REST route with no operations forwards whatever arrives under its base path, with its
-        // route-level policies and no per-operation contract, as Bun's `resolveOperation` does (the
+        // route-level policies and no per-operation contract, as the operation resolver does (the
         // definition declares no operations at all). Its body streams: there is nothing to validate it
-        // against. The empty id and the request's own path are what Bun records for it.
+        // against. The empty id and the request's own path are what the access line records for it.
         let open = (self.kind == "rest" && operations.is_empty()).then(|| Operation {
             id: String::new(),
             method_template: String::new(),
@@ -1817,7 +1817,7 @@ impl WireRoute {
             .get(&binding.id)
             .ok_or("unsupported operation metadata")?;
         // An operation the compiler could not validate — no schema, or a schema it refused, such as
-        // a `$ref` that resolves nowhere — is served unvalidated, as the Bun gateway serves it
+        // a `$ref` that resolves nowhere — is served unvalidated, as the spec requires
         // (data-plane-gateway spec, "An operation has no schema"). Refusing it instead held back
         // the whole estate under APIM_RUST_REQUIRE_FULL_COVERAGE: one petstore operation with an
         // unresolvable error schema kept alpha's Rust gateway from ever activating (2026-12-08).
@@ -1969,7 +1969,7 @@ impl Snapshot {
     }
 
     /// The breakers of this document's origins that are not closed, for `/healthz`: the same list
-    /// the Bun gateway reports (`shared/backend.ts`, `CircuitBreaker.snapshot`). A breaker shared by
+    /// the shared breaker snapshot reports (`CircuitBreaker.snapshot` in `shared/backend.ts`). A breaker shared by
     /// several routes is listed once.
     pub fn open_breakers(&self) -> Vec<Value> {
         let mut seen = HashSet::new();
@@ -2040,7 +2040,7 @@ pub enum ControlError {
     Resync(String),
     /// The control plane speaks another wire version. Nothing it answers can activate until this
     /// build is upgraded, so what is serving is kept and the reason is reported on every poll and on
-    /// `/healthz`. Same as Bun's `ConfigClient` (plan §10, `[P1-07]`).
+    /// `/healthz`. The config client behaves the same way (plan §10, `[P1-07]`).
     Skew(String),
 }
 
@@ -2059,7 +2059,7 @@ fn wire_mismatch(content_type: &str, body: &[u8]) -> Option<String> {
     }
     let problem: Value = serde_json::from_slice(body).ok()?;
     let expected = problem.get("expected")?.as_u64()?;
-    // Bun's reading requires both numbers too: a body that names only one is not this refusal.
+    // The reading requires both numbers too: a body that names only one is not this refusal.
     problem.get("received").and_then(Value::as_u64)?;
     Some(format!(
         "wire version {WIRE_VERSION} is not supported by the control plane, which speaks \
@@ -2069,7 +2069,7 @@ fn wire_mismatch(content_type: &str, body: &[u8]) -> Option<String> {
 }
 
 /// A `401` or `403` on an artifact or certificate fetch refuses that asset, not the instance. Only the poll
-/// revokes an instance (Bun config-client.ts, which reads 401/403 from the poll alone); mapping it to
+/// revokes an instance (the config client, which reads 401/403 from the poll alone); mapping it to
 /// `Revoked` here would decommission a gateway for one schema the control plane will not hand over.
 fn asset_refusal(error: ControlError) -> ControlError {
     match error {
@@ -2094,8 +2094,8 @@ fn refused_before_apply(error: &ControlError) -> bool {
     }
 }
 
-/// What the control loop has learned, read by `/healthz` on the request side. The Bun gateway keeps
-/// the same facts on its config client (`lastPollAt`, `lastError`, `activationBlocked`,
+/// What the control loop has learned, read by `/healthz` on the request side. The gateway keeps
+/// these facts on its config client (`lastPollAt`, `lastError`, `activationBlocked`,
 /// `decommissioned`), and the split is the same one: a control plane that cannot be reached is an
 /// error to report, and only a document this gateway refused is a block the poll carries.
 #[derive(Default)]
@@ -2348,7 +2348,7 @@ impl Control {
     }
 
     /// One control-plane request, abandoned after `limit`. The poll and the asset fetches have
-    /// different limits because Bun's do: [`POLL_TIMEOUT`] and [`ASSET_TIMEOUT`].
+    /// different limits, each named below: [`POLL_TIMEOUT`] and [`ASSET_TIMEOUT`].
     async fn request(
         &self,
         method: Method,
@@ -2487,7 +2487,7 @@ impl Control {
             .await
             .map_err(asset_refusal)?
         };
-        // Checked on every read, as Bun's `ArtifactCache.certificate` does: the thumbprint is what the
+        // Checked on every read: the thumbprint is what the
         // cache is keyed by, so a response that names another one is refused rather than held under this one.
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|_| ControlError::retry("invalid client identity response"))?;
@@ -2609,12 +2609,12 @@ impl Control {
                     .map_or_else(|| "absent".to_owned(), |version| version.to_string())
             )));
         }
-        // Accepted: what this report carried is taken back, and no more (Bun,
+        // Accepted: what this report carried is taken back, and no more (
         // `acknowledge(sentValidation)`).
         if let (Some((telemetry, _)), Some(counted)) = (&self.telemetry, validation_sent) {
             telemetry.acknowledge_validation(counted);
         }
-        // An accepted report restores the budget a 413 halved (Bun `clearAccepted`).
+        // An accepted report restores the budget a 413 halved (`clearAccepted`).
         self.report_bytes = DEFAULT_REPORT_BYTES;
         if let (Some((telemetry, _)), Some(report)) = (&self.telemetry, report) {
             telemetry.acknowledge(report, &envelope.accepted_windows);
@@ -2738,7 +2738,7 @@ impl Control {
                 // No artifact at all is what the control plane sends when no operation of the route has a
                 // schema (`artifactsFor` in config-build.ts). The gateway serves those operations unvalidated,
                 // but still checks what the envelope or body says it is: a SOAP route still matches its body
-                // element and SOAPAction (Bun's `resolveOperation`), and a REST or RPC route its declared paths.
+                // element and SOAPAction (the operation resolver), and a REST or RPC route its declared paths.
                 (Ok(pre), [])
                     if route
                         .operations
@@ -3039,7 +3039,7 @@ mod poll_status {
     use super::*;
 
     #[test]
-    fn an_outcome_is_recorded_as_the_bun_gateway_records_it() {
+    fn an_outcome_is_recorded_as_the_access_line_records_it() {
         let status = PollStatus::default();
         status.set_interval(Duration::from_secs(5));
         let view = status.view();

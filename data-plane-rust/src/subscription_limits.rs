@@ -7,7 +7,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const QUOTA_CAP: usize = 2_000;
 
-/// A subscriber limit's refusal: the status, the sentence Bun writes as `detail`, and the fields Bun adds
+/// A subscriber limit's refusal: the status, the sentence written as `detail`, and the fields added
 /// to the body (`limit`, `periodSec`, `resetSec`, `scope`), which the caller puts beside the five.
 #[derive(Debug)]
 pub struct Refusal {
@@ -185,7 +185,7 @@ impl Counters {
             }
             if used > rate.calls {
                 headers.insert("retry-after", HeaderValue::from(start + period - now));
-                // Bun's sentence and fields for the same refusal .
+                // The sentence and fields for the same refusal.
                 let refusal = if operation.is_some() {
                     Refusal {
                         status: StatusCode::TOO_MANY_REQUESTS,
@@ -304,7 +304,7 @@ impl Counters {
             };
             let start = start.unix_timestamp();
             // A window that starts after this gateway's clock is kept: the control plane's clock may be
-            // ahead at a window boundary, and the count is stored at once, as the Bun gateway stored it.
+            // ahead at a window boundary, and the count is stored at once.
             if start.rem_euclid(wire.period_sec) != 0 || start + wire.period_sec + 60 < now {
                 continue;
             }

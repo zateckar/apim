@@ -59,6 +59,7 @@ import { emitIntegration } from "./integrations.ts";
 import { digestOf } from "../../shared/canonical.ts";
 import { isPlatformRef, KAFKA_PROXY_ROLE } from "../../shared/kafka-proxy.ts";
 import { ensurePlatformSubscription, managedUnitsFor, topicApiBinding } from "./kafka-proxy.ts";
+import { mergePromotedPolicy, sourceUnits, unitsWithOrigin } from "./promotion.ts";
 
 interface Snapshot {
   revisionId: string;
@@ -76,11 +77,16 @@ interface Snapshot {
   sourceOperationId?: string;
   sourceEnvironment?: string;
   /**
-   * The stage `policy` was carried from, when it is not this stage's own — its units are written
-   * `origin = 'seeded'`, so the next promotion replaces them rather than keeping them. Absent on a
-   * publish, a configure, and a promotion into a stage with policy of its own.
+   * The stage a promotion carried units from. Which units are carried is `seededUnits`; those are
+   * written `origin = 'seeded'`, so the next promotion updates or removes them, and every other unit
+   * is written `'local'`. Absent on a publish, a configure and a promotion that sent its own document.
    */
   seededFrom?: string;
+  /**
+   * The units `mergePromotedPolicy` left `seeded`. A promotion queued before the per-unit merge has
+   * `seededFrom` without this, and its units are all seeded, as they were then.
+   */
+  seededUnits?: string[];
   requestDigest?: string;
 }
 interface OperationRow {
@@ -910,26 +916,30 @@ export async function promoteResource(
     .get(row.id, sourceEnvironment);
   const target = currentSnapshot(ctx, row.id, environment);
   /**
-   * The source's policy, unless this stage has policy of its own: a unit somebody set *here* —
-   * by configuring this stage, editing a unit, or copying — is `origin = 'local'`, and one a
-   * promotion carried is `'seeded'`. A stage with any of its own keeps its whole document, read
-   * as it is now. It used to be a copy (`environment_override`) taken when the stage was last
-   * configured, which no other policy write updated, so the next promotion put back whatever the
-   * stage had before a unit edit made since.
+   * Per unit, by the same rule the release plan applies (`mergePromotedPolicy`): a unit set on this
+   * stage is kept, a unit a promotion carried follows the source — new value, or gone when the source
+   * dropped it — and a unit only the source has arrives. It used to be all or nothing: the source's
+   * whole document, or this stage's whole document as soon as it had one unit of its own, so a unit
+   * added upstream never arrived and a removal upstream did here but not on the release path. The
+   * source is read off its snapshot, which a pending operation has not written to rows yet.
    */
-  const ownPolicy = ctx.app.db
-    .query<{ n: number }, string[]>(
-      "SELECT 1 AS n FROM policy_entry WHERE resource_id=? AND environment=? AND origin='local' LIMIT 1",
-    )
-    .get(row.id, environment);
+  const merge = mergePromotedPolicy(
+    sourceUnits(ctx.app.db, row.id, sourceEnvironment, source.policy),
+    unitsWithOrigin(ctx.app.db, row.id, environment),
+    sourceEnvironment,
+    environment,
+  );
   const defaults = {
     ...source,
     backend: target?.backend ?? {},
     host: target?.host ?? source.host,
     basePath: target?.basePath ?? source.basePath,
-    policy: ownPolicy
-      ? (effectiveDocument(ctx.app.db, row.id, environment) as Record<string, unknown>)
-      : source.policy,
+    policy: effectiveDocument(
+      ctx.app.db,
+      row.id,
+      environment,
+      new Map([...merge.units].map(([unit, entry]) => [unit, entry.value])),
+    ) as Record<string, unknown>,
     // Where it is already answering here, if anywhere. Not carried over from the source: the
     // gateway names may not line up across environments, and a promotion into a locality this
     // environment does not have is a decision, not a default.
@@ -961,7 +971,12 @@ export async function promoteResource(
       ...config,
       revisionId: source.revisionId,
       // Unless the caller sent a document, which is then this stage's own.
-      seededFrom: ownPolicy || body.policy !== undefined ? undefined : sourceEnvironment,
+      ...(body.policy !== undefined
+        ? {}
+        : {
+            seededFrom: sourceEnvironment,
+            seededUnits: [...merge.units].filter(([, entry]) => entry.origin === "seeded").map(([unit]) => unit),
+          }),
       sourceEnvironment,
       sourceOperationId: sourceOp?.id,
       requestDigest,
@@ -1339,6 +1354,20 @@ export function runOperations(app: App): void {
             JSON.stringify(snapshot.backend),
           ],
         );
+        // Read before the rows are replaced: a carried unit that a configure or a promotion writes
+        // back unchanged is still the carried one, and stays `seeded` so the next promotion can
+        // update it. Writing every unit of a configure `local` turned a whole stage's policy into
+        // its own the first time anybody saved it, and nothing would follow upstream again.
+        const before = unitsWithOrigin(db, operation.resource_id, operation.environment);
+        const originOf = (unit: string, value: unknown): [string, string | null] => {
+          const was = before.get(unit);
+          const unchanged = was?.origin === "seeded" && digestOf(was.value) === digestOf(value);
+          if (snapshot.seededFrom && (snapshot.seededUnits?.includes(unit) ?? true)) {
+            return ["seeded", unchanged ? was!.seededFrom : snapshot.seededFrom];
+          }
+          if (!snapshot.seededFrom && unchanged) return ["seeded", was!.seededFrom];
+          return ["local", null];
+        };
         db.run(
           "DELETE FROM policy_entry WHERE resource_id=? AND environment=?",
           [operation.resource_id, operation.environment],
@@ -1361,6 +1390,7 @@ export function runOperations(app: App): void {
             JSON.stringify(environmentWide.get(unit)) === JSON.stringify(value)
           )
             continue;
+          const [origin, seededFrom] = originOf(unit, value);
           db.run(
             "INSERT INTO policy_entry(resource_id,environment,unit_key,value_json,origin,seeded_from_env,updated_by,updated_at) VALUES (?,?,?,?,?,?,?,?)",
             [
@@ -1368,8 +1398,8 @@ export function runOperations(app: App): void {
               operation.environment,
               unit,
               JSON.stringify(value),
-              snapshot.seededFrom ? "seeded" : "local",
-              snapshot.seededFrom ?? null,
+              origin,
+              seededFrom,
               operation.actor,
               nowIso(),
             ],

@@ -266,26 +266,27 @@ dialects: an OpenAPI `$ref` and a WSDL's `message` and body `element` are the sa
   final action
 - AND reaching any later environment SHALL be a promotion, never a second publish
 
-### Requirement: Carry the source's policy on promotion, unless the destination has its own
+### Requirement: Carry the source's policy on promotion unit by unit
 
-#### Scenario: The destination has no policy of its own
+#### Scenario: A promotion is composed
 
-- GIVEN a promotion into a stage where every policy unit the API has there was carried by a
-  promotion, or where it has none
-- WHEN the promotion is composed
-- THEN its policy SHALL be the source stage's, and the units written SHALL be `origin = 'seeded'`
-  with the source named in `seeded_from_env`
+- GIVEN a promotion into a stage
+- WHEN its policy is composed
+- THEN it SHALL be the per-unit merge in `api-versioning-and-stage` ("Merge policy per unit on
+  promotion, by where each target unit came from"), the same one the release plan applies, read
+  against the stage's units **as they are at that moment**
+- AND carried units SHALL be written `origin = 'seeded'` with the source named in `seeded_from_env`,
+  and units set on the stage SHALL stay `'local'`
+- AND the reason SHALL be that this path used to take the source's whole document, or keep the
+  stage's whole document once it had one unit of its own, so a unit added upstream never arrived
+  there and a removal upstream reached the stage by one path and not by the other
 
-#### Scenario: The destination has policy of its own
+#### Scenario: The caller sends a document
 
-- GIVEN a promotion into a stage where at least one unit was set on that stage — by configuring it,
-  by editing a unit, or by copying from another stage — so its `origin` is `'local'`
-- WHEN the promotion is composed
-- THEN its policy SHALL be the destination's own effective document **as it is at that moment**,
-  and the units written SHALL stay `'local'`
-- AND the reason SHALL be that it used to be a copy taken when the stage was last configured, which
-  no other policy write updated, so a unit edited on the stage since was silently put back by the
-  next promotion
+- GIVEN a promotion whose request carries its own policy document
+- WHEN it is applied
+- THEN that document SHALL be the stage's own, and a unit in it SHALL be `'local'` unless it is a
+  carried unit written back with its value unchanged
 
 #### Scenario: The promotion sends a document
 

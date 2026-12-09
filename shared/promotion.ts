@@ -33,10 +33,18 @@ export interface ReleasePlan {
   /** Recorded so the job recomputes the plan the same way it was first computed. */
   skipChain: boolean;
   blockers: Blocker[];
+  /**
+   * Per unit, by the target unit's origin (`mergePromotedPolicy`): `create` and `update` are carried
+   * from the predecessor, `remove` is a carried unit the predecessor no longer has, `keep` and
+   * `localOnly` are left as they are. `update` and `remove` are optional only because plans stored
+   * before they existed lack them.
+   */
   policy: {
     create: PolicyPlanEntry[];
+    update?: PolicyPlanEntry[];
     keep: PolicyPlanEntry[];
     localOnly: PolicyPlanEntry[];
+    remove?: PolicyPlanEntry[];
   };
   warnings: string[];
 }

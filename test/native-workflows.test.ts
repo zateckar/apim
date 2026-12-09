@@ -298,7 +298,7 @@ describe("native application workflows", () => {
     ).json();
     expect(editor.settings.backend.pool[0].url).toBe("http://127.0.0.1:9998");
   });
-  test("a promotion carries the source's policy, but keeps a stage's own — including a unit edited there since", async () => {
+  test("a promotion merges policy per unit: carried units follow the source, a stage's own are kept", async () => {
     setup();
     const op = await publish();
     runDueJobs(cp.app);
@@ -369,12 +369,31 @@ describe("native application workflows", () => {
     await configureCors("test", "https://configured-on-test.example");
     await putUnit("test", "cors", { origins: ["https://edited-on-test.example"] });
 
-    // The next promotion keeps TEST's document as it is now — not as it was when it was configured,
+    // The next promotion keeps TEST's own unit as it is now — not as it was when it was configured,
     // which is what `environment_override` used to hand back — and a DEV change does not reach it.
     await configureCors("dev", "https://later-in-dev.example");
     await promote("third");
     expect(corsIn("test")).toEqual({ origins: ["https://edited-on-test.example"] });
-    for (const unit of unitsIn("test")) expect(unit.origin).toBe("local");
+    // Only the unit that was changed on TEST is TEST's. The configure wrote every other unit back
+    // unchanged, and those are still the carried ones — so they still follow DEV.
+    for (const unit of unitsIn("test")) {
+      expect([unit.unit_key, unit.origin]).toEqual([unit.unit_key, unit.unit_key === "cors" ? "local" : "seeded"]);
+    }
+
+    // A unit added in DEV arrives, though TEST has a unit of its own. The whole-document rule kept
+    // TEST's document entire here, so it never did.
+    await putUnit("dev", "rewrite", { stripBasePath: true });
+    await promote("fourth");
+    const arrived = unitsIn("test").find((u) => u.unit_key === "rewrite");
+    expect([arrived?.origin, arrived?.seeded_from_env]).toEqual(["seeded", "dev"]);
+
+    // And when DEV drops it, the carried copy goes too; TEST's own unit stays.
+    expect(
+      (await call("DELETE", `/api/resources/${op.resourceId}/policy/units/rewrite?environment=dev`, "pavel")).status,
+    ).toBe(204);
+    await promote("fifth");
+    expect(unitsIn("test").some((u) => u.unit_key === "rewrite")).toBe(false);
+    expect(corsIn("test")).toEqual({ origins: ["https://edited-on-test.example"] });
   });
   test("cross-application approvals gate credentials; duplicates are idempotent; revocation converges", async () => {
     setup();

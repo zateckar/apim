@@ -470,9 +470,10 @@ Tables, by the capability that owns them:
   first that nothing read.
 - **Selling** — `product`, `product_member`, `subscription`, `usage_counter`.
 - **Policy** — `policy_entry`, `global_policy_entry`. A `policy_entry` is `origin = 'local'` when it
-  was set on its stage and `'seeded'` when a promotion carried it there (`seeded_from_env`); a stage
-  with any `'local'` unit keeps its own document on the next promotion (schema-018 dropped the
-  `environment_override` copy this used to be read from).
+  was set on its stage and `'seeded'` when a promotion carried it there (`seeded_from_env`); on the
+  next promotion a `'seeded'` unit follows its predecessor (updated, or removed when dropped there)
+  and a `'local'` one is never touched (`mergePromotedPolicy`; schema-018 dropped the
+  `environment_override` copy the old whole-document rule read from).
 - **Estate** — `target`, `gateway_instance`, `gateway_setting`, `telemetry_rollup`, `job`,
   `operation`. `gateway_setting` is sparse and keyed `(scope, scope_id, key)`: `scope_id` is `''`
   for the fleet, the environment's name, or a **target id**, so a gateway's overrides follow it

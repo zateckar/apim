@@ -169,26 +169,61 @@ an order. See *Release States* in `openspec/project.md`.
 - AND the reason SHALL be that they are in the edited-in-place tier, and a TEST backend guessed from
   DEV is exactly the mistake that tier prevents
 
-### Requirement: Merge policy per unit on promotion, and never propagate a removal
+### Requirement: Merge policy per unit on promotion, by where each target unit came from
+
+A target unit is `origin = 'local'` when it was set on that stage — by configuring it with a value of
+its own, editing the unit, or copying from another stage — and `'seeded'` when a promotion carried it
+there and nobody on the stage has changed it since. The rule below is the only one: the release plan
+(`POST /api/resources/:id/releases`), the operation spine's promotion (`POST /api/resources/:id/promote`)
+and the promotion preview all compute it with one function (`mergePromotedPolicy`).
 
 #### Scenario: The predecessor carries a unit the target does not
 
 - GIVEN a unit present in the source environment and absent in the target
-- WHEN the plan is computed
-- THEN it SHALL be listed under **create**, with the source environment named
+- WHEN a promotion is planned
+- THEN it SHALL be listed under **create**, with the source environment named, and written `seeded`
 
-#### Scenario: Both environments carry the same unit
+#### Scenario: A carried unit has changed upstream
 
-- GIVEN a unit present in both
-- WHEN the plan is computed
-- THEN the target's value SHALL be listed under **keep**, and the source's SHALL not overwrite it
+- GIVEN a unit present in both, `seeded` in the target, with a different value in the source
+- WHEN a promotion is planned
+- THEN it SHALL be listed under **update** and take the source's value
+- AND the reason SHALL be that a carried unit is the predecessor's decision, and a promotion that
+  never carried a changed value would leave production on whatever the first promotion brought
 
-#### Scenario: The target carries a unit the predecessor does not
+#### Scenario: A unit was set on the target stage
 
-- GIVEN a unit present only in the target
-- WHEN the plan is computed
-- THEN it SHALL be listed under **localOnly** and kept
-- AND a deletion upstream SHALL never propagate, because it is a local act per environment
+- GIVEN a unit `local` in the target, whether or not the source has it
+- WHEN a promotion is planned
+- THEN it SHALL be listed under **keep** (the source has it) or **localOnly** (it does not), and its
+  value SHALL NOT change
+- AND a promotion SHALL never overwrite or remove a unit set on the stage it promotes into
+
+#### Scenario: A carried unit was dropped upstream
+
+- GIVEN a unit `seeded` in the target and absent in the source
+- WHEN a promotion is planned
+- THEN it SHALL be listed under **remove** and deleted when the promotion is applied
+- AND the reason SHALL be that nobody chose it on that stage; it was there only because a promotion
+  brought it, and the plan and the preview both list the removal before anything is confirmed
+- AND the write SHALL be guarded on `origin = 'seeded'`, so a unit set on the stage in the meantime
+  is never deleted by it
+
+#### Scenario: A carried unit is saved back unchanged
+
+- GIVEN a `seeded` unit in a stage
+- WHEN the stage is configured and the unit is written back with the same value
+- THEN it SHALL stay `seeded`, keeping the stage it was carried from
+- AND only a unit whose value the configure changes SHALL become `local`
+- AND the reason SHALL be that otherwise the first save of a stage's policy would make every unit its
+  own, and nothing would follow its predecessor again
+
+#### Scenario: A unit removed on the target stage itself
+
+- GIVEN a carried unit that was deleted on the target stage while the source still has it
+- WHEN the next promotion is planned
+- THEN it SHALL be listed under **create** again, because no record of the deletion is kept
+- AND the preview SHALL list it as added, so the publisher sees it before confirming
 
 #### Scenario: The merge would be invalid
 
@@ -361,16 +396,21 @@ an order. See *Release States* in `openspec/project.md`.
 - AND the host and base path SHALL be the predecessor's, and the backend SHALL be left to the URL the
   publisher gives
 
-#### Scenario: The policy change follows the promotion, not the release path
+#### Scenario: The policy change is the per-unit merge
 
 - GIVEN a promotion
 - WHEN the preview lists policy units
 - THEN the units SHALL be the difference between the target's effective document now and the one the
-  promotion would leave, named by their registry titles
-- AND a unit the predecessor no longer carries SHALL be listed as removed, because the promotion
-  rewrites the target's policy rows from the document it carries; the reason is that the promotion
-  path and the release path (`promotion.ts` `computePlan`) differ on removal, and the preview shows
-  the one the publisher is about to run
+  per-unit merge would leave ("Merge policy per unit on promotion, by where each target unit came
+  from"), named by their registry titles
+- AND a removed unit SHALL only ever be a carried one the predecessor dropped, and the dialog SHALL
+  say that a unit set on the target stage itself is never removed
+
+#### Scenario: The release plan shows its policy changes
+
+- GIVEN a release dry run from a predecessor
+- WHEN the plan is shown
+- THEN the units it creates, updates and removes SHALL be listed before it is confirmed
 
 #### Scenario: Nothing differs except the version
 

@@ -11,9 +11,12 @@ import {
   computePlan,
   divergence,
   furthestPoint,
+  mergePromotedPolicy,
+  sourceUnits,
   planDigest,
   predecessorOf,
   reachedFleet,
+  unitsWithOrigin,
 } from "../promotion.ts";
 import {
   badRequest,
@@ -95,9 +98,8 @@ function persistPlan(ctx: Ctx, plan: ReleasePlan, actor: string): { id: string; 
  * repeating them here would be a second copy of rules that can drift. A Kafka-topic API's backend
  * is read through `topicApiBinding`, so a topic the stage does not have is refused here too.
  *
- * The one-line reason for the policy rule: `/promote` rewrites the target's policy rows from the
- * document it carries, so a unit the predecessor no longer has is removed there, unlike the
- * release path in `promotion.ts`, which never removes a unit. The preview shows what `/promote` does.
+ * The policy is `mergePromotedPolicy`'s, the rule `/promote` and the release plan share, so what
+ * the preview lists as removed is a carried unit the predecessor dropped and never one set here.
  */
 export function promotionPreview(ctx: Ctx, row: ResourceRow, environment: string) {
   const db = ctx.app.db;
@@ -112,14 +114,15 @@ export function promotionPreview(ctx: Ctx, row: ResourceRow, environment: string
   const target = currentSnapshot(ctx, row.id, environment);
   const first = target === null;
 
-  // promoteResource's rule: a stage with a unit of its own keeps its whole document; any other takes
-  // the predecessor's. The platform's own units are laid over either, as `settings` does.
-  const ownPolicy = Boolean(
-    db
-      .query("SELECT 1 FROM policy_entry WHERE resource_id = ? AND environment = ? AND origin = 'local' LIMIT 1")
-      .get(row.id, environment),
+  // The one per-unit rule both promotion paths apply (`mergePromotedPolicy`). The platform's own
+  // units are laid over it, as `settings` does.
+  const merge = mergePromotedPolicy(
+    sourceUnits(db, row.id, sourceEnvironment, source.policy),
+    unitsWithOrigin(db, row.id, environment),
+    sourceEnvironment,
+    environment,
   );
-  const carried = (ownPolicy ? effectiveDocument(db, row.id, environment) : source.policy) as Record<string, unknown>;
+  const carried = Object.fromEntries([...merge.units].map(([unit, entry]) => [unit, entry.value]));
   const nextPolicy = effectiveDocument(
     db,
     row.id,
@@ -488,6 +491,8 @@ export function registerPromotionRoutes(router: Router): void {
         from: plan.from,
         isRollback: plan.isRollback,
         seededUnits: plan.policy.create.map((e) => e.unit),
+        updatedUnits: (plan.policy.update ?? []).map((e) => e.unit),
+        removedUnits: (plan.policy.remove ?? []).map((e) => e.unit),
         state: state?.state ?? "pending",
         reason: state?.reason ?? null,
         warnings: plan.warnings,

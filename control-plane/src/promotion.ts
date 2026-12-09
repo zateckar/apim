@@ -3,6 +3,7 @@ import { operationsFromIndex, validateDocument } from "../../shared/policy.ts";
 import type { Blocker, PolicyPlanEntry, ReleasePlan } from "../../shared/promotion.ts";
 import { REACHED_FLEET_STATES } from "../../shared/types.ts";
 import { nowIso, type DB } from "./db.ts";
+import { inheritedUnits } from "./globals.ts";
 import type { App } from "./router.ts";
 
 /**
@@ -56,6 +57,118 @@ function unitsIn(db: DB, resourceId: string, environment: string): Map<string, u
   return new Map(rows.map((row) => [row.unit_key, JSON.parse(row.value_json)]));
 }
 
+/** A stage's own units with where each came from: set on the stage, or carried by a promotion. */
+export function unitsWithOrigin(db: DB, resourceId: string, environment: string): Map<string, StageUnit> {
+  const rows = db
+    .query<{ unit_key: string; value_json: string; origin: string; seeded_from_env: string | null }, [string, string]>(
+      `SELECT unit_key, value_json, origin, seeded_from_env FROM policy_entry
+        WHERE resource_id = ? AND environment = ? ORDER BY unit_key`,
+    )
+    .all(resourceId, environment);
+  return new Map(
+    rows.map((row) => [
+      row.unit_key,
+      {
+        value: JSON.parse(row.value_json) as unknown,
+        origin: row.origin === "seeded" ? ("seeded" as const) : ("local" as const),
+        seededFrom: row.seeded_from_env,
+      },
+    ]),
+  );
+}
+
+/**
+ * The source stage's own units, as a promotion carries them.
+ *
+ * Its rows, unless an operation there has not been applied yet: then its snapshot, because the rows
+ * are written only when it is (`runOperations`), and a promotion queued behind it waits for it. Not
+ * the last operation's snapshot regardless — a unit edited on the stage since writes the row and no
+ * operation, so a snapshot read then would carry the stage as it was before the edit. From a
+ * snapshot, a unit whose value is exactly the environment's is inherited rather than the API's, by
+ * the same rule the operation applies when it writes the rows.
+ */
+export function sourceUnits(
+  db: DB,
+  resourceId: string,
+  environment: string,
+  snapshotPolicy: Record<string, unknown>,
+): Map<string, unknown> {
+  const unapplied = db
+    .query("SELECT 1 FROM operation WHERE resource_id = ? AND environment = ? AND state IN ('queued','retrying','blocked') LIMIT 1")
+    .get(resourceId, environment);
+  if (!unapplied) return unitsIn(db, resourceId, environment);
+  const inherited = inheritedUnits(db, environment);
+  return new Map(
+    Object.entries(snapshotPolicy).filter(
+      ([unit, value]) => !(inherited.has(unit) && digestOf(inherited.get(unit)) === digestOf(value)),
+    ),
+  );
+}
+
+export interface StageUnit {
+  value: unknown;
+  origin: "local" | "seeded";
+  seededFrom: string | null;
+}
+
+export interface PolicyMerge {
+  create: PolicyPlanEntry[];
+  update: PolicyPlanEntry[];
+  keep: PolicyPlanEntry[];
+  localOnly: PolicyPlanEntry[];
+  remove: PolicyPlanEntry[];
+  /** The stage's own units once the promotion has run, each with the origin it is written with. */
+  units: Map<string, StageUnit>;
+}
+
+/**
+ * The one rule for what a promotion does to the target's policy, per unit (api-versioning-and-stage,
+ * "Merge policy per unit on promotion"). Both promotion paths — the release plan below and the spine's
+ * `promoteResource` — and the promotion preview call this, because they used to answer differently:
+ * the spine took the source's whole document or kept the target's whole document, the release path
+ * never updated or removed anything, and the preview had to say which of the two it was showing.
+ *
+ * The deciding fact is each target unit's origin. A `seeded` unit is one a promotion carried and
+ * nobody on the stage has touched since, so it follows its predecessor: it takes a changed value and
+ * goes when the predecessor drops it. A `local` unit was set on the stage, so a promotion never
+ * changes or removes it. "A removal never propagates" was the rule while removals were silent; the
+ * plan and the preview both list them now, before anything is confirmed.
+ */
+export function mergePromotedPolicy(
+  source: Map<string, unknown>,
+  target: Map<string, StageUnit>,
+  from: string | null,
+  to: string,
+): PolicyMerge {
+  const merge: PolicyMerge = { create: [], update: [], keep: [], localOnly: [], remove: [], units: new Map() };
+  for (const [unit, value] of source) {
+    const here = target.get(unit);
+    if (!here) {
+      merge.create.push({ unit, value, from: from! });
+      merge.units.set(unit, { value, origin: "seeded", seededFrom: from });
+    } else if (here.origin === "local") {
+      merge.keep.push({ unit, value: here.value, reason: `set in ${to}` });
+      merge.units.set(unit, here);
+    } else if (digestOf(here.value) !== digestOf(value)) {
+      merge.update.push({ unit, value, from: from! });
+      merge.units.set(unit, { value, origin: "seeded", seededFrom: from });
+    } else {
+      merge.keep.push({ unit, value: here.value, reason: `same as ${from}` });
+      merge.units.set(unit, here);
+    }
+  }
+  for (const [unit, here] of target) {
+    if (source.has(unit)) continue;
+    if (here.origin === "seeded" && from) {
+      merge.remove.push({ unit, value: here.value, reason: `no longer in ${from}` });
+    } else {
+      merge.localOnly.push({ unit, value: here.value, reason: from ? `set in ${to}, absent in ${from}` : "no predecessor" });
+      merge.units.set(unit, here);
+    }
+  }
+  return merge;
+}
+
 export interface PlanInput {
   resource: { id: string; name: string; api_version: string; kind: string; application_id: string };
   revision: { id: string; rev: number };
@@ -97,29 +210,13 @@ export function computePlan(app: App, input: PlanInput): ReleasePlan {
     });
   }
 
-  const targetUnits = unitsIn(db, input.resource.id, to);
-  const sourceUnits = from ? unitsIn(db, input.resource.id, from) : new Map<string, unknown>();
+  // The predecessor's rows: a release needs the revision to have reached it, so nothing there is
+  // waiting to be written.
+  const carried = from ? unitsIn(db, input.resource.id, from) : new Map<string, unknown>();
+  const { units, ...lists } = mergePromotedPolicy(carried, unitsWithOrigin(db, input.resource.id, to), from, to);
+  const { create } = lists;
 
-  // Design section 6.3's table, per unit, on every release from a predecessor.
-  const create: PolicyPlanEntry[] = [];
-  const keep: PolicyPlanEntry[] = [];
-  const localOnly: PolicyPlanEntry[] = [];
-  for (const [unit, value] of sourceUnits) {
-    if (targetUnits.has(unit)) {
-      keep.push({ unit, value: targetUnits.get(unit), reason: `present in ${to}` });
-    } else {
-      create.push({ unit, value, from: from! });
-    }
-  }
-  for (const [unit, value] of targetUnits) {
-    // Removal never propagates: a deletion upstream is a local act per environment.
-    if (!sourceUnits.has(unit)) {
-      localOnly.push({ unit, value, reason: from ? `absent in ${from}, kept` : "no predecessor" });
-    }
-  }
-
-  const merged: Record<string, unknown> = Object.fromEntries(targetUnits);
-  for (const entry of create) merged[entry.unit] = entry.value;
+  const merged: Record<string, unknown> = Object.fromEntries([...units].map(([unit, entry]) => [unit, entry.value]));
   // The operations the release carries: the policy is checked against the API it is released with.
   const revisionIndex = db
     .query<{ index_json: string | null }, [string]>("SELECT index_json FROM revision WHERE id = ?")
@@ -147,7 +244,7 @@ export function computePlan(app: App, input: PlanInput): ReleasePlan {
     )
     .get(input.resource.id, to);
   const isRollback = live !== null && live !== undefined && live.rev > input.revision.rev;
-  if (isRollback && create.length > 0 && from) {
+  if (isRollback && create.length + lists.update.length + lists.remove.length > 0 && from) {
     warnings.push(
       `this is a rollback to revision ${input.revision.rev}, but the merge still seeds policy from ` +
         `${from} as it is today — not as it was when that revision was current`,
@@ -165,7 +262,7 @@ export function computePlan(app: App, input: PlanInput): ReleasePlan {
     isRollback,
     skipChain: input.skipChain === true,
     blockers,
-    policy: { create, keep, localOnly },
+    policy: lists,
     warnings,
   };
 }
@@ -181,8 +278,11 @@ export function planDigest(plan: ReleasePlan): string {
     from: plan.from,
     to: plan.to,
     create: plan.policy.create.map((e) => ({ unit: e.unit, value: e.value })),
+    // Absent from plans stored before updates and removals were planned; read as empty.
+    update: (plan.policy.update ?? []).map((e) => ({ unit: e.unit, value: e.value })),
     keep: plan.policy.keep.map((e) => ({ unit: e.unit, value: e.value })),
     localOnly: plan.policy.localOnly.map((e) => e.unit),
+    remove: (plan.policy.remove ?? []).map((e) => e.unit),
     blockers: plan.blockers.map((b) => b.code),
   });
 }
@@ -202,7 +302,22 @@ export function applySeededUnits(db: DB, plan: ReleasePlan, actor: string): numb
       [plan.resourceId, plan.to, entry.unit, JSON.stringify(entry.value), entry.from ?? null, actor, at],
     );
   }
-  return plan.policy.create.length;
+  // Only ever a `seeded` row: the plan was recomputed inside this transaction, but the guard keeps a
+  // unit set on the stage out of reach of a promotion even if that ever stopped being true.
+  for (const entry of plan.policy.update ?? []) {
+    db.run(
+      `UPDATE policy_entry SET value_json = ?, seeded_from_env = ?, updated_by = ?, updated_at = ?
+        WHERE resource_id = ? AND environment = ? AND unit_key = ? AND origin = 'seeded'`,
+      [JSON.stringify(entry.value), entry.from ?? null, actor, at, plan.resourceId, plan.to, entry.unit],
+    );
+  }
+  for (const entry of plan.policy.remove ?? []) {
+    db.run(
+      `DELETE FROM policy_entry WHERE resource_id = ? AND environment = ? AND unit_key = ? AND origin = 'seeded'`,
+      [plan.resourceId, plan.to, entry.unit],
+    );
+  }
+  return plan.policy.create.length + (plan.policy.update?.length ?? 0) + (plan.policy.remove?.length ?? 0);
 }
 
 // ------------------------------------------------------------------------ divergence (section 6.4)

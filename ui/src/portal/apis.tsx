@@ -2025,7 +2025,8 @@ function PromotionChanges({
                   <div>
                     Removed: {unitTitles(p.removed)}{" "}
                     <span className="muted small">
-                      ({name} drops them because {envLabel(preview.from)} no longer has them)
+                      ({name} drops them because they came from {envLabel(preview.from)}, which no longer
+                      has them; a unit set on {name} itself is never removed)
                     </span>
                   </div>
                 )}

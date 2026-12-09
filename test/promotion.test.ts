@@ -343,7 +343,7 @@ describe("the per-unit policy merge (design section 6.3)", () => {
     expect(config.routes[0].policy.timeoutMs).toBe(1234);
   });
 
-  test("removing a unit in the predecessor does not remove it downstream", async () => {
+  test("a carried unit the predecessor drops is removed downstream, and the plan says so", async () => {
     const api = await published();
     await prepareEnvironment(cp, api.pavel, api.resourceId, "test", "/promo", BACKEND);
     await promote(cp, api.pavel, api.resourceId, "test");
@@ -352,12 +352,58 @@ describe("the per-unit policy merge (design section 6.3)", () => {
       cookie: api.pavel,
     });
     const second = await promote(cp, api.pavel, api.resourceId, "test");
-    expect(second.plan.plan.policy.localOnly.map((e: { unit: string }) => e.unit)).toContain("timeoutMs");
+    expect(second.plan.plan.policy.remove.map((e: { unit: string }) => e.unit)).toEqual(["timeoutMs"]);
+    expect(second.release.removedUnits).toEqual(["timeoutMs"]);
 
     const config = await (
       await cp.call("GET", "/api/environments/test/config", { cookie: await cp.login("alice") })
     ).json();
-    expect(config.routes[0].policy.timeoutMs).toBe(5000);
+    expect(config.routes[0].policy.timeoutMs).toBeUndefined();
+  });
+
+  test("a unit set on the target is kept when the predecessor drops it", async () => {
+    const api = await published();
+    await prepareEnvironment(cp, api.pavel, api.resourceId, "test", "/promo", BACKEND);
+    await promote(cp, api.pavel, api.resourceId, "test");
+    await cp.call("PUT", `/api/resources/${api.resourceId}/policy/units/timeoutMs?environment=test`, {
+      cookie: api.pavel,
+      body: { value: 1234 },
+    });
+
+    await cp.call("DELETE", `/api/resources/${api.resourceId}/policy/units/timeoutMs`, {
+      cookie: api.pavel,
+    });
+    const second = await promote(cp, api.pavel, api.resourceId, "test");
+    expect(second.plan.plan.policy.remove).toEqual([]);
+    expect(second.plan.plan.policy.localOnly.map((e: { unit: string }) => e.unit)).toEqual(["timeoutMs"]);
+
+    const config = await (
+      await cp.call("GET", "/api/environments/test/config", { cookie: await cp.login("alice") })
+    ).json();
+    expect(config.routes[0].policy.timeoutMs).toBe(1234);
+  });
+
+  test("a carried unit changed upstream is updated downstream", async () => {
+    const api = await published();
+    await prepareEnvironment(cp, api.pavel, api.resourceId, "test", "/promo", BACKEND);
+    await promote(cp, api.pavel, api.resourceId, "test");
+    await cp.call("PUT", `/api/resources/${api.resourceId}/policy/units/timeoutMs`, {
+      cookie: api.pavel,
+      body: { value: 7000 },
+    });
+
+    const second = await promote(cp, api.pavel, api.resourceId, "test");
+    expect(second.plan.plan.policy.update.map((e: { unit: string }) => e.unit)).toEqual(["timeoutMs"]);
+    const config = await (
+      await cp.call("GET", "/api/environments/test/config", { cookie: await cp.login("alice") })
+    ).json();
+    expect(config.routes[0].policy.timeoutMs).toBe(7000);
+    const row = cp.app.db
+      .query<{ origin: string; seeded_from_env: string }, [string]>(
+        "SELECT origin, seeded_from_env FROM policy_entry WHERE resource_id = ? AND environment = 'test' AND unit_key = 'timeoutMs'",
+      )
+      .get(api.resourceId)!;
+    expect([row.origin, row.seeded_from_env]).toEqual(["seeded", "dev"]);
   });
 
   test("editing a seeded unit flips it to local and it is never overwritten again", async () => {
@@ -622,6 +668,28 @@ describe("what a promotion changes, before it is confirmed (api-versioning-and-s
     expect(body.policy.changed).toEqual([{ unit: "timeoutMs", title: "Timeout" }]);
     expect(body.policy.added).toEqual([]);
     expect(body.differs).toBe(true);
+  });
+
+  test("the preview removes only a carried unit, never one set on the target", async () => {
+    const api = await published();
+    await prepareEnvironment(cp, api.pavel, api.resourceId, "test", "/promo", BACKEND);
+    await promote(cp, api.pavel, api.resourceId, "test");
+    // TEST sets the timeout itself; DEV then drops both units' worth of difference by deleting it.
+    await cp.call("PUT", `/api/resources/${api.resourceId}/policy/units/timeoutMs?environment=test`, {
+      cookie: api.pavel,
+      body: { value: 1234 },
+    });
+    await cp.call("DELETE", `/api/resources/${api.resourceId}/policy/units/timeoutMs`, { cookie: api.pavel });
+    let body = (await (await preview(api.pavel, api.resourceId, "test")).json()) as Preview;
+    expect(body.policy.removed).toEqual([]);
+
+    // With the timeout carried rather than set, the same drop upstream is a removal here.
+    cp.app.db.run(
+      "UPDATE policy_entry SET origin = 'seeded', seeded_from_env = 'dev' WHERE resource_id = ? AND environment = 'test'",
+      [api.resourceId],
+    );
+    body = (await (await preview(api.pavel, api.resourceId, "test")).json()) as Preview;
+    expect(body.policy.removed).toEqual([{ unit: "timeoutMs", title: "Timeout" }]);
   });
 
   test("an identical promotion says nothing differs", async () => {

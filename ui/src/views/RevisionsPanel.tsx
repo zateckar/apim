@@ -414,15 +414,20 @@ function RollBackCard({
 function PlanSummary({ dryRun }: { dryRun: ReleaseDryRun }) {
   const warnings = dryRun.plan.warnings;
   const blockers = dryRun.plan.blockers;
+  const policy = <PlanPolicy plan={dryRun.plan} />;
   if (warnings.length === 0 && blockers.length === 0) {
     return (
-      <p className="muted small">
-        Nothing stands in the way. Confirming applies exactly the plan shown here.
-      </p>
+      <>
+        {policy}
+        <p className="muted small">
+          Nothing stands in the way. Confirming applies exactly the plan shown here.
+        </p>
+      </>
     );
   }
   return (
     <>
+      {policy}
       {blockers.length > 0 && (
         <Notice kind="error">
           <ul>
@@ -442,6 +447,41 @@ function PlanSummary({ dryRun }: { dryRun: ReleaseDryRun }) {
         </Notice>
       )}
     </>
+  );
+}
+
+/**
+ * What the release does to the stage's policy, as the plan decided it (`mergePromotedPolicy`). Only
+ * the units it changes: a removal in particular is listed here because "a removal never propagates"
+ * was the old rule, and a carried unit now goes when its predecessor drops it.
+ */
+function PlanPolicy({ plan }: { plan: ReleaseDryRun["plan"] }) {
+  const lines: Array<[string, string[]]> = [
+    [`Arrives from ${plan.from?.toUpperCase() ?? ""}`, plan.policy.create.map((e) => e.unit)],
+    [`Updated from ${plan.from?.toUpperCase() ?? ""}`, (plan.policy.update ?? []).map((e) => e.unit)],
+    [
+      `Removed, because ${plan.from?.toUpperCase() ?? ""} no longer has it`,
+      (plan.policy.remove ?? []).map((e) => e.unit),
+    ],
+  ];
+  const shown = lines.filter(([, units]) => units.length > 0);
+  if (shown.length === 0) return null;
+  return (
+    <div className="kv-list">
+      {shown.map(([label, units]) => (
+        <div className="kv" key={label}>
+          <span className="k">{label}</span>
+          <span className="v">
+            {units.map((unit, index) => (
+              <span key={unit}>
+                {index > 0 ? ", " : ""}
+                <code>{unit}</code>
+              </span>
+            ))}
+          </span>
+        </div>
+      ))}
+    </div>
   );
 }
 

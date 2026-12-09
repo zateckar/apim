@@ -69,6 +69,23 @@ where that line is drawn and why. Its own bounds arrive in the document like eve
   processed `401` SHALL never be undone by an answer sent before it
   (`formal/Formal/ConfigClient.lean`)
 
+#### Scenario: A poll answer must state this build's wire version
+
+- GIVEN a `200` whose body does not carry the `wireVersion` this build speaks, or carries another
+- WHEN the instance reads it
+- THEN it SHALL activate nothing, take back no telemetry window and no validation count, and keep
+  serving the document it holds
+- AND it SHALL report the reason as `activationBlocked` on the next poll
+- AND the reason SHALL be that such an answer may carry a document this build cannot read, and a
+  report it did not accept is sent again rather than counted as delivered
+
+#### Scenario: A control plane's calls are bounded
+
+- GIVEN a poll, or an artifact or certificate fetch, that does not complete
+- WHEN the instance waits for it
+- THEN the poll SHALL be abandoned after ten seconds and an asset fetch after thirty, so a stalled
+  control plane cannot hold the poll loop or an activation indefinitely
+
 #### Scenario: A process restarts
 
 - GIVEN an instance that restarts
@@ -1042,6 +1059,14 @@ whose change is a typed confirmation and a named audit entry (see `gateway-setti
   than not logged, because "a call arrived and was rejected" is the compliance question more often
   than "a call succeeded"
 
+#### Scenario: A refusal names its outcome in the note
+
+- GIVEN a request the gateway refused itself, whatever the refusal
+- WHEN its line is written
+- THEN `note` SHALL carry the refusal's outcome, as the Bun gateway's `deny` passed it
+- AND a refusal by a precondition SHALL carry `precondition:<check>` in `note`, naming the header or query parameter, `clientCert` or `operation` the check reads
+- AND a served answer, or one a backend produced, SHALL carry no `note` unless its stream closed and named the side that closed it, or its response body was interrupted
+
 #### Scenario: A blocking rejection also writes a validation line
 
 - GIVEN a request that a validation rule rejected in blocking mode
@@ -1234,6 +1259,17 @@ with the same five fields, and the sentence a human reads SHALL say what was ref
 - THEN a new trace SHALL be started with a fresh trace id and span id and no parent
 - AND a malformed header SHALL be replaced rather than propagated, so a bad hop cannot poison the
   trace downstream
+
+#### Scenario: The caller repeats a header
+
+- GIVEN a request carrying more than one `traceparent`, or more than one `tracestate`
+- WHEN it is handled
+- THEN the values SHALL be read as one, joined with `, `, as a repeated header reads in the runtime
+  the Bun gateway ran on
+- AND a repeated `traceparent` is one malformed value, so the trace starts again rather than
+  continuing either caller value
+- AND a repeated `tracestate` on a continued trace is carried as that one joined value
+- AND vendor state that is not visible ASCII SHALL be carried as the bytes the caller sent
 
 ### Requirement: Write the log where a shipper can read it, and rotate it
 

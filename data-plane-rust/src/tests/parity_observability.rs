@@ -266,3 +266,89 @@ fn a_client_certificate_header_pair_that_names_nothing_is_refused_at_startup() {
     assert!(CertificateHeaders::from_env("dn=x-dn,issuer=x-issuer").is_ok());
     assert!(CertificateHeaders::from_env("").is_ok());
 }
+
+/// Parity row 17b (a retried success): the Bun gateway sets the failure of each failed attempt on the request and
+/// never clears it, so a 200 that a retry produced writes the first attempt's error. The Rust gateway writes the
+/// error of a failed request only (rust-gateway-qualification, "A retried success carries no error"). This pins
+/// the Rust reading: the first origin fails, the second answers, and the line is a 200 with no error.
+#[tokio::test]
+async fn a_retried_success_writes_no_error_in_its_access_line() {
+    const BACKENDS: &str = include_str!("../testdata/backends.json");
+    let failing = Backend::start(|_| {
+        (
+            std::time::Duration::ZERO,
+            Status::SERVICE_UNAVAILABLE,
+            "text/plain",
+            "nope".into(),
+        )
+    })
+    .await;
+    let healthy = Backend::start(|_| {
+        (
+            std::time::Duration::ZERO,
+            Status::OK,
+            "application/json",
+            r#"{"who":"healthy"}"#.into(),
+        )
+    })
+    .await;
+    let path = scratch_path("retried-success.log");
+    let document = fixture_origins(
+        BACKENDS,
+        &[
+            ("http://127.0.0.1:1/a", failing.addr),
+            ("http://127.0.0.1:1/b", healthy.addr),
+        ],
+    );
+    let mut plane =
+        Plane::start_documents(vec![document], |gateway| access_log_to(gateway, &path)).await;
+    assert!(plane.poll().await.unwrap());
+
+    let key = fixture_key("pool-retry");
+    let answer = plane.get("/pool-retry/ping", &[("X-Api-Key", &key)]).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(failing.requests().len(), 1);
+    assert_eq!(healthy.requests().len(), 1);
+
+    eventually(async || !log_lines(&path).is_empty()).await;
+    let line = log_lines(&path).remove(0);
+    assert_eq!(line["status"], 200);
+    assert_eq!(line["backendStatus"], 200);
+    assert!(line["error"].is_null(), "{line}");
+}
+
+/// Parity (access line `note`): the Bun gateway's `deny` passes the refusal's outcome as the note, and a
+/// precondition passes `precondition:<check>` (`pipeline/inbound.ts`, `checkNameOf`). A served answer has no note.
+#[tokio::test]
+async fn a_refusal_writes_its_outcome_or_its_precondition_as_the_note() {
+    const BASELINE: &str = include_str!("../testdata/data_plane.json");
+    let backend = Backend::echo().await;
+    let path = scratch_path("refusal-note.log");
+    let mut plane = Plane::start_configured(&[BASELINE], backend.addr, |gateway| {
+        access_log_to(gateway, &path)
+    })
+    .await;
+    assert!(plane.poll().await.unwrap());
+    let held = fixture_key("guarded");
+
+    plane.get("/guarded/store/inventory", &[]).await;
+    plane
+        .get("/guarded/store/inventory", &[("X-Api-Key", &held)])
+        .await;
+    plane
+        .get(
+            "/guarded/store/inventory",
+            &[("X-Api-Key", &held), ("X-Request-Origin", "skoda-portal")],
+        )
+        .await;
+
+    eventually(async || log_lines(&path).len() >= 3).await;
+    let lines = log_lines(&path);
+    // A refusal the gateway wrote names its outcome, whichever refusal it was.
+    assert_eq!(lines[0]["outcome"], "no-key");
+    assert_eq!(lines[0]["note"], "no-key");
+    assert_eq!(lines[1]["outcome"], "precondition");
+    assert_eq!(lines[1]["note"], "precondition:header:X-Request-Origin");
+    assert_eq!(lines[2]["outcome"], "ok");
+    assert!(lines[2]["note"].is_null(), "{}", lines[2]);
+}

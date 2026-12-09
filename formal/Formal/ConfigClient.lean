@@ -67,6 +67,12 @@ the same answer on every poll until one side is upgraded, and the reason is repo
 `ControlError::Skew`) takes the same branch: the table is left alone, and its poll loop only
 restores the snapshot from disk when nothing has been activated yet. A `400` that does not name
 both versions is an ordinary refusal and is not modelled as a skew.
+
+A `200` whose body does not state this build's wire version is a `keep` too, and it is refused
+before anything it carries is applied: its fleet aggregates are not taken in and the report's
+validation counts are not taken back (`Counters.lean`, the refused answer). The Rust gateway checks
+`wireVersion` in `poll_document`, right after the envelope is read and before `acknowledge`, so the
+`.keep` constructor covers it with no change to the transitions.
 -/
 
 namespace ConfigClient

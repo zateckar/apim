@@ -290,7 +290,7 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
         return response(
             Status::OK,
             "application/json",
-            json!({"delta": delta, "quotaAggregates": aggregates})
+            json!({"wireVersion": 7, "delta": delta, "quotaAggregates": aggregates})
                 .to_string()
                 .into(),
         );
@@ -299,7 +299,7 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
         return response(
             Status::OK,
             "application/json",
-            json!({"unchanged": true, "quotaAggregates": aggregates})
+            json!({"wireVersion": 7, "unchanged": true, "quotaAggregates": aggregates})
                 .to_string()
                 .into(),
         );
@@ -307,7 +307,7 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
     response(
         Status::OK,
         "application/json",
-        json!({"config": document, "quotaAggregates": aggregates})
+        json!({"wireVersion": 7, "config": document, "quotaAggregates": aggregates})
             .to_string()
             .into(),
     )

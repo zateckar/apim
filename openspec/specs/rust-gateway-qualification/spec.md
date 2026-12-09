@@ -503,6 +503,12 @@ quota counts in the v6 poll. Applicable operation limits SHALL apply in addition
 - **AND** transfers of a local delta SHALL be sent once even when the outcome of a poll is unknown
 - **AND** a poll the control plane refuses before applying it SHALL return its unsent deltas to the local count for the next poll, while a poll whose outcome is unknown SHALL NOT resend them
 
+#### Scenario: A fleet count for a window that starts after this gateway's clock is kept
+
+- **GIVEN** a poll reports an aggregate for a window whose start is later than this gateway's clock, which a control plane whose clock is ahead produces at a window boundary
+- **WHEN** the aggregate is applied
+- **THEN** the gateway SHALL keep the count for that window, as the Bun gateway stored it at once, rather than dropping it until the clock reaches the window
+
 #### Scenario: A subscriber exhausts its per-instance fixed window
 
 - **WHEN** the number of requests reaching the configured limit exceeds its allowance in the current window
@@ -1148,6 +1154,20 @@ stated here, so the parity sweep can tell a recorded difference from a defect.
 - **WHEN** the Rust gateway starts
 - **THEN** it SHALL exit with a message naming the variable, rather than polling a default such as `http://localhost:8080`, listening on a value it could not parse, or trusting a proxy network it cannot read
 - **AND** the Bun gateway's defaults for `DP_PORT` and `POLL_INTERVAL_SEC` (`8081`, `2`) SHALL NOT be applied by the Rust gateway; its Compose file sets `POLL_INTERVAL_SEC` to `5`, as `openspec/project.md` records
+
+#### Scenario: The control plane is reached under a path prefix
+
+- **GIVEN** `GATEWAY_CP_URL` names an HTTP or HTTPS origin with a path, such as `https://host/prefix`
+- **WHEN** the Rust gateway polls the control plane or fetches an artifact or certificate
+- **THEN** every request SHALL go under that path, as the Bun gateway's requests do
+- **AND** a trailing slash SHALL be dropped, so the prefix and each request path join with one `/`; the Bun gateway would send `//api/...`, which a control plane does not route. A query, a fragment or user information SHALL still refuse startup
+
+#### Scenario: An empty token file is refused rather than read as unset
+
+- **GIVEN** `GATEWAY_TOKEN_FILE` is set to an empty value
+- **WHEN** the Rust gateway starts
+- **THEN** it SHALL exit with a message naming `GATEWAY_TOKEN_FILE`, and SHALL NOT fall back to `GATEWAY_TOKEN`
+- **AND** the Bun gateway reads an empty file variable as unset and uses `GATEWAY_TOKEN`; this is a deliberate difference, because a deployment that set the file variable has a credential it meant to supply, and a silent fallback would poll with a different one
 
 #### Scenario: The access-log file is private to the process
 

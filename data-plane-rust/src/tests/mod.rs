@@ -12,9 +12,11 @@ mod incremental;
 mod kafka;
 mod mcp;
 mod migration;
+mod parity_control;
 mod parity_observability;
 mod parity_streams;
 mod parity_sweep;
+mod parity_trace;
 mod parity_upstream;
 mod policies;
 mod quota;
@@ -386,7 +388,7 @@ async fn control_requires_verified_artifacts_and_reuses_them_after_activation() 
             "operations":[{"id":"write","method":"POST","template":"/write"}],
             "artifacts":[{"kind":"json-schema","digest":hash}]}]}));
     let sealed_digest = config["digest"].as_str().unwrap().to_owned();
-    let document = json!({"config": config}).to_string();
+    let document = json!({"wireVersion":7,"config": config}).to_string();
     let socket = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .unwrap();
@@ -431,7 +433,7 @@ async fn control_requires_verified_artifacts_and_reuses_them_after_activation() 
                                         response(
                                             Status::OK,
                                             "application/json",
-                                            r#"{"unchanged":true}"#.into(),
+                                            r#"{"wireVersion":7,"unchanged":true}"#.into(),
                                         )
                                     }
                                     _ => response(
@@ -591,7 +593,7 @@ fn route_with_operations(
 /// Compiles the routes through a real control poll, as a gateway does at activation.
 async fn compile(routes: Vec<Value>) -> Snapshot {
     // The poll answers with an envelope whose `config` is the document, as the control plane does.
-    let document = json!({"config": config_with(routes)}).to_string();
+    let document = json!({"wireVersion":7,"config": config_with(routes)}).to_string();
     let (control, server) = local_http(move |_, _| {
         let document = document.clone();
         async move { response(Status::OK, "application/json", document.into()) }
@@ -1357,13 +1359,15 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
                     return response(
                         Status::OK,
                         "application/json",
-                        r#"{"unchanged":true}"#.into(),
+                        r#"{"wireVersion":7,"unchanged":true}"#.into(),
                     );
                 }
                 response(
                     Status::OK,
                     "application/json",
-                    json!({"config":document}).to_string().into(),
+                    json!({"wireVersion":7,"config":document})
+                        .to_string()
+                        .into(),
                 )
             }
         }
@@ -1669,13 +1673,15 @@ async fn gateway_serving(settings: Value, mut route: Value) -> SocketAddr {
                     return response(
                         Status::OK,
                         "application/json",
-                        r#"{"unchanged":true}"#.into(),
+                        r#"{"wireVersion":7,"unchanged":true}"#.into(),
                     );
                 }
                 response(
                     Status::OK,
                     "application/json",
-                    json!({"config":document}).to_string().into(),
+                    json!({"wireVersion":7,"config":document})
+                        .to_string()
+                        .into(),
                 )
             }
         }

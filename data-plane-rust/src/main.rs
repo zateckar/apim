@@ -817,8 +817,12 @@ impl Gateway {
         // after an activation goes out at once instead of an interval later: one extra unchanged
         // poll per change, and every change converges one interval sooner.
         let acknowledge = Duration::from_millis(250).min(interval);
+        // Regular polls run on a grid of ticks from here, as the Bun gateway's interval timer did: a poll that
+        // outlasts a tick loses that tick instead of being followed at once by a second poll.
+        let origin = Instant::now();
         loop {
-            let mut next = interval;
+            // Set when the next poll should not wait for the grid (the activation and refusal cases above).
+            let mut fast: Option<Duration> = None;
             let active = self.active.load_full();
             let digest = active.as_ref().map_or("", |cfg| &cfg.digest);
             let coverage = self.coverage_block(active.as_deref());
@@ -837,7 +841,7 @@ impl Gateway {
                     self.activate(snapshot, false);
                     can_restore = false;
                     reported = None;
-                    next = acknowledge;
+                    fast = Some(acknowledge);
                 }
                 Ok(None) => {
                     self.serving_from_cache.store(false, Relaxed);
@@ -859,7 +863,7 @@ impl Gateway {
                     // last document that verified. The whole document is one poll away, so that
                     // poll goes out at once (incremental-config).
                     eprintln!("control plane poll: {reason}");
-                    next = acknowledge;
+                    fast = Some(acknowledge);
                 }
                 Err(ControlError::Retry(reason)) => {
                     if reported.as_ref() != Some(&reason) {
@@ -887,7 +891,8 @@ impl Gateway {
                     }
                 }
             }
-            tokio::time::sleep(next).await;
+            let wait = fast.unwrap_or_else(|| next_poll_wait(origin, interval, Instant::now()));
+            tokio::time::sleep(wait).await;
         }
     }
 
@@ -1385,10 +1390,11 @@ impl Gateway {
             });
             return errors.detail_with(refusal.status, &refusal.detail, refusal.extra);
         }
-        let trace_id = request
-            .headers()
-            .get("traceparent")
-            .and_then(|value| value.to_str().ok())
+        // `trace.id` reads the header as sent, not as the trace context validated it: Bun's
+        // `traceIdOf` takes the second field of any value with three or more, so a version or span
+        // it would not continue still names its trace in a template.
+        let trace_id = exchange::joined_header(request.headers(), "traceparent")
+            .and_then(|bytes| String::from_utf8(bytes).ok())
             .and_then(|value| {
                 let mut fields = value.split('-');
                 let trace = fields.nth(1)?;
@@ -1428,15 +1434,17 @@ impl Gateway {
                 .flatten(),
             now: time::OffsetDateTime::now_utc(),
         };
-        if let Some(response) = admission.preconditions.iter().find_map(|rule| {
+        if let Some((label, response)) = admission.preconditions.iter().find_map(|rule| {
             rule.rejection(
                 &request,
                 certificate_trusted.then_some(&self.cert_headers),
                 &errors,
                 &template_context,
             )
+            .map(|response| (rule.label(), response))
         }) {
             observed.outcome("precondition");
+            observed.precondition(label);
             return response;
         }
         observed.start_capture(request.headers());
@@ -3794,6 +3802,63 @@ fn assert_no_retired_settings(variable: impl Fn(&str) -> Option<String>) -> Resu
     .into())
 }
 
+/// The credential this gateway polls with: the file `GATEWAY_TOKEN_FILE` names when that variable is set,
+/// else `GATEWAY_TOKEN`, trimmed. A file variable that is set is read even when it is empty, so an empty
+/// path is refused rather than read as unset (rust-gateway-qualification, "Startup refuses ...").
+pub(crate) fn gateway_token(
+    file: Option<&str>,
+    token: Option<&str>,
+    read: impl FnOnce(&str) -> std::io::Result<String>,
+) -> Result<String, String> {
+    let text = match file {
+        Some(path) => {
+            read(path).map_err(|error| format!("cannot read GATEWAY_TOKEN_FILE {path}: {error}"))?
+        }
+        None => token
+            .ok_or("GATEWAY_TOKEN_FILE or GATEWAY_TOKEN is required")?
+            .to_owned(),
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("GATEWAY_TOKEN_FILE or GATEWAY_TOKEN must supply a non-empty token".into());
+    }
+    Ok(text.to_owned())
+}
+
+/// The control plane's address as `GATEWAY_CP_URL` gives it, and whether it is reached over TLS: an HTTP
+/// or HTTPS origin, optionally under a path prefix that every request goes under, with no query, fragment
+/// or user information. A trailing slash is dropped, so the prefix and each request path join with one `/`.
+pub(crate) fn control_url(raw: &str) -> Result<(String, bool), &'static str> {
+    const INVALID: &str =
+        "GATEWAY_CP_URL must be an HTTP or HTTPS origin, optionally under a path prefix";
+    let url = raw.trim_end_matches('/').to_owned();
+    let uri: Uri = url.parse().map_err(|_| INVALID)?;
+    if uri.authority().is_none_or(|a| a.as_str().contains('@'))
+        || uri.query().is_some()
+        || url.contains('#')
+    {
+        return Err(INVALID);
+    }
+    match uri.scheme_str() {
+        Some("http") => Ok((url, false)),
+        Some("https") => Ok((url, true)),
+        _ => Err(INVALID),
+    }
+}
+
+/// How long the poll loop waits before its next poll, when its polls run on the grid of ticks that start
+/// at `origin` and step by `interval`. The tick that is next after `now` is the one kept: a tick that falls
+/// inside a poll is skipped, not sent late, which is how the Bun gateway's interval timer behaved.
+pub(crate) fn next_poll_wait(origin: Instant, interval: Duration, now: Instant) -> Duration {
+    let period = interval.as_nanos();
+    if period == 0 {
+        return Duration::ZERO;
+    }
+    let elapsed = now.saturating_duration_since(origin).as_nanos();
+    let due = (elapsed / period + 1) * period;
+    Duration::from_nanos(u64::try_from(due - elapsed).unwrap_or(u64::MAX))
+}
+
 /// The listener. `DP_REUSE_PORT=1` lets several instances share the port, the kernel spreading
 /// connections across them, as the Bun gateway's `reusePort` does.
 fn bind_listener(address: SocketAddr, reuse_port: bool) -> std::io::Result<TcpListener> {
@@ -3834,35 +3899,20 @@ async fn serve() -> Result<(), BoxError> {
     // `edge_tls::from_env` refuses a client CA without the certificate and key it serves with, so
     // a CA with a listener means the listener verifies client certificates at the handshake.
     let direct_client_ca = edge_tls.is_some() && env::var_os("DP_TLS_CLIENT_CA_FILE").is_some();
-    let token = if let Ok(path) = env::var("GATEWAY_TOKEN_FILE") {
-        fs::read_to_string(&path)
-            .map_err(|error| format!("cannot read GATEWAY_TOKEN_FILE {path}: {error}"))?
-    } else {
-        env::var("GATEWAY_TOKEN").map_err(|_| "GATEWAY_TOKEN_FILE or GATEWAY_TOKEN is required")?
-    };
-    if token.trim().is_empty() {
-        return Err("GATEWAY_TOKEN_FILE or GATEWAY_TOKEN must supply a non-empty token".into());
-    }
-    let mut token = HeaderValue::from_str(&format!("Bearer {}", token.trim()))
+    let token = gateway_token(
+        env::var("GATEWAY_TOKEN_FILE").ok().as_deref(),
+        env::var("GATEWAY_TOKEN").ok().as_deref(),
+        |path| fs::read_to_string(path),
+    )?;
+    let mut token = HeaderValue::from_str(&format!("Bearer {token}"))
         .map_err(|_| "invalid GATEWAY_TOKEN_FILE or GATEWAY_TOKEN value")?;
     token.set_sensitive(true);
-    let url = env::var("GATEWAY_CP_URL")
-        .map_err(|_| "GATEWAY_CP_URL is required")?
-        .trim_end_matches('/')
-        .to_owned();
-    let invalid_origin = "GATEWAY_CP_URL must be an HTTP or HTTPS origin";
-    let uri: Uri = url.parse().map_err(|_| invalid_origin)?;
-    if uri.authority().is_none_or(|a| a.as_str().contains('@'))
-        || uri.path() != "/"
-        || uri.query().is_some()
-        || url.contains('#')
-    {
-        return Err(invalid_origin.into());
-    }
-    let transport = match uri.scheme_str() {
-        Some("http") => ControlClient::Http(client()),
-        Some("https") => ControlClient::Https(backend_tls::control_client()?),
-        _ => return Err(invalid_origin.into()),
+    let (url, tls) =
+        control_url(&env::var("GATEWAY_CP_URL").map_err(|_| "GATEWAY_CP_URL is required")?)?;
+    let transport = if tls {
+        ControlClient::Https(backend_tls::control_client()?)
+    } else {
+        ControlClient::Http(client())
     };
     let port = env::var("DP_PORT")
         .unwrap_or_else(|_| "8081".into())

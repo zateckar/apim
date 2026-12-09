@@ -1,10 +1,16 @@
 //! Key-exchange policy for every TLS leg: direct ingress, backend origins and the control plane.
 //!
-//! `APIM_RUST_TLS_KEY_EXCHANGE` chooses the groups a leg offers (as a client) or accepts (as a
-//! server). One variable covers all three legs so that one answer describes the whole gateway.
+//! A policy chooses the groups a leg offers (as a client) or accepts (as a server).
 //! X25519MLKEM768 is a hybrid of X25519 and ML-KEM-768 (FIPS 203): a recorded handshake stays
 //! confidential against a future quantum computer, and the X25519 half keeps it as strong as
 //! X25519 is today. It exists only in TLS 1.3.
+//!
+//! Two sources, split by what each leg can depend on (gateway-settings, "A candidate value must be
+//! known before the first poll"). The listener and the origins follow the `tlsKeyExchange` setting
+//! of the active document, so the control plane decides it for the fleet and a change needs no
+//! restart. The control-plane connection follows `GATEWAY_CP_TLS_KEY_EXCHANGE`: the setting arrives
+//! over that connection, and a `hybrid-only` mistake there would cut off the poll that corrects it.
+//! Both used to be the one variable `APIM_RUST_TLS_KEY_EXCHANGE`, which is retired.
 //!
 //! Every provider is built here and passed to rustls explicitly. Nothing falls back to a
 //! process-wide default, so a leg cannot quietly negotiate a group the policy excludes.
@@ -14,6 +20,7 @@ use rustls::{
     NamedGroup,
     crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs, aws_lc_rs::kx_group},
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     env,
@@ -23,11 +30,16 @@ use std::{
     },
 };
 
-pub const VARIABLE: &str = "APIM_RUST_TLS_KEY_EXCHANGE";
+/// The control-plane connection's policy. The listener's and the origins' is a gateway setting.
+pub const VARIABLE: &str = "GATEWAY_CP_TLS_KEY_EXCHANGE";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// As the settings table names the three (`shared/gateway-settings.ts` `TlsKeyExchange`). A document
+/// naming any other is refused whole, like any document that does not parse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Policy {
     /// X25519MLKEM768 first, then the classical groups for peers that do not speak it. The default.
+    #[default]
     HybridPreferred,
     /// The classical groups only. For a peer or a build that cannot take the larger hybrid share.
     Classical,
@@ -36,6 +48,17 @@ pub enum Policy {
 }
 
 impl Policy {
+    /// Every policy, in the order the direct-TLS listener builds an acceptor for each.
+    pub const ALL: [Self; 3] = [Self::HybridPreferred, Self::Classical, Self::HybridOnly];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::HybridPreferred => 0,
+            Self::Classical => 1,
+            Self::HybridOnly => 2,
+        }
+    }
+
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "hybrid-preferred" => Ok(Self::HybridPreferred),
@@ -77,14 +100,14 @@ impl Policy {
     }
 }
 
-static ACTIVE: OnceLock<Policy> = OnceLock::new();
+static CONTROL_PLANE: OnceLock<Policy> = OnceLock::new();
 
-/// Reads `APIM_RUST_TLS_KEY_EXCHANGE`. An unset variable is the default; an unknown value or one
+/// Reads `GATEWAY_CP_TLS_KEY_EXCHANGE`. An unset variable is the default; an unknown value or one
 /// that is not UTF-8 fails startup rather than falling back.
 pub fn from_env() -> Result<Policy, BoxError> {
     // The name is spelled out here, not taken from `VARIABLE`, so the compose contract test can
     // find the read; it checks the literal in the source.
-    match env::var("APIM_RUST_TLS_KEY_EXCHANGE") {
+    match env::var("GATEWAY_CP_TLS_KEY_EXCHANGE") {
         Ok(value) => Ok(Policy::parse(&value)?),
         Err(env::VarError::NotPresent) => Ok(Policy::HybridPreferred),
         Err(env::VarError::NotUnicode(_)) => {
@@ -93,16 +116,36 @@ pub fn from_env() -> Result<Policy, BoxError> {
     }
 }
 
-/// Fixes the policy for the process. Called once at startup, before any TLS leg is built.
-pub fn activate(policy: Policy) {
-    ACTIVE
+/// Fixes the control-plane connection's policy for the process. Called once at startup, before
+/// that connection is built.
+pub fn activate_control_plane(policy: Policy) {
+    CONTROL_PLANE
         .set(policy)
-        .expect("the key-exchange policy is set once, at startup");
+        .expect("the control plane's key-exchange policy is set once, at startup");
 }
 
-/// The policy in force: the startup value, or the default when nothing was activated (tests).
-pub fn active() -> Policy {
-    ACTIVE.get().copied().unwrap_or(Policy::HybridPreferred)
+/// The control-plane connection's policy: the startup value, or the default when nothing was
+/// activated (tests).
+pub fn control_plane() -> Policy {
+    CONTROL_PLANE
+        .get()
+        .copied()
+        .unwrap_or(Policy::HybridPreferred)
+}
+
+/// The direct-TLS listener's counters, when this process has one, for the poll's process block.
+static REPORTED: OnceLock<Arc<Handshakes>> = OnceLock::new();
+
+/// Puts the listener's counters on every poll from now on (`instance.process.tlsHandshakes`), so
+/// the fleet view can show which groups a replica's clients use. Called once, when the listener is
+/// built; a process without direct TLS has nothing to report.
+pub fn report(handshakes: Arc<Handshakes>) {
+    let _ = REPORTED.set(handshakes);
+}
+
+/// The counters as the poll carries them, or `None` without a direct-TLS listener.
+pub fn reported() -> Option<Value> {
+    REPORTED.get().map(|handshakes| handshakes.counts())
 }
 
 /// Labels for the groups the gateway reports, in the order the counters are kept. `other` holds
@@ -131,9 +174,9 @@ pub fn label(group: Option<NamedGroup>) -> &'static str {
 }
 
 /// Completed direct-TLS handshakes by the group they used, and the handshakes that did not
-/// complete. A fixed set of counters, so a client cannot grow it.
+/// complete. A fixed set of counters, so a client cannot grow it. Counted since the process
+/// started, across every policy it served under: a policy change does not reset them.
 pub struct Handshakes {
-    policy: Policy,
     completed: [AtomicUsize; GROUP_LABELS.len()],
     failed: AtomicUsize,
 }
@@ -147,7 +190,6 @@ impl Default for Handshakes {
 impl Handshakes {
     pub fn new() -> Self {
         Self {
-            policy: active(),
             completed: std::array::from_fn(|_| AtomicUsize::new(0)),
             failed: AtomicUsize::new(0),
         }
@@ -161,15 +203,23 @@ impl Handshakes {
         self.failed.fetch_add(1, Relaxed);
     }
 
-    pub fn to_json(&self) -> Value {
+    /// `{completed: {<group>: n, …}, failed: n}`, the shape `/healthz` and the poll share.
+    pub fn counts(&self) -> Value {
         let completed: serde_json::Map<String, Value> = GROUP_LABELS
             .iter()
             .zip(&self.completed)
             .map(|(label, count)| ((*label).to_owned(), json!(count.load(Relaxed))))
             .collect();
+        json!({"completed": completed, "failed": self.failed.load(Relaxed)})
+    }
+
+    /// `/healthz`'s `tlsKeyExchange`: the listener's and origins' policy (the active document's),
+    /// the control-plane connection's, and the counts.
+    pub fn to_json(&self, policy: Policy) -> Value {
         json!({
-            "policy": self.policy.name(),
-            "handshakes": {"completed": completed, "failed": self.failed.load(Relaxed)},
+            "policy": policy.name(),
+            "controlPlane": control_plane().name(),
+            "handshakes": self.counts(),
         })
     }
 }
@@ -204,7 +254,9 @@ mod tests {
         handshakes.record(Some(NamedGroup::X25519));
         handshakes.record(None);
         handshakes.fail();
-        let json = handshakes.to_json();
+        let json = handshakes.to_json(Policy::HybridOnly);
+        assert_eq!(json["policy"], "hybrid-only");
+        assert_eq!(json["controlPlane"], "hybrid-preferred");
         let completed = &json["handshakes"]["completed"];
         assert_eq!(completed["X25519MLKEM768"], 1);
         assert_eq!(completed["X25519"], 2);
@@ -212,5 +264,17 @@ mod tests {
         assert_eq!(completed["other"], 1);
         assert_eq!(completed.as_object().unwrap().len(), GROUP_LABELS.len());
         assert_eq!(json["handshakes"]["failed"], 1);
+        assert_eq!(handshakes.counts(), json["handshakes"]);
+    }
+
+    #[test]
+    fn a_document_names_the_policy_as_the_settings_table_does() {
+        for policy in Policy::ALL {
+            let parsed: Policy = serde_json::from_value(json!(policy.name())).unwrap();
+            assert_eq!(parsed, policy);
+            assert_eq!(Policy::ALL[policy.index()], policy);
+        }
+        assert!(serde_json::from_value::<Policy>(json!("Hybrid-Only")).is_err());
+        assert_eq!(Policy::default(), Policy::HybridPreferred);
     }
 }

@@ -16,7 +16,8 @@
 # RW_ORIGIN_REMOTE (with RW_ORIGIN_REMOTE_NAME, the origin's RW_ORIGIN_NAME) points the remote
 # profiles at an origin on another host, e.g. https://alpha.northeurope.cloudapp.azure.com:8443.
 # EDGE_CLIENT_CA=1 verifies client certificates on the edge listener (EDGE_CLIENT_CERT=optional by
-# default, so key-only callers still connect); EDGE_KEY_EXCHANGE picks the TLS groups.
+# default, so key-only callers still connect). The edge's TLS groups are the `tlsKeyExchange`
+# gateway setting, set through the management API: `run realworld/gw.ts kx <policy>`.
 #
 # A full round, after `up`:
 #   run realworld/estate.ts setup | publish | subscribe   (RW_FEATURES=mcp-from-rest where supported)
@@ -155,7 +156,6 @@ gateways() {
       # optional: the handshake asks for a certificate and lets a caller without one through, so
       # one listener serves both the mTLS route and the key-only ones (data-plane-rust direct TLS).
       [[ -n ${EDGE_CLIENT_CA:-} ]] && extra+=(-e DP_TLS_CLIENT_CA_FILE=/pki/ca.pem -e DP_TLS_CLIENT_CERT="${EDGE_CLIENT_CERT:-optional}")
-      [[ -n ${EDGE_KEY_EXCHANGE:-} ]] && extra+=(-e APIM_RUST_TLS_KEY_EXCHANGE="$EDGE_KEY_EXCHANGE")
     else
       extra=(-e DP_BIND_IP=127.0.0.1)
     fi

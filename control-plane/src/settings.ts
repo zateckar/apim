@@ -47,7 +47,7 @@ export function readSettingOverrides(db: DB): SettingOverride[] {
       // converging. The resolver makes the same call about a value of the wrong shape.
       continue;
     }
-    if (typeof value !== "number" && typeof value !== "boolean") continue;
+    if (typeof value !== "number" && typeof value !== "boolean" && typeof value !== "string") continue;
     out.push({
       scope: row.scope as SettingScope,
       scopeId: row.scope_id,

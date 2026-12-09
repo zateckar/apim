@@ -10,7 +10,7 @@ use crate::{
     client_mtls::ClientMtls,
     collect,
     exchange::RouteLog,
-    full,
+    full, key_exchange,
     origin_pool::{Breaker, BreakerSettings, Origin, Retry, Rotation},
     parameters::{Parameters, WireParameter, WireResponseHeader, segments},
     policies::{self, Admission, Basic, Concurrency, Cors, Precondition, References},
@@ -113,6 +113,10 @@ pub struct Settings {
     pub access_log_keep: usize,
     #[serde(default)]
     pub server_timing: bool,
+    /// The direct-TLS listener's and the origin connections' key exchange. Absent from a document
+    /// built before the setting existed, which means the default, as it always has.
+    #[serde(default)]
+    pub tls_key_exchange: key_exchange::Policy,
 }
 
 impl Settings {
@@ -137,6 +141,7 @@ impl Settings {
             "accessLogMaxBytes": self.access_log_max_bytes,
             "accessLogKeep": self.access_log_keep,
             "serverTiming": self.server_timing,
+            "tlsKeyExchange": self.tls_key_exchange.name(),
         })
     }
 }
@@ -2834,8 +2839,12 @@ impl Control {
                 } else {
                     if tls_trust.is_none() {
                         tls_trust = Some(
-                            Trust::new(&doc.trust_anchors, system_roots_enabled())
-                                .map_err(ControlError::retry)?,
+                            Trust::new(
+                                &doc.trust_anchors,
+                                system_roots_enabled(),
+                                doc.settings.tls_key_exchange,
+                            )
+                            .map_err(ControlError::retry)?,
                         );
                     }
                     let identity = if id.is_empty() {

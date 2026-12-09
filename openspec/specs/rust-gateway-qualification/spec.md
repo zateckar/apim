@@ -70,12 +70,20 @@ The Rust gateway SHALL offer direct TLS when supplied local server credentials a
 
 #### Scenario: The key-exchange policy selects the groups every TLS leg uses
 
-- **GIVEN** the operator sets `APIM_RUST_TLS_KEY_EXCHANGE` to `hybrid-preferred`, `classical` or `hybrid-only`, or leaves it unset
-- **WHEN** the gateway starts
-- **THEN** every direct TLS listener, origin connection and control-plane connection SHALL be built on the aws-lc-rs provider offering the groups of that policy in this order: `hybrid-preferred` X25519MLKEM768, X25519, secp256r1, secp384r1; `classical` X25519, secp256r1, secp384r1; `hybrid-only` X25519MLKEM768 alone
-- **AND** an unset variable SHALL select `hybrid-preferred`
-- **AND** any other value, including an empty or non-UTF-8 one, SHALL fail startup with a message that names `APIM_RUST_TLS_KEY_EXCHANGE` and its three legal values
+- **GIVEN** a key-exchange policy of `hybrid-preferred`, `classical` or `hybrid-only`
+- **WHEN** a TLS leg is built with it
+- **THEN** it SHALL be built on the aws-lc-rs provider offering the groups of that policy in this order: `hybrid-preferred` X25519MLKEM768, X25519, secp256r1, secp384r1; `classical` X25519, secp256r1, secp384r1; `hybrid-only` X25519MLKEM768 alone
+- **AND** the direct TLS listener and every origin connection SHALL take the policy from the active document's `tlsKeyExchange` setting (`gateway-settings`), and `hybrid-preferred` while no document is active
+- **AND** the control-plane connection SHALL take it from `GATEWAY_CP_TLS_KEY_EXCHANGE`, `hybrid-preferred` when unset, because the poll that delivers the setting cannot depend on it
+- **AND** a `GATEWAY_CP_TLS_KEY_EXCHANGE` of any other value, including an empty or non-UTF-8 one, SHALL fail startup with a message that names the variable and its three legal values
 - **AND** no TLS configuration SHALL rely on a process-default crypto provider
+
+#### Scenario: The ingress policy changes without a restart
+
+- **GIVEN** a direct TLS listener serving under one policy
+- **WHEN** a document whose `tlsKeyExchange` differs is activated
+- **THEN** every handshake that starts after the activation SHALL use the new policy, from an acceptor built for each policy when the listener started, so activation cannot fail on it
+- **AND** a connection already established SHALL keep the group it negotiated and SHALL NOT be closed
 
 #### Scenario: A direct TLS handshake reports the group it used
 
@@ -83,11 +91,12 @@ The Rust gateway SHALL offer direct TLS when supplied local server credentials a
 - **WHEN** a handshake completes and its request is logged
 - **THEN** the terminal access line SHALL carry `tls.kxGroup` naming the negotiated group, one of `X25519MLKEM768`, `X25519`, `secp256r1`, `secp384r1`, or `other`
 - **AND** a line for a request that did not arrive over direct TLS SHALL omit `tls`
-- **AND** `/healthz` SHALL report `tlsKeyExchange.policy`, the completed handshakes per group under the same five keys, and the handshakes that did not complete, so the key set stays fixed whatever clients send
+- **AND** `/healthz` SHALL report `tlsKeyExchange.policy` (the active document's), `tlsKeyExchange.controlPlane`, the completed handshakes per group under the same five keys, and the handshakes that did not complete, so the key set stays fixed whatever clients send
+- **AND** with direct TLS on, every poll SHALL carry the same handshake counts in `instance.process.tlsHandshakes`, cumulative since the process started, so the fleet view can show which groups a replica's clients use before an administrator chooses `hybrid-only`
 
 #### Scenario: A hybrid-only listener refuses a classical client
 
-- **GIVEN** `APIM_RUST_TLS_KEY_EXCHANGE=hybrid-only`
+- **GIVEN** the active document's `tlsKeyExchange` is `hybrid-only`
 - **WHEN** a client offers no X25519MLKEM768 key share and no hybrid group
 - **THEN** the handshake SHALL fail, the connection SHALL NOT be served, and the failure SHALL count in `tlsKeyExchange.handshakes.failed`
 
@@ -558,9 +567,10 @@ The candidate SHALL build a dedicated verified backend transport for each client
 
 #### Scenario: Origin and control-plane connections use the key-exchange policy
 
-- **GIVEN** the operator sets `APIM_RUST_TLS_KEY_EXCHANGE`
-- **WHEN** the instance opens a verified connection to an origin or to the HTTPS control plane
-- **THEN** the connection SHALL offer the groups of that policy, with TLS 1.2 and 1.3 as before
+- **GIVEN** a document's `tlsKeyExchange` setting, and `GATEWAY_CP_TLS_KEY_EXCHANGE`
+- **WHEN** the instance opens a verified connection to an origin, or to the HTTPS control plane
+- **THEN** the origin connection SHALL offer the groups of the setting of the document it was compiled from, and the control-plane connection the groups of the variable, with TLS 1.2 and 1.3 as before
+- **AND** a document whose setting differs SHALL compile its origin clients afresh, so the next connection to an origin uses the new groups
 - **AND** `hybrid-only` SHALL fail a connection to an origin that does not accept X25519MLKEM768, and the failure SHALL surface as a transport failure
 - **AND** the gateway SHALL NOT downgrade a `hybrid-only` connection to a classical group
 

@@ -115,7 +115,7 @@ impl TestGateway {
             serving_from_cache: AtomicBool::new(false),
             failures: std::array::from_fn(|_| AtomicUsize::new(0)),
             warning: Arc::default(),
-            key_exchange: crate::key_exchange::Handshakes::new(),
+            key_exchange: Arc::new(crate::key_exchange::Handshakes::new()),
         }
     }
 

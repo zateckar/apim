@@ -1,7 +1,7 @@
 import { formatDateTime } from "../lib/datetime";
 import { api, type EnvironmentsView, type FleetHealth, type Meta, type User } from "../api";
 import { Digest, EmptyState, envLabel, Link, Notice, Panel, Skeleton, StatusChip, useAsync } from "../components";
-import { gatewaySyncChip, PAUSED_CHIP, replicaChip } from "../lib/status";
+import { gatewaySyncChip, PAUSED_CHIP, replicaChip, tlsHandshakeSummary } from "../lib/status";
 
 /**
  * Health Status's administrators' detail: what each environment's gateways are *doing*. Nothing on
@@ -74,6 +74,7 @@ function Fleet({ environment }: { environment: string }) {
 }
 
 function GatewaySection({ gateway, instances }: { gateway: GatewayHealth; instances: Instance[] }) {
+  const direct = instances.some((instance) => tlsHandshakeSummary(instance.process?.tlsHandshakes) !== null);
   return (
     <section className="workspace-section">
       <h4>
@@ -126,6 +127,9 @@ function GatewaySection({ gateway, instances }: { gateway: GatewayHealth; instan
               <th>Active config</th>
               <th>Last seen</th>
               <th>Requests</th>
+              {/* Only where a replica terminates TLS itself; behind a proxy the handshake is the
+                  proxy's and there is nothing to show. */}
+              {direct && <th title="Direct TLS handshakes since the replica started, by key exchange">TLS key exchange</th>}
               <th>State</th>
             </tr>
           </thead>
@@ -151,6 +155,7 @@ function GatewaySection({ gateway, instances }: { gateway: GatewayHealth; instan
                   <td className="muted">
                     {(instance.process?.requestsTotal as number | undefined)?.toLocaleString() ?? "—"}
                   </td>
+                  {direct && <td className="muted">{tlsHandshakeSummary(instance.process?.tlsHandshakes) ?? "—"}</td>}
                   <td>
                     <StatusChip
                       chip={replicaChip({

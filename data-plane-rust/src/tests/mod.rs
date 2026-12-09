@@ -1716,7 +1716,7 @@ async fn gateway_serving(settings: Value, mut route: Value) -> SocketAddr {
         serving_from_cache: AtomicBool::new(false),
         failures: std::array::from_fn(|_| AtomicUsize::new(0)),
         warning: Arc::default(),
-        key_exchange: crate::key_exchange::Handshakes::new(),
+        key_exchange: Arc::new(crate::key_exchange::Handshakes::new()),
     });
     tokio::spawn({
         let gateway = gateway.clone();
@@ -1777,6 +1777,22 @@ fn a_retired_setting_in_the_environment_refuses_to_start() {
 }
 
 #[test]
+fn the_retired_key_exchange_variable_names_the_setting_and_the_control_plane_variable() {
+    // It chose every leg's groups; the listener's and origins' are a setting now, and the
+    // control-plane connection's stayed a variable because the setting arrives over it.
+    let refused = crate::assert_no_retired_settings(|name| {
+        (name == "APIM_RUST_TLS_KEY_EXCHANGE").then(|| "hybrid-preferred".to_owned())
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        refused.contains("\"tlsKeyExchange\" gateway setting"),
+        "{refused}"
+    );
+    assert!(refused.contains("GATEWAY_CP_TLS_KEY_EXCHANGE"), "{refused}");
+}
+
+#[test]
 fn a_removed_setting_in_the_environment_refuses_to_start() {
     // Removed outright rather than moved to the portal: nothing reads these any longer, so the
     // refusal says so instead of naming a replacement.
@@ -1820,11 +1836,41 @@ async fn healthz_reports_the_poll_and_the_process_fields() {
     assert!(health["responseCache"]["maxEntries"].is_number());
     assert!(health["trustSystemRoots"].is_boolean());
     assert!(health["settings"]["maxConcurrentRequests"].is_number());
+    // A document without the setting means the default, for the listener and the origins alike.
+    assert_eq!(health["settings"]["tlsKeyExchange"], "hybrid-preferred");
+    assert_eq!(health["tlsKeyExchange"]["policy"], "hybrid-preferred");
+    assert_eq!(health["tlsKeyExchange"]["controlPlane"], "hybrid-preferred");
     let process = &health["process"];
     assert!(process["uptimeSec"].is_u64());
     assert!(process["inFlight"].is_u64());
     assert!(process["peakInFlight"].is_u64());
     assert!(process["served"].is_u64());
+}
+
+#[tokio::test]
+async fn healthz_reports_the_key_exchange_the_document_chose() {
+    let (origin, _seen) = flaky_origin(0).await;
+    let mut settings = json_settings(1024);
+    settings["tlsKeyExchange"] = json!("hybrid-only");
+    let address = gateway_serving(
+        settings,
+        retry_route(
+            origin,
+            json!({"timeoutMs":1000}),
+            json!([{"id":"get","method":"GET","template":"/item"}]),
+        ),
+    )
+    .await;
+    let mut reply = send(&client(), address, "GET", "/healthz", None, "").await;
+    let body = collect(reply.body_mut(), 65536, true).await.unwrap();
+    let health: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        health["settings"]["tlsKeyExchange"], "hybrid-only",
+        "{health}"
+    );
+    assert_eq!(health["tlsKeyExchange"]["policy"], "hybrid-only");
+    // The control-plane connection is the variable's, whatever the document says.
+    assert_eq!(health["tlsKeyExchange"]["controlPlane"], "hybrid-preferred");
 }
 
 fn json_settings(max_body_bytes: usize) -> Value {

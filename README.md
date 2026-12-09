@@ -591,6 +591,29 @@ the migration strips them from stored policies and no route changes behaviour. A
 No gateway change and no document version bump: a blocked route is one the control plane leaves out
 of the configuration, so the fleet needs nothing new to enforce it.
 
+**Unreleased: the TLS key exchange is a gateway setting, and `APIM_RUST_TLS_KEY_EXCHANGE` is a
+startup failure.** The groups the direct TLS listener and the origin connections offer are the
+**TLS key exchange** setting on **Administration → Gateway settings**, so one choice covers a
+fleet, an environment or one gateway, changes without a restart, and shows on Health Status per
+replica. The control-plane connection keeps a variable of its own, `GATEWAY_CP_TLS_KEY_EXCHANGE`
+(same three values, `hybrid-preferred` when unset): the setting arrives over that connection, and a
+`hybrid-only` mistake there would cut off its own correction. The shipped compose file set
+`APIM_RUST_TLS_KEY_EXCHANGE` on every gateway, so this affects every estate that used it:
+
+1. Upgrade the control plane. A gateway of the previous release ignores the new key in its document
+   and keeps the policy its variable chose, so nothing changes yet.
+2. If any gateway ran with a value other than `hybrid-preferred`, set it on Gateway settings at the
+   layer it applied to.
+3. Remove `APIM_RUST_TLS_KEY_EXCHANGE` from every gateway's environment. Where a gateway reached an
+   HTTPS control plane under `classical` or `hybrid-only`, set `GATEWAY_CP_TLS_KEY_EXCHANGE` to that
+   value instead.
+4. Roll the gateways. One that still has the old variable refuses to start, naming the setting and
+   `GATEWAY_CP_TLS_KEY_EXCHANGE`.
+
+Before choosing `hybrid-only` for a gateway that terminates TLS itself, read the **TLS key exchange**
+column of its replicas on Health Status: the classical count is how many handshakes it would have
+refused.
+
 ### What a Kubernetes chart would have to get right
 
 There is no chart here, and that is deliberate: writing one with no cluster to test it against would

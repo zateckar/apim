@@ -3,7 +3,8 @@
 ## Purpose
 
 Define how the fleet's operational bounds — concurrency ceilings, the body cap, cache sizes, the
-JWKS refetch floor, the telemetry bounds and the access-log switches — are decided **centrally** by
+JWKS refetch floor, the telemetry bounds, the access-log switches and the TLS key exchange — are
+decided **centrally** by
 the control plane and applied by every gateway without a restart.
 
 Until `configVersion` 6 each of these was an environment variable on each gateway container, which
@@ -54,12 +55,16 @@ entry criterion for a key SHALL be that a live process can adopt a new value in 
 #### Scenario: A candidate value must be known before the first poll
 
 - GIVEN a value the process needs in order to reach the control plane at all — its name, its port,
-  its token, `GATEWAY_CP_URL`, `POLL_INTERVAL_SEC`, a cache path
+  its token, `GATEWAY_CP_URL`, `POLL_INTERVAL_SEC`, `GATEWAY_CP_TLS_KEY_EXCHANGE`, a cache path
 - WHEN it is considered for the settings table
 - THEN it SHALL remain an environment variable
 - AND the reason SHALL be that a setting arriving over the poll cannot configure the poll that
   fetched it — `POLL_INTERVAL_SEC` most of all, because a mistake in it slows down its own
-  correction
+  correction, and the control-plane connection's key exchange, because `hybrid-only` in front of a
+  proxy without ML-KEM would cut off the correction entirely
+- AND a value that governs both that connection and others SHALL be split, as `tlsKeyExchange` is:
+  the setting covers the direct TLS listener and the origin connections, the variable the
+  control-plane connection alone
 
 #### Scenario: A candidate value is a fact about one container rather than the fleet
 
@@ -76,8 +81,9 @@ entry criterion for a key SHALL be that a live process can adopt a new value in 
 
 - GIVEN a key in the settings table
 - WHEN it is declared
-- THEN it SHALL carry the variable it replaced, a kind of `count`, `bytes`, `seconds` or `flag`, a
-  default, its bounds, a label and a one-line purpose
+- THEN it SHALL carry the variable it replaced, a kind of `count`, `bytes`, `seconds`, `flag` or
+  `choice`, a default, its bounds — for a `choice`, its options, each with a label — a label and a
+  one-line purpose
 - AND the label and the purpose SHALL be declared with the setting rather than on the screen that
   renders them, so there is no second list of settings to keep true
 - AND the table SHALL be keyed by the settings block the document carries, so a key with no
@@ -145,6 +151,14 @@ A bound SHALL be enforced twice, and the two SHALL behave differently on purpose
   to the default
 - AND resolution SHALL NOT fail, because by the time a row is being read the useful behaviour is a
   working fleet — a stored row must not be able to strand one
+
+#### Scenario: A choice is written or read
+
+- GIVEN a setting of kind `choice`
+- WHEN a value that is not one of its options is written
+- THEN it SHALL be refused with `<key> (<VARIABLE>): expected one of <options>, got <value>`
+- AND a stored row that is not one of its options SHALL be read as the default, for the reason an
+  out-of-range number is clamped
 
 #### Scenario: A name that is not a setting is written
 
@@ -229,9 +243,19 @@ what is in flight.
 - GIVEN an instance serving traffic
 - WHEN it activates a document whose settings differ
 - THEN the concurrency gate, the stream registry, the response cache, the validation pool, the
-  blocking-validation budget, the telemetry bounds, the JWKS refetch floor and the `Server-Timing`
-  disclosure SHALL all take the new values
+  blocking-validation budget, the telemetry bounds, the JWKS refetch floor, the `Server-Timing`
+  disclosure and the TLS key exchange SHALL all take the new values
 - AND no request in flight SHALL be disturbed
+
+#### Scenario: The TLS key exchange is changed
+
+- GIVEN `tlsKeyExchange` changes from one policy to another
+- WHEN the document is activated
+- THEN the next direct TLS handshake SHALL be offered the new policy's groups, and so SHALL the next
+  connection the instance opens to a TLS origin
+- AND an established connection, on either side, SHALL keep the group it negotiated until it closes
+- AND the setting SHALL never be a reason to refuse a document, because every policy is available
+  in every build of the gateway
 
 #### Scenario: A ceiling is lowered below what is currently in use
 
@@ -295,6 +319,8 @@ warning and not a value that is read.
 - THEN it SHALL refuse to start, naming every one of them and the setting that replaced it
 - AND the message SHALL say to set them on the portal's gateway settings — fleet-wide, per
   environment, or on that gateway alone — and remove them from the container
+- AND for `APIM_RUST_TLS_KEY_EXCHANGE`, which also governed the control-plane connection, it SHALL
+  name `GATEWAY_CP_TLS_KEY_EXCHANGE` as the variable that keeps that half
 - AND the value SHALL NOT be read, because honouring it would keep a fleet's configuration in N
   places and ignoring it would quietly *lower* an estate whose compose file set a limit above the
   code default
@@ -360,6 +386,23 @@ The portal SHALL offer an administrator one place to read and change every setti
   line SHALL say which gateways the layer reaches
 - AND changing the selected layer SHALL discard unsaved edits rather than carry them onto a
   different set of gateways
+
+#### Scenario: A choice is shown and chosen
+
+- GIVEN a setting of kind `choice` — the TLS key exchange
+- WHEN its value renders or its override is chosen
+- THEN it SHALL be shown by its option's label, and chosen from a list holding "inherit" and each
+  option, as a flag is
+
+#### Scenario: A gateway's clients are weighed before hybrid-only
+
+- GIVEN replicas serving direct TLS
+- WHEN the gateway's replicas are listed
+- THEN each SHALL show the handshakes its clients completed per key-exchange group and those that
+  failed, as its last poll reported them
+- AND the reason SHALL be that `hybrid-only` refuses every client that cannot offer
+  X25519MLKEM768, and the share of classical handshakes is how an administrator knows how many
+  that is before choosing it
 
 #### Scenario: A sensitive setting is changed
 

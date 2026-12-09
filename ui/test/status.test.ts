@@ -10,6 +10,7 @@ import {
   releasedInChip,
   subscriptionChip,
   STATUS_DOMAINS,
+  tlsHandshakeSummary,
   type Chip,
   type Tone,
 } from "../src/lib/status.ts";
@@ -154,5 +155,27 @@ describe("the status vocabulary", () => {
       if (state !== "complete") expect(operationChip(state).tone, state).not.toBe("live");
     }
     expect(operationChip("complete").tone).toBe("live");
+  });
+});
+
+describe("a replica's TLS key exchange", () => {
+  const counts = (hybrid: number, classical: number, failed = 0) => ({
+    completed: { X25519MLKEM768: hybrid, X25519: classical, secp256r1: 0, secp384r1: 0, other: 0 },
+    failed,
+  });
+
+  test("a replica without direct TLS reports nothing and shows nothing", () => {
+    expect(tlsHandshakeSummary(undefined)).toBeNull();
+    expect(tlsHandshakeSummary({ failed: 1 })).toBeNull();
+  });
+
+  test("the classical share is given as a count, because it is what hybrid-only would refuse", () => {
+    expect(tlsHandshakeSummary(counts(92, 8))).toBe("92% post-quantum · 8% classical (8 of 100)");
+    expect(tlsHandshakeSummary(counts(0, 0, 3))).toBe("No handshakes yet · 3 failed");
+    expect(tlsHandshakeSummary(counts(5000, 0, 2))).toBe("100% post-quantum · 0% classical (0 of 5,000) · 2 failed");
+  });
+
+  test("a few classical clients on a busy replica are never rounded away", () => {
+    expect(tlsHandshakeSummary(counts(9999, 1))).toBe("100% post-quantum · <1% classical (1 of 10,000)");
   });
 });

@@ -510,6 +510,36 @@ export function gatewaySyncChip(gateway: { inSync: boolean; expectedReplicas: nu
   };
 }
 
+/**
+ * A replica's direct-TLS handshakes by key exchange, as its last poll reported them
+ * (`process.tlsHandshakes`), in one line: the share that was post-quantum, the share that was not,
+ * and the handshakes that failed. `null` for a replica without a direct-TLS listener, which reports
+ * nothing — behind a terminating proxy the handshake is the proxy's.
+ *
+ * The classical count is the number that matters: it is how many clients `hybrid-only` would refuse
+ * (gateway-settings, "A gateway's clients are weighed before hybrid-only"). So it is given as a count
+ * as well as a share, because "0%" of a busy replica can still be a few clients.
+ */
+export function tlsHandshakeSummary(reported: unknown): string | null {
+  if (!reported || typeof reported !== "object") return null;
+  const { completed, failed } = reported as { completed?: Record<string, unknown>; failed?: unknown };
+  if (!completed || typeof completed !== "object") return null;
+  const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0);
+  const hybrid = count(completed.X25519MLKEM768);
+  const total = Object.values(completed).reduce<number>((sum, value) => sum + count(value), 0);
+  const classical = total - hybrid;
+  const refused = count(failed);
+  const failedText = refused > 0 ? ` · ${refused.toLocaleString("en-GB")} failed` : "";
+  if (total === 0) return `No handshakes yet${failedText}`;
+  const share = (part: number) => {
+    const percent = (part / total) * 100;
+    // Never round a non-zero classical share down to "0%": that is the one figure somebody reads
+    // before choosing hybrid-only.
+    return part > 0 && percent < 1 ? "<1%" : `${Math.round(percent)}%`;
+  };
+  return `${share(hybrid)} post-quantum · ${share(classical)} classical (${classical.toLocaleString("en-GB")} of ${total.toLocaleString("en-GB")})${failedText}`;
+}
+
 /** A gateway whose deployments are held. It still serves; it is the *changes* that wait. */
 export const PAUSED_CHIP: Chip = {
   label: "Paused",

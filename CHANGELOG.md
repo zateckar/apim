@@ -23,8 +23,17 @@ Conventions, enforced by [`test/changelog.test.ts`](test/changelog.test.ts):
 **Unreleased.** Not yet a version, so it is written here as plain text rather than a `## ` heading:
 the portal reads its version from the newest heading, and this entry has none until it is cut.
 
+Added:
+
+- **TLS key exchange** on **Gateway settings** chooses post-quantum hybrid, hybrid-only or classical
+  key exchange for a fleet, an environment or one gateway, and takes effect without a restart.
+- Health Status shows each replica's direct TLS handshakes by key exchange, so the clients
+  hybrid-only would refuse can be counted before choosing it.
+
 Removed:
 
+- `APIM_RUST_TLS_KEY_EXCHANGE` stops a gateway at startup: set **TLS key exchange** on **Gateway
+  settings**, and `GATEWAY_CP_TLS_KEY_EXCHANGE` for the connection to the control plane.
 - The Bun gateway is gone. The Rust gateway in `data-plane-rust/` is the only gateway this
   repository ships, and `scripts/gateway.ps1` builds and runs it for the local stack.
 - The settings `validateQueueDepth` and `artifactCacheMaxBytes`, and the `validate` keys

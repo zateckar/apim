@@ -1070,7 +1070,8 @@ names it and the setting that replaced it.
 | `DP_TLS_CERT_FILE`, `DP_TLS_KEY_FILE` (Rust) | *(none)* | PEM chain and private key, both required to enable direct TLS 1.3 ingress |
 | `DP_TLS_CLIENT_CA_FILE` (Rust) | *(none)* | PEM CA bundle that verifies client certificates at the direct TLS handshake; with it, a verified certificate reaches `auth.mtls` on that connection |
 | `DP_TLS_CLIENT_CERT` (Rust) | `required` | `required` refuses a direct TLS connection without a client certificate for the whole listener; `optional` accepts one without, while a presented certificate must still chain to the CA. Any other value, or the variable without `DP_TLS_CLIENT_CA_FILE`, refuses startup |
-| `APIM_RUST_TLS_KEY_EXCHANGE` (Rust) | `hybrid-preferred` | key-exchange groups for direct ingress, origin connections and the control plane: `hybrid-preferred` offers X25519MLKEM768 then the classical groups, `classical` offers no ML-KEM, `hybrid-only` offers X25519MLKEM768 alone and refuses classical peers; any other value refuses startup |
+| `GATEWAY_CP_TLS_KEY_EXCHANGE` (Rust) | `hybrid-preferred` | key-exchange groups for the HTTPS control-plane connection alone, with the values of the `tlsKeyExchange` setting; any other value refuses startup. Deliberately not a central setting: it is the channel settings arrive on, so a mistake in it would cut off its own correction |
+| `APIM_RUST_TLS_KEY_EXCHANGE` | *(retired)* | now the `tlsKeyExchange` gateway setting; set, it refuses startup and names the setting |
 | `GATEWAY_CP_URL` | `http://localhost:8080` | |
 | `GATEWAY_TOKEN` / `GATEWAY_TOKEN_FILE` | *(none)* | the minted instance token |
 | `GATEWAY_CONFIG_CACHE` | `.data/dp-<name>-config.json` | what fail-static serves from |
@@ -1090,8 +1091,9 @@ the portal's Gateway settings screen is where they are set. Three scopes, most s
 key: `gateway` over `environment` over `fleet`, with the defaults below under all three.
 
 The entry criterion is that **a running instance can apply the key without restarting**, which is
-why every one of these is a plain number or flag on the process rather than preallocated capacity.
-An out-of-range value is refused on write and clamped on read.
+why every one of these is a plain number, flag or choice on the process rather than preallocated
+capacity. An out-of-range value is refused on write and clamped on read; a choice that is not one
+of its options is refused on write and read as the default.
 
 | Setting | Was | Default | Range |
 |---|---|---|---|
@@ -1110,6 +1112,7 @@ An out-of-range value is refused on write and clamped on read.
 | `accessLogMaxBytes` | `DP_ACCESS_LOG_MAX_BYTES` | `128 MiB` | 1 MiB – 8 GiB |
 | `accessLogKeep` | `DP_ACCESS_LOG_KEEP` | `5` | 0 – 1000; the log's disk is `(max(keep, 1) + 1) × maxBytes`; at `0` one rotated generation is still kept |
 | `serverTiming` | `DP_SERVER_TIMING` | `off` | flag; answers every request with `Server-Timing: gw;dur=…, backend;dur=…`. Off by default because it discloses a backend's timing to a caller, but **not sensitive**: it exists to be switched on for the length of a measurement and off again |
+| `tlsKeyExchange` | `APIM_RUST_TLS_KEY_EXCHANGE` | `hybrid-preferred` | choice of `hybrid-preferred`, `classical`, `hybrid-only`: the key-exchange groups of the direct TLS listener and of every TLS origin connection. Not the control-plane connection, which is `GATEWAY_CP_TLS_KEY_EXCHANGE` |
 
 ## Configuration Files
 

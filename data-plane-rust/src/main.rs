@@ -655,7 +655,7 @@ struct Gateway {
     serving_from_cache: AtomicBool,
     failures: [AtomicUsize; FAILURES.len()],
     warning: Arc<Warnings>,
-    key_exchange: key_exchange::Handshakes,
+    key_exchange: Arc<key_exchange::Handshakes>,
 }
 
 #[derive(Clone, Copy)]
@@ -1012,7 +1012,11 @@ impl Gateway {
             "blockingBytesInUse": self.bytes.used(),
             "blockingBudgetBytes": snapshot.map_or(0, |cfg| cfg.settings.blocking_buffer_budget_bytes),
         });
-        result["tlsKeyExchange"] = self.key_exchange.to_json();
+        result["tlsKeyExchange"] =
+            self.key_exchange
+                .to_json(snapshot.map_or(key_exchange::Policy::default(), |cfg| {
+                    cfg.settings.tls_key_exchange
+                }));
         if let Some(log) = &self.log {
             result["accessLog"] = json!({"lines": log.lines.load(Relaxed), "errors": log.errors.load(Relaxed),
                 "enabled": snapshot.is_none_or(|config| config.settings.access_log)});
@@ -3733,8 +3737,15 @@ fn process_stats() -> Value {
         .unwrap_or(0);
     // POSIX sysconf requires no pointers or mutable process state.
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0);
-    json!({"pid":std::process::id(),"cpuUserMs":user,"cpuSystemMs":system,"rssBytes":resident * page_size,
-        "uptimeSec":STARTED.elapsed().as_secs()})
+    let mut stats = json!({"pid":std::process::id(),"cpuUserMs":user,"cpuSystemMs":system,"rssBytes":resident * page_size,
+        "uptimeSec":STARTED.elapsed().as_secs()});
+    // The direct-TLS listener's handshakes by group, so the fleet view can show what `hybrid-only`
+    // would refuse before an administrator chooses it (gateway-settings, "A gateway's clients are
+    // weighed before hybrid-only"). Cumulative: nothing is taken back on an accepted poll.
+    if let Some(handshakes) = key_exchange::reported() {
+        stats["tlsHandshakes"] = handshakes;
+    }
+    stats
 }
 
 /// When this process started, forced in `main` so `uptimeSec` counts from startup, not from the
@@ -3763,6 +3774,7 @@ const RETIRED_SETTINGS: &[(&str, &str)] = &[
     ("accessLogMaxBytes", "DP_ACCESS_LOG_MAX_BYTES"),
     ("accessLogKeep", "DP_ACCESS_LOG_KEEP"),
     ("serverTiming", "DP_SERVER_TIMING"),
+    ("tlsKeyExchange", "APIM_RUST_TLS_KEY_EXCHANGE"),
 ];
 
 /// Variables whose settings were removed outright: no gateway reads them any longer, so there is no
@@ -3781,7 +3793,15 @@ fn assert_no_retired_settings(variable: impl Fn(&str) -> Option<String>) -> Resu
     let mut found: Vec<String> = RETIRED_SETTINGS
         .iter()
         .filter(|(_, name)| set(name))
-        .map(|(key, name)| format!("{name} is now the \"{key}\" gateway setting"))
+        .map(|(key, name)| match *name {
+            // It also chose the control-plane connection's groups, and that half stays a variable:
+            // the setting arrives over that connection (gateway-settings, "A container still sets
+            // a moved variable").
+            "APIM_RUST_TLS_KEY_EXCHANGE" => format!(
+                "{name} is now the \"{key}\" gateway setting for the direct TLS listener and the origins; the control-plane connection's is GATEWAY_CP_TLS_KEY_EXCHANGE"
+            ),
+            _ => format!("{name} is now the \"{key}\" gateway setting"),
+        })
         .collect();
     found.extend(
         REMOVED_VARIABLES
@@ -3892,9 +3912,9 @@ fn main() -> Result<(), BoxError> {
 
 async fn serve() -> Result<(), BoxError> {
     assert_no_retired_settings(|variable| env::var(variable).ok())?;
-    // Before any TLS leg is built: the ingress, origin and control-plane configs all read the
-    // policy, and an unknown value stops the gateway here rather than at the first handshake.
-    key_exchange::activate(key_exchange::from_env()?);
+    // Before the control-plane connection is built, and an unknown value stops the gateway here
+    // rather than at the first poll. The listener's and the origins' policy is the document's.
+    key_exchange::activate_control_plane(key_exchange::from_env()?);
     let edge_tls = edge_tls::from_env()?;
     // `edge_tls::from_env` refuses a client CA without the certificate and key it serves with, so
     // a CA with a listener means the listener verifies client certificates at the handshake.
@@ -4093,8 +4113,11 @@ async fn serve() -> Result<(), BoxError> {
         serving_from_cache: AtomicBool::new(false),
         failures: std::array::from_fn(|_| AtomicUsize::new(0)),
         warning: warnings,
-        key_exchange: key_exchange::Handshakes::new(),
+        key_exchange: Arc::new(key_exchange::Handshakes::new()),
     });
+    if edge_tls.is_some() {
+        key_exchange::report(gateway.key_exchange.clone());
+    }
     let reuse_port = env::var("DP_REUSE_PORT").as_deref() == Ok("1");
     let listener = bind_listener(SocketAddr::new(address, port), reuse_port)?;
     let unix = if let Some(path) = unix_path {
@@ -4158,8 +4181,13 @@ async fn serve() -> Result<(), BoxError> {
                         let peer = IngressPeer::Tcp(peer.ip());
                         if socket.set_nodelay(true).is_err() { return; }
                         if let Some(tls) = tls {
+                            // The policy of the document active as this handshake starts: a
+                            // `tlsKeyExchange` change picks another prebuilt acceptor and touches no
+                            // connection already made (gateway-settings, "The TLS key exchange is changed").
+                            let policy = gateway.active.load().as_ref().map_or(key_exchange::Policy::default(), |cfg| cfg.settings.tls_key_exchange);
+                            let acceptor = tls.get(policy).clone();
                             let stream = tokio::select! {
-                                result = timeout(Duration::from_secs(10), tls.accept(buffered_io::BufferedTcp::new(socket))) => result,
+                                result = timeout(Duration::from_secs(10), acceptor.accept(buffered_io::BufferedTcp::new(socket))) => result,
                                 _ = async { let _ = shutdown.wait_for(|stop| *stop).await; } => return,
                             };
                             match stream {

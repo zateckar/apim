@@ -223,6 +223,25 @@ describe("the configuration document", () => {
     expect(forManaged.digest).not.toBe(forOnprem.digest);
   });
 
+  test("the TLS key exchange is chosen per environment and refused when it names no policy", async () => {
+    const gateway = devGateway();
+    expect(buildConfig(cp.app.db, cp.app.kek, "dev", cp.app.config, gateway.id).settings.tlsKeyExchange).toBe(
+      "hybrid-preferred",
+    );
+    const refused = await patch({ scope: "environment", scopeId: "dev", values: { tlsKeyExchange: "x25519" } });
+    expect(refused.status).toBe(400);
+    expect(await refused.text()).toContain("expected one of hybrid-preferred, hybrid-only, classical");
+    expect((await patch({ scope: "environment", scopeId: "dev", values: { tlsKeyExchange: "hybrid-only" } })).status).toBe(200);
+    expect(buildConfig(cp.app.db, cp.app.kek, "dev", cp.app.config, gateway.id).settings.tlsKeyExchange).toBe(
+      "hybrid-only",
+    );
+    // Cleared, the layer above — here the build's default — applies again.
+    await patch({ scope: "environment", scopeId: "dev", values: { tlsKeyExchange: null } });
+    expect(buildConfig(cp.app.db, cp.app.kek, "dev", cp.app.config, gateway.id).settings.tlsKeyExchange).toBe(
+      "hybrid-preferred",
+    );
+  });
+
   test("a settings change is a new digest, so the fleet view already tracks it", () => {
     const gateway = devGateway();
     const before = buildConfig(cp.app.db, cp.app.kek, "dev", cp.app.config, gateway.id);

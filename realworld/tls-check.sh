@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Key exchange, protocol versions and cipher suites on the edge gateway's direct TLS listener, under
-# each APIM_RUST_TLS_KEY_EXCHANGE policy (rust-gateway-qualification, "The key-exchange policy
-# selects the groups every TLS leg uses" and "A hybrid-only listener refuses a classical client").
+# each `tlsKeyExchange` policy (rust-gateway-qualification, "The key-exchange policy selects the
+# groups every TLS leg uses", "The ingress policy changes without a restart" and "A hybrid-only
+# listener refuses a classical client").
 #
 #   sudo bash /opt/rw/repo/realworld/tls-check.sh
 #
 # The client is OpenSSL 3.5 in a container: the hosts' own OpenSSL 3.0 cannot offer X25519MLKEM768,
-# so a check run with it would prove only the classical half. The edge replica is recreated for each
-# policy and left on the default (hybrid-preferred, client certificates optional) at the end.
-# Expects the estate up, the state file written by estate.ts, and a rest-plain and a
-# rest-backend-tls API subscribed in dev.
+# so a check run with it would prove only the classical half. Each policy is set as an administrator
+# sets it — a gateway-scope override on the `edge` gateway through the management API
+# (`gw.ts kx`) — and the edge replica is never restarted: that it was not is the last check. The
+# override is cleared at the end. Expects the estate up, the state file written by estate.ts, and a
+# rest-plain and a rest-backend-tls API subscribed in dev.
 set -uo pipefail
 RW=/opt/rw
 DEPLOY=$RW/repo/realworld/deploy-estate.sh
@@ -41,8 +43,7 @@ p, t = first("rest-plain"), first("rest-backend-tls")
 print(s["keys"][p["productId"]]["dev"]["primaryKey"], p["basePath"], t["basePath"], s["keys"][t["productId"]]["dev"]["primaryKey"])
 EOF
 )
-# Recreated on the image it runs now, so the check never swaps the build under test.
-GW_IMAGE=${GW_IMAGE:-$(podman inspect rw-gw-edge-1 --format '{{.ImageName}}')}
+STARTED=$(podman inspect rw-gw-edge-1 --format '{{.State.StartedAt}}')
 
 # An HTTP exchange with the given curves; prints the status.
 http() { # curves path key
@@ -50,13 +51,8 @@ http() { # curves path key
 }
 health() { ossl curl -s --cacert /pki/ca.pem https://localhost:8443/healthz | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin).get("tlsKeyExchange")))' 2>/dev/null || echo null; }
 
-edge() { # key-exchange policy
-  EDGE_CLIENT_CA=1 EDGE_KEY_EXCHANGE=$1 GW_IMAGE=$GW_IMAGE bash $DEPLOY gateways edge-1 >/dev/null 2>&1
-  for _ in $(seq 1 60); do
-    [[ $(ossl curl -s -o /dev/null -w '%{http_code}' --cacert /pki/ca.pem https://localhost:8443/readyz) == 200 ]] && return 0
-    sleep 1
-  done
-  echo "!! the edge did not become ready under $1" >&2
+edge() { # key-exchange policy, or inherit
+  bash $DEPLOY run realworld/gw.ts kx "$1" 2>&1 | grep -E '^\[kx\]|rror' || echo "!! the edge did not converge on $1" >&2
 }
 
 # The local TLS origin, as configured (`default`) or restricted to classical groups.
@@ -94,13 +90,18 @@ status=$(http X25519MLKEM768 "$PLAIN/fast" "$KEY")
 sleep 1
 line=$(podman exec rw-gw-edge-1 sh -c 'tail -50 /var/lib/apim/access.log' 2>/dev/null | grep -o '"kxGroup":"[^"]*"' | tail -1)
 [[ $line == '"kxGroup":"X25519MLKEM768"' ]]; check "the access line names the negotiated group" $? "${line:-no tls.kxGroup in the last access lines}"
-h=$(health); grep -q '"policy": "hybrid-preferred"' <<<"$h"; check "/healthz reports the policy and per-group handshakes" $? "$h"
+h=$(health); grep -q '"policy": "hybrid-preferred"' <<<"$h" && grep -q '"controlPlane": "hybrid-preferred"' <<<"$h"
+check "/healthz reports the policy, the control-plane leg's and per-group handshakes" $? "$h"
 
 echo "--- hybrid-only"
 edge hybrid-only
+h=$(health); grep -q '"policy": "hybrid-only"' <<<"$h"; check "/healthz reports the policy the document chose" $? "$h"
+failed() { grep -oE '"failed": [0-9]+' <<<"$1" | grep -oE '[0-9]+'; }
+before=$(failed "$h")
 out=$(hello -groups X25519); ! grep -q 'Ciphersuite' <<<"$out"; check "a classical client is refused" $? "$out"
 out=$(hello -groups X25519MLKEM768); [[ $(group_of "$out") == X25519MLKEM768 ]]; check "a post-quantum client connects" $? "$out"
-h=$(health); grep -qE '"failed": [1-9]' <<<"$h"; check "the refused handshake is counted as failed" $? "$h"
+# The counters run for the life of the process, across policy changes, so the refusal is the rise.
+h=$(health); after=$(failed "$h"); (( ${after:-0} > ${before:-0} )); check "the refused handshake is counted as failed" $? "failed $before → $after"
 # The origin's NGINX speaks ML-KEM (OpenSSL 3.5), so it is reached as it is; then it is restricted
 # to the classical groups, and hybrid-only must not downgrade the backend leg either — the failure
 # surfaces as a transport failure.
@@ -121,7 +122,10 @@ status=$(http X25519 "$TLSAPI/tls" "$TLSKEY")
 
 echo "--- back to the default"
 origin_tls default
-edge hybrid-preferred
+edge inherit
+out=$(hello -groups X25519MLKEM768:X25519); [[ $(group_of "$out") == X25519MLKEM768 ]]; check "cleared, the inherited default prefers the hybrid group again" $? "$out"
+now=$(podman inspect rw-gw-edge-1 --format '{{.State.StartedAt}}')
+[[ $now == "$STARTED" ]]; check "every policy change applied without restarting the edge" $? "started $STARTED, now $now"
 echo
 echo "[tls] $pass passed, $fail failed"
 [[ $fail == 0 ]]

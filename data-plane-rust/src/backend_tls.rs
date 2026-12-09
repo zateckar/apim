@@ -50,7 +50,7 @@ pub(crate) fn control_client() -> Result<SecureClient, &'static str> {
     if roots.is_empty() {
         return Err("GATEWAY_CP_URL uses HTTPS but the system has no usable CA certificates");
     }
-    let config = tls_builder(roots, key_exchange::active())
+    let config = tls_builder(roots, key_exchange::control_plane())
         .map_err(|_| "invalid control plane TLS protocol configuration")?
         .with_no_client_auth();
     Ok(secure_client(config))
@@ -198,6 +198,9 @@ struct Inputs {
     /// Every anchor with its `notAfter`. An anchor leaves the trust set on its own expiry, on this
     /// instance's clock; nothing else about the set changes when it does.
     anchors: Vec<(OffsetDateTime, CertificateDer<'static>)>,
+    /// The document's `tlsKeyExchange`. Every pool of one activation offers the same groups, and a
+    /// document that changes it is a new activation with new pools.
+    key_exchange: Policy,
 }
 
 pub(crate) struct Trust {
@@ -209,7 +212,11 @@ impl Trust {
     /// the thumbprint the document states. The control plane refuses any other anchor at write time
     /// (`control-plane/src/trust-store.ts`), so a document that fails this is a bug, and it is refused
     /// whole.
-    pub fn new(anchors: &[WireAnchor], system_roots: bool) -> Result<Self, &'static str> {
+    pub fn new(
+        anchors: &[WireAnchor],
+        system_roots: bool,
+        key_exchange: Policy,
+    ) -> Result<Self, &'static str> {
         let mut checked = RootCertStore::empty();
         let mut parsed = Vec::with_capacity(anchors.len());
         for anchor in anchors {
@@ -228,6 +235,7 @@ impl Trust {
                 native: rustls_native_certs::load_native_certs().certs,
                 system_roots,
                 anchors: parsed,
+                key_exchange,
             }),
         })
     }
@@ -429,7 +437,7 @@ fn compose(
         Mode::Pin(pin) => Some(Relax::Pin(pin.clone())),
         Mode::Insecure => Some(Relax::Nothing),
     };
-    let provider = key_exchange::active();
+    let provider = inputs.key_exchange;
     let builder = ClientConfig::builder_with_provider(provider.provider())
         .with_safe_default_protocol_versions()
         .map_err(|_| "invalid TLS protocol configuration")?;
@@ -596,7 +604,12 @@ mod tests {
 
     /// A TLS listener on loopback that answers every connection with `200 OK`.
     async fn serve(issued: &Issued) -> SocketAddr {
-        let config = ServerConfig::builder_with_provider(Policy::HybridPreferred.provider())
+        serve_with(issued, Policy::HybridPreferred).await
+    }
+
+    /// The same, accepting only the groups of `groups`.
+    async fn serve_with(issued: &Issued, groups: Policy) -> SocketAddr {
+        let config = ServerConfig::builder_with_provider(groups.provider())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
@@ -645,7 +658,8 @@ mod tests {
     async fn verify_accepts_a_chain_to_an_anchor_and_refuses_any_other() {
         let ca = authority("trusted");
         let other = authority("untrusted");
-        let trust = Trust::new(&[anchor(&ca, in_hours(24))], false).unwrap();
+        let trust =
+            Trust::new(&[anchor(&ca, in_hours(24))], false, Policy::HybridPreferred).unwrap();
         let backend = trust.backend(&policy("verify", None, None), None).unwrap();
         let now = OffsetDateTime::now_utc();
 
@@ -657,9 +671,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn origin_pools_offer_the_groups_of_the_document_they_were_compiled_from() {
+        // The document's `tlsKeyExchange` reaches every pool of its activation through `Trust`; the
+        // next document compiles new pools (rust-gateway-qualification, "Origin and control-plane
+        // connections use the key-exchange policy").
+        let ca = authority("trusted");
+        let classical_origin = serve_with(&issue(&ca, loopback()), Policy::Classical).await;
+        let now = OffsetDateTime::now_utc();
+        let pool = |groups: Policy| {
+            Trust::new(&[anchor(&ca, in_hours(24))], false, groups)
+                .unwrap()
+                .backend(&policy("verify", None, None), None)
+                .unwrap()
+        };
+        assert_eq!(
+            get_at(&pool(Policy::HybridPreferred), classical_origin, now).await,
+            Some(200)
+        );
+        assert_eq!(
+            get_at(&pool(Policy::Classical), classical_origin, now).await,
+            Some(200)
+        );
+        // No downgrade: an origin without ML-KEM is not reached under hybrid-only.
+        assert_eq!(
+            get_at(&pool(Policy::HybridOnly), classical_origin, now).await,
+            None
+        );
+    }
+
+    #[tokio::test]
     async fn verify_checks_the_name() {
         let ca = authority("trusted");
-        let trust = Trust::new(&[anchor(&ca, in_hours(24))], false).unwrap();
+        let trust =
+            Trust::new(&[anchor(&ca, in_hours(24))], false, Policy::HybridPreferred).unwrap();
         let backend = trust.backend(&policy("verify", None, None), None).unwrap();
         let address = serve(&issue(&ca, other_name())).await;
         assert_eq!(
@@ -672,7 +716,8 @@ mod tests {
     async fn skip_hostname_forgives_the_name_but_not_the_chain() {
         let ca = authority("trusted");
         let other = authority("untrusted");
-        let trust = Trust::new(&[anchor(&ca, in_hours(24))], false).unwrap();
+        let trust =
+            Trust::new(&[anchor(&ca, in_hours(24))], false, Policy::HybridPreferred).unwrap();
         let backend = trust
             .backend(&policy("skip-hostname", None, Some(in_hours(1))), None)
             .unwrap();
@@ -692,7 +737,8 @@ mod tests {
     async fn pin_accepts_exactly_the_pinned_leaf_once_the_chain_verifies() {
         let ca = authority("trusted");
         let other = authority("untrusted");
-        let trust = Trust::new(&[anchor(&ca, in_hours(24))], false).unwrap();
+        let trust =
+            Trust::new(&[anchor(&ca, in_hours(24))], false, Policy::HybridPreferred).unwrap();
         let now = OffsetDateTime::now_utc();
         let issued = issue(&ca, other_name());
         let address = serve(&issued).await;
@@ -744,7 +790,8 @@ mod tests {
     async fn insecure_accepts_any_chain_and_name_while_the_exception_lasts() {
         let ca = authority("trusted");
         let other = authority("untrusted");
-        let trust = Trust::new(&[anchor(&ca, in_hours(24))], false).unwrap();
+        let trust =
+            Trust::new(&[anchor(&ca, in_hours(24))], false, Policy::HybridPreferred).unwrap();
         let until = in_hours(1);
         let backend = trust
             .backend(&policy("insecure", None, Some(until)), None)
@@ -765,7 +812,8 @@ mod tests {
     #[tokio::test]
     async fn an_exception_stops_at_expires_at_without_a_new_document() {
         let ca = authority("trusted");
-        let trust = Trust::new(&[anchor(&ca, in_hours(24))], false).unwrap();
+        let trust =
+            Trust::new(&[anchor(&ca, in_hours(24))], false, Policy::HybridPreferred).unwrap();
         let until = in_hours(2);
         // Trusted chain, wrong name: only the exception lets it through.
         let issued = issue(&ca, other_name());
@@ -788,6 +836,7 @@ mod tests {
         let trust = Trust::new(
             &[anchor(&early, in_hours(1)), anchor(&late, in_hours(3))],
             false,
+            Policy::HybridPreferred,
         )
         .unwrap();
         let backend = trust.backend(&policy("verify", None, None), None).unwrap();
@@ -808,7 +857,8 @@ mod tests {
     #[tokio::test]
     async fn a_client_identity_is_presented_in_every_mode_and_refuses_only_its_own_pool() {
         let ca = authority("trusted");
-        let trust = Trust::new(&[anchor(&ca, in_hours(24))], false).unwrap();
+        let trust =
+            Trust::new(&[anchor(&ca, in_hours(24))], false, Policy::HybridPreferred).unwrap();
         let address = serve(&issue(&ca, loopback())).await;
         let client = authority("client");
         let identity = issue(&client, other_name());
@@ -861,14 +911,14 @@ mod tests {
         let mut two = anchor(&ca, in_hours(24));
         two.pem = format!("{}{}", ca.cert.pem(), other.cert.pem());
         assert!(matches!(
-            Trust::new(&[two], true),
+            Trust::new(&[two], true, Policy::HybridPreferred),
             Err("backend CA fingerprint mismatch")
         ));
 
         let mut wrong = anchor(&ca, in_hours(24));
         wrong.thumbprint = fingerprint(other.cert.der());
         assert!(matches!(
-            Trust::new(&[wrong], true),
+            Trust::new(&[wrong], true, Policy::HybridPreferred),
             Err("backend CA fingerprint mismatch")
         ));
     }

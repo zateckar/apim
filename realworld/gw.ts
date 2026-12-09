@@ -146,6 +146,24 @@ async function verify() {
     }
   });
 
+  await check("TLS: the fleet view shows the edge replica's handshakes by key exchange", async () => {
+    // Made here, so the count cannot be zero for want of traffic: one handshake through the edge.
+    await (await tlsFetch(`${EDGE}/healthz`)).arrayBuffer();
+    const fleet = await waitFor("edge-1's handshakes in the fleet view", async () => {
+      const health = await root.get<{ instances: Array<{ name: string; process?: { tlsHandshakes?: { completed: Record<string, number>; failed: number } } }> }>(
+        "/api/targets/dev/health",
+      );
+      const edge = health.instances.find((i) => i.name === "edge-1");
+      const total = Object.values(edge?.process?.tlsHandshakes?.completed ?? {}).reduce((a, b) => a + b, 0);
+      return total > 0 && health;
+    }, { timeoutMs: 30_000 });
+    const edge = fleet.instances.find((i) => i.name === "edge-1")!;
+    const managed = fleet.instances.find((i) => i.name === "dev-1");
+    // Behind NGINX the handshake is NGINX's: a replica without direct TLS reports nothing.
+    expect(!managed?.process?.tlsHandshakes, "dev-1 reported handshakes it never terminated");
+    return `edge-1 ${JSON.stringify(edge.process!.tlsHandshakes)}; dev-1 none`;
+  });
+
   await check("telemetry: per-environment, per-API and per-replica figures after load", async () => {
     const summary = await root.get<any>("/api/telemetry/summary?environment=dev");
     const resources = await root.get<any>("/api/telemetry/resources?environment=dev");
@@ -286,9 +304,42 @@ async function verify() {
   if (failed.length) process.exitCode = 1;
 }
 
+/**
+ * The edge gateway's key exchange, set as an administrator sets it: a gateway-scope override of the
+ * `tlsKeyExchange` setting, or `inherit` to clear it. Returns once edge-1 reports the policy on its
+ * own `/healthz`, so `tls-check.sh` never tests a listener that has not yet taken the change.
+ */
+async function keyExchange(policy: string) {
+  const root = await admin();
+  const settings = await root.get<{ gateways: Array<{ id: string; environment: string; name: string }> }>("/api/gateway-settings");
+  const edge = settings.gateways.find((g) => g.environment === "dev" && g.name === "edge");
+  if (!edge) throw new Error("no dev/edge gateway; run provision");
+  const t0 = Date.now();
+  await root.patch("/api/gateway-settings", {
+    scope: "gateway",
+    scopeId: edge.id,
+    values: { tlsKeyExchange: policy === "inherit" ? null : policy },
+  });
+  const want = policy === "inherit" ? "hybrid-preferred" : policy;
+  // Converged the way Health Status says so: edge-1 reports the digest of its gateway's current
+  // document, which carries the setting. Read from the control plane rather than over TLS from the
+  // edge, which under hybrid-only would depend on this client offering ML-KEM.
+  await waitFor(`edge-1 on ${want}`, async () => {
+    const health = await root.get<{
+      gateways: Array<{ name: string; configDigest: string }>;
+      instances: Array<{ name: string; configDigest: string | null; revoked: boolean }>;
+    }>("/api/targets/dev/health");
+    const current = health.gateways.find((g) => g.name === "edge")?.configDigest;
+    const replica = health.instances.find((i) => i.name === "edge-1" && !i.revoked);
+    return Boolean(current) && replica?.configDigest === current;
+  }, { timeoutMs: 60_000 });
+  console.log(`[kx] edge-1 on ${want} ${Date.now() - t0} ms after the write, without a restart`);
+}
+
 if (import.meta.main) {
   const phase = process.argv[2];
   if (phase === "provision") await provision();
   else if (phase === "verify") await verify();
-  else throw new Error("usage: gw.ts provision|verify");
+  else if (phase === "kx") await keyExchange(process.argv[3] ?? "");
+  else throw new Error("usage: gw.ts provision|verify|kx <hybrid-preferred|hybrid-only|classical|inherit>");
 }

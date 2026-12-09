@@ -31,14 +31,18 @@ export type SettingScope = "fleet" | "environment" | "gateway";
 /** Most specific last. The resolver walks this in order, so the array *is* the precedence. */
 export const SETTING_SCOPES: readonly SettingScope[] = ["fleet", "environment", "gateway"] as const;
 
-export type SettingValue = number | boolean;
+export type SettingValue = number | boolean | string;
 
 /**
  * `count` and `flag` render as themselves; `bytes` and `seconds` carry a unit the settings screen
  * renders and the write path validates against, so a field asking for seconds cannot be filled in
- * with milliseconds and look plausible.
+ * with milliseconds and look plausible. `choice` is one of a closed list of strings, each with the
+ * label the screen shows for it.
  */
-export type SettingKind = "count" | "bytes" | "seconds" | "flag";
+export type SettingKind = "count" | "bytes" | "seconds" | "flag" | "choice";
+
+/** The key-exchange policies of `tlsKeyExchange`, as the gateway's `key_exchange::Policy` names them. */
+export type TlsKeyExchange = "hybrid-preferred" | "classical" | "hybrid-only";
 
 export interface SettingDef {
   /** The variable this replaces. Kept so an error, a release note and the screen can all name it. */
@@ -48,6 +52,8 @@ export interface SettingDef {
   /** Inclusive, and enforced on write as a refusal and on read as a clamp. See `clampSetting`. */
   min?: number;
   max?: number;
+  /** A `choice`'s options in the order the screen lists them. Required for `choice`, unused otherwise. */
+  options?: ReadonlyArray<{ value: string; label: string }>;
   label: string;
   /**
    * One line, rendered by the settings screen. Declared here for the reason `ui/src/lib/routes.ts`
@@ -78,6 +84,7 @@ export interface GatewaySettings {
   accessLogMaxBytes: number;
   accessLogKeep: number;
   serverTiming: boolean;
+  tlsKeyExchange: TlsKeyExchange;
 }
 
 export type SettingKey = keyof GatewaySettings;
@@ -253,6 +260,32 @@ export const GATEWAY_SETTING_DEFS: {
       "Answer every request with `Server-Timing: gw;dur=…, backend;dur=…`, so a caller can measure " +
       "this gateway's own cost without the network between them.",
   },
+  tlsKeyExchange: {
+    env: "APIM_RUST_TLS_KEY_EXCHANGE",
+    kind: "choice",
+    /*
+     * The ingress and origin halves of what used to be one variable for every TLS leg. The
+     * control-plane connection kept a variable of its own (`GATEWAY_CP_TLS_KEY_EXCHANGE`): this
+     * setting arrives over that connection, and `hybrid-only` in front of a proxy without ML-KEM
+     * would cut off the poll that could correct it — the reason `POLL_INTERVAL_SEC` is not here.
+     *
+     * Not `sensitive`. Choosing `classical` gives up post-quantum protection for recorded traffic and
+     * `hybrid-only` refuses classical clients, but both are reversible on the next poll and neither
+     * destroys evidence; the write is audited like every other, and Health Status shows each
+     * replica's handshakes by group so the effect of `hybrid-only` can be weighed before it is set.
+     */
+    default: "hybrid-preferred",
+    options: [
+      { value: "hybrid-preferred", label: "Hybrid preferred (X25519MLKEM768, then classical)" },
+      { value: "hybrid-only", label: "Hybrid only (refuse classical peers)" },
+      { value: "classical", label: "Classical only (no ML-KEM)" },
+    ],
+    label: "TLS key exchange",
+    purpose:
+      "The key-exchange groups of the direct TLS listener and of every TLS origin connection. " +
+      "X25519MLKEM768 keeps recorded traffic confidential against a future quantum computer; " +
+      "hybrid-only refuses any client or origin that cannot offer it.",
+  },
 };
 
 /**
@@ -333,7 +366,12 @@ export function resolveGatewaySettingSources(
     for (const override of overrides) {
       if (override.scope !== scope || override.scopeId !== wanted) continue;
       if (!isSettingKey(override.key)) continue;
-      out[override.key] = { value: clampSetting(override.key, override.value), scope };
+      // `clampSetting` returns a value of the key's own shape — a choice only ever one of its
+      // options — which its `SettingValue` signature cannot say.
+      out[override.key] = {
+        value: clampSetting(override.key, override.value) as GatewaySettings[SettingKey],
+        scope,
+      };
     }
   }
   return out as { [K in SettingKey]: SettingSource<K> };
@@ -349,10 +387,14 @@ export function resolveGatewaySettings(
   return out as GatewaySettings;
 }
 
-/** A value of the wrong shape falls back to the default; one out of range is pulled into it. */
+/**
+ * A value of the wrong shape falls back to the default; one out of range is pulled into it. A choice
+ * has no "nearest" option, so one that is not an option is the default too.
+ */
 export function clampSetting(key: SettingKey, value: SettingValue): SettingValue {
-  const def = GATEWAY_SETTING_DEFS[key];
+  const def: SettingDef = GATEWAY_SETTING_DEFS[key];
   if (def.kind === "flag") return typeof value === "boolean" ? value : def.default;
+  if (def.kind === "choice") return isOption(def, value) ? value : def.default;
   if (typeof value !== "number" || !Number.isInteger(value)) return def.default;
   return Math.min(Math.max(value, def.min ?? 0), def.max ?? Number.MAX_SAFE_INTEGER);
 }
@@ -366,9 +408,16 @@ export function clampSetting(key: SettingKey, value: SettingValue): SettingValue
  * `runtime-configuration` requires of every configuration refusal.
  */
 export function parseSetting(key: SettingKey, raw: unknown): SettingValue {
-  const def = GATEWAY_SETTING_DEFS[key];
+  const def: SettingDef = GATEWAY_SETTING_DEFS[key];
   if (def.kind === "flag") {
     if (typeof raw !== "boolean") throw new Error(`${key} (${def.env}): expected true or false`);
+    return raw;
+  }
+  if (def.kind === "choice") {
+    if (!isOption(def, raw)) {
+      const options = (def.options ?? []).map((option) => option.value).join(", ");
+      throw new Error(`${key} (${def.env}): expected one of ${options}, got ${JSON.stringify(raw)}`);
+    }
     return raw;
   }
   if (typeof raw !== "number" || !Number.isInteger(raw)) {
@@ -380,4 +429,8 @@ export function parseSetting(key: SettingKey, raw: unknown): SettingValue {
     throw new Error(`${key} (${def.env}): expected ${min}–${max}, got ${raw}`);
   }
   return raw;
+}
+
+function isOption(def: SettingDef, value: unknown): value is string {
+  return typeof value === "string" && (def.options ?? []).some((option) => option.value === value);
 }

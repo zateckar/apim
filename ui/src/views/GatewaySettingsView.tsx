@@ -88,9 +88,15 @@ function sizeOf(def: SettingDef, unit: string): number {
   return unitsOf(def)?.find(([name]) => name === unit)?.[1] ?? 1;
 }
 
-/** A value as somebody would say it: `8 MB`, `1 min`, `On`. */
+/** A flag or a choice is picked from a list rather than typed, so it has no unit and no range. */
+function isPicked(def: SettingDef): boolean {
+  return def.kind === "flag" || def.kind === "choice";
+}
+
+/** A value as somebody would say it: `8 MB`, `1 min`, `On`, or a choice's own label. */
 export function formatValue(def: SettingDef, value: SettingValue): string {
   if (def.kind === "flag") return value ? "On" : "Off";
+  if (def.kind === "choice") return def.options?.find((option) => option.value === value)?.label ?? String(value);
   const amount = Number(value);
   if (!unitsOf(def)) return amount.toLocaleString("en-GB");
   const unit = unitFor(def, amount);
@@ -299,7 +305,7 @@ function LayerEditor({
 
   const errors = Object.fromEntries(Object.entries(edits).flatMap(([key, raw]) => {
     const def = model.defs[key]!;
-    const error = raw.trim() && def.kind !== "flag" ? parseAmount(def, raw, unitOf(key)).error : null;
+    const error = raw.trim() && !isPicked(def) ? parseAmount(def, raw, unitOf(key)).error : null;
     return error ? [[key, error]] : [];
   }));
   const save = () => {
@@ -309,6 +315,7 @@ function LayerEditor({
       const def = model.defs[key]!;
       if (raw.trim() === "") values[key] = null;
       else if (def.kind === "flag") values[key] = raw === "true";
+      else if (def.kind === "choice") values[key] = raw;
       else values[key] = parseAmount(def, raw, unitOf(key)).value;
     }
     return submit(values, `${pending} setting${pending === 1 ? "" : "s"} saved`, "table");
@@ -342,7 +349,7 @@ function LayerEditor({
               const unit = unitOf(key);
               const scale = sizeOf(def, unit);
               const current =
-                edits[key] ?? (row ? (def.kind === "flag" ? String(row.value) : String(Number(row.value) / scale)) : "");
+                edits[key] ?? (row ? (isPicked(def) ? String(row.value) : String(Number(row.value) / scale)) : "");
               const help = `setting-${key}-help`;
               return (
                 <tr key={key}>
@@ -362,7 +369,7 @@ function LayerEditor({
                     </div>
                   </td>
                   <td>
-                    {def.kind === "flag" ? (
+                    {isPicked(def) ? (
                       <select
                         aria-label={def.label}
                         value={current}
@@ -371,8 +378,18 @@ function LayerEditor({
                         <option value="">
                           Inherit from {parent.from} ({formatValue(def, parent.value)})
                         </option>
-                        <option value="true">On</option>
-                        <option value="false">Off</option>
+                        {def.kind === "flag" ? (
+                          <>
+                            <option value="true">On</option>
+                            <option value="false">Off</option>
+                          </>
+                        ) : (
+                          (def.options ?? []).map((option) => (
+                            <option key={option.value} value={option.value}>
+                              {option.label}
+                            </option>
+                          ))
+                        )}
                       </select>
                     ) : (
                       <>

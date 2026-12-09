@@ -1,8 +1,4 @@
-use crate::{
-    BoxError,
-    key_exchange::{self, Policy},
-    proxy_protocol,
-};
+use crate::{BoxError, key_exchange::Policy, proxy_protocol};
 use rustls::{
     RootCertStore, ServerConfig, ServerConnection,
     pki_types::{CertificateDer, PrivateKeyDer},
@@ -31,7 +27,38 @@ pub enum ClientCertMode {
     Optional,
 }
 
-pub fn from_env() -> Result<Option<TlsAcceptor>, BoxError> {
+/// The direct-TLS listener's acceptors, one per key-exchange policy, all over the same certificate
+/// and client-certificate verifier. Built together at startup so that a document changing
+/// `tlsKeyExchange` changes which one the next handshake uses and nothing else: there is no
+/// configuration to build at activation, so the setting can never be why a document is refused.
+#[derive(Clone)]
+pub struct Acceptors([TlsAcceptor; 3]);
+
+impl Acceptors {
+    pub fn new(
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+        client: Option<(RootCertStore, ClientCertMode)>,
+    ) -> Result<Self, BoxError> {
+        let build = |policy: Policy| -> Result<TlsAcceptor, BoxError> {
+            Ok(TlsAcceptor::from(Arc::new(server_config(
+                policy,
+                chain.clone(),
+                key.clone_key(),
+                client.clone(),
+            )?)))
+        };
+        let [first, second, third] = Policy::ALL;
+        Ok(Self([build(first)?, build(second)?, build(third)?]))
+    }
+
+    /// The acceptor for a handshake starting now under `policy`.
+    pub fn get(&self, policy: Policy) -> &TlsAcceptor {
+        &self.0[policy.index()]
+    }
+}
+
+pub fn from_env() -> Result<Option<Acceptors>, BoxError> {
     let cert = env::var_os("DP_TLS_CERT_FILE");
     let key = env::var_os("DP_TLS_KEY_FILE");
     let client_ca = env::var_os("DP_TLS_CLIENT_CA_FILE");
@@ -58,8 +85,7 @@ pub fn from_env() -> Result<Option<TlsAcceptor>, BoxError> {
         .collect::<Result<Vec<_>, _>>()?;
     let key = rustls_pemfile::private_key(&mut BufReader::new(File::open(key)?))?
         .ok_or("DP_TLS_KEY_FILE contains no private key")?;
-    let tls = server_config(key_exchange::active(), chain, key, client_roots)?;
-    Ok(Some(TlsAcceptor::from(Arc::new(tls))))
+    Ok(Some(Acceptors::new(chain, key, client_roots)?))
 }
 
 /// Reads `DP_TLS_CLIENT_CERT`. Unset means `required`, the behaviour before the variable existed.
@@ -483,6 +509,65 @@ mod tests {
         assert_eq!(
             handshake(server, client).await,
             Ok(Some(NamedGroup::X25519MLKEM768))
+        );
+    }
+
+    /// One handshake against a prebuilt acceptor, as the listener runs it; the client's group or error.
+    async fn handshake_with(
+        acceptor: TlsAcceptor,
+        client: rustls::ClientConfig,
+    ) -> Result<Option<NamedGroup>, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ = acceptor.accept(socket).await;
+        });
+        let socket = TcpStream::connect(address).await.unwrap();
+        let result = TlsConnector::from(Arc::new(client))
+            .connect(ServerName::try_from("localhost").unwrap(), socket)
+            .await;
+        server_task.await.unwrap();
+        result
+            .map(|stream| {
+                stream
+                    .get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .map(|group| group.name())
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    #[tokio::test]
+    async fn the_listener_holds_an_acceptor_for_every_policy_over_one_certificate() {
+        // What a `tlsKeyExchange` change does at activation: the next handshake takes another of
+        // these, and nothing is built (rust-gateway-qualification, "The ingress policy changes
+        // without a restart").
+        let (chain, key, roots) = identity();
+        let acceptors = Acceptors::new(chain, key, None).unwrap();
+        let classical = || client_config(Policy::Classical, roots.clone());
+        let hybrid = || client_config(Policy::HybridPreferred, roots.clone());
+        assert_eq!(
+            handshake_with(acceptors.get(Policy::HybridPreferred).clone(), hybrid()).await,
+            Ok(Some(NamedGroup::X25519MLKEM768))
+        );
+        assert_eq!(
+            handshake_with(acceptors.get(Policy::HybridPreferred).clone(), classical()).await,
+            Ok(Some(NamedGroup::X25519))
+        );
+        assert!(
+            handshake_with(acceptors.get(Policy::HybridOnly).clone(), classical())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            handshake_with(acceptors.get(Policy::HybridOnly).clone(), hybrid()).await,
+            Ok(Some(NamedGroup::X25519MLKEM768))
+        );
+        assert_eq!(
+            handshake_with(acceptors.get(Policy::Classical).clone(), hybrid()).await,
+            Ok(Some(NamedGroup::X25519))
         );
     }
 

@@ -9,6 +9,7 @@ import {
   resolveGatewaySettings,
   resolveGatewaySettingSources,
   SETTING_SCOPES,
+  type SettingDef,
   type SettingOverride,
   type SettingSubject,
 } from "../shared/gateway-settings.ts";
@@ -39,7 +40,7 @@ describe("the settings table", () => {
   test("every numeric default sits inside its own bounds", () => {
     for (const key of GATEWAY_SETTING_KEYS) {
       const def = GATEWAY_SETTING_DEFS[key];
-      if (def.kind === "flag") continue;
+      if (def.kind === "flag" || def.kind === "choice") continue;
       const value = def.default as number;
       expect(Number.isInteger(value), key).toBe(true);
       expect(value, key).toBeGreaterThanOrEqual(def.min ?? 0);
@@ -70,6 +71,39 @@ describe("the settings table", () => {
     for (const key of GATEWAY_SETTING_KEYS) {
       expect(GATEWAY_SETTING_DEFS[key].purpose.toLowerCase(), key).not.toContain("restart");
     }
+  });
+
+  test("every choice's default is one of its options, and its options are labelled", () => {
+    for (const key of GATEWAY_SETTING_KEYS) {
+      const def: SettingDef = GATEWAY_SETTING_DEFS[key];
+      if (def.kind !== "choice") continue;
+      expect(def.options?.length, key).toBeGreaterThan(1);
+      expect(def.options!.map((option) => option.value), key).toContain(def.default as string);
+      for (const option of def.options!) expect(option.label.length, `${key}=${option.value}`).toBeGreaterThan(0);
+    }
+  });
+
+  test("the key exchange covers the listener and origins, and leaves the control-plane leg to its variable", () => {
+    // The setting arrives over the control-plane connection, so it cannot govern that connection
+    // (gateway-settings, "A candidate value must be known before the first poll").
+    const def = GATEWAY_SETTING_DEFS.tlsKeyExchange;
+    expect(def.options!.map((option) => option.value).sort()).toEqual(["classical", "hybrid-only", "hybrid-preferred"]);
+    expect(def.default).toBe("hybrid-preferred");
+    expect(GATEWAY_SETTING_KEYS.map((key) => GATEWAY_SETTING_DEFS[key].env)).not.toContain("GATEWAY_CP_TLS_KEY_EXCHANGE");
+    expect(parseSetting("tlsKeyExchange", "hybrid-only")).toBe("hybrid-only");
+    expect(() => parseSetting("tlsKeyExchange", "Hybrid-Only")).toThrow(
+      'tlsKeyExchange (APIM_RUST_TLS_KEY_EXCHANGE): expected one of hybrid-preferred, hybrid-only, classical, got "Hybrid-Only"',
+    );
+    expect(() => parseSetting("tlsKeyExchange", 1)).toThrow("expected one of");
+    // A stored row that is not an option is read as the default rather than stranding the fleet.
+    expect(clampSetting("tlsKeyExchange", "x25519")).toBe("hybrid-preferred");
+    expect(clampSetting("tlsKeyExchange", "classical")).toBe("classical");
+    expect(
+      resolveGatewaySettings([override("environment", "prod", "tlsKeyExchange", "hybrid-only")], subject).tlsKeyExchange,
+    ).toBe("hybrid-only");
+    expect(
+      resolveGatewaySettings([override("environment", "prod", "tlsKeyExchange", "hybrid-only")], other).tlsKeyExchange,
+    ).toBe("hybrid-preferred");
   });
 
   test("the access log is the one setting marked as a promise outside engineering", () => {

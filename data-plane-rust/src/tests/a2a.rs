@@ -286,7 +286,6 @@ async fn message_stream_without_passthrough_sse_is_refused_rather_than_buffered(
 }
 
 #[tokio::test]
-#[ignore = "parity: the streaming refusal is 'Streaming is not enabled for this route' (data-plane-rust main.rs:1420); bun says 'streaming is not enabled for this route' (data-plane/src/pipeline/operation.ts:143)"]
 async fn message_stream_refusal_uses_bun_sentence() {
     let origin = Backend::full(fake_agent).await;
     let plane = served(origin.addr).await;
@@ -400,7 +399,6 @@ async fn get_on_an_a2a_route_that_is_not_the_card_is_not_the_card() {
 }
 
 #[tokio::test]
-#[ignore = "parity: GET on an a2a route that is not the card is 404 'Operation not found' (data-plane-rust main.rs:1496-1500); bun answers 405 'accepts POST' (data-plane/src/pipeline/operation.ts:111-112)"]
 async fn get_on_an_a2a_route_that_is_not_the_card_is_405() {
     let origin = Backend::full(fake_agent).await;
     let plane = served(origin.addr).await;

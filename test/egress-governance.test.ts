@@ -396,6 +396,22 @@ describe("the retired allowlist", () => {
     }
   });
 
+  test("a validation ceiling no gateway enforces is a boot failure that names it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "apim-integrations-"));
+    try {
+      const path = join(dir, "integrations.json");
+      writeFileSync(
+        path,
+        JSON.stringify({ denyCidrs: [], validationCeilings: { maxConcurrent: 8, maxIncludeBodyExcerptBytes: 0 } }),
+      );
+      expect(() => readIntegrations(path)).toThrow(/validationCeilings\.maxConcurrent/);
+      expect(() => readIntegrations(path)).toThrow(/maxIncludeBodyExcerptBytes/);
+      expect(() => readIntegrations(path)).toThrow(/retired/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("a file without it parses", () => {
     const dir = mkdtempSync(join(tmpdir(), "apim-integrations-"));
     try {

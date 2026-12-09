@@ -299,6 +299,10 @@ globally attachable nor overridable per operation.
 - GIVEN a `kafkaProduce` route
 - WHEN the request's content type is neither `application/json` nor a `+json` type
 - THEN it SHALL be refused with `415`, and nothing SHALL reach the backend
+- AND the refusal SHALL say what the route accepts: "this route produces a JSON record, so it accepts
+  application/json (got "<media type>")", with `nothing` where the request named no content type
+- AND a request with an empty body SHALL be refused `400` with "the request body is not acceptable
+  JSON: unexpected end of input"
 
 #### Scenario: The body does not parse
 
@@ -592,10 +596,23 @@ any request-side value other than `none` SHALL be refused.
 - THEN it SHALL be accepted
 - AND the gateway SHALL serve the route with no transform
 
-#### Scenario: Operation validation carries keys the gateways do not read
+### Requirement: The validate vocabulary holds only keys a gateway applies
 
-- GIVEN an operation-scoped `validate` unit carrying `maxConcurrent`, `onSaturated` or `logEvents`
-- WHEN the document is validated and activated
-- THEN the value SHALL be accepted, as it is at route level
-- AND the operation SHALL be served, because neither gateway applies those keys: the operation's
-  behaviour is what its other keys say
+A `validate` unit, at route or operation level, SHALL accept only the keys a gateway reads: `request`,
+`response`, `downgradeReason`, `headers`, `body`, `always`, and `sample`. The three keys
+`maxConcurrent`, `onSaturated` and `logEvents` were removed because neither gateway read them, and a
+key that is accepted and ignored tells an owner a limit is in force when it is not.
+
+#### Scenario: A removed validate key is refused
+
+- GIVEN an operation-scoped or route-level `validate` unit carrying `maxConcurrent`, `onSaturated` or
+  `logEvents`
+- WHEN the unit is written or validated
+- THEN it SHALL be refused naming the key as unknown, and the configuration document SHALL never carry it
+
+#### Scenario: A stored removed key is stripped on upgrade
+
+- GIVEN a stored `validate` unit, route-level or operation-scoped, carrying one of those keys
+- WHEN the control plane starts the schema migration that removed them
+- THEN the key SHALL be removed from the stored unit, and the route SHALL keep being served, so that
+  upgrading does not drop a route from the configuration document

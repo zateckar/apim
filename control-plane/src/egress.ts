@@ -82,15 +82,11 @@ export const DEFAULT_XML_LIMITS: XmlLimits = {
 export interface ValidationCeilings {
   maxBodyBytes: number;
   minSampleRate: number;
-  maxConcurrent: number;
-  maxIncludeBodyExcerptBytes: number;
 }
 
 export const DEFAULT_VALIDATION_CEILINGS: ValidationCeilings = {
   maxBodyBytes: 8 * 1024 * 1024,
   minSampleRate: 0.01,
-  maxConcurrent: 8,
-  maxIncludeBodyExcerptBytes: 0,
 };
 
 /** A vetted token issuer. `issuerRef` in policy resolves to exactly one of these. */

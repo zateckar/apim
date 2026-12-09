@@ -384,6 +384,19 @@ export function readIntegrations(path: string): Integrations {
   // The ceilings are admin config with safe defaults rather than required keys, so an existing v1
   // or v2 integrations file keeps working.
   parsed.xml = { ...DEFAULT_XML_LIMITS, ...(parsed.xml ?? {}) };
+  // Retired with the two operation-level `validate` keys they clamped (no gateway read either one).
+  // Refused rather than ignored, for the reason egressAllowlist is refused above: a ceiling an
+  // operator believes is in force and is not is the failure to prevent.
+  const retiredCeilings = ["maxConcurrent", "maxIncludeBodyExcerptBytes"].filter(
+    (key) => (parsed.validationCeilings as Record<string, unknown> | undefined)?.[key] !== undefined,
+  );
+  if (retiredCeilings.length > 0) {
+    throw new Error(
+      `${path}: validationCeilings.${retiredCeilings.join(", validationCeilings.")} ` +
+        `${retiredCeilings.length === 1 ? "is" : "are"} retired. No gateway enforces ${retiredCeilings.length === 1 ? "it" : "them"}; ` +
+        "remove the key. See openspec/specs/api-policy-controls.",
+    );
+  }
   parsed.validationCeilings = { ...DEFAULT_VALIDATION_CEILINGS, ...(parsed.validationCeilings ?? {}) };
   parsed.tlsExceptionMaxDays = parsed.tlsExceptionMaxDays ?? DEFAULT_TLS_EXCEPTION_MAX_DAYS;
   // A dangling reference is a boot failure naming both the ref and where it is used: a policy

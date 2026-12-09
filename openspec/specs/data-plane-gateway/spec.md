@@ -245,6 +245,9 @@ A configuration SHALL NOT be activated unless everything it needs is already hel
   `breakers` (the backends that are not closed, and no others), `responseCache`, and `process` with
   `pid`, `rssBytes`, `cpuUserMs`, `cpuSystemMs`, `uptimeSec` (from startup), `inFlight`,
   `peakInFlight` and `served`
+- AND `served` SHALL count every request the gateway answered, whatever telemetry is set to, while
+  `requestsTotal` SHALL count only the requests telemetry records, so it is zero with telemetry
+  switched off
 - AND a field with no counterpart in this runtime (the Bun heap and DNS cache, the concurrency gauge,
   the artifact cache) SHALL be absent rather than reported as zero
 
@@ -401,6 +404,12 @@ unvalidated as well, since validation has no schema without an operation.
 - WHEN a REST route meets an undeclared path
 - THEN it SHALL refuse too, so that "this API declares what it serves" holds for every variant
   rather than three of the four
+- AND each refusal SHALL say what was not declared, in its variant's terms: `"<METHOD> <path>" is not
+  an operation this API declares` (`404`) for REST, `"<selector>" is not an operation this API
+  declares` (`404`) for MCP and A2A, and `the envelope body element <name> is not an operation of this
+  API` (`400`) for SOAP
+- AND a method other than `POST` on an A2A route SHALL be refused `405` "this a2a route accepts POST",
+  unless it is the agent card's `GET`
 
 ### Requirement: Forward to the backend by concatenation
 
@@ -488,7 +497,9 @@ the backend reads is the gateway's.
 - THEN windows SHALL be **fixed**, aligned to `periodSec` from the UTC epoch, so "when does my
   limit reset" is answerable without explaining a sliding window
 - AND the `calls + 1`-th request in a window SHALL be rejected with the limit, the remaining count,
-  the reset time and a `Retry-After` of at least one second
+  the reset time and a `Retry-After` of at least one second, and its detail SHALL state the allowance
+  ("rate limit of N calls per Ps exceeded for this subscription", or "for this operation" for an
+  operation's own limit)
 - AND the counter SHALL be per instance, uncoordinated, unpersisted and unreported, so an instance
   enforces correctly on its first request after boot
 - AND the fleet ceiling SHALL therefore be `calls × instances`, which the portal states rather than
@@ -649,9 +660,11 @@ validate any response rather than whether it will validate this one.
 
 #### Scenario: Nothing on the response side needs the body
 
-- GIVEN a caller that sent an `Accept-Encoding`
+- GIVEN a caller that sent a non-empty `Accept-Encoding`
 - AND a route with response validation disabled, no response transform, no cache unit applying to
-  this request, a `kind` that is neither `mcp` nor `a2a`, and no `passthrough.sse`
+  this request, a `kind` that is neither `mcp` nor `a2a`, no `passthrough.sse`, and no access-log
+  body capture window open for the route (a captured body has to be read, so it is treated as one
+  that needs the body)
 - WHEN the request is forwarded
 - THEN the caller's `Accept-Encoding` SHALL be forwarded unchanged
 - AND the response body SHALL NOT be decoded, so the bytes the backend produced are the bytes the
@@ -663,12 +676,16 @@ validate any response rather than whether it will validate this one.
 
 #### Scenario: The caller negotiated no encoding
 
-- GIVEN a request with no `Accept-Encoding`
-- WHEN it is forwarded
-- THEN the response SHALL be delivered decoded, exactly as it was before this requirement existed
+- GIVEN a request with no `Accept-Encoding`, or an empty one
+- WHEN it is forwarded, whatever the route's response side needs
+- THEN its `Accept-Encoding` SHALL be set to `identity` on the backend request
+- AND the response SHALL be delivered decoded, exactly as it was before this requirement existed,
+  with `Content-Encoding` and `Content-Length` removed because they no longer describe the body
 - AND the reason SHALL be that the runtime supplies an `Accept-Encoding` of its own when a request
   carries none, so a caller that asked for nothing could otherwise be handed an encoding it never
   agreed to — and by the time that is visible, the chance to decode it has gone
+- AND a compressed body SHALL be decoded as it streams, so a body that inflates past the route's
+  body cap ends with an error rather than a shortened answer
 
 #### Scenario: Something on the response side needs the body
 
@@ -715,7 +732,8 @@ whoever sent the request — and it is the default unless the process says other
 
 - GIVEN a route that reads its request body for structure checks, validation or operation selection
 - WHEN the request body cannot fit in the shared body-buffer budget
-- THEN the gateway SHALL refuse it with `503` before forwarding
+- THEN the gateway SHALL refuse it with `503` before forwarding, saying the body-buffer ceiling was
+  reached so the request was shed before it could be inspected, with `Retry-After: 1`
 - AND a request that fits SHALL keep its retained bytes charged through retries
 - AND a queued warning sample SHALL remain charged until validated or dropped
 - AND a body interrupted while being read SHALL be distinguished from a body that exceeds its cap
@@ -755,8 +773,8 @@ whoever sent the request — and it is the default unless the process says other
 
 #### Scenario: Concurrency ceilings are reached
 
-- GIVEN the `maxConcurrentRequests`, `maxConcurrentUpgrades`, `validatePoolSize`,
-  `validateQueueDepth` or `blockingBufferBudgetBytes` setting
+- GIVEN the `maxConcurrentRequests`, `maxConcurrentUpgrades`, `validatePoolSize` or
+  `blockingBufferBudgetBytes` setting
 - WHEN one is reached
 - THEN the excess SHALL be refused or shed with a stated status, and counted
 - AND a validation sample that does not fit SHALL be counted rather than allowed to hold memory
@@ -833,7 +851,8 @@ whoever sent the request — and it is the default unless the process says other
 - GIVEN a `validate` unit in enforcing mode and a body that does not match the schema
 - WHEN the request arrives
 - THEN it SHALL be refused, with the failure described in the problem document
-- AND the excerpt included SHALL be bounded by `maxIncludeBodyExcerptBytes`
+- AND the validation log record SHALL NOT include the payload, so a log line never carries the body
+  that failed validation
 
 #### Scenario: A route validates in warning mode
 
@@ -845,6 +864,8 @@ whoever sent the request — and it is the default unless the process says other
 - AND a body the gateway did not otherwise buffer SHALL be streamed to the backend as it arrives,
   with the copy read beside it and charged to the body-buffer budget; with no budget left the
   sample SHALL be dropped and counted, never the request
+- AND a cache miss whose body is too large to inspect SHALL be passed through to the caller unstored,
+  and counted as a sample dropped, as a sample the budget refused is (`response.ts`)
 - AND a body over the cap SHALL be refused `413` exactly as in enforcing mode, and SHALL NOT reach
   the backend as an empty body
 

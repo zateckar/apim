@@ -228,9 +228,9 @@ what is in flight.
 
 - GIVEN an instance serving traffic
 - WHEN it activates a document whose settings differ
-- THEN the concurrency gate, the stream registry, the response cache, the validation pool and
-  queue, the blocking-validation budget, the artifact cache, the telemetry bounds, the JWKS
-  refetch floor and the `Server-Timing` disclosure SHALL all take the new values
+- THEN the concurrency gate, the stream registry, the response cache, the validation pool, the
+  blocking-validation budget, the telemetry bounds, the JWKS refetch floor and the `Server-Timing`
+  disclosure SHALL all take the new values
 - AND no request in flight SHALL be disturbed
 
 #### Scenario: A ceiling is lowered below what is currently in use
@@ -329,6 +329,21 @@ warning and not a value that is read.
 - AND the value SHALL NOT be read, because honouring it would keep a fleet's configuration in N
   places and ignoring it would quietly *lower* an estate whose compose file set a limit above the
   code default
+
+#### Scenario: A container still sets a removed variable
+
+- GIVEN `VALIDATE_QUEUE_DEPTH` or `ARTIFACT_CACHE_MAX_BYTES` is set and non-empty, the two settings
+  having been removed from the table because no gateway read them
+- WHEN the gateway starts
+- THEN it SHALL refuse to start, naming the variable and saying it is removed
+- AND the message SHALL NOT name a replacement, because none exists: the variable SHALL be removed
+  from the container
+
+#### Scenario: A stored override for a removed setting is not kept
+
+- GIVEN a `gateway_setting` row whose key is `validateQueueDepth` or `artifactCacheMaxBytes`
+- WHEN the control plane migrates to the schema that removed them
+- THEN the row SHALL be deleted, and a write naming either key SHALL be refused as not a gateway setting
 
 ### Requirement: Set the fleet's settings on one screen
 

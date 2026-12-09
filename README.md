@@ -598,6 +598,15 @@ were refused yesterday are accepted today unless you say otherwise. In this orde
    for that name too. The migration ships one for the compose service name, which is the only one
    the platform can guess.
 
+**Removed in the release after 1.4.1: two gateway settings and three `validate` keys.** Nothing
+reads `VALIDATE_QUEUE_DEPTH` or `ARTIFACT_CACHE_MAX_BYTES` any longer, so they have no replacement.
+A gateway whose environment still sets either refuses to start and names it: remove it from the
+compose file and roll the gateway. A stored override for either is deleted by the migration.
+`maxConcurrent`, `onSaturated` and `logEvents` on a `validate` unit were read by neither gateway, so
+the migration strips them from stored policies and no route changes behaviour. An
+`INTEGRATIONS_FILE` that still declares `validationCeilings.maxConcurrent` or
+`maxIncludeBodyExcerptBytes` is refused at boot; delete those keys.
+
 No gateway change and no document version bump: a blocked route is one the control plane leaves out
 of the configuration, so the fleet needs nothing new to enforce it.
 

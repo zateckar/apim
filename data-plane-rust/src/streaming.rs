@@ -1,4 +1,4 @@
-use crate::{Body, BoxError, Charge, full, strip_hops};
+use crate::{Body, BoxError, Charge, full};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::{
@@ -77,18 +77,20 @@ impl StreamRule {
         Ok(rule)
     }
 
+    /// Takes the instance's slot and then the route's, as Bun's `StreamRegistry.admit` (stream.ts)
+    /// checks them, and says which one refused.
     pub fn reserve(
         &self,
         total: &Arc<AtomicUsize>,
         cap: usize,
         route: &Arc<AtomicUsize>,
-    ) -> Option<Slots> {
-        let total = Charge::new(total, 1, cap)?;
+    ) -> Result<Slots, Ceiling> {
+        let total = Charge::new(total, 1, cap).ok_or(Ceiling::Instance)?;
         let route = match self.max_concurrent_connections {
-            Some(limit) => Some(Charge::new(route, 1, limit)?),
+            Some(limit) => Some(Charge::new(route, 1, limit).ok_or(Ceiling::Route)?),
             None => None,
         };
-        Some(Slots {
+        Ok(Slots {
             _total: total,
             _route: route,
         })
@@ -104,6 +106,38 @@ impl StreamRule {
 pub struct Slots {
     _total: Charge,
     _route: Option<Charge>,
+}
+
+/// Which ceiling refused a stream or an upgrade. Bun names the two apart (`pipeline/response.ts`,
+/// `upstream.ts`) because which one fired is the whole diagnosis: one says buy more instances, the other
+/// says raise this route's limit (plan [R3-09]).
+#[derive(Clone, Copy)]
+pub enum Ceiling {
+    Route,
+    Instance,
+}
+
+impl Ceiling {
+    /// The outcome the access line and the counters carry (`shared/telemetry.ts`).
+    pub fn outcome(self) -> &'static str {
+        match self {
+            Self::Route => "upgrade-rejected",
+            Self::Instance => "upgrade-saturated",
+        }
+    }
+
+    /// Bun's answer: a 503 in the route's error format, saying which ceiling, and when to come back.
+    pub fn refusal(self, errors: &crate::rpc::Errors<'_>) -> Response<Body> {
+        let message = match self {
+            Self::Route => "this route is at its concurrent-connection ceiling",
+            Self::Instance => "this gateway instance is at its concurrent-stream ceiling",
+        };
+        let mut reply = errors.problem(StatusCode::SERVICE_UNAVAILABLE, message);
+        reply
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        reply
+    }
 }
 
 #[derive(Default)]
@@ -302,50 +336,86 @@ impl Upgrade {
         }
     }
 
-    pub fn response(self, mut response: Response<Incoming>) -> Option<(Response<Body>, Tunnel)> {
+    /// The 101 the client is answered with, before the backend is contacted (Bun's `server.upgrade`,
+    /// server.ts: "all that is left is the 101"). Its accept key is derived from the client's own nonce,
+    /// because the backend's answer does not exist yet; what the backend answers is checked against
+    /// `Expectation` once it arrives, and a refusal closes the client rather than changing the 101.
+    pub fn switch(self) -> (Response<Body>, OnUpgrade, Expectation) {
         let accept = derive_accept_key(self.key.as_bytes());
+        let mut response = Response::new(full(Bytes::new()));
+        *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+        upgrade_headers(response.headers_mut());
+        response.headers_mut().insert(
+            ACCEPT,
+            HeaderValue::from_str(&accept).expect("a base64 accept key is a header value"),
+        );
+        (
+            response,
+            self.client,
+            Expectation {
+                accept,
+                protocols: self.protocols,
+            },
+        )
+    }
+}
+
+/// What a backend's answer to the upgrade must say for the tunnel to open: the accept key of the
+/// client's nonce, no extensions, and a protocol only if the client offered it.
+pub struct Expectation {
+    accept: String,
+    protocols: Vec<HeaderValue>,
+}
+
+impl Expectation {
+    fn accepts(&self, response: &Response<Incoming>) -> bool {
         if response.status() != StatusCode::SWITCHING_PROTOCOLS
             || !is_websocket(response.headers())
             || response.headers().contains_key(EXTENSIONS)
-            || single(response.headers(), ACCEPT)?.as_bytes() != accept.as_bytes()
+            || single(response.headers(), ACCEPT)
+                .is_none_or(|value| value.as_bytes() != self.accept.as_bytes())
         {
-            return None;
+            return false;
         }
-        let protocol = if response.headers().contains_key(PROTOCOL) {
-            let selected = single(response.headers(), PROTOCOL)?;
-            let token = selected.to_str().ok()?;
-            if !self
-                .protocols
-                .iter()
-                .filter_map(|value| value.to_str().ok())
-                .flat_map(|value| value.split(','))
-                .any(|offered| offered.trim() == token)
-            {
-                return None;
-            }
-            Some(selected.clone())
-        } else {
-            None
-        };
-        let backend = upgrade::on(&mut response);
-        let (mut parts, _) = response.into_parts();
-        strip_hops(&mut parts.headers);
-        parts.headers.remove(header::CONTENT_LENGTH);
-        parts
-            .headers
-            .insert(ACCEPT, HeaderValue::from_str(&accept).ok()?);
-        if let Some(protocol) = protocol {
-            parts.headers.insert(PROTOCOL, protocol);
+        match single(response.headers(), PROTOCOL) {
+            None => !response.headers().contains_key(PROTOCOL),
+            Some(selected) => selected.to_str().is_ok_and(|token| {
+                self.protocols
+                    .iter()
+                    .filter_map(|value| value.to_str().ok())
+                    .flat_map(|value| value.split(','))
+                    .any(|offered| offered.trim() == token)
+            }),
         }
-        upgrade_headers(&mut parts.headers);
-        Some((
-            Response::from_parts(parts, full(Bytes::new())),
-            Tunnel {
-                client: self.client,
-                backend,
-            },
-        ))
     }
+}
+
+/// The backend side of a WebSocket: the upgraded connection to the backend, once its answer was
+/// accepted. `response` is `None` when the backend could not be reached or failed the request, and
+/// any refusal is the reason `"backend"` (Bun's `finish("backend")`, closing with 1000).
+pub async fn upgraded_backend(
+    response: Option<Response<Incoming>>,
+    expectation: &Expectation,
+) -> Result<Socket, &'static str> {
+    let mut response = response.ok_or("backend")?;
+    if !expectation.accepts(&response) {
+        return Err("backend");
+    }
+    let upgraded = upgrade::on(&mut response).await.map_err(|_| "backend")?;
+    Ok(WebSocketStream::from_raw_socket(
+        TokioIo::new(upgraded),
+        Role::Client,
+        Some(socket_config()),
+    )
+    .await)
+}
+
+fn socket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .write_buffer_size(0)
+        .max_write_buffer_size(MAX_WS_MESSAGE + 1024)
+        .max_message_size(Some(MAX_WS_MESSAGE))
+        .max_frame_size(Some(MAX_WS_MESSAGE))
 }
 
 fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a HeaderValue> {
@@ -369,47 +439,129 @@ fn upgrade_headers(headers: &mut HeaderMap) {
     headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
 }
 
-pub struct Tunnel {
-    client: OnUpgrade,
-    backend: OnUpgrade,
-}
-
 type Socket = WebSocketStream<TokioIo<Upgraded>>;
 
+/// The backend's side of the upgrade, from the request to the upgraded connection; it resolves to the
+/// socket, or to the reason the backend never opened (`"backend"`).
+pub type BackendUpgrade = Pin<Box<dyn Future<Output = Result<Socket, &'static str>> + Send>>;
+
+/// Client messages held while the backend has not answered yet, as Bun's bridge holds them
+/// (data-plane/src/stream.ts, `fromClient`): at most this many, and this many bytes.
+const MAX_PENDING_MESSAGES: usize = 32;
+const MAX_PENDING_BYTES: usize = 1024 * 1024;
+
+pub struct Tunnel {
+    client: OnUpgrade,
+    backend: BackendUpgrade,
+    /// The route's deadline for the backend to open (`timeoutMs`): a backend that has not answered by
+    /// then closes the client with 1011 `backend-timeout` (stream.ts, `handshakeTimer`).
+    handshake: Duration,
+}
+
 impl Tunnel {
+    pub fn new(client: OnUpgrade, backend: BackendUpgrade, handshake: Duration) -> Self {
+        Self {
+            client,
+            backend,
+            handshake,
+        }
+    }
+
     pub async fn run(
         self,
         rule: StreamRule,
         access: watch::Receiver<Access>,
         subscription: Option<String>,
     ) -> TunnelSummary {
-        let Ok(Ok((client, backend))) = timeout(Duration::from_secs(10), async {
-            tokio::try_join!(self.client, self.backend)
-        })
-        .await
-        else {
+        let Ok(Ok(client)) = timeout(Duration::from_secs(10), self.client).await else {
             return TunnelSummary {
                 reason: "handshake-failed",
                 bytes_in: 0,
                 bytes_out: 0,
             };
         };
-        let config = WebSocketConfig::default()
-            .write_buffer_size(0)
-            .max_write_buffer_size(MAX_WS_MESSAGE + 1024)
-            .max_message_size(Some(MAX_WS_MESSAGE))
-            .max_frame_size(Some(MAX_WS_MESSAGE));
-        let client =
-            WebSocketStream::from_raw_socket(TokioIo::new(client), Role::Server, Some(config))
-                .await;
-        let backend =
-            WebSocketStream::from_raw_socket(TokioIo::new(backend), Role::Client, Some(config))
-                .await;
-        let (mut client_tx, client_rx) = client.split();
-        let (mut backend_tx, backend_rx) = backend.split();
+        let client = WebSocketStream::from_raw_socket(
+            TokioIo::new(client),
+            Role::Server,
+            Some(socket_config()),
+        )
+        .await;
+        let (mut client_tx, mut client_rx) = client.split();
         let remaining = AtomicU64::new(rule.budget());
         let bytes_in = AtomicUsize::new(0);
         let bytes_out = AtomicUsize::new(0);
+
+        // Until the backend has answered, the client's messages wait here in order, and a backend that
+        // refuses or stalls closes the client. Bun opens the backend after its 101 and closes the client
+        // with `backend-timeout` (1011) on a stall, or `backend` (1000) on a refusal.
+        let mut backend = self.backend;
+        let handshake = sleep(self.handshake);
+        tokio::pin!(handshake);
+        let mut held: Vec<Message> = Vec::new();
+        let mut held_bytes = 0usize;
+        let socket = loop {
+            tokio::select! {
+                outcome = &mut backend => break outcome,
+                _ = &mut handshake => break Err("backend-timeout"),
+                message = client_rx.next() => {
+                    let Some(Ok(message)) = message else {
+                        return TunnelSummary { reason: "peer", bytes_in: bytes_in.load(Relaxed), bytes_out: 0 };
+                    };
+                    if matches!(message, Message::Ping(_) | Message::Pong(_)) {
+                        continue;
+                    }
+                    if matches!(message, Message::Close(_)) {
+                        return TunnelSummary { reason: "peer", bytes_in: bytes_in.load(Relaxed), bytes_out: 0 };
+                    }
+                    let length = message.len();
+                    bytes_in.fetch_add(length, Relaxed);
+                    if remaining
+                        .try_update(Relaxed, Relaxed, |left| left.checked_sub(length as u64))
+                        .is_err()
+                    {
+                        close_client(&mut client_tx, CloseCode::Normal, "byte-budget").await;
+                        return TunnelSummary { reason: "byte-budget", bytes_in: bytes_in.load(Relaxed), bytes_out: 0 };
+                    }
+                    if held.len() >= MAX_PENDING_MESSAGES || held_bytes + length > MAX_PENDING_BYTES {
+                        close_client(&mut client_tx, CloseCode::Again, "backpressure").await;
+                        return TunnelSummary { reason: "backpressure", bytes_in: bytes_in.load(Relaxed), bytes_out: 0 };
+                    }
+                    held_bytes += length;
+                    held.push(message);
+                }
+            }
+        };
+        let backend = match socket {
+            Ok(socket) => socket,
+            Err(reason) => {
+                // Bun: a stalled handshake is 1011 `backend-timeout`; a refused one closes 1000 `backend`.
+                let code = if reason == "backend-timeout" {
+                    CloseCode::Error
+                } else {
+                    CloseCode::Normal
+                };
+                close_client(&mut client_tx, code, reason).await;
+                return TunnelSummary {
+                    reason,
+                    bytes_in: bytes_in.load(Relaxed),
+                    bytes_out: 0,
+                };
+            }
+        };
+        let (mut backend_tx, backend_rx) = backend.split();
+        for message in held {
+            if !matches!(
+                timeout(Duration::from_secs(10), backend_tx.send(message)).await,
+                Ok(Ok(()))
+            ) {
+                close_client(&mut client_tx, CloseCode::Normal, "backend").await;
+                return TunnelSummary {
+                    reason: "backend",
+                    bytes_in: bytes_in.load(Relaxed),
+                    bytes_out: 0,
+                };
+            }
+        }
         let (activity, idle) = watch::channel(Instant::now());
         let reason = tokio::select! {
             reason = closed(access, subscription) => reason,
@@ -453,6 +605,23 @@ impl Tunnel {
         .await;
         summary
     }
+}
+
+/// Closes the client before the tunnel has opened: the close Bun's bridge sends for the same reason.
+async fn close_client(
+    client_tx: &mut SplitSink<Socket, Message>,
+    code: CloseCode,
+    reason: &'static str,
+) {
+    let frame = CloseFrame {
+        code,
+        reason: reason.into(),
+    };
+    let _ = timeout(
+        Duration::from_secs(1),
+        client_tx.send(Message::Close(Some(frame))),
+    )
+    .await;
 }
 
 async fn forward(

@@ -1,17 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { constants, generateKeyPairSync, sign } from "node:crypto";
-import {
-  makeCp,
-  makeDp,
-  poll,
-  publishApi,
-  serveCp,
-  setFleetSettings,
-  startBackend,
-  type TestCp,
-} from "./helpers.ts";
-import type { DpConfig } from "../data-plane/src/server.ts";
-import type { DataPlane } from "../data-plane/src/server.ts";
+import { makeCp, poll, publishApi, setFleetSettings, startBackend, type TestCp } from "./helpers.ts";
 import type { Integrations } from "../control-plane/src/egress.ts";
 import { decodeJwt, JwksCache, verifyJwtSignature } from "../shared/jwt.ts";
 import { FIXTURE_DEAD, FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
@@ -19,11 +8,11 @@ import { FIXTURE_DEAD, FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtur
 /**
  * Goal 3: the rest of design section 5's vocabulary, end to end.
  *
- * Most of what these units do to a request is decided by the gateway, and that is tested in
+ * What these units do to a request is decided by the gateway, and that is tested in
  * `data-plane-rust/src/tests/policies.rs` against the documents written at the bottom of this file.
  * What remains here is the control plane's half: what it refuses at write, what it lints, and what a
- * unit does to the document it is written into. A few gateway cases still run through the Bun gateway
- * because their Rust replacement is a parity ignore (named at each one); they go when that ignore does.
+ * unit does to the document it is written into. Each gateway case that ran through the Bun gateway is
+ * noted below where it was, with the Rust test that replaced it.
  */
 
 const SPEC = {
@@ -45,7 +34,6 @@ const SPEC = {
 };
 
 let cp: TestCp;
-let seq = 0;
 
 function integrationsWith(extra: Partial<Integrations>): Integrations {
   return { denyCidrs: ["169.254.0.0/16"], ...extra } as Integrations;
@@ -61,60 +49,6 @@ beforeEach(() => {
 afterEach(() => {
   cp.close();
 });
-
-interface World {
-  dp: DataPlane;
-  key: string;
-  basePath: string;
-  backend: ReturnType<typeof startBackend>;
-  stop: () => void;
-}
-
-/**
- * A published API served by a gateway through the Bun data plane. Only the cases still listed as parity
- * holds below use it; every other gateway case has moved to Rust.
- */
-async function world(
-  policy: Record<string, unknown>,
-  options: {
-    respondWith?: (req: Request) => Response | Promise<Response>;
-    dp?: Partial<DpConfig>;
-    kind?: "rest" | "soap";
-    spec?: unknown;
-    /** A path on the backend URL itself, for a backend mounted below its origin. */
-    backendPath?: string;
-  } = {},
-): Promise<World> {
-  const basePath = `/p-${++seq}`;
-  const backend = startBackend(options.respondWith ?? (() => Response.json({ ok: true })));
-  const cpServer = serveCp(cp);
-  const api = await publishApi(cp, {
-    backendUrl: backend.url + (options.backendPath ?? ""),
-    basePath,
-    kind: options.kind,
-    spec: options.spec ?? SPEC,
-    policy: { rewrite: { stripBasePath: true }, ...policy },
-  });
-  const dp = makeDp(cpServer.url, cp.token, cp.dir, { name: `p-${seq}`, ...options.dp });
-  await dp.start();
-  if (!dp.client.table) throw new Error(`did not activate: ${dp.client.activationBlocked}`);
-  return {
-    dp,
-    key: api.key!,
-    // The published path, not the one asked for: the domain is the first segment of every address.
-    basePath: api.basePath,
-    backend,
-    stop: () => {
-      dp.stop();
-      cpServer.stop();
-      backend.stop();
-    },
-  };
-}
-
-function get(w: World, path = "/orders", init: RequestInit = {}, ip = "127.0.0.1"): Promise<Response> {
-  return w.dp.fetchHttp(new Request(`http://gw${w.basePath}${path}`, init), ip);
-}
 
 // --------------------------------------------------------------------------- auth.basic
 
@@ -186,31 +120,15 @@ describe("auth.mtls", () => {
 // --------------------------------------------------------------------------- cache
 
 describe("cache", () => {
-  // Ported to policies.rs: a_miss_too_large_to_inspect_streams_whole_and_is_not_stored, and
-  // a_policy_change_empties_the_response_cache (the config change that empties the cache). The
-  // "budget exhausted" variant of the capped miss is BUN-ONLY and is not ported: the Bun gateway resized
-  // its body budget under the response, but the Rust response cache captures against its own body cap
-  // (data-plane-rust/src/cache.rs, `body_cap`), not the body admission budget, so exhausting that budget
-  // changes nothing the cache does. The uncapped assertion waits on the parity ignore at policies.rs
-  // a_miss_too_large_to_inspect_is_counted_as_a_sample_drop.
-  test("streams a cache miss whole when inspection is capped", async () => {
-    const payload = "0123456789abcdef".repeat(96 * 1024);
-    const maxBodyBytes = 128 * 1024;
-    const w = await world({ cache: { ttlSec: 60, maxBodyBytes } }, {
-      respondWith: () => new Response(payload),
-    });
-    try {
-      const response = await get(w);
-      expect(response.status).toBe(200);
-      expect(await response.text()).toBe(payload);
-      expect(w.dp.budget.inUse).toBe(0);
-      expect(w.dp.gate.inFlight).toBe(0);
-      expect(w.dp.cache.stats().entries).toBe(0);
-      expect(w.dp.counters.snapshot().sampleDropped).toBe(1);
-    } finally {
-      w.stop();
-    }
-  });
+  // BUN-ONLY, deleted: a capped cache miss streams whole and is not stored, with the sample counted
+  // dropped. Ported to policies.rs as a_miss_too_large_to_inspect_streams_whole_and_is_not_stored and
+  // a_miss_too_large_to_inspect_is_counted_as_a_sample_drop. Its "budget exhausted" variant is not
+  // ported either: the Bun gateway resized its body budget under the response, but the Rust response
+  // cache captures against its own body cap (data-plane-rust/src/cache.rs, `body_cap`), not the body
+  // admission budget, so exhausting that budget changes nothing the cache does.
+
+  // BUN-ONLY, deleted: a config change empties the cache. Ported to policies.rs as
+  // a_policy_change_empties_the_response_cache.
 
   test("varyBySubscription is off by default, which is exactly why it is linted", async () => {
     const backend = startBackend();
@@ -240,79 +158,20 @@ describe("cache", () => {
 
 // --------------------------------------------------------------------------- response compression
 
-describe("response compression", () => {
-  const PAYLOAD = JSON.stringify({ orders: Array.from({ length: 200 }, (_, i) => ({ id: i })) });
-
-  /** A backend that compresses when asked and says so, exactly as a real one would. */
-  const compressing = (req: Request) => {
-    const accepts = (req.headers.get("accept-encoding") ?? "").includes("gzip");
-    if (!accepts) {
-      return new Response(PAYLOAD, {
-        headers: { "content-type": "application/json", "content-length": String(PAYLOAD.length) },
-      });
-    }
-    const zipped = Bun.gzipSync(new TextEncoder().encode(PAYLOAD));
-    return new Response(zipped, {
-      headers: {
-        "content-type": "application/json",
-        "content-encoding": "gzip",
-        "content-length": String(zipped.byteLength),
-      },
-    });
-  };
-
-  // Ported to policies.rs: a_caller_that_negotiated_nothing_is_answered_decoded, and
-  // a_route_whose_response_the_gateway_reads_asks_the_origin_for_identity.
-  test("a body nothing has to read is forwarded in the encoding the backend chose", async () => {
-    const w = await world({}, { respondWith: compressing });
-    try {
-      const response = await get(w, "/orders", { headers: { "accept-encoding": "gzip" } });
-      expect(response.status).toBe(200);
-
-      // What the backend was asked for: the caller's own negotiation, forwarded.
-      expect(w.backend.requests.at(-1)!.headers["accept-encoding"]).toContain("gzip");
-
-      // What the caller receives: the bytes the backend produced, still compressed, with framing
-      // headers that describe them — and a `Vary`, so no intermediary hands this body to a caller
-      // that never asked for gzip. The Vary half is the parity ignore at policies.rs
-      // a_compressed_body_carries_accept_encoding_in_vary, so this case stays here until it passes.
-      expect(response.headers.get("content-encoding")).toBe("gzip");
-      expect(response.headers.get("vary")?.toLowerCase()).toContain("accept-encoding");
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      expect(bytes.byteLength).toBeLessThan(PAYLOAD.length);
-      expect(Number(response.headers.get("content-length"))).toBe(bytes.byteLength);
-      expect(new TextDecoder().decode(Bun.gunzipSync(bytes))).toBe(PAYLOAD);
-    } finally {
-      w.stop();
-    }
-  });
-});
+// BUN-ONLY, deleted: the three compression cases (forwarded in the backend's encoding with its Vary;
+// a caller that negotiated nothing is answered decoded; a route that reads the body asks for identity).
+// Ported to policies.rs as a_compressed_body_is_forwarded_in_the_encoding_the_origin_chose_with_its_vary,
+// a_compressed_body_carries_accept_encoding_in_vary, a_caller_that_negotiated_nothing_is_answered_decoded
+// and a_route_whose_response_the_gateway_reads_asks_the_origin_for_identity.
 
 // --------------------------------------------------------------------------- headers, rewrite and templates
 
-describe("headers, rewrite and templates", () => {
-  // The refusal and the no-backend-call are ported (policies.rs, a_path_the_definition_does_not_declare_is_refused_not_proxied).
-  // The wording is the parity ignore a_path_the_definition_does_not_declare_is_worded_as_bun_words_it, so this
-  // case stays here until that ignore passes.
-  test("a path the definition does not declare is refused, not proxied", async () => {
-    const w = await world({});
-    try {
-      // `/orders` is declared; `/order` and `/orders/x/y` are not, and neither is DELETE on either.
-      const response = await get(w, "/order");
-      expect(response.status).toBe(404);
-      expect(await response.text()).toContain("is not an operation this API declares");
-      expect((await get(w, "/orders/ord_1/history")).status).toBe(404);
-      expect((await get(w, "/orders", { method: "DELETE" })).status).toBe(404);
-      // Nothing reached the backend: the refusal is the gateway's, before the proxy step.
-      expect(w.backend.requests).toHaveLength(0);
-    } finally {
-      w.stop();
-    }
-  });
-
-  // BUN-ONLY, deleted: `stripBasePath: false` forwards the published path. Ported to policies.rs as
-  // strip_base_path_false_forwards_the_published_path.
-});
+// BUN-ONLY, deleted: an undeclared path is refused with a 404 before the proxy step, with the wording
+// "is not an operation this API declares". Ported to policies.rs as
+// a_path_the_definition_does_not_declare_is_refused_not_proxied and
+// a_path_the_definition_does_not_declare_is_worded_as_bun_words_it.
+// BUN-ONLY, deleted: stripBasePath: false forwards the published path. Ported to policies.rs as
+// strip_base_path_false_forwards_the_published_path.
 
 // --------------------------------------------------------------------------- backendAuth
 
@@ -361,63 +220,16 @@ describe("per-operation overrides", () => {
 // --------------------------------------------------------------------------- kafkaProduce
 
 describe("kafkaProduce", () => {
-  const PROXY_ANSWER = { error_code: 200, cluster_id: "c1", topic_name: "orders", partition_id: 0, offset: 42 };
-
-  function kafkaWorld(policy: Record<string, unknown> = {}) {
-    return world(
-      // No rewrite: the two are refused together, and world() would otherwise merge one in.
-      { rewrite: undefined, kafkaProduce: { clusterId: "c1" }, ...policy },
-      {
-        spec: KAFKA_SPEC,
-        backendPath: "/kafka",
-        respondWith: () => Response.json(PROXY_ANSWER, { status: 200, headers: { "x-proxy": "confluent" } }),
-      },
-    );
-  }
-
-  function post(w: World, path: string, body: string, contentType = "application/json") {
-    return get(w, path, { method: "POST", headers: { "content-type": contentType }, body });
-  }
-
-  // BUN-ONLY, deleted: the topic is encoded into the proxy's path and a +json body is sent as JSON. Ported to
-  // policies.rs as a_produce_is_a_v3_produce_and_the_proxys_answer_comes_back_unchanged and
-  // a_json_subtype_is_sent_to_the_proxy_as_plain_json.
-
-  test("a body that is not JSON is 415, and one that does not parse is 400", async () => {
-    // The route's content-type allowlist is widened and schema validation is off, so the refusal is
-    // the unit's own rather than step 3's or the definition's (which declares only JSON). The detail
-    // sentences are the parity ignore a_kafka_refusal_names_what_it_wants, so this case stays here.
-    const w = await kafkaWorld({
-      validate: {
-        request: "disabled",
-        downgradeReason: "this test is about the unit's own refusals, not about the schema",
-        always: { contentType: ["application/json", "application/*+json", "text/plain"] },
-      },
-    });
-    try {
-      const text = await post(w, "/topics/orders", "hello", "text/plain");
-      expect(text.status).toBe(415);
-      expect(text.headers.get("content-type")).toContain("application/problem+json");
-      expect((await text.json()).detail).toContain("accepts application/json");
-
-      const malformed = await post(w, "/topics/orders", '{"id":');
-      expect(malformed.status).toBe(400);
-
-      const empty = await post(w, "/topics/orders", "");
-      expect(empty.status).toBe(400);
-      expect((await empty.json()).detail).toContain("not acceptable JSON");
-
-      expect(w.backend.requests).toHaveLength(0);
-    } finally {
-      w.stop();
-    }
-  });
+  // BUN-ONLY, deleted: the topic is encoded into the proxy's path and a +json body is sent as JSON; a body
+  // that is not JSON is 415 and one that does not parse is 400; and an operation with no {topic} answers
+  // 500 at request time. Ported to policies.rs as a_produce_is_a_v3_produce_and_the_proxys_answer_comes_back_unchanged,
+  // a_json_subtype_is_sent_to_the_proxy_as_plain_json, a_body_that_is_not_json_is_415_and_one_that_does_not_parse_is_400,
+  // a_kafka_refusal_names_what_it_wants and an_operation_with_no_topic_is_refused_by_the_gateway_and_never_reaches_the_proxy.
+  // The 500 is no longer a state a gateway reaches: the control plane refuses that contract at write, below.
 
   // The contract's second operation has nowhere to take its topic from. The gateway would have to answer
   // 500 for it, so the control plane refuses the unit at write, naming the operation (api-policy-controls,
-  // "The contract has no topic"). The gateway's refusal of the same shape, at load, is policies.rs
-  // an_operation_with_no_topic_is_refused_by_the_gateway_and_never_reaches_the_proxy. The Bun case that
-  // expected a 500 at request time is BUN-ONLY and deleted with the Bun gateway.
+  // "The contract has no topic").
   test("a contract operation with no {topic} is refused when the kafkaProduce unit is written", async () => {
     const backend = startBackend();
     try {

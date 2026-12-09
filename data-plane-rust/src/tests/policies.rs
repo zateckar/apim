@@ -844,7 +844,6 @@ async fn a_miss_too_large_to_inspect_streams_whole_and_is_not_stored() {
 }
 
 #[tokio::test]
-#[ignore = "parity: an uninspectable response is not counted as a sample drop (data-plane-rust/src/exchange.rs:478-482 streams it with no counter; bun data-plane/src/pipeline/response.ts:181 counts it; test/policies.test.ts:725)"]
 async fn a_miss_too_large_to_inspect_is_counted_as_a_sample_drop() {
     let (plane, _backend, _) = estate(&[POLICIES]).await;
     let payload = "0123456789abcdef".repeat(96 * 1024);
@@ -972,11 +971,9 @@ async fn a_compressed_body_is_forwarded_in_the_encoding_the_origin_chose_with_it
     assert_eq!(gunzip(&answer.body), payload().as_bytes());
 }
 
-/// The `Vary` half of a carried-through encoding. Spec data-plane-gateway/spec.md:651 requires
-/// `Accept-Encoding` in `Vary`; bun adds it (data-plane/src/pipeline/response.ts:285-290), Rust does
-/// not add it on this path (data-plane-rust/src/main.rs, response assembly near 1040).
+/// The `Vary` half of a carried-through encoding (openspec data-plane-gateway, "Carry a compressed
+/// response through untouched"; Bun adds it in data-plane/src/pipeline/response.ts `backendHeaders`).
 #[tokio::test]
-#[ignore = "parity: a carried-through gzip body gets no Accept-Encoding in Vary (data-plane-rust/src/main.rs:1040-1043; bun data-plane/src/pipeline/response.ts:285-290; spec data-plane-gateway/spec.md:651)"]
 async fn a_compressed_body_carries_accept_encoding_in_vary() {
     let (plane, _backend, _) = estate(&[POLICIES]).await;
     let answer = plane
@@ -1099,11 +1096,10 @@ async fn a_path_the_definition_does_not_declare_is_refused_not_proxied() {
     assert!(to(&backend, "declared").is_empty());
 }
 
-/// The refusal's wording. Rust answers "Operation not found" (main.rs:1432, 1486, 1696) where bun
-/// says the path "is not an operation this API declares" (data-plane/src/pipeline/operation.ts:180).
-/// The status and the nothing-proxied half are asserted above; the words are not yet the same.
+/// The refusal's wording, as Bun words it (data-plane/src/pipeline/operation.ts:180): the method and the
+/// path the caller sent, "is not an operation this API declares". Every protocol says it, with its own
+/// subject: a path, a JSON-RPC selector, a SOAP body element.
 #[tokio::test]
-#[ignore = "parity: the undeclared-operation refusal says \"Operation not found\" (data-plane-rust/src/main.rs:1432) where bun says \"is not an operation this API declares\" (data-plane/src/pipeline/operation.ts:180; test/policies.test.ts:1023)"]
 async fn a_path_the_definition_does_not_declare_is_worded_as_bun_words_it() {
     let (plane, _backend, _) = estate(&[POLICIES]).await;
     let undeclared = plane.get("/declared/order", &[]).await;
@@ -1509,7 +1505,6 @@ async fn a_body_that_is_not_json_is_415_and_one_that_does_not_parse_is_400() {
 /// The 415's detail names what the route accepts. Bun says "accepts application/json"
 /// (data-plane/src/pipeline/upstream.ts:131); Rust answers a bare title (data-plane-rust/src/main.rs:1558-1561).
 #[tokio::test]
-#[ignore = "parity: kafka refusal details are bun's sentences (data-plane/src/pipeline/upstream.ts:131 \"accepts application/json\"; data-plane/src/pipeline/operation.ts:124 \"not acceptable JSON\") and Rust's titles only (data-plane-rust/src/main.rs:1558-1561, 1581); test/policies.test.ts:1474, 1292"]
 async fn a_kafka_refusal_names_what_it_wants() {
     let (plane, _backend, _) = estate(&[POLICIES]).await;
     let text_body = produce(

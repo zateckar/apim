@@ -163,6 +163,34 @@ impl Breaker {
         }
     }
 
+    /// Whether the breaker refuses a request now, read without taking a probe: the test a WebSocket's
+    /// backend is chosen by (`firstBackend` in data-plane/src/pipeline/proxy.ts, `state !== "open"`).
+    /// A WebSocket reports no outcome to the breaker, so nothing here settles anything.
+    pub fn refuses(&self) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return true;
+        };
+        match state.mode {
+            Mode::Open(since) => {
+                Instant::now().duration_since(since) < self.settings.open || state.in_flight != 0
+            }
+            Mode::Closed | Mode::HalfOpen => false,
+        }
+    }
+
+    /// How long until this breaker admits a probe again, while it refuses; `None` unless it is open.
+    /// Bun's `CircuitBreaker.reopensInMs`, which sets the Retry-After of a pool with nothing to try.
+    pub fn reopens_in(&self) -> Option<Duration> {
+        match self.state.lock().ok()?.mode {
+            Mode::Open(since) => Some(
+                self.settings
+                    .open
+                    .saturating_sub(Instant::now().duration_since(since)),
+            ),
+            Mode::Closed | Mode::HalfOpen => None,
+        }
+    }
+
     pub fn admit(&self) -> Option<Attempt<'_>> {
         let mut state = self.state.lock().ok()?;
         let now = Instant::now();

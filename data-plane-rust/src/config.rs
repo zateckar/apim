@@ -21,7 +21,7 @@ use crate::{
     subscription_limits::{
         Counters, Limit as SubscriberLimit, Limits as SubscriberLimits, WireQuota,
     },
-    telemetry::Telemetry,
+    telemetry::{Telemetry, ValidationTotals},
     transform::SoapTransform,
     validation::{SoapVersion, Validation, Xsd},
     warning::{Sampler, Sampling, Warnings},
@@ -30,7 +30,7 @@ use hyper::{
     HeaderMap, Method, Request, StatusCode, Uri,
     header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue},
 };
-use serde::{Deserialize, de::IgnoredAny};
+use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
@@ -113,9 +113,9 @@ pub struct Settings {
 
 impl Settings {
     /// The settings this gateway enforces, under the names the fleet gives them
-    /// (`shared/gateway-settings.ts`), for `/healthz`. A setting this build does not enforce is
-    /// left out rather than reported as in force: `validateQueueDepth` and `artifactCacheMaxBytes`
-    /// have no Rust counterpart yet (openspec data-plane-gateway, Gateway settings in force).
+    /// (`shared/gateway-settings.ts`), for `/healthz`. Every key the document's `settings` block
+    /// carries is in force here: the two the Bun gateway alone enforced were removed from the
+    /// table, so none is left out (openspec gateway-settings, "An instance reports what it is enforcing").
     pub fn in_force(&self) -> Value {
         json!({
             "maxConcurrentRequests": self.max_concurrent_requests,
@@ -475,15 +475,6 @@ struct OperationValidation {
     sample: Option<Sampling>,
     #[serde(default, rename = "downgradeReason")]
     _downgrade_reason: Option<String>,
-    // Accepted by shared/policy.ts and carried on the wire, and read by neither gateway: the route's
-    // `validate` ignores them too. They are named here so the operation is not refused for a key
-    // every other validate unit may carry (see the spec's "Operation validation carries no-op keys").
-    #[serde(default, rename = "maxConcurrent")]
-    _max_concurrent: Option<IgnoredAny>,
-    #[serde(default, rename = "onSaturated")]
-    _on_saturated: Option<IgnoredAny>,
-    #[serde(default, rename = "logEvents")]
-    _log_events: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -2182,6 +2173,10 @@ pub struct Control {
     counters: Arc<Counters>,
     cache: Option<SnapshotCache>,
     telemetry: Option<(Arc<Telemetry>, Arc<Warnings>)>,
+    /// The validation totals the last accepted poll reported. A poll sends only what was counted
+    /// after them, and they move only when the control plane has accepted the report (`Counters.lean`,
+    /// `Deltas`: the snapshot is taken back on acknowledgement, not on sending).
+    validation_acked: ValidationTotals,
     report_bytes: usize,
     report_windows: usize,
     /// The canonical text of the active document, verified — what a delta is applied to.
@@ -2230,6 +2225,7 @@ impl Control {
             counters: Arc::default(),
             cache: None,
             telemetry: None,
+            validation_acked: ValidationTotals::default(),
             report_bytes: 768 << 10,
             report_windows: default_telemetry_windows(),
             held: None,
@@ -2489,16 +2485,23 @@ impl Control {
         if !deltas.is_empty() {
             body["quota"] = json!({"deltas": &deltas});
         }
+        // The validation counters are reported as what was counted since the last accepted poll. They
+        // are taken back only when this report is accepted, after the round trip (below), so a count
+        // made during the poll is in the next report and none is lost or sent twice.
+        let mut validation_sent = None;
         let mut report = self.telemetry.as_ref().map(|(telemetry, warnings)| {
             let mut report = telemetry.report(
                 time::OffsetDateTime::now_utc(),
                 self.report_windows,
                 self.report_bytes,
             );
-            report.value["validation"] = telemetry.validation(
-                warnings.observed.load(std::sync::atomic::Ordering::Relaxed),
-                warnings.dropped.load(std::sync::atomic::Ordering::Relaxed),
+            let counted = telemetry.validation(
+                warnings.observed.load(std::sync::atomic::Ordering::Relaxed) as u64,
+                warnings.dropped.load(std::sync::atomic::Ordering::Relaxed) as u64,
             );
+            report.value["validation"] = serde_json::to_value(counted.since(self.validation_acked))
+                .expect("integer validation totals");
+            validation_sent = Some(counted);
             report
         });
         if let Some(report) = &mut report {
@@ -2524,6 +2527,11 @@ impl Control {
         // The control plane answered with a body: from here on a failure is a document refused.
         self.answered = true;
         let envelope: Envelope<'_> = serde_json::from_slice(&bytes).map_err(ControlError::retry)?;
+        // Accepted: what this report carried is taken back, and no more (Bun config-client.ts,
+        // `acknowledge(sentValidation)`).
+        if let Some(counted) = validation_sent {
+            self.validation_acked = counted;
+        }
         if let (Some((telemetry, _)), Some(report)) = (&self.telemetry, report) {
             telemetry.acknowledge(report, &envelope.accepted_windows);
         }

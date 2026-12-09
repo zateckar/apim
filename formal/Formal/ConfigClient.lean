@@ -9,6 +9,9 @@ for each:
 * `process k` — everything after the last `await` of send `k`'s poll: the synchronous tail that
   either activates the document (`this.table = this.tableFor(config)`), drops the table on a 401 or
   403 (`this.table = null`), or leaves it alone (`unchanged`, `blocked`, a transport error, a 413).
+  An accepted answer also takes back the validation counters its poll carried (`Counters.lean`,
+  `Deltas`; Rust `config.rs` `validation_acked`, Bun `config-client.ts` `acknowledge`); a refused
+  answer takes back nothing, so those counts are sent again.
 
 The timer calls `pollOnce` every interval whether or not the last one has returned, and a poll can
 outlast an interval: the fetch may take ten seconds and `blockerFor` fetches a new document's

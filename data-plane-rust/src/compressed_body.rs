@@ -1,5 +1,5 @@
 use crate::{
-    Charge, ChargedBytes, ContentEncoding, Failure,
+    BoxError, Charge, ChargedBytes, ContentEncoding, Failure,
     body_admission::{Budget, GROWTH_STEP, Patience, Phase, Priority, Reservation},
     input_length,
 };
@@ -7,7 +7,11 @@ use bytes::Bytes;
 use flate2::{Decompress, FlushDecompress, Status, write::MultiGzDecoder};
 use http_body_util::BodyExt;
 use hyper::body::Body;
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    pin::Pin,
+    task::{Context, Poll},
+};
 
 const INPUT_SLICE: usize = 16 << 10;
 // flate2 retains DEFLATE state, an output block and bounded gzip header fields.
@@ -275,6 +279,175 @@ fn decode_failure(pool: &Budget, error: io::Error) -> Failure {
         io::ErrorKind::FileTooLarge => Failure::Buffer,
         io::ErrorKind::OutOfMemory => pool.reject(Reservation::GzipOutput),
         _ => Failure::Encoding,
+    }
+}
+
+/// A compressed answer to a caller that negotiated no encoding, decoded as it streams. The Bun
+/// runtime decodes such an answer without being asked (`decompress` is left at its default when
+/// `mayCarryEncoding` is false, data-plane/src/pipeline/proxy.ts), so the caller gets the bytes the
+/// origin meant. Decoded output is held to the route's body cap, as every forwarded body is
+/// (rust-gateway-qualification, "forward data incrementally while enforcing the configured request
+/// byte cap"): a body that inflates past it ends with an error, not with a quietly shortened answer.
+pub struct DecodedDownload {
+    body: hyper::body::Incoming,
+    decoder: Option<StreamDecoder>,
+    cap: usize,
+    produced: usize,
+}
+
+enum StreamDecoder {
+    Gzip(flate2::write::MultiGzDecoder<Vec<u8>>),
+    Deflate(flate2::write::ZlibDecoder<Vec<u8>>),
+    // Boxed: the brotli state is far larger than the other decoders (clippy large_enum_variant).
+    Brotli(Box<brotli_decompressor::DecompressorWriter<Vec<u8>>>),
+    Zstd(zstd::stream::write::Decoder<'static, Vec<u8>>),
+}
+
+impl StreamDecoder {
+    fn new(coding: ContentEncoding) -> Result<Self, Failure> {
+        Ok(match coding {
+            ContentEncoding::Gzip => Self::Gzip(flate2::write::MultiGzDecoder::new(Vec::new())),
+            ContentEncoding::Deflate => Self::Deflate(flate2::write::ZlibDecoder::new(Vec::new())),
+            ContentEncoding::Brotli => Self::Brotli(Box::new(
+                brotli_decompressor::DecompressorWriter::new(Vec::new(), 4096),
+            )),
+            ContentEncoding::Zstd => {
+                let mut decoder =
+                    zstd::stream::write::Decoder::new(Vec::new()).map_err(|_| Failure::Encoding)?;
+                decoder.window_log_max(23).map_err(|_| Failure::Encoding)?; // RFC 9659 restricts HTTP streams to an 8 MiB window.
+                Self::Zstd(decoder)
+            }
+            ContentEncoding::Identity => return Err(Failure::Encoding),
+        })
+    }
+
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Gzip(decoder) => decoder.write_all(data),
+            Self::Deflate(decoder) => decoder.write_all(data),
+            Self::Brotli(decoder) => decoder.write_all(data),
+            Self::Zstd(decoder) => decoder.write_all(data),
+        }
+    }
+
+    /// The decoded bytes written so far, taken out of the writer.
+    fn take(&mut self) -> Vec<u8> {
+        match self {
+            Self::Gzip(decoder) => std::mem::take(decoder.get_mut()),
+            Self::Deflate(decoder) => std::mem::take(decoder.get_mut()),
+            Self::Brotli(decoder) => std::mem::take(decoder.get_mut()),
+            Self::Zstd(decoder) => std::mem::take(decoder.get_mut()),
+        }
+    }
+
+    /// Ends the stream and returns what it still held. A gzip body cut short fails here.
+    fn finish(self) -> io::Result<Vec<u8>> {
+        Ok(match self {
+            Self::Gzip(decoder) => decoder.finish()?,
+            Self::Deflate(decoder) => decoder.finish()?,
+            Self::Brotli(mut decoder) => {
+                io::Write::flush(&mut decoder)?;
+                std::mem::take(decoder.get_mut())
+            }
+            Self::Zstd(mut decoder) => {
+                io::Write::flush(&mut decoder)?;
+                std::mem::take(decoder.get_mut())
+            }
+        })
+    }
+}
+
+impl DecodedDownload {
+    pub fn new(
+        body: hyper::body::Incoming,
+        coding: ContentEncoding,
+        cap: usize,
+    ) -> Result<Self, Failure> {
+        Ok(Self {
+            body,
+            decoder: Some(StreamDecoder::new(coding)?),
+            cap,
+            produced: 0,
+        })
+    }
+
+    /// Counts decoded output against the cap before it is handed on.
+    fn admit(&mut self, output: Vec<u8>) -> Result<Bytes, BoxError> {
+        self.produced = self.produced.saturating_add(output.len());
+        if self.produced > self.cap {
+            return Err("the decoded response is larger than the route's body cap".into());
+        }
+        Ok(Bytes::from(output))
+    }
+}
+
+impl hyper::body::Body for DecodedDownload {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        ctx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        loop {
+            let Some(_) = self.decoder.as_ref() else {
+                return Poll::Ready(None);
+            };
+            let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(ctx));
+            match frame {
+                None => {
+                    let decoder = self
+                        .decoder
+                        .take()
+                        .expect("a decoder is held until the end");
+                    let output = match decoder.finish() {
+                        Ok(output) => output,
+                        Err(error) => return Poll::Ready(Some(Err(error.into()))),
+                    };
+                    let bytes = match self.admit(output) {
+                        Ok(bytes) => bytes,
+                        Err(error) => return Poll::Ready(Some(Err(error))),
+                    };
+                    if bytes.is_empty() {
+                        return Poll::Ready(None);
+                    }
+                    return Poll::Ready(Some(Ok(hyper::body::Frame::data(bytes))));
+                }
+                Some(Err(error)) => {
+                    self.decoder = None;
+                    return Poll::Ready(Some(Err(error.into())));
+                }
+                Some(Ok(frame)) => {
+                    // Trailers are not forwarded (`strip_hops`), and the decoder needs only data.
+                    let Ok(data) = frame.into_data() else {
+                        continue;
+                    };
+                    let mut output = Vec::new();
+                    let fed = (|| -> io::Result<()> {
+                        for slice in data.chunks(INPUT_SLICE) {
+                            let decoder = self.decoder.as_mut().expect("held above");
+                            decoder.write(slice)?;
+                            output.extend(decoder.take());
+                        }
+                        Ok(())
+                    })();
+                    if let Err(error) = fed {
+                        self.decoder = None;
+                        return Poll::Ready(Some(Err(error.into())));
+                    }
+                    let bytes = match self.admit(output) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            self.decoder = None;
+                            return Poll::Ready(Some(Err(error)));
+                        }
+                    };
+                    if !bytes.is_empty() {
+                        return Poll::Ready(Some(Ok(hyper::body::Frame::data(bytes))));
+                    }
+                }
+            }
+        }
     }
 }
 

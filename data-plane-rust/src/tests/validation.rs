@@ -381,7 +381,6 @@ async fn blocking_validation_past_the_buffer_budget_sheds_503_and_never_forwards
 }
 
 #[tokio::test]
-#[ignore = "parity: a budget shed carries no Retry-After; the bun gateway sent one"]
 async fn a_budget_shed_tells_the_caller_when_to_retry() {
     let backend = origin().await;
     let plane = start(BUDGET, &backend).await;
@@ -390,7 +389,9 @@ async fn a_budget_shed_tells_the_caller_when_to_retry() {
         "x".repeat(1_500_000)
     );
     let answer = order(&plane, "budget-shed", &big).await;
-    assert!(answer.header("retry-after").is_some());
+    // exchange.ts: the request-side shed tells the caller to come back in a second.
+    assert_eq!(answer.header("retry-after"), Some("1"));
+    assert!(String::from_utf8_lossy(&answer.body).contains("body-buffer ceiling"));
 }
 
 #[test]
@@ -496,22 +497,25 @@ async fn a_config_change_re_arms_sampling_on_the_instance() {
 }
 
 #[tokio::test]
-#[ignore = "parity: validation counters are running totals, not subtracted when the poll is accepted"]
 async fn validation_counters_travel_on_the_poll_and_are_subtracted_when_it_is_accepted() {
     let backend = origin().await;
-    let mut plane = start(DOCUMENT, &backend).await;
+    let mut plane = plane_with_artifacts(&[DOCUMENT], &[BUNDLE], backend.addr)
+        .await
+        .reporting_telemetry();
+    assert!(plane.poll().await.unwrap());
     assert_eq!(
         order(&plane, "default", r#"{"sku":"nope","qty":1}"#)
             .await
             .status,
         Status::BAD_REQUEST
     );
+    // The first poll activated the document, before the rejection, so the rejection is in the second.
     plane.poll().await.unwrap();
     let rejected = |body: &Value| body["telemetry"]["validation"]["rejected"].as_u64();
-    assert_eq!(rejected(&plane.fake.polls()[0]), Some(1));
-    // The first report was accepted, so what it carried is gone; a re-sent report would double-count.
+    assert_eq!(rejected(&plane.fake.polls()[1]), Some(1));
+    // The report was accepted, so what it carried is gone; a re-sent report would double-count.
     plane.poll().await.unwrap();
-    assert_eq!(rejected(&plane.fake.polls()[1]), Some(0));
+    assert_eq!(rejected(&plane.fake.polls()[2]), Some(0));
 }
 
 #[tokio::test]

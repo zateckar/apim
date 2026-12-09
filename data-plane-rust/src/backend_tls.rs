@@ -117,7 +117,7 @@ pub(crate) struct TlsPolicy {
 enum Mode {
     Verify,
     /// The chain is verified and the leaf must be this SHA-256 fingerprint (upper-case hex). There is
-    /// no name check, because Bun's `pin` replaces the identity check entirely.
+    /// no name check, because `pin` replaces the identity check entirely.
     Pin(String),
     /// The chain is verified; the name is not checked.
     SkipHostname,
@@ -128,7 +128,7 @@ enum Mode {
 impl TlsPolicy {
     /// The policy a route's `tls` object states. An exception with no expiry, or a pin without a valid
     /// thumbprint, is refused: the control plane never writes one, and an unbounded or unpinned
-    /// exception would be a relaxation nobody dated. `expiresAt` is ignored for `verify`, as Bun does.
+    /// exception would be a relaxation nobody dated. `expiresAt` is ignored for `verify`.
     pub fn from_wire(
         mode: &str,
         pin_thumbprint: Option<&str>,
@@ -160,7 +160,7 @@ impl TlsPolicy {
     }
 }
 
-/// A thumbprint as the control plane writes it and as Bun compares it: colons removed, upper-cased,
+/// A thumbprint as the control plane writes it and as the trust check compares it: colons removed, upper-cased,
 /// 64 hex digits.
 fn normalised_thumbprint(value: &str) -> Option<String> {
     let hex = value.replace(':', "").to_ascii_uppercase();
@@ -181,7 +181,7 @@ fn parse_expiry(value: &str) -> Result<OffsetDateTime, &'static str> {
     OffsetDateTime::parse(value, &Rfc3339).map_err(|_| "invalid certificate expiry")
 }
 
-/// The `notAfter` of every anchor a document carries, for `/healthz` (Bun `trust.liveCount`). An anchor
+/// The `notAfter` of every anchor a document carries, for `/healthz` (`trust.liveCount`). An anchor
 /// whose expiry does not parse is left out: `Trust::new` refuses such a document when a backend needs it.
 pub(crate) fn anchor_expiries(anchors: &[WireAnchor]) -> Vec<OffsetDateTime> {
     anchors
@@ -375,10 +375,10 @@ impl ServerCertVerifier for Relaxed {
     }
 }
 
-/// The client as of `now`. The exception applies only strictly before its `expiresAt`, as Bun reads
+/// The client as of `now`. The exception applies only strictly before its `expiresAt`, as the trust store reads
 /// `expiresAt <= now` as expired. Anchors that have expired are left out, and insecure connections
 /// take none (trust-store spec). With no live anchor the platform roots apply whatever the flag says,
-/// which is what Bun's unset `ca` falls back to.
+/// which is what an unset `ca` falls back to.
 fn compose(
     inputs: &Inputs,
     policy: &TlsPolicy,
@@ -461,15 +461,15 @@ pub(crate) struct SecureBackend {
     inputs: Arc<Inputs>,
     policy: TlsPolicy,
     identity: Option<Identity>,
-    /// A client identity past its `notAfter` refuses the pools that present it. Bun presents it
-    /// regardless; this is the Rust rule (rust-gateway-qualification), and it applies per identity.
+    /// A client identity past its `notAfter` is not presented: it refuses the pools that present it.
+    /// The rule is in rust-gateway-qualification, and it applies per identity.
     identity_expires: Option<OffsetDateTime>,
     /// Read on every request without a lock; replaced only when the composition's instant has passed.
     current: ArcSwap<Epoch>,
 }
 
 impl SecureBackend {
-    /// `detail` receives what the failure says, in Bun's two words (`exchange::Transport`): the TLS or
+    /// `detail` receives what the failure says, in the two words `exchange::Transport` gives: the TLS or
     /// connection error and the cause beneath it. The caller adds the origin for the access line.
     pub async fn request(
         &self,
@@ -697,7 +697,7 @@ mod tests {
         let issued = issue(&ca, other_name());
         let address = serve(&issued).await;
 
-        // Bun's form: colons between the byte pairs, in lower case.
+        // The form: colons between the byte pairs, in lower case.
         let colons = issued
             .fingerprint
             .as_bytes()
@@ -877,7 +877,7 @@ mod tests {
     fn a_tls_policy_is_refused_unless_it_states_what_it_relaxes_and_until_when() {
         let until = Some("2099-01-01T00:00:00Z");
         assert!(TlsPolicy::from_wire("verify", None, None).is_ok());
-        // Bun ignores an expiry on a policy that verifies anything, and so does this.
+        // An expiry is ignored on a policy that verifies anything.
         assert_eq!(
             TlsPolicy::from_wire("verify", None, until).unwrap(),
             TlsPolicy::from_wire("verify", None, None).unwrap()

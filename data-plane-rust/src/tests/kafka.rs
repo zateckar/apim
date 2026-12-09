@@ -1,7 +1,7 @@
 //! The Kafka REST proxy family: a topic's generated API and the shared proxy in front of Kafka, on the
 //! document `test/kafka-rest-proxy.test.ts` writes (`testdata/kafka.json`). The control-plane half of
 //! that test (the shared proxy's placement, the generated API's ownership and listing, the key rotation,
-//! and the identity a topic's API is bound with) stays in bun. The gateway half of the two-hop chain is
+//! and the identity a topic's API is bound with) stays on the control plane. The gateway half of the two-hop chain is
 //! here: this plane has one origin, so the topic API's hop lands on it directly, and that origin answers
 //! as the REST Proxy does.
 //!

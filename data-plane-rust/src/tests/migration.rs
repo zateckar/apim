@@ -9,7 +9,7 @@ const REFUSAL: &str = include_str!("../testdata/migration_refusal.json");
 
 /// A control plane that refuses this build's wire version keeps serving what it has, names both
 /// versions in `lastError` and `activationBlocked` on `/healthz`, and sends the same reason on every
-/// poll until the refusal is lifted (Bun's `activationBlocked`).
+/// poll until the refusal is lifted (`activationBlocked`).
 #[tokio::test]
 async fn a_gateway_speaking_another_wire_version_keeps_serving_and_says_why() {
     let backend = Backend::echo().await;

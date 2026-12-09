@@ -4,7 +4,7 @@
 //! The document is `testdata/trust.json`, which `test/trust-anchors.test.ts` writes: an HTTPS route to the
 //! placeholder origin, with no anchor and no exception. The rest is made here, per run: a certificate
 //! authority's keys cannot be fixed in a fixture, so a test adds its anchor, exception or identity to the
-//! document the way `fixture_tls` does. The control plane's half of each case stays in bun.
+//! document the way `fixture_tls` does. The control plane's half of each case stays on the control plane.
 
 use super::*;
 use rcgen::SanType;

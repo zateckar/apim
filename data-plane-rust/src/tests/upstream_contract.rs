@@ -1,5 +1,5 @@
 //! The parity-sweep-3 family: the answers the gateway writes around a backend exchange, and the headers it
-//! gives the backend. Each test cites the Bun source it holds the Rust gateway to, and
+//! gives the backend. Each test names the contract it holds the gateway to, and
 //! `.data/parity-sweep-3.md` has the full table. Where the qualification spec records a difference as Rust's
 //! own, the test asserts Rust's answer and says so in its comment.
 
@@ -60,9 +60,9 @@ async fn a_problem_the_gateway_writes_carries_no_cache_control() {
 }
 
 /// `applyBackendAuth`: a registered credential, token provider or HMAC scheme that is not
-/// configured is a 503 that names the reference, in the sentence Bun writes for it.
+/// configured is a 503 that names the reference, in the sentence the gateway writes for it.
 #[test]
-fn a_missing_registered_credential_is_refused_by_name_in_bun_words() {
+fn a_missing_registered_credential_is_refused_by_name() {
     let references: References = serde_json::from_value(json!({})).unwrap();
     let compile = |raw: Value| {
         BackendAuth::compile(&raw, &references, false, &mut TokenClients::new())
@@ -105,11 +105,11 @@ fn a_missing_registered_credential_is_refused_by_name_in_bun_words() {
     );
 }
 
-/// `applyBackendAuth`: a token the provider cannot issue is a 503 in Bun's sentence, and
+/// `applyBackendAuth`: a token the provider cannot issue is a 503 in the gateway's sentence, and
 /// a token provider the configuration does not hold is refused by name. The retry hold the gateway keeps
 /// after a failed fetch repeats the same sentence, so a caller reads one answer whichever attempt it hit.
 #[tokio::test]
-async fn a_token_the_provider_cannot_issue_is_refused_in_bun_words() {
+async fn a_token_the_provider_cannot_issue_is_refused() {
     let transport = IdentityTransport::new(None);
     let http = crate::client();
 
@@ -257,7 +257,7 @@ async fn x_forwarded_host_is_written_empty_when_the_caller_sent_no_host() {
 }
 
 /// A reply from the token endpoint that is not a success names its status
-/// in the sentence Bun writes. A failed fetch is then held for one second: the endpoint is not asked again, and the
+/// in the sentence the gateway writes. A failed fetch is then held for one second: the endpoint is not asked again, and the
 /// caller reads the same sentence (the hardening, qualification spec, "Hold a failed token fetch for one second").
 #[tokio::test]
 async fn a_token_endpoint_refusal_names_its_status_and_is_not_refetched_within_a_second() {
@@ -303,7 +303,7 @@ async fn a_token_endpoint_refusal_names_its_status_and_is_not_refetched_within_a
 /// A token response that carries no `access_token` is refused in the sentence the spec gives, and so is a token
 /// the gateway cannot carry as one header value (the hardening, "A backend token is capped and must be one header value").
 #[tokio::test]
-async fn a_token_response_without_a_usable_access_token_is_refused_in_bun_words() {
+async fn a_token_response_without_a_usable_access_token_is_refused() {
     let endpoint = Backend::start(|seen| {
         let body = if seen.target.ends_with("/none") {
             json!({"token_type": "Bearer"})

@@ -27,7 +27,7 @@ use tokio::{
 const MAX_TOKEN: usize = 16 * 1024;
 const MAX_REPLY: usize = 256 * 1024;
 const MAX_CACHED_INTROSPECTION_CLAIMS: usize = 16 << 20;
-/// A refusal and the detail it carries, worded as the Bun identity module words it. The detail is owned
+/// A refusal and the detail it carries, worded as the identity check words it. The detail is owned
 /// where a scope or an operation's name is in it.
 type Reject = (Status, Cow<'static, str>);
 /// `GENERIC`: every verification failure answers this one sentence, so a caller learns nothing
@@ -182,7 +182,7 @@ fn token<'a>(headers: &'a HeaderMap, name: &HeaderName, scheme: &str) -> Result<
     let Some(first) = values.next() else {
         return Err(REQUIRED);
     };
-    // Bun reads a repeated header joined with ", ", which is never one token.
+    // A repeated header is read joined with ", ", which is never one token.
     if values.next().is_some() {
         return Err(INVALID);
     }

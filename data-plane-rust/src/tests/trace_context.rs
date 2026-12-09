@@ -1,4 +1,4 @@
-//! Parity of the trace context, field by field (W3C Trace Context as the gateway continues it): a repeated
+//! The trace context, field by field (W3C Trace Context as the gateway continues it): a repeated
 //! `traceparent` is one value, a repeated `tracestate` is forwarded as one, and vendor state is carried as the
 //! bytes the caller sent. The table that records every row is `.data/parity-sweep-4c.md`; each case below names
 //! the row it pins.
@@ -46,7 +46,7 @@ async fn a_repeated_traceparent_is_one_malformed_value_and_starts_a_new_trace() 
     assert!(!forwarded.contains(CALLER_SPAN), "{forwarded}");
 }
 
-/// Row 24 (tracestate): repeated `tracestate` values reach the backend as the one value Bun forwards, the
+/// Row 24 (tracestate): repeated `tracestate` values reach the backend as the one value the gateway forwards, the
 /// values joined with `, `.
 #[tokio::test]
 async fn a_repeated_tracestate_is_forwarded_as_one_joined_value() {

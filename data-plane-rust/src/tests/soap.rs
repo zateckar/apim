@@ -259,7 +259,7 @@ async fn an_action_that_disagrees_with_the_body_is_400_before_the_backend_is_rea
     )
     .await;
     assert_eq!(answer.status, Status::BAD_REQUEST);
-    // The fault escapes its reason as XML, so the quotes in Bun's sentence arrive as entities.
+    // The fault escapes its reason as XML, so the quotes in the sentence arrive as entities.
     let text = String::from_utf8_lossy(&answer.body).replace("&quot;", "\"");
     assert!(
         text.contains("Fault")

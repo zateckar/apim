@@ -1,6 +1,6 @@
 //! The routing family: which published route a request reaches, and what the backend is sent. These are
 //! the rules the routing half of `test/shared.test.ts` asserted against the
-//! Bun route table and helpers, which are being deleted: host precedence, root fallback and segment
+//! route table and helpers, which are being deleted: host precedence, root fallback and segment
 //! boundaries; base-path stripping; the backend join; the template variables; and the client address a
 //! trusted proxy chain resolves to.
 
@@ -18,7 +18,7 @@ fn route_at(backend: SocketAddr, host: &str, base: &str, policy: Value) -> Value
     route
 }
 
-/// The request-side host rule of the Bun table: the `Host` header lowercased with its port removed.
+/// The request-side host rule of the route table: the `Host` header lowercased with its port removed.
 fn host_key(host: &str) -> String {
     let host = host.to_ascii_lowercase();
     match host.rsplit_once(':') {
@@ -32,7 +32,7 @@ fn matches_base(path: &str, base: &str) -> bool {
     base == "/" || path == base || path.starts_with(&format!("{base}/"))
 }
 
-/// The declaration the Bun table answers with: the longest matching base path whose host is exact, else the
+/// The declaration the route table answers with: the longest matching base path whose host is exact, else the
 /// longest matching base path under the wildcard host.
 fn expected<'a>(
     declared: &[(&'a str, &'a str)],

@@ -67,8 +67,8 @@ impl Kind {
     }
 }
 
-/// Why a body is not one JSON-RPC request. The words are Bun's (`parseRpc`), so
-/// an operator sees the same sentence from either gateway.
+/// Why a body is not one JSON-RPC request. The words are `parseRpc`'s, so
+/// an operator sees the same sentence the parser gives.
 const BATCH: &str = "batched JSON-RPC requests are not accepted: policy, counting and validation apply per \
      call, and a batch would be authorized and counted as one";
 const NOT_AN_OBJECT: &str = "expected a JSON-RPC request object";
@@ -99,7 +99,7 @@ struct Tool<'a> {
 }
 
 /// The reason a JSON object is not an envelope: the version member is checked before the method, as
-/// Bun's `parseRpc` checks them, and a member the envelope cannot read at all is one of the two.
+/// `parseRpc` checks them, and a member the envelope cannot read at all is one of the two.
 fn missing_member(body: &[u8]) -> &'static str {
     match serde_json::from_slice::<Value>(body) {
         Ok(Value::Object(fields)) if matches!(fields.get("jsonrpc"), Some(Value::String(version)) if version == "2.0") => {
@@ -196,7 +196,7 @@ impl Errors<'_> {
         reply
     }
 
-    /// A problem in this route's error format, with `message` as its `detail` (Bun's `gatewayError`).
+    /// A problem in this route's error format, with `message` as its `detail`, in the shape `gatewayError` writes.
     pub fn problem(&self, status: Status, message: &str) -> Response<Body> {
         self.detail(status, message)
     }
@@ -205,8 +205,8 @@ impl Errors<'_> {
         self.detail_with(status, message, Value::Null)
     }
 
-    /// `detail`, with the fields a refusal adds (Bun's `extra`). In the JSON-RPC shape the extras go
-    /// under `error.data`, beside `status`, `requestId` and `title`, as Bun's `rpcErrorBody` puts them.
+    /// `detail`, with the fields a refusal adds (`extra`). In the JSON-RPC shape the extras go
+    /// under `error.data`, beside `status`, `requestId` and `title`, as `rpcErrorBody` puts them.
     pub fn detail_with(&self, status: Status, message: &str, extra: Value) -> Response<Body> {
         let response = match self.format {
             ErrorFormat::JsonRpc => self.rpc_reply(status, code(status), message, extra),
@@ -382,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn a_body_that_is_not_one_request_says_which_part_is_wrong_in_bun_words() {
+    fn a_body_that_is_not_one_request_says_which_part_is_wrong() {
         let refusal = |body: &[u8]| Call::parse(Kind::Mcp, body).err();
         assert!(
             refusal(br#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#)

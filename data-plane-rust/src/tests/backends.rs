@@ -4,7 +4,7 @@
 //! (`testdata/backends.json`): every pool names `http://127.0.0.1:1/a` and `/b`, which each test
 //! maps to its own local origins with [`fixture_origins`].
 //!
-//! The selection-order rules of the old Bun `shared/backend.ts` are not repeated here:
+//! The selection-order rules of `shared/backend.ts` are not repeated here:
 //! `origin_pool.rs` tests the weighted rotation, and the tests below answer through the gateway.
 
 use super::*;

@@ -217,7 +217,7 @@ impl Cache {
     }
 
     /// The occupancy `/healthz` reports under `responseCache`. Hits and misses are not counted
-    /// here, so the Rust body omits the Bun gateway's `hits` and `misses`.
+    /// here, so the body omits the `hits` and `misses` counters.
     pub fn stats(&self) -> serde_json::Value {
         let (entries, bytes) = self
             .entries

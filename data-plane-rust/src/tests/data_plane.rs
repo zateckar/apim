@@ -440,7 +440,7 @@ async fn a_slow_backend_is_504_and_an_unreachable_one_is_502() {
             .is_some_and(|detail| detail.contains("60ms"))
     );
 
-    // Once a backend was tried, both failures name its origin, as Bun's body does.
+    // Once a backend was tried, both failures name its origin, as the body does.
     assert!(
         timed_out.json()["backend"]
             .as_str()
@@ -938,7 +938,7 @@ async fn the_first_poll_the_gateway_sends_is_the_one_the_control_plane_replays()
 }
 
 /// The problem body (rust-gateway-qualification, the error-format requirement): every problem the gateway writes carries the same
-/// five fields, the title is the status's word from Bun's table, and the `requestId` in the body is the
+/// five fields, the title is the status's word from the status table, and the `requestId` in the body is the
 /// one on the response.
 #[tokio::test]
 async fn every_gateway_problem_carries_type_title_status_detail_and_the_request_id() {
@@ -964,7 +964,7 @@ async fn every_gateway_problem_carries_type_title_status_detail_and_the_request_
         assert!(body["requestId"].as_str().is_some_and(|id| !id.is_empty()));
         assert_eq!(body["requestId"].as_str(), response.header("x-request-id"));
     }
-    // Bun names the header the key goes in, as the operator wrote it.
+    // The header the key goes in is named as the operator wrote it.
     assert!(
         no_key.json()["detail"]
             .as_str()

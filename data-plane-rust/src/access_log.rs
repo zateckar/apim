@@ -109,7 +109,7 @@ fn record_error(errors: &AtomicUsize, error: io::Error) {
 /// Whether the `count`th sink error is reported on stderr. A sink that fails on every line (a full disk)
 /// would otherwise print once per line and flood the container log, so the first, second, fourth,
 /// eighth ... errors are reported and the rest are only counted (`accessLog.errors` on `/healthz`).
-/// The Bun gateway prints every failed write (accesslog.ts); this is hardening, see
+/// Failed writes are reported on powers of two only, not every time; this is hardening, see
 /// openspec/specs/rust-gateway-qualification "A sink failure is reported on powers of two only".
 pub(crate) fn sink_report_due(count: usize) -> bool {
     count.is_power_of_two()
@@ -157,7 +157,7 @@ impl Output {
                 writer,
                 bytes: size,
             } => {
-                // accesslog.ts `rotate`: the file is reopened whatever the renames did, and the line is
+                // rotation reopens the file whatever the renames did, and the line is
                 // written anyway. A failed rotation is reported, not a reason to drop the line; before this
                 // the `?` on the renames skipped the write, so a rotation that kept failing lost every line.
                 let mut rotation = Ok(());
@@ -195,7 +195,7 @@ fn open(path: &Path, truncate: bool) -> io::Result<BufWriter<File>> {
 }
 
 /// `access.log` → `access.log.1` → … → `access.log.<keep>`, the oldest overwritten. With `keep: 0` the
-/// live file is still renamed to `.1`, as `accesslog.ts` does; a rename rather than a truncate is what
+/// live file is still renamed to `.1`; a rename rather than a truncate is what
 /// the shipper needs (data-plane-gateway, "The file reaches its rotation size").
 fn rotate(path: &Path, keep: usize) -> io::Result<()> {
     for n in (1..keep).rev() {

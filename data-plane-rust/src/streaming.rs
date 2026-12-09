@@ -77,7 +77,7 @@ impl StreamRule {
         Ok(rule)
     }
 
-    /// Takes the instance's slot and then the route's, as Bun's `StreamRegistry.admit`
+    /// Takes the instance's slot and then the route's, as `StreamRegistry.admit`
     /// checks them, and says which one refused.
     pub fn reserve(
         &self,
@@ -108,7 +108,7 @@ pub struct Slots {
     _route: Option<Charge>,
 }
 
-/// Which ceiling refused a stream or an upgrade. Bun names the two apart because which one fired is the whole diagnosis: one says buy more instances, the other
+/// Which ceiling refused a stream or an upgrade. The two are named apart because which one fired is the whole diagnosis: one says buy more instances, the other
 /// says raise this route's limit (plan [R3-09]).
 #[derive(Clone, Copy)]
 pub enum Ceiling {
@@ -125,7 +125,7 @@ impl Ceiling {
         }
     }
 
-    /// Bun's answer: a 503 in the route's error format, saying which ceiling, and when to come back.
+    /// The answer: a 503 in the route's error format, saying which ceiling, and when to come back.
     pub fn refusal(self, errors: &crate::rpc::Errors<'_>) -> Response<Body> {
         let message = match self {
             Self::Route => "this route is at its concurrent-connection ceiling",
@@ -167,7 +167,7 @@ async fn closed(mut access: watch::Receiver<Access>, subscription: Option<String
     }
 }
 
-/// Why a WebSocket tunnel ended, in Bun's words (`data-plane/src/stream.ts`, `finish`). The reason is
+/// Why a WebSocket tunnel ended. The reason is
 /// the access line's and the counter's; `frame` is the close the client is sent for it.
 #[derive(Clone, Copy)]
 enum Close {
@@ -200,7 +200,7 @@ impl Close {
         }
     }
 
-    /// The close Bun sends the client for each reason (`stream.ts`, `finish`): `1008` for a revoked
+    /// The close sent to the client for each reason: `1008` for a revoked
     /// subscription, `1013` for backpressure, `1011` for a stalled backend, and `1000` for the rest.
     /// Nothing is sent for a client that has already gone.
     fn frame(self) -> Option<(CloseCode, &'static str)> {
@@ -217,8 +217,8 @@ impl Close {
     }
 }
 
-/// A `Close` that outlives the statement that armed it: the timers Bun arms when the bridge starts
-/// (`armTimers`), which run through the handshake and are not reset by the client's pending messages.
+/// A `Close` that outlives the statement that armed it: the timers the bridge arms when it starts
+/// which run through the handshake and are not reset by the client's pending messages.
 /// `None` is a deadline that never comes.
 fn deadline(seconds: Option<u64>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     match seconds {
@@ -370,7 +370,7 @@ impl Upgrade {
         }
     }
 
-    /// The 101 the client is answered with, before the backend is contacted (Bun's `server.upgrade`,
+    /// The 101 the client is answered with, before the backend is contacted (the upgrade step,
     /// The server: "all that is left is the 101"). Its accept key is derived from the client's own nonce,
     /// because the backend's answer does not exist yet; what the backend answers is checked against
     /// `Expectation` once it arrives, and a refusal closes the client rather than changing the 101.
@@ -426,7 +426,7 @@ impl Expectation {
 
 /// The backend side of a WebSocket: the upgraded connection to the backend, once its answer was
 /// accepted. `response` is `None` when the backend could not be reached or failed the request, and
-/// any refusal is the reason `"backend"` (Bun's `finish("backend")`, closing with 1000).
+/// any refusal is the reason `"backend"` (closing with 1000).
 pub async fn upgraded_backend(
     response: Option<Response<Incoming>>,
     expectation: &Expectation,
@@ -479,7 +479,7 @@ type Socket = WebSocketStream<TokioIo<Upgraded>>;
 /// socket, or to the reason the backend never opened (`"backend"`).
 pub type BackendUpgrade = Pin<Box<dyn Future<Output = Result<Socket, &'static str>> + Send>>;
 
-/// Client messages held while the backend has not answered yet, as Bun's bridge holds them
+/// Client messages held while the backend has not answered yet, as the bridge holds them
 /// (rust-gateway-qualification, the WebSocket hold requirement): at most this many, and this many bytes.
 const MAX_PENDING_MESSAGES: usize = 32;
 const MAX_PENDING_BYTES: usize = 1024 * 1024;
@@ -525,9 +525,9 @@ impl Tunnel {
         let bytes_in = AtomicUsize::new(0);
         let bytes_out = AtomicUsize::new(0);
 
-        // Bun arms the idle and lifetime timers when the bridge starts (`armTimers`), before the backend is
+        // The idle and lifetime timers are armed when the bridge starts, before the backend is
         // opened, so both run through the handshake. Only traffic resets the idle one; the client's messages
-        // held for the handshake do not, because Bun's `fromClient` touches nothing until the upstream opens.
+        // held for the handshake do not, because the client-message path touches nothing until the upstream opens.
         let (activity, idle) = watch::channel(Instant::now());
         let mut lifetime = deadline(rule.max_connection_sec);
 
@@ -590,7 +590,7 @@ impl Tunnel {
                 };
             }
         };
-        // The backend is open: Bun's `onopen` touches the idle timer, then sends what the client held, in order.
+        // The backend is open: the idle timer is touched, then what the client held is sent, in order.
         activity.send_replace(Instant::now());
         let (mut backend_tx, backend_rx) = backend.split();
         for message in held {
@@ -618,9 +618,9 @@ impl Tunnel {
             bytes_in: bytes_in.load(Relaxed),
             bytes_out: bytes_out.load(Relaxed),
         };
-        // Bun's `finish`, on both sides of the tunnel and bounded in time. The client receives the close for the
+        // The finish step runs on both sides of the tunnel, bounded in time. The client receives the close for the
         // reason (nothing when the client itself went, and only a flush of the reply the protocol queued).
-        // The backend receives a close with no status, because Bun's `upstream.close()` takes no arguments; a
+        // The backend receives a close with no status, because the close sent to the backend carries no status; a
         // backend that closed first is not sent one.
         let client_side = async {
             match reason.frame() {
@@ -650,7 +650,7 @@ impl Tunnel {
     }
 }
 
-/// Closes the client before the tunnel has opened: the close Bun's bridge sends for the same reason.
+/// Closes the client before the tunnel has opened: the close the bridge sends for the same reason.
 async fn close_client(
     client_tx: &mut SplitSink<Socket, Message>,
     code: CloseCode,
@@ -667,12 +667,17 @@ async fn close_client(
     .await;
 }
 
+/// How long a client that cannot take the next message may hold up the tunnel before it is closed `1013`
+/// (rust-gateway-qualification, "A WebSocket client that cannot keep up"). The wait is for the send buffer
+/// to take the message; a client that drains it in time is never closed for being slow.
+const CLIENT_SEND_WAIT: Duration = Duration::from_secs(10);
+
 /// Copies one direction of the tunnel. It returns `source` when that side closes or drops, which is the
-/// reason Bun records (`client` or `backend`); a budget or a stalled write returns its own reason.
+/// reason recorded (`client` or `backend`); a budget or a stalled write returns its own reason.
 ///
-/// Ping and pong are the protocol's own traffic, not messages: they do not reset the idle timer, as Bun's
-/// runtime answers them without calling the bridge. A close frame is not copied: the other side is closed
-/// with the reason, as Bun does, rather than with whatever code this peer chose.
+/// Ping and pong are the protocol's own traffic, not messages: they do not reset the idle timer. The runtime
+/// answers them without calling the bridge. A close frame is not copied: the other side is closed
+/// with the reason, rather than with whatever code this peer chose.
 async fn forward(
     mut rx: SplitStream<Socket>,
     tx: &mut SplitSink<Socket, Message>,
@@ -698,7 +703,7 @@ async fn forward(
             return Close::Budget;
         }
         if !matches!(
-            timeout(Duration::from_secs(10), tx.send(message)).await,
+            timeout(CLIENT_SEND_WAIT, tx.send(message)).await,
             Ok(Ok(()))
         ) {
             return Close::Backpressure;

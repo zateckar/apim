@@ -1,7 +1,7 @@
 //! The credentials family: a route that names an application's own credential, on the document
 //! `test/credentials.test.ts` writes (`testdata/credentials.json`). The control-plane half of the same
 //! case (the document carries the reference and not the password; a credential a route names cannot
-//! be deleted) stays in bun, where the store is.
+//! be deleted) stays on the control plane, where the store is.
 
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};

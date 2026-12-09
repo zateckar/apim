@@ -40,14 +40,14 @@ impl SoapVersion {
 type Invalid = &'static str;
 type Result<T> = std::result::Result<T, Invalid>;
 
-/// The body child of a SOAP envelope, read from a prefix the way Bun's bounded scan reads it
+/// The body child of a SOAP envelope, read from a prefix the way the bounded scan reads it
 /// (`shared/xml.ts`, `scanEnvelope`). `Ok(None)` means the prefix ended before a body child, or the markup
-/// is not well-formed yet, which is the caller's to decide. `Err` carries the sentence Bun's scanner
-/// throws (`pipeline/operation.ts`, "the SOAP envelope was rejected: <message>").
+/// is not well-formed yet, which is the caller's to decide. `Err` carries the sentence the scanner
+/// throws ("the SOAP envelope was rejected: <message>").
 ///
-/// The element and nesting ceilings are Bun's: a start tag that is the `max_elements`-th is refused, and an
+/// The element and nesting ceilings belong to the scan: a start tag that is the `max_elements`-th is refused, and an
 /// element nested deeper than `max_depth` (the root is depth 0) is refused. Siblings of `Body` are not
-/// refused: Bun ignores them, and so does the scan.
+/// refused: the scan ignores them.
 pub fn soap_element(
     bytes: &[u8],
     version: SoapVersion,
@@ -93,7 +93,7 @@ pub fn soap_element(
                     if local != "Envelope" {
                         return Err(format!("expected a SOAP Envelope, found {local}"));
                     }
-                    // Bun accepts either SOAP version and checks the route's version against the operation
+                    // Either SOAP version is accepted, and the route's version is checked against the operation
                     // it finds. Rust refuses the other version here, in words of its own.
                     if namespace != version.namespace() {
                         return Err(
@@ -121,9 +121,9 @@ pub fn soap_element(
     }
 }
 
-/// Whether the prefix holds any start tag at all. Bun's `scanEnvelope` throws `no SOAP Envelope found in the
+/// Whether the prefix holds any start tag at all. The scanner throws `no SOAP Envelope found in the
 /// scanned prefix` when the prefix ends before the root (shared/xml.ts), which is not the same refusal as a
-/// prefix that has an envelope but no body child (`no operation element was found`, pipeline/operation.ts).
+/// prefix that has an envelope but no body child (`no operation element was found`).
 pub fn envelope_started(bytes: &[u8]) -> bool {
     let mut reader = NsReader::from_reader(bytes);
     loop {
@@ -479,7 +479,7 @@ impl NumericBounds {
             && self.exclusive_maximum.is_none_or(|bound| value < bound)
             && self.multiple_of.is_none_or(|divisor| {
                 let quotient = value / divisor;
-                // Match Bun when the quotient overflows and the rounding error is undefined.
+                // An overflowing quotient is accepted as a multiple; its rounding error is undefined.
                 !quotient.is_finite() || (quotient - quotient.round()).abs() <= 1e-9
             })
     }
@@ -2287,7 +2287,7 @@ mod tests {
 mod reader_and_xsd_tests {
     //! The instance's bounded JSON scan and its XSD checks on a SOAP payload, as the gateway runs them. These are
     //! the runtime halves of `test/jsonschema.test.ts` and `test/xsd.test.ts`; compiling the same constructs
-    //! (SchemaCompiler, compileXsdSet, group expansion and its refusals) stays in bun, on the control plane.
+    //! (SchemaCompiler, compileXsdSet, group expansion and its refusals) stays on the control plane.
     use super::*;
     use serde_json::{Map, Value, json};
 
@@ -2338,8 +2338,8 @@ mod reader_and_xsd_tests {
     }
 
     /// A number no IEEE double holds is not a JSON number this gateway will read: serde_json refuses the
-    /// literal at `number()` (validation.rs), so the body is refused as an invalid JSON number. The bun
-    /// reader that once accepted it as Infinity is being deleted, and a body the gateway cannot read as
+    /// literal at `number()` (validation.rs), so the body is refused as an invalid JSON number. An earlier reader
+    /// that once accepted it as Infinity has been removed, and a body the gateway cannot read as
     /// a number has no meaning to validate (rust-gateway-qualification, "A JSON number Rust cannot represent").
     #[test]
     fn an_out_of_range_number_is_refused_as_an_invalid_json_number() {

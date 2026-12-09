@@ -1,8 +1,8 @@
-//! The parity family for streams and for the refusals that come before one: the close codes and reasons
-//! Bun writes when a WebSocket tunnel ends (data-plane/src/stream.ts, `finish`), the answers Bun gives a
-//! handshake it cannot complete (server.ts, `fetch`), the body and content-type refusals Bun makes before
-//! authentication (pipeline/inbound.ts, step 3), the preflight and the uncaught-error answer. Each test says
-//! which Bun line it answers. The routes are the control plane's own fixtures (`testdata/streaming.json`,
+//! The stream family and the refusals that come before one: the close codes and reasons
+//! the gateway writes when a WebSocket tunnel ends (`finish`), the answers it gives a
+//! handshake it cannot complete, the body and content-type refusals it makes before
+//! authentication (inbound step 3), the preflight and the uncaught-error answer. Each test says
+//! which clause it answers. The routes are the control plane's own fixtures (`testdata/streaming.json`,
 //! `validation.json`, `policies.json`), so nothing here is hand-built.
 
 use super::*;
@@ -94,7 +94,7 @@ async fn stream_line(path: &std::path::Path) -> Value {
 
 #[tokio::test]
 async fn the_idle_timer_runs_through_a_stalled_handshake() {
-    // Bun arms the idle and lifetime timers when the bridge starts (stream.ts, `armTimers`), before the backend
+    // The idle and lifetime timers are armed when the bridge starts, before the backend
     // is opened, so a silent client on a route whose backend never answers is closed `idle` at the idle limit.
     // The handshake deadline is not what fires here.
     let (_release, gate) = watch::channel(false);
@@ -113,7 +113,7 @@ async fn the_idle_timer_runs_through_a_stalled_handshake() {
 
 #[tokio::test]
 async fn the_lifetime_runs_through_a_stalled_handshake() {
-    // The same arming (stream.ts, `armTimers`): `maxConnectionSec` counts from the 101, not from the backend's answer.
+    // The same arming: `maxConnectionSec` counts from the 101, not from the backend's answer.
     let (_release, gate) = watch::channel(false);
     let origin = ws_origin(Some(gate)).await;
     let mut plane = Plane::start(&[STREAMING], origin.addr).await;
@@ -132,7 +132,7 @@ async fn the_lifetime_runs_through_a_stalled_handshake() {
 
 #[tokio::test]
 async fn a_client_that_floods_a_pending_handshake_is_closed_1013() {
-    // Bun holds 32 client messages and 1 MiB while the backend has not opened (stream.ts, `fromClient`); the
+    // Client messages are held, 32 and 1 MiB, while the backend has not opened; the
     // 33rd closes the client `1013 backpressure` (backend-integration-surface, "An upgraded WebSocket...").
     let (_release, gate) = watch::channel(false);
     let origin = ws_origin(Some(gate)).await;
@@ -156,8 +156,8 @@ async fn a_client_that_floods_a_pending_handshake_is_closed_1013() {
 
 #[tokio::test]
 async fn a_backend_that_closes_is_recorded_backend_and_the_client_is_closed_1000() {
-    // Bun's `onclose` after the open is `finish("backend")`: the client is closed `1000 backend`, and the
-    // access line says so (stream.ts). The backend's own close code is not passed on.
+    // A close from the backend after the open is `finish("backend")`: the client is closed `1000 backend`, and the
+    // access line says so. The backend's own close code is not passed on.
     let origin = closing_origin().await;
     let path = scratch_path("parity-streams-backend-close.log");
     let mut plane = Plane::start_configured(&[STREAMING], origin, |gateway| {
@@ -173,13 +173,13 @@ async fn a_backend_that_closes_is_recorded_backend_and_the_client_is_closed_1000
         .unwrap();
     assert_eq!(closed_with(&mut socket).await, (1000, "backend".to_owned()));
     assert_eq!(stream_line(&path).await["note"], "backend");
-    // The reason under the key Bun's stream line uses (stream.ts, `closeReason`), beside `note`.
+    // The reason under the key `closeReason`, beside `note`.
     assert_eq!(stream_line(&path).await["closeReason"], "backend");
 }
 
 #[tokio::test]
 async fn a_client_that_closes_is_recorded_client_and_gets_no_close_back() {
-    // Bun's `close` handler is `finish("client")`: nothing is sent to a socket that has gone.
+    // The client close handler is `finish("client")`: nothing is sent to a socket that has gone.
     let origin = ws_origin(None).await;
     let path = scratch_path("parity-streams-client-close.log");
     let mut plane = Plane::start_configured(&[STREAMING], origin.addr, |gateway| {
@@ -198,8 +198,8 @@ async fn a_client_that_closes_is_recorded_client_and_gets_no_close_back() {
 }
 
 #[tokio::test]
-async fn shutdown_closes_a_stream_with_1000_as_bun_does() {
-    // stream.ts, `finish`: every reason that is not revoked, backpressure or a stalled backend closes with 1000.
+async fn shutdown_closes_a_stream_with_1000() {
+    // `finish`: every reason that is not revoked, backpressure or a stalled backend closes with 1000.
     let origin = ws_origin(None).await;
     let mut plane = Plane::start(&[STREAMING], origin.addr).await;
     assert!(plane.poll().await.unwrap());
@@ -224,7 +224,7 @@ async fn shutdown_closes_a_stream_with_1000_as_bun_does() {
 
 #[tokio::test]
 async fn a_handshake_the_runtime_refuses_is_the_passthrough_400_once_the_caller_is_admitted() {
-    // server.ts, `fetch`: a request the pipeline admitted, whose upgrade the runtime then refuses, is the 400
+    // a request the pipeline admitted, whose upgrade the runtime then refuses, is the 400
     // that names the passthrough. Nothing was registered, so there is nothing to unwind.
     let origin = ws_origin(None).await;
     let mut plane = Plane::start(&[STREAMING], origin.addr).await;
@@ -250,7 +250,7 @@ async fn a_handshake_the_runtime_refuses_is_the_passthrough_400_once_the_caller_
 
 #[tokio::test]
 async fn a_malformed_handshake_from_an_unauthenticated_caller_is_refused_as_unauthenticated() {
-    // Bun checks the credential first (inbound.ts, then upstream.ts), and the runtime's handshake check only
+    // The credential is checked first (inbound, then upstream), and the runtime's handshake check only
     // after both, so the caller is told what is wrong with the key, not with the handshake.
     let origin = ws_origin(None).await;
     let mut plane = Plane::start(&[STREAMING], origin.addr).await;
@@ -264,7 +264,7 @@ async fn a_malformed_handshake_from_an_unauthenticated_caller_is_refused_as_unau
 #[tokio::test]
 async fn an_upgrade_on_a_route_without_a_websocket_is_refused() {
     // spec rust-gateway-qualification, "Forward explicitly unvalidated REST streams": an upgrade outside a
-    // configured WebSocket route is refused. Bun forwards the request as an ordinary one; this is the hardening.
+    // configured WebSocket route is refused. The request is otherwise forwarded as an ordinary one; this is the hardening.
     let origin = ws_origin(None).await;
     let mut plane = Plane::start(&[STREAMING], origin.addr).await;
     assert!(plane.poll().await.unwrap());
@@ -295,7 +295,7 @@ async fn an_upgrade_on_a_route_without_a_websocket_is_refused() {
 #[tokio::test]
 async fn a_declared_body_over_the_route_ceiling_is_refused_before_authentication_and_names_its_owner()
  {
-    // inbound.ts, step 3: the declared length is checked before the credential, and the sentence names the
+    // Inbound step 3: the declared length is checked before the credential, and the sentence names the
     // ceiling that is in force, here the route's `validate.always` (2048), not the gateway's.
     let backend = Backend::echo().await;
     let mut plane = plane_with_artifacts(&[VALIDATION], &[VALIDATION_BUNDLE], backend.addr).await;
@@ -318,8 +318,8 @@ async fn a_declared_body_over_the_route_ceiling_is_refused_before_authentication
 }
 
 #[tokio::test]
-async fn a_content_type_the_route_does_not_declare_is_refused_in_bun_words() {
-    // inbound.ts, step 3: `this route accepts only <types> (got "<media type>")`, before authentication.
+async fn a_content_type_the_route_does_not_declare_is_refused_before_authentication() {
+    // Inbound step 3: `this route accepts only <types> (got "<media type>")`, before authentication.
     let backend = Backend::echo().await;
     let mut plane = plane_with_artifacts(&[VALIDATION], &[VALIDATION_BUNDLE], backend.addr).await;
     assert!(plane.poll().await.unwrap());
@@ -342,7 +342,7 @@ async fn a_content_type_the_route_does_not_declare_is_refused_in_bun_words() {
 
 #[tokio::test]
 async fn a_preflight_is_an_empty_204_without_a_content_length() {
-    // inbound.ts, `preflightResponse`: Bun sends `content-length: 0` on its 204. RFC 9110 section 8.6 forbids a
+    // The preflight 204 carries no `content-length`. RFC 9110 section 8.6 forbids a
     // Content-Length on a 204, and hyper drops it, so the Rust answer omits it: hardening, not a gap. The
     // preflight is still answered before the backend is called.
     let backend = Backend::echo().await;
@@ -374,7 +374,7 @@ async fn a_preflight_is_an_empty_204_without_a_content_length() {
 
 #[tokio::test]
 async fn a_panic_while_answering_is_the_problem_500_and_says_nothing_of_the_panic() {
-    // server.ts, `error`: the uncaught error is a 500 with a generic sentence, and the panic's own words stay
+    // The uncaught error is a 500 with a generic sentence, and the panic's own words stay
     // in the log.
     let answer = crate::answered(async {
         let answer: Response<Body> = Response::new(full(Bytes::new()));
@@ -395,10 +395,10 @@ async fn a_panic_while_answering_is_the_problem_500_and_says_nothing_of_the_pani
 }
 
 #[test]
-fn the_media_patterns_match_as_bun_matches_them() {
-    // wire.ts, `matchesMedia` over shared/soap.ts, `mediaTypeOf`: the type and subtype, lowercased, without
+fn the_media_patterns_match_by_type_subtype_and_suffix() {
+    // `matchesMedia` over shared/soap.ts, `mediaTypeOf`: the type and subtype, lowercased, without
     // parameters, against the type, `*/*`, `type/*`, and `type/*+suffix` (which matches a media type that ends in
-    // the suffix's last word, as Bun's test does).
+    // the suffix's last word, as the spec's examples do).
     let mut json = HeaderMap::new();
     json.insert(
         CONTENT_TYPE,
@@ -433,7 +433,7 @@ fn the_declared_body_sentence_names_the_ceiling_that_owns_the_cap() {
 }
 
 #[test]
-fn the_envelope_scan_refuses_in_the_words_bun_scans_with() {
+fn the_envelope_scan_refuses_in_the_scanner_words() {
     // shared/xml.ts, `scanEnvelope`: the root's namespace and name, the element count, and the nesting are
     // checked as the scan reads them, and a prefix that ends before a body child has no operation.
     use crate::validation::{SoapVersion, soap_element};
@@ -484,7 +484,7 @@ fn the_envelope_scan_refuses_in_the_words_bun_scans_with() {
 // ---------------------------------------- close frames the backend receives, pings, and the refusals
 
 /// What each upgraded connection of a recording backend ended with: `Some((code, reason))`, or `None` for a close
-/// that carries no status. Bun's `upstream.close()` takes no arguments, and a Bun client sends that as 1005.
+/// that carries no status. The close sent to the backend has no arguments, and the receiving side reads it as 1005.
 type ClosesSeen = Arc<Mutex<Vec<Option<(u16, String)>>>>;
 
 /// A backend that completes the handshake, keeps the connection until the gateway closes it, and records the
@@ -545,8 +545,8 @@ async fn open_stream(plane: &Plane, address: SocketAddr, api: &str) -> WebSocket
 
 #[tokio::test]
 async fn the_backend_gets_a_close_with_no_status_when_the_client_closes() {
-    // Bun's `close` handler is `finish("client")`, which closes the upstream with `upstream.close()` and no
-    // arguments (data-plane/src/stream.ts at 01bef54). The backend sees a close with no status.
+    // The client close handler is `finish("client")`, which closes the upstream with no
+    // arguments. The backend sees a close with no status.
     let (origin, closes) = recording_origin().await;
     let mut plane = Plane::start(&[STREAMING], origin).await;
     assert!(plane.poll().await.unwrap());
@@ -585,7 +585,7 @@ async fn the_backend_gets_a_close_with_no_status_when_the_gateway_shuts_the_stre
 
 #[tokio::test]
 async fn a_client_ping_is_not_activity_so_the_idle_limit_still_closes_the_stream() {
-    // stream.ts: only messages move the idle timer. The runtime answers a ping itself and never calls the bridge,
+    // Only messages move the idle timer. The runtime answers a ping itself and never calls the bridge,
     // so the pings below are not activity. ws-idle's limit is one second; pings every 200 ms for four seconds must
     // not hold the stream open, and the close must arrive well before the pings stop.
     let origin = ws_origin(None).await;
@@ -627,8 +627,8 @@ async fn a_client_ping_is_not_activity_so_the_idle_limit_still_closes_the_stream
 
 #[tokio::test]
 async fn a_websocket_upgrade_that_carries_a_body_is_refused_400() {
-    // A handshake with a body cannot become a tunnel. Bun forwards it as an ordinary request (upstream.ts,
-    // `upgradeFor`); the gateway refuses it, as rust-gateway-qualification records under "Forward explicitly
+    // A handshake with a body cannot become a tunnel. Elsewhere it is forwarded as an ordinary request;
+    // the gateway refuses it, as rust-gateway-qualification records under "Forward explicitly
     // unvalidated REST streams".
     let origin = ws_origin(None).await;
     let mut plane = Plane::start(&[STREAMING], origin.addr).await;
@@ -658,8 +658,8 @@ async fn a_websocket_upgrade_that_carries_a_body_is_refused_400() {
 
 #[tokio::test]
 async fn an_agent_card_is_json_and_only_a_public_card_is_marked_cacheable() {
-    // inbound.ts, `agentCardResponse`: JSON with a charset and `cache-control: public, max-age=60`. Bun marks a
-    // keyed card public as well. The gateway marks only the public card, so a shared cache cannot serve a keyed
+    // The agent card is JSON with a charset and `cache-control: public, max-age=60` only when public. Elsewhere a
+    // keyed card is marked public as well. The gateway marks only the public card, so a shared cache cannot serve a keyed
     // card to a caller without the key (rust-gateway-qualification, the agent card).
     let backend = Backend::echo().await;
     let mut plane = plane_with_artifacts(&[A2A], &[A2A_ARTIFACT], backend.addr).await;
@@ -697,7 +697,7 @@ async fn an_agent_card_is_json_and_only_a_public_card_is_marked_cacheable() {
 #[tokio::test]
 async fn a_streamed_response_is_marked_for_a_buffering_proxy() {
     // rust-gateway-qualification, "A buffering proxy fronts the gateway": a response the gateway did not buffer for
-    // blocking validation carries `X-Accel-Buffering: no`. Bun sets no such mark, so this is hardening.
+    // blocking validation carries `X-Accel-Buffering: no`. No such mark is set elsewhere, so this is hardening.
     let origin = Backend::start(|_| {
         (
             std::time::Duration::ZERO,
@@ -757,8 +757,8 @@ async fn a_streamed_response_is_marked_for_a_buffering_proxy() {
 async fn a_client_that_stops_reading_is_disconnected_when_the_write_stall_limit_passes() {
     // rust-gateway-qualification, "A client stops reading a response": after the write-stall limit with no byte
     // accepted, the connection is closed and its blocking-budget bytes released. The limit is shortened to one
-    // second here (the environment's minimum); Bun has no equivalent, and its idle socket limit is 120 s
-    // (data-plane/src/server.ts `idleTimeout`, at 01bef54).
+    // second here (the environment's minimum); there is no equivalent, and the idle socket limit is 120 s
+    // (`idleTimeout`).
     const TOTAL: usize = 64 << 20;
     let origin = Backend::start(|_| {
         (
@@ -808,7 +808,7 @@ async fn a_client_that_stops_reading_is_disconnected_when_the_write_stall_limit_
 
 #[tokio::test]
 async fn a_request_at_a_full_instance_is_shed_before_its_operation_is_resolved() {
-    // Bun resolves the operation (pipeline/operation.ts) before it gates the backend call (proxy.ts), so an
+    // The operation is resolved before the backend call is gated, so an
     // undeclared operation on a full instance is a 404 there. The gateway checks its instance ceiling before the operation is
     // resolved, so the same request is a 503 at saturation. Hardening, recorded in rust-gateway-qualification
     // under the instance ceiling.
@@ -837,8 +837,8 @@ async fn a_request_at_a_full_instance_is_shed_before_its_operation_is_resolved()
 
 #[tokio::test]
 async fn a_streamed_body_over_its_cap_names_the_owner_of_the_cap() {
-    // inbound.ts, step 3 names the owner for a declared length; the streamed refusal names it too, which Bun's
-    // `(enforced while streaming)` does not (pipeline/exchange.ts). Deliberate, recorded in rust-gateway-qualification.
+    // Inbound step 3 names the owner for a declared length; the streamed refusal names it too, unlike the other form's
+    // `(enforced while streaming)` does not. Deliberate, recorded in rust-gateway-qualification.
     let backend = Backend::echo().await;
     let mut plane = plane_with_artifacts(&[VALIDATION], &[VALIDATION_BUNDLE], backend.addr).await;
     assert!(plane.poll().await.unwrap());
@@ -866,7 +866,7 @@ async fn a_streamed_body_over_its_cap_names_the_owner_of_the_cap() {
 #[tokio::test]
 async fn a_soap_prefix_with_no_envelope_root_is_refused_in_the_scanner_words() {
     // shared/xml.ts, `scanEnvelope`: a prefix that ends before the root is `no SOAP Envelope found in the scanned
-    // prefix`, which pipeline/operation.ts wraps as `the SOAP envelope was rejected: ...`. A prefix with a root and
+    // prefix`, which is wrapped as `the SOAP envelope was rejected: ...`. A prefix with a root and
     // no body child is the other sentence, `no operation element was found`.
     let backend = Backend::echo().await;
     let mut plane = plane_with_artifacts(&[SOAP_DOCUMENT], &[SOAP_BUNDLE], backend.addr).await;
@@ -899,7 +899,7 @@ async fn a_soap_prefix_with_no_envelope_root_is_refused_in_the_scanner_words() {
 #[tokio::test]
 async fn a_soap_body_over_limits_xml_max_bytes_names_that_limit_as_its_owner() {
     // The SOAP cap is the smallest of the route ceiling, the gateway ceiling and limits.xml.maxBytes (config.rs).
-    // Bun reads xml.maxBytes only when it validates; the gateway refuses at the cap whether or not the schema is
+    // Elsewhere xml.maxBytes is read only when a body validates; the gateway refuses at the cap whether or not the schema is
     // enabled. Hardening, recorded in rust-gateway-qualification, and the owner is named so the caller is not told
     // the gateway's own ceiling refused it.
     let small = SOAP_DOCUMENT.replace(

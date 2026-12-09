@@ -53,7 +53,7 @@ export function trafficDrillHref(applicationId: string, resourceId: string, sinc
 }
 
 /** "last 6h" for a window the control plane may have chosen itself, which need not be one of ours. */
-function windowLabel(sinceMin: number): string {
+export function windowLabel(sinceMin: number): string {
   const known = WINDOWS.find((entry) => entry.sinceMin === sinceMin);
   if (known) return known.label;
   return sinceMin % 60 === 0 ? `${sinceMin / 60}h` : `${sinceMin}m`;
@@ -364,7 +364,7 @@ function delta(
  * No axis and no labels on purpose: this is a shape, not a reading. The number beside it is the
  * reading, and anybody who wants the axis has the Traffic table below and the Logs tab under that.
  */
-function Sparkline({ series }: { series: Array<{ requests: number }> }) {
+export function Sparkline({ series }: { series: Array<{ requests: number }> }) {
   if (series.length < 2) return null;
   const width = 60;
   const height = 20;

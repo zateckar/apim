@@ -95,6 +95,8 @@ export const ROUTES: RouteDef[] = [
   },
   {
     id: "apis",
+    // Environment-scoped because each row's health is the shell's environment's (workspace-api-catalog).
+    environmentScoped: true,
     patterns: ["/apis"],
     title: "APIs",
     purpose:
@@ -104,6 +106,7 @@ export const ROUTES: RouteDef[] = [
   },
   {
     id: "mcp",
+    environmentScoped: true,
     patterns: ["/mcp"],
     title: "MCP Servers",
     purpose:
@@ -113,6 +116,7 @@ export const ROUTES: RouteDef[] = [
   },
   {
     id: "a2a",
+    environmentScoped: true,
     patterns: ["/a2a"],
     title: "A2A Agents",
     purpose:

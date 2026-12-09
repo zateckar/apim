@@ -5,7 +5,8 @@
 Define the two screens that answer "how is it going": **Health Status**, which says whether the
 estate is up, which part of it is not, and offers FixMe's diagnose-and-repair run for the selected
 application, and the application **dashboard**, which says what needs attention and how much traffic
-there has been. Plus the telemetry both read from.
+there has been, and the per-API health the APIs list draws beside each row. Plus the telemetry all of
+them read from.
 
 ## Requirements
 
@@ -265,6 +266,52 @@ there has been. Plus the telemetry both read from.
 - WHEN the dashboard renders them
 - THEN both SHALL use the portal's one attention list, grouped by severity with each row's call to
   action, rather than a second rendering of the same rows
+
+### Requirement: Serve per-API health for one application's list
+
+#### Scenario: The APIs list asks for its health
+
+- GIVEN an application and one environment
+- WHEN the APIs, MCP Servers or A2A Agents list loads
+- THEN `GET /api/dashboard/resources?applicationId=&environment=&sinceMin=` SHALL answer once, with
+  one item per API the application publishes, including the ones with no traffic
+- AND `environment` SHALL be required and SHALL be one of the promotion chain, never `all`, because a
+  total across the chain matches no row on the list
+- AND `sinceMin` SHALL default to 1440 — or to telemetry retention when retention is shorter — and an
+  explicit value past retention SHALL be a `400` naming the ceiling, never a clamp
+- AND the response SHALL name the application, the environment and the window it answered
+- AND the address SHALL sit under `/api/dashboard` rather than `/api/resources`, because
+  `/api/resources/:id` is matched first and would read `health` as an id
+
+#### Scenario: Each API's figures are the dashboard's
+
+- GIVEN a window
+- WHEN an item is computed
+- THEN it SHALL be aggregated through `rowsFor`, the function the dashboard's traffic uses, so a row
+  and the dashboard's traffic table cannot disagree
+- AND it SHALL carry requests, gateway rejections and upstream errors as **separate** counts
+- AND it SHALL carry the gateway-rejected share and the upstream-failed share, each `null` when there
+  are no requests, because a share of nothing is not 0%
+- AND it SHALL carry a series of 24 request counts, one per equal slice of the window
+- AND the reason is that a 429 the gateway produced and a 500 the backend produced are different
+  signals, and one combined figure hides which one an owner has to act on
+
+#### Scenario: A caller outside the application
+
+- GIVEN a signed-in caller who is neither a member of the application nor an administrator
+- WHEN they request its health
+- THEN the response SHALL be `200` with `visible: false`, and every figure SHALL be the telemetry
+  scope's zero
+- AND an unknown application SHALL be `404`, and a missing `applicationId` SHALL be `400`
+- AND the reason is the one authorization rule: the endpoint is readable by anyone, and the traffic
+  is hidden by the telemetry scope, which `visible` names so a zero is not read as a quiet API
+
+#### Scenario: The list is not bounded by the dashboard's caps
+
+- GIVEN an application that publishes more APIs than the dashboard's top ten
+- WHEN its health is returned
+- THEN every owned API SHALL be an item, because the list it serves is not capped
+- AND `truncated` SHALL be true when the scan reached the telemetry row ceiling, so the figures are a floor
 
 ### Requirement: Aggregate telemetry on the control plane, bounded
 

@@ -114,6 +114,61 @@ They are two lists because they answer two questions, and each is exactly one sc
   the editor would open — everyone may read everything — and then refuse every control on it
 - AND a card in the cross-application Catalog SHALL open that same read-only listing
 
+### Requirement: Show each API's health beside its name
+
+The owner's list says how each API is doing over the last day, so an owner does not open every API
+to find the broken one. The figures come from `GET /api/dashboard/resources`, one request for the
+whole list (dashboard-health, "Serve per-API health for one application's list").
+
+#### Scenario: An owned row shows its last window
+
+- GIVEN an owned row in the APIs, MCP Servers or A2A Agents list
+- WHEN it renders
+- THEN it SHALL show the API's request count, the share refused by the gateway and the share failed
+  upstream as **two** figures, and a sparkline of its requests across the window
+- AND the figures SHALL be for the selected environment and the window the server answered, which is
+  the last 24 hours unless the server clamped it to telemetry retention
+- AND the cell SHALL be one link to that API's Logs tab for the same window, built by
+  `trafficDrillHref` from the dashboard
+- AND the two shares SHALL carry the dashboard's own explanations as their tooltips
+- AND the reason is that a list which said nothing about health left an owner opening every API to
+  find the broken one
+
+#### Scenario: An API with no traffic says so quietly
+
+- GIVEN an owned API with no requests in the window
+- WHEN its row renders
+- THEN the cell SHALL say "No traffic" in one line and SHALL NOT show a percentage
+- AND it SHALL still link to the Logs tab, because the reader may want to confirm the silence
+- AND the reason is that a share of nothing is not a reading, and 0% would read as healthy
+
+#### Scenario: A subscribed row carries no health
+
+- GIVEN a row for a resource the selected application does not publish
+- WHEN it renders
+- THEN it SHALL show no health figures
+- AND the reason is that its traffic belongs to its publisher, and the telemetry scope would answer
+  zeros that look like a quiet API
+
+#### Scenario: The health read fails
+
+- GIVEN the health read returns an error
+- WHEN the list renders
+- THEN the error SHALL appear once, in the list's notice, and not on each row
+- AND the rows SHALL show no health cell rather than zeros
+- AND the list's other reads SHALL still render
+
+#### Scenario: The environment is the shell's
+
+- GIVEN the APIs, MCP Servers and A2A Agents screens
+- WHEN the health is requested
+- THEN the three routes SHALL be environment-scoped in the route table, so the shell's switcher
+  chooses the environment the figures are for
+- AND the health SHALL NOT be shown per first-live stage instead, because an API live in several
+  stages would then put one stage's numbers beside a row that also says it is live in the others
+- AND the reason is that each row already has per-environment chevrons, and a figure that did not
+  follow the switcher would be a second answer to the same question
+
 ### Requirement: Offer the catalogue as one screen
 
 #### Scenario: A reader looks for an API somebody else publishes

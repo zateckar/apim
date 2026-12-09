@@ -1011,7 +1011,7 @@ stated here, so the parity sweep can tell a recorded difference from a defect.
 
 #### Scenario: Startup refuses what the Bun gateway accepted and misread
 
-- **GIVEN** `GATEWAY_CP_URL` unset, `DP_PORT` not a port number, `POLL_INTERVAL_SEC` not a positive integer, or a `TRUSTED_PROXY_CIDRS` entry that is not an IP prefix
+- **GIVEN** `GATEWAY_CP_URL` unset, `DP_PORT` not a port number, `POLL_INTERVAL_SEC` not a positive integer, a `TRUSTED_PROXY_CIDRS` entry that is not an IP prefix, or a `TRUSTED_PROXY_CLIENT_CERT_HEADERS` pair with no `=`, no value, or a header name another pair already uses (the Bun gateway skips the first two without a word and accepts the third)
 - **WHEN** the Rust gateway starts
 - **THEN** it SHALL exit with a message naming the variable, rather than polling a default such as `http://localhost:8080`, listening on a value it could not parse, or trusting a proxy network it cannot read
 - **AND** the Bun gateway's defaults for `DP_PORT` and `POLL_INTERVAL_SEC` (`8081`, `2`) SHALL NOT be applied by the Rust gateway; its Compose file sets `POLL_INTERVAL_SEC` to `5`, as `openspec/project.md` records
@@ -1034,6 +1034,20 @@ stated here, so the parity sweep can tell a recorded difference from a defect.
 - **WHEN** its errors are reported on stderr
 - **THEN** the first, second, fourth, eighth ... error SHALL be printed, and the others SHALL only be counted into `accessLog.errors` on `/healthz`
 - **AND** this is hardening against a log flood; the Bun gateway prints every failed write, and the difference is deliberate
+
+#### Scenario: A 413 on the poll report sends less, and an accepted report restores the size
+
+- **GIVEN** the control plane answers a poll report with `413`
+- **WHEN** the next report is built
+- **THEN** the Rust gateway SHALL halve its report byte budget, never below 2 KiB, where the Bun gateway halves its window count; both send less, and the byte budget is the mechanism this runtime has
+- **AND** an accepted report SHALL restore the full budget, as the Bun gateway's `clearAccepted` resets its window batch
+
+#### Scenario: A retried success carries no error
+
+- **GIVEN** a backend attempt that fails and a retry that succeeds
+- **WHEN** the access line is written for the `2xx` answer
+- **THEN** `error` SHALL be absent or `null`, because the request did not fail
+- **AND** the Bun gateway keeps the first attempt's transport message in `error` on that line (`proxy.ts`, `logged.failure`, set in each failed attempt and never cleared); this is a deliberate difference
 
 #### Scenario: Gateway-only fields are additive
 

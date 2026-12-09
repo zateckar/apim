@@ -140,6 +140,15 @@ impl Settings {
 fn default_telemetry_series() -> usize {
     2000
 }
+/// The report byte budget before any 413. A 413 halves it and an accepted poll restores it, as Bun's
+/// clearAccepted resets its window batch (telemetry.ts).
+pub(crate) const DEFAULT_REPORT_BYTES: usize = 768 << 10;
+
+/// What a 413 leaves: half the budget, never below 2 KiB (Bun halveBatch halves the window count, floor 1).
+pub(crate) fn halved_report_bytes(bytes: usize) -> usize {
+    (bytes / 2).max(2048)
+}
+
 fn default_telemetry_windows() -> usize {
     15
 }
@@ -2236,7 +2245,7 @@ impl Control {
             counters: Arc::default(),
             cache: None,
             telemetry: None,
-            report_bytes: 768 << 10,
+            report_bytes: DEFAULT_REPORT_BYTES,
             report_windows: default_telemetry_windows(),
             held: None,
             want_full: false,
@@ -2543,7 +2552,7 @@ impl Control {
             )
             .await;
         if matches!(&fetched, Err(ControlError::Retry(reason)) if reason.starts_with("413")) {
-            self.report_bytes = (self.report_bytes / 2).max(2048);
+            self.report_bytes = halved_report_bytes(self.report_bytes);
         }
         if let Err(error) = &fetched
             && refused_before_apply(error)
@@ -2559,6 +2568,8 @@ impl Control {
         if let (Some((telemetry, _)), Some(counted)) = (&self.telemetry, validation_sent) {
             telemetry.acknowledge_validation(counted);
         }
+        // An accepted report restores the budget a 413 halved (Bun `clearAccepted`).
+        self.report_bytes = DEFAULT_REPORT_BYTES;
         if let (Some((telemetry, _)), Some(report)) = (&self.telemetry, report) {
             telemetry.acknowledge(report, &envelope.accepted_windows);
         }

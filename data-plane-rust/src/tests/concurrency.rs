@@ -56,7 +56,6 @@ async fn a_saturated_route_sheds_503_while_another_route_keeps_answering() {
 }
 
 #[tokio::test]
-#[ignore = "parity: Rust's route shed answers 'Route concurrency limit reached' with no scope and no 'shed rather than queued'; Bun says so (bun concurrency.test.ts 'a saturated route sheds 503')"]
 async fn a_shed_route_answer_names_its_scope_and_says_it_was_shed() {
     let (release, gate) = watch::channel(false);
     let origin = gated_origin(gate).await;
@@ -102,7 +101,6 @@ async fn the_instance_ceiling_protects_routes_that_have_no_unit_attached() {
 }
 
 #[tokio::test]
-#[ignore = "parity: Rust's instance refusal has no scope and no maxInFlight; Bun says scope 'instance' and maxInFlight 1 (bun concurrency.test.ts 'the instance ceiling protects routes')"]
 async fn the_instance_ceiling_answer_names_the_instance() {
     let (release, gate) = watch::channel(false);
     let origin = gated_origin(gate).await;

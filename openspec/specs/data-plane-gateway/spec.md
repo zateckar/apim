@@ -201,7 +201,7 @@ A configuration SHALL NOT be activated unless everything it needs is already hel
 #### Scenario: A route this instance cannot answer is refused, not forwarded
 
 - GIVEN a route carrying `mcp.generated` (`mcp-from-rest`) on an instance that does not answer
-  generated servers itself, which is the Bun data plane
+  generated servers itself
 - WHEN a request arrives for it
 - THEN the instance SHALL refuse it `503` as a route that requires a different gateway
 - AND it SHALL NOT forward the JSON-RPC call to the backend, because the backend would answer a
@@ -248,7 +248,7 @@ A configuration SHALL NOT be activated unless everything it needs is already hel
 - AND `served` SHALL count every request the gateway answered, whatever telemetry is set to, while
   `requestsTotal` SHALL count only the requests telemetry records, so it is zero with telemetry
   switched off
-- AND a field with no counterpart in this runtime (the Bun heap and DNS cache, the concurrency gauge,
+- AND a field with no counterpart in this runtime (the runtime's heap and DNS cache, the concurrency gauge,
   the artifact cache) SHALL be absent rather than reported as zero
 
 #### Scenario: An HTTP/1.0 probe omits Host
@@ -865,7 +865,7 @@ whoever sent the request — and it is the default unless the process says other
   with the copy read beside it and charged to the body-buffer budget; with no budget left the
   sample SHALL be dropped and counted, never the request
 - AND a cache miss whose body is too large to inspect SHALL be passed through to the caller unstored,
-  and counted as a sample dropped, as a sample the budget refused is (`response.ts`)
+  and counted as a sample dropped, as a sample the budget refused is
 - AND a body over the cap SHALL be refused `413` exactly as in enforcing mode, and SHALL NOT reach
   the backend as an empty body
 

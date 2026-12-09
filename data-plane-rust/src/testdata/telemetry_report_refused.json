@@ -3,7 +3,7 @@
   "instance": {
     "name": "data-plane",
     "runId": "fixture-run",
-    "activeDigest": "sha256:b210b7b376de81ca534fe9fafd4f830f2c21098802ec311b3b151d9f83d4d30b",
+    "activeDigest": "sha256:4b9690d0616cac6971a9922f88fedff32b06b54fc88943bc08c71eabf8c6ce57",
     "process": {
       "rssBytes": 1,
       "cpuUserMs": 1,
@@ -25,13 +25,13 @@
           {
             "resourceId": "res_0000000008",
             "subscriptionId": "",
-            "outcome": "bad-key",
+            "outcome": "no-key",
             "status": 401,
             "count": 1,
             "durationMsSum": 0.0,
             "durationMsMax": 0.0,
             "bytesIn": 0,
-            "bytesOut": 55,
+            "bytesOut": 151,
             "buckets": [
               0,
               0,

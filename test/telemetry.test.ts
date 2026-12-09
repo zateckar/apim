@@ -491,7 +491,7 @@ describe("what the Rust gateway reports, as the control plane stores it", () => 
     const stored = await replayed("telemetry_report_counted");
     const byOutcome = Object.fromEntries(stored.map((row) => [row.outcome, row.count]));
     expect(stored.reduce((sum, row) => sum + row.count, 0)).toBe(4);
-    expect(byOutcome).toEqual({ "bad-key": 1, "no-route": 1, ok: 2 });
+    expect(byOutcome).toEqual({ "no-key": 1, "no-route": 1, ok: 2 });
   });
 
   test("a slow backend is counted as the backend's, and the gateway's share is what is left", async () => {
@@ -505,10 +505,10 @@ describe("what the Rust gateway reports, as the control plane stores it", () => 
   test("a rejected request is a gateway rejection, with no backend call", async () => {
     const stored = await replayed("telemetry_report_refused");
     expect(stored).toHaveLength(1);
-    expect(stored[0]!.outcome).toBe("bad-key");
+    expect(stored[0]!.outcome).toBe("no-key");
     expect(stored[0]!.status).toBe(401);
     expect(stored[0]!.backend_count).toBe(0);
-    expect(GATEWAY_REJECTIONS).toContain("bad-key");
+    expect(GATEWAY_REJECTIONS).toContain("no-key");
   });
 });
 

@@ -3,7 +3,7 @@
   "instance": {
     "name": "data-plane",
     "runId": "fixture-run",
-    "activeDigest": "sha256:ffe1dfafd1dd0a30ff598096e0d4bb68d42cbcd909c5ec55db5f46de8ceee80f",
+    "activeDigest": "sha256:de0e28357dbde660035af4ebf759f3234cc5f40d576222e900080d827f168515",
     "process": {
       "rssBytes": 1,
       "cpuUserMs": 1,

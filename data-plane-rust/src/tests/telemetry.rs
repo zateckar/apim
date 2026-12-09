@@ -152,9 +152,8 @@ async fn the_gateway_counts_what_it_serves_and_reports_one_series_per_exit() {
             .sum()
     };
     assert_eq!(outcome("ok"), 2.0);
-    // A missing key is one of the refusals. Rust names it "bad-key"; see the parity case in the
-    // rejection block below for the name Bun gives it.
-    assert_eq!(outcome("bad-key"), 1.0);
+    // A missing key is one of the refusals, counted as "no-key" (the name the Bun gateway gives it).
+    assert_eq!(outcome("no-key"), 1.0);
     assert_eq!(outcome("no-route"), 1.0);
 
     let mut body = poll_body(&plane, report);
@@ -181,7 +180,7 @@ async fn a_rejected_request_attributes_its_whole_duration_to_the_gateway() {
     let report = closed_report(&plane);
     let rows = series(&report);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["outcome"], "bad-key");
+    assert_eq!(rows[0]["outcome"], "no-key");
     assert_eq!(rows[0]["backendCount"], 0);
     assert_eq!(rows[0]["backendMsSum"], 0.0);
     // Measured, not rounded up to a floor: the fraction of a millisecond it took.
@@ -235,10 +234,9 @@ async fn a_slow_backend_moves_total_latency_and_leaves_the_gateways_share_alone(
     check_poll_report("telemetry_report_attributed", &body);
 }
 
-/// A keyless request to a keyed API is outcome "no-key" in Bun. Rust classes it "bad-key": the refusal's
-/// title is "A subscription key is required" (config.rs) but main.rs matches "Subscription key required".
+/// A keyless request to a keyed API is outcome "no-key", not "bad-key": the refusal's title is "A
+/// subscription key is required" and the classifier matches it as a missing key.
 #[tokio::test]
-#[ignore = "parity: a missing key is classed bad-key; Bun says no-key (main.rs:1174 matches 'Subscription key required', config.rs:297 emits 'A subscription key is required')"]
 async fn a_missing_key_is_counted_as_no_key() {
     let backend = Backend::echo().await;
     let mut plane = Plane::start(&[TELEMETRY], backend.addr).await;
@@ -384,6 +382,22 @@ async fn telemetry_switched_off_serves_traffic_and_reports_nothing() {
     let health = plane.health().await;
     assert_eq!(health["telemetry"]["enabled"], false);
     assert!(series(&closed_report(&plane)).is_empty());
+    assert_eq!(health["process"]["served"], 1);
+}
+
+/// With telemetry off, health's top-level `requestsTotal` is telemetry's own count and stays zero, while
+/// `process.served` counts every answer. Rust counts `requestsTotal` regardless of the switch.
+#[tokio::test]
+#[ignore = "parity: with DP_TELEMETRY off Rust still counts requestsTotal; Bun reports 0 (data-plane/src/server.ts:485 telemetry.requestsTotal, served counted separately)"]
+async fn switched_off_telemetry_leaves_requests_total_at_zero_while_served_counts() {
+    let backend = Backend::echo().await;
+    let mut plane = Plane::start(&[SWITCHED_OFF], backend.addr).await;
+    plane.fake.serve_artifacts(artifacts(OFF_ARTIFACTS));
+    assert!(plane.poll().await.unwrap());
+    assert_eq!(plane.get("/quiet/pet", &[]).await.status, StatusCode::OK);
+
+    let health = plane.health().await;
+    assert_eq!(health["requestsTotal"], 0);
     assert_eq!(health["process"]["served"], 1);
 }
 

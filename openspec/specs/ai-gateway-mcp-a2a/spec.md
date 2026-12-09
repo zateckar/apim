@@ -96,6 +96,14 @@ variant uses and letting the rest of the spine work unchanged.
   - `-32600` for JSON that is not a single request, such as a batch or a missing `"jsonrpc": "2.0"`
   - `-32602` for a request whose `params` fail validation
   - `-32601` for a method or tool the API does not declare
+- AND the message SHALL name what was refused, in the words the Bun gateway uses (`shared/jsonrpc.ts`):
+  a batch as "batched JSON-RPC requests are not accepted", a body that is not an object as "expected a
+  JSON-RPC request object", a `jsonrpc` member that is not `"2.0"` as `expected "jsonrpc": "2.0"`, a
+  missing method as "expected a method name", and an undeclared method or tool by its selector
+  (`tools/call:<name>` for a tool) as `"<selector>" is not an operation this API declares`
+- AND a `GET` or `DELETE` on an MCP route without `passthrough.sse` SHALL be `405` naming
+  `passthrough.sse`, and any other method but `POST` on an MCP or A2A route SHALL be `405` saying the
+  route accepts POST
 - AND only where the refusal names no code of its own SHALL the code follow from the status
 - AND the reason SHALL be that all of the first three are 400s, and a client reads the code, not the
   status, to know which of its own mistakes to fix
@@ -130,6 +138,8 @@ variant uses and letting the rest of the spine work unchanged.
 - WHEN the route is configured
 - THEN it SHALL require the `passthrough` unit's streaming mode
 - AND a streaming method published without it SHALL be reported rather than silently buffered
+- AND a call to a streaming method on a route without that mode SHALL be refused `503` with
+  "streaming is not enabled for this route", once the method is found to be declared
 
 ### Requirement: An RPC route always requires a subscription
 

@@ -57,7 +57,23 @@ impl Kind {
     pub fn is_stream_method(self, method: &str) -> bool {
         self == Self::A2a && matches!(method, "message/stream" | "tasks/resubscribe")
     }
+
+    /// The protocol's name as the route's kind spells it, for the refusals that name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mcp => "mcp",
+            Self::A2a => "a2a",
+        }
+    }
 }
+
+/// Why a body is not one JSON-RPC request. The words are Bun's (`shared/jsonrpc.ts`, `parseRpc`), so
+/// an operator sees the same sentence from either gateway.
+const BATCH: &str = "batched JSON-RPC requests are not accepted: policy, counting and validation apply per \
+     call, and a batch would be authorized and counted as one";
+const NOT_AN_OBJECT: &str = "expected a JSON-RPC request object";
+const VERSION: &str = r#"expected "jsonrpc": "2.0""#;
+const METHOD: &str = "expected a method name";
 
 pub struct Call {
     pub selector: String,
@@ -82,15 +98,32 @@ struct Tool<'a> {
     name: Cow<'a, str>,
 }
 
+/// The reason a JSON object is not an envelope: the version member is checked before the method, as
+/// Bun's `parseRpc` checks them, and a member the envelope cannot read at all is one of the two.
+fn missing_member(body: &[u8]) -> &'static str {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(fields)) if matches!(fields.get("jsonrpc"), Some(Value::String(version)) if version == "2.0") => {
+            METHOD
+        }
+        _ => VERSION,
+    }
+}
+
 impl Call {
     pub fn parse(kind: Kind, body: &[u8]) -> Result<Self, &'static str> {
-        const INVALID: &str = "Expected a single JSON-RPC 2.0 request";
-        if body.trim_ascii_start().first() != Some(&b'{') {
-            return Err(INVALID);
+        match body.trim_ascii_start().first() {
+            Some(b'{') => {}
+            Some(b'[') => return Err(BATCH),
+            _ => return Err(NOT_AN_OBJECT),
         }
-        let frame: Envelope<'_> = serde_json::from_slice(body).map_err(|_| INVALID)?;
-        if frame.jsonrpc != "2.0" || frame.method.is_empty() {
-            return Err(INVALID);
+        let Ok(frame) = serde_json::from_slice::<Envelope<'_>>(body) else {
+            return Err(missing_member(body));
+        };
+        if frame.jsonrpc != "2.0" {
+            return Err(VERSION);
+        }
+        if frame.method.is_empty() {
+            return Err(METHOD);
         }
         let selector = if kind == Kind::Mcp && frame.method == "tools/call" {
             frame
@@ -346,6 +379,31 @@ mod tests {
         assert_eq!(call.selector, "tools/call:getPet");
         assert_eq!(call.id, json!(9));
         assert!(Call::parse(Kind::Mcp, br#"["2.0","tools/call",null,9]"#).is_err());
+    }
+
+    #[test]
+    fn a_body_that_is_not_one_request_says_which_part_is_wrong_in_bun_words() {
+        let refusal = |body: &[u8]| Call::parse(Kind::Mcp, body).err();
+        assert!(
+            refusal(br#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#)
+                .is_some_and(|message| message.contains("batched JSON-RPC"))
+        );
+        assert_eq!(
+            refusal(br#""just a string""#),
+            Some("expected a JSON-RPC request object")
+        );
+        assert_eq!(
+            refusal(br#"{"id":2,"method":"tools/list"}"#),
+            Some(r#"expected "jsonrpc": "2.0""#)
+        );
+        assert_eq!(
+            refusal(br#"{"jsonrpc":"1.0","id":2,"method":"tools/list"}"#),
+            Some(r#"expected "jsonrpc": "2.0""#)
+        );
+        assert_eq!(
+            refusal(br#"{"jsonrpc":"2.0","id":2}"#),
+            Some("expected a method name")
+        );
     }
 
     #[test]

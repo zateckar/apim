@@ -163,6 +163,19 @@ impl Breaker {
         }
     }
 
+    /// How long until this breaker admits a probe again, while it refuses; `None` unless it is open.
+    /// Bun's `CircuitBreaker.reopensInMs`, which sets the Retry-After of a pool with nothing to try.
+    pub fn reopens_in(&self) -> Option<Duration> {
+        match self.state.lock().ok()?.mode {
+            Mode::Open(since) => Some(
+                self.settings
+                    .open
+                    .saturating_sub(Instant::now().duration_since(since)),
+            ),
+            Mode::Closed | Mode::HalfOpen => None,
+        }
+    }
+
     pub fn admit(&self) -> Option<Attempt<'_>> {
         let mut state = self.state.lock().ok()?;
         let now = Instant::now();

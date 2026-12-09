@@ -233,7 +233,6 @@ async fn every_origin_open_is_a_503_pool_refusal() {
 }
 
 #[tokio::test]
-#[ignore = "parity: Rust's pool refusal has no Retry-After and says 'No eligible backend origin'; Bun answers Retry-After from the shortest openSec and says 'circuit breaker is open' (bun backends.test.ts 'every backend open')"]
 async fn every_origin_open_names_the_breaker_and_sends_retry_after() {
     let one = origin(Status::SERVICE_UNAVAILABLE, "nope").await;
     let two = origin(Status::SERVICE_UNAVAILABLE, "nope").await;

@@ -10,7 +10,7 @@ caller. A poll is two steps with the network between them, and the model has one
   either activates the document (`self.held` and the snapshot the loop activates), drops the table on
   a 401 or 403 (`active.store(None)`), or leaves it alone (`unchanged`, `blocked`, a transport error, a 413).
   An accepted answer also takes back the validation counters its poll carried (`Counters.lean`;
-  Rust `config.rs` `validation_acked`); a refused
+  Rust `telemetry.rs` `validation_acked`, set by `config.rs` `poll_document`); a refused
   answer takes back nothing, so those counts are sent again.
 
 The Rust loop awaits each poll before it sleeps and polls again, so one poll is in flight at a time. The

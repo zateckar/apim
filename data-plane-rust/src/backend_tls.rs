@@ -181,6 +181,15 @@ fn parse_expiry(value: &str) -> Result<OffsetDateTime, &'static str> {
     OffsetDateTime::parse(value, &Rfc3339).map_err(|_| "invalid certificate expiry")
 }
 
+/// The `notAfter` of every anchor a document carries, for `/healthz` (Bun `trust.liveCount`). An anchor
+/// whose expiry does not parse is left out: `Trust::new` refuses such a document when a backend needs it.
+pub(crate) fn anchor_expiries(anchors: &[WireAnchor]) -> Vec<OffsetDateTime> {
+    anchors
+        .iter()
+        .filter_map(|anchor| parse_expiry(&anchor.not_after).ok())
+        .collect()
+}
+
 /// What every trust set of one activation is composed from. The pools an activation builds share it,
 /// so the platform roots are read from the operating system once.
 struct Inputs {

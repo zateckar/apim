@@ -198,3 +198,71 @@ async fn keep_zero_renames_the_live_file_to_one_generation_and_does_not_truncate
     assert!(newest_in(&path) || newest_in(&dir.join("access.log.1")));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// parity-sweep-4 row 12 (O2): a failing sink reports on the powers of two only, so a sink that fails on every
+/// line does not flood stderr. Hardening, recorded in openspec/specs/rust-gateway-qualification.
+#[test]
+fn a_failing_sink_reports_its_errors_on_powers_of_two_only() {
+    let reported: Vec<usize> = (1..=1000)
+        .filter(|count| crate::access_log::sink_report_due(*count))
+        .collect();
+    assert_eq!(reported, vec![1, 2, 4, 8, 16, 32, 64, 128, 256, 512]);
+}
+
+/// parity-sweep-4 row 32 (O4): `/healthz` carries `trustAnchors` and the validation gauges under Bun's field names
+/// (Bun `health`, server.ts). `validation` is what the next poll would carry, as Bun's
+/// `ValidationCounterSet.snapshot()` is. `queueDepth` and `poolDropped` are absent: this runtime has no sampling
+/// pool (the spec's "absent rather than zero" rule).
+#[tokio::test]
+async fn healthz_reports_live_trust_anchors_and_the_validation_gauges_under_bun_names() {
+    let authority = TestAuthority::new("corp-root");
+    let (address, _) = origin(&authority, loopback(), None).await;
+    let document = fixture_tls(TRUST, address, &authority);
+    let mut plane = Plane::start_documents(vec![document], |_| {}).await;
+    assert!(plane.poll().await.unwrap());
+    let health = plane.health().await;
+    assert_eq!(health["trustAnchors"], json!(1));
+    let validation = &health["validation"];
+    for key in [
+        "rejected",
+        "observed",
+        "sampleDropped",
+        "unavailable",
+        "budgetShed",
+        "blockingBytesInUse",
+        "blockingBudgetBytes",
+    ] {
+        assert!(validation[key].is_u64(), "{key} is a count in {validation}");
+    }
+    assert!(validation.get("queueDepth").is_none());
+    assert!(validation.get("poolDropped").is_none());
+    assert!(validation["blockingBudgetBytes"].as_u64().unwrap() > 0);
+    assert_eq!(validation["rejected"], json!(0));
+}
+
+/// parity-sweep-4 row 26: a 413 halves the report byte budget to a 2 KiB floor (Bun `telemetry.ts` `halveBatch`
+/// halves the window count). The reset on an accepted report is `Control::poll_document`; this pins the arithmetic.
+#[test]
+fn a_413_halves_the_report_budget_to_a_floor() {
+    use crate::config::{DEFAULT_REPORT_BYTES, halved_report_bytes};
+    assert_eq!(halved_report_bytes(DEFAULT_REPORT_BYTES), 384 << 10);
+    let mut bytes = DEFAULT_REPORT_BYTES;
+    for _ in 0..20 {
+        bytes = halved_report_bytes(bytes);
+    }
+    assert_eq!(bytes, 2048);
+}
+
+/// parity-sweep-4 row 31 (startup): `TRUSTED_PROXY_CLIENT_CERT_HEADERS` pairs the Bun gateway skips without a word
+/// (`server.ts` `parseClientCertHeaders`: a pair with no key or no value is `continue`d) are refused here, along
+/// with a duplicate header name. A misspelt or empty entry names its own mistake at startup instead of leaving
+/// the default in force. Hardening, recorded in openspec/specs/rust-gateway-qualification.
+#[test]
+fn a_client_certificate_header_pair_that_names_nothing_is_refused_at_startup() {
+    use crate::client_mtls::CertificateHeaders;
+    assert!(CertificateHeaders::from_env("dn=").is_err());
+    assert!(CertificateHeaders::from_env("dn").is_err());
+    assert!(CertificateHeaders::from_env("dn=x-dn,issuer=x-dn").is_err());
+    assert!(CertificateHeaders::from_env("dn=x-dn,issuer=x-issuer").is_ok());
+    assert!(CertificateHeaders::from_env("").is_ok());
+}

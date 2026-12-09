@@ -955,6 +955,32 @@ impl Gateway {
             "observed": self.warning.observed.load(Relaxed),
             "sampleDropped": self.warning.dropped.load(Relaxed),
         });
+        // Bun `health()`: the live trust anchors, and the validation counters as the next poll would carry
+        // them (`ValidationCounterSet.snapshot()` is the count not yet accepted). `queueDepth` and
+        // `poolDropped` have no counterpart here (no sampling pool; the spec lists them as absent).
+        let now = time::OffsetDateTime::now_utc();
+        result["trustAnchors"] = json!(snapshot.map_or(0, |cfg| {
+            cfg.trust_anchors
+                .iter()
+                .filter(|expiry| **expiry > now)
+                .count()
+        }));
+        let counted = self
+            .telemetry
+            .validation(
+                self.warning.observed.load(Relaxed) as u64,
+                self.warning.dropped.load(Relaxed) as u64,
+            )
+            .since(self.telemetry.validation_acked());
+        result["validation"] = json!({
+            "rejected": counted.rejected,
+            "observed": counted.observed,
+            "sampleDropped": counted.sample_dropped,
+            "unavailable": counted.unavailable,
+            "budgetShed": counted.budget_shed,
+            "blockingBytesInUse": self.bytes.used(),
+            "blockingBudgetBytes": snapshot.map_or(0, |cfg| cfg.settings.blocking_buffer_budget_bytes),
+        });
         result["tlsKeyExchange"] = self.key_exchange.to_json();
         if let Some(log) = &self.log {
             result["accessLog"] = json!({"lines": log.lines.load(Relaxed), "errors": log.errors.load(Relaxed),

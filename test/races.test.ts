@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { runDueJobs } from "../control-plane/src/jobs.ts";
 import { dispatch } from "../control-plane/src/router.ts";
-import { ValidationCounterSet } from "../data-plane/src/validate.ts";
 import { CONFIG_VERSION } from "../shared/config-doc.ts";
 import { makeCp, ORIGIN, type TestCp } from "./helpers.ts";
 
@@ -277,24 +276,6 @@ describe("a row is written back only over the version it was read at", () => {
 // `telemetry.rs`, partial_acknowledgement_preserves_unsent_series_and_retransmits_without_mutation (the
 // report seals only minutes closed at its own read time, and acknowledgement removes only what it sent).
 
-describe("counters reported on the poll", () => {
-  // Parity with the Rust gateway, which still sends running totals: `data-plane-rust/src/tests/validation.rs`,
-  // validation_counters_travel_on_the_poll_and_are_subtracted_when_it_is_accepted (ignored as parity).
-  // This case stays until that one passes; it is the only gateway case left in this file.
-  test("a validation count made while the poll was away is in the next report", () => {
-    const counters = new ValidationCounterSet();
-    counters.rejected();
-    const sent = counters.snapshot();
-    // The poll's round trip: this one is in no report yet.
-    counters.rejected();
-    counters.observed();
-    counters.acknowledge(sent);
-    expect(counters.snapshot()).toEqual({
-      rejected: 1,
-      observed: 1,
-      sampleDropped: 0,
-      unavailable: 0,
-      budgetShed: 0,
-    });
-  });
-});
+// Gateway case deleted (its counters are the gateway's): "a validation count made while the poll was
+// away is in the next report" is `telemetry.rs`, what_was_acknowledged_is_taken_away_and_what_came_after_is_kept,
+// and the poll-level subtraction is `tests/validation.rs`, validation_counters_travel_on_the_poll_and_are_subtracted_when_it_is_accepted.

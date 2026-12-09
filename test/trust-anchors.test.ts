@@ -10,7 +10,8 @@ import {
   liveAnchorsFor,
   MAX_ANCHOR_PEM_BYTES,
 } from "../control-plane/src/trust-store.ts";
-import { makeCp, makeDp, poll, publishApi, serveCp, type TestCp } from "./helpers.ts";
+import { makeCp, poll, publishApi, type TestCp } from "./helpers.ts";
+import { FIXTURE_TLS_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
 import { generateCertificate, type GeneratedCertificate } from "./x509.ts";
 
 /**
@@ -328,203 +329,70 @@ describe("distribution to the environment", () => {
   });
 });
 
-// --------------------------------------------------------------------------- the gateway, end to end
+// --------------------------------------------------------------------------- the gateway's half, and the fixture
 
-describe("the gateway verifies through the anchor (G4)", () => {
-  /** A petstore-shaped TLS backend whose certificate no public store has heard of. */
-  function tlsBackend(options: { dnsNames?: string[]; ipAddresses?: string[] } = {}) {
-    const leaf = generateCertificate({
-      cn: "petstore.internal",
-      issuer: ca,
-      dnsNames: options.dnsNames ?? ["localhost", "petstore.internal"],
-      ipAddresses: options.ipAddresses ?? ["127.0.0.1"],
+// The gateway's half of the TLS cases that were here (an unknown CA fixed by an anchor within one poll,
+// a mutual-TLS client identity, a skip-hostname exception, a pin) is in data-plane-rust/src/tests/trust.rs,
+// on `trust.json`, which this file writes. Those cases dial a TLS origin the test makes, whose certificate
+// is different every run, so the document carries neither an anchor nor an identity: the Rust test adds
+// them, the way `fixture_tls` does for every other TLS origin. What stays here is what the control plane
+// decides about each of them.
+
+const KEY_UNIT = { in: "header", name: "X-Api-Key" };
+
+describe("the fixture the Rust gateway loads", () => {
+  test("trust.json is what this control plane produces", async () => {
+    const api = await publishApi(cp, {
+      backendUrl: FIXTURE_TLS_ORIGIN,
+      name: "trust",
+      basePath: "/trust",
+      policy: { "auth.subscriptionKey": KEY_UNIT, rewrite: { stripBasePath: true } },
     });
-    const server = Bun.serve({
-      port: 0,
-      tls: { cert: leaf.certPem, key: leaf.keyPem },
-      fetch: () => Response.json({ available: 1 }),
-    });
-    return { server, url: `https://127.0.0.1:${server.port}`, stop: () => server.stop(true) };
-  }
-
-  test("an unknown CA fails, the anchor fixes it within one poll, and removing it undoes that", async () => {
-    const backend = tlsBackend();
-    const served = serveCp(cp);
-    const alice = await cp.login("alice");
-    const api = await publishApi(cp, { backendUrl: backend.url });
-    const dp = makeDp(served.url, cp.token, cp.dir);
-    const call = () =>
-      dp.fetchHttp(
-        new Request(`http://gw${api.basePath}/store/inventory`, { headers: { "x-api-key": api.key! } }),
-        "127.0.0.1",
-      );
-
-    try {
-      await dp.start();
-      expect(dp.client.table!.trust.liveCount()).toBe(0);
-
-      // No exception, no anchor: the request fails at the handshake, which is the state this
-      // whole goal exists to get out of.
-      const before = await call();
-      expect(before.status).toBe(502);
-      expect(await before.text()).toContain("could not reach the backend");
-
-      expect((await register(alice)).status).toBe(201);
-      // One poll. Not a restart, not a deploy, not a per-gateway environment variable.
-      expect(await dp.client.pollOnce()).toBe("updated");
-      expect(dp.client.table!.trust.liveCount()).toBe(1);
-
-      const after = await call();
-      expect(after.status).toBe(200);
-      // Verified normally: there is no `tls_exception` anywhere in this test, and the route's
-      // resolved mode is still the default.
-      expect(dp.client.table!.routes[0]!.backend.tls).toEqual({ mode: "verify" });
-      const exceptions = await (await cp.call("GET", "/api/trust/exceptions", { cookie: alice })).json();
-      expect(exceptions.items).toEqual([]);
-
-      const anchors = await (await cp.call("GET", "/api/trust/anchors?environment=dev", { cookie: alice })).json();
-      await cp.call("DELETE", `/api/trust/anchors/${anchors.items[0].id}`, { cookie: alice });
-      expect(await dp.client.pollOnce()).toBe("updated");
-      // Removal takes effect at the next poll — the same guarantee as revoking a subscription.
-      expect(dp.client.table!.trust.liveCount()).toBe(0);
-      expect((await call()).status).toBe(502);
-    } finally {
-      dp.stop();
-      served.stop();
-      backend.stop();
-    }
+    const norm = new Normaliser();
+    norm.key(api.key!, "sk_dev_fixture_trust");
+    const { config } = await poll(cp);
+    if (!config) throw new Error("the control plane did not answer a full poll");
+    await writeFixture("trust", norm.document(config as unknown as Record<string, unknown>), "test/trust-anchors.test.ts");
   });
+});
 
-  /**
-   * The other direction of the handshake, and the one nothing could falsify until the local
-   * petstore learned `--mtls`: a `clientCertRef` that reaches the config document proves the
-   * plumbing, not that the gateway presents anything. Here the backend refuses the connection
-   * outright without one, so the 502 and the 200 are the two halves of the same assertion.
-   */
-  test("an mTLS backend receives client intermediates without trusting them as server authorities", async () => {
+describe("the control plane's half of the gateway TLS cases", () => {
+  test("a client identity on a binding reaches the route that names it", async () => {
+    const alice = await cp.login("alice");
     const clientCa = generateCertificate({ cn: "client-root", ca: true });
     const intermediate = generateCertificate({ cn: "client-intermediate", issuer: clientCa, ca: true });
     const client = generateCertificate({ cn: "gateway-client", issuer: intermediate });
-    const leaf = generateCertificate({
-      cn: "petstore.internal",
-      issuer: ca,
-      dnsNames: ["localhost", "petstore.internal"],
-      ipAddresses: ["127.0.0.1"],
-    });
-    const server = Bun.serve({
-      port: 0,
-      tls: {
-        cert: leaf.certPem,
-        key: leaf.keyPem,
-        ca: clientCa.certPem,
-        requestCert: true,
-        rejectUnauthorized: true,
-      },
-      fetch: () => Response.json({ available: 1 }),
-    });
-    const backendUrl = `https://127.0.0.1:${server.port}`;
-    const wrongLeaf = generateCertificate({
-      cn: "other-backend",
-      issuer: intermediate,
-      ipAddresses: ["127.0.0.1"],
-    });
-    const wrongServer = Bun.serve({
-      port: 0,
-      tls: { cert: wrongLeaf.certPem, key: wrongLeaf.keyPem },
-      fetch: () => Response.json({ available: 2 }),
-    });
-    const served = serveCp(cp);
-    const alice = await cp.login("alice");
-    const api = await publishApi(cp, { backendUrl });
-    // The server direction is settled first, so what is left is only the client direction.
-    expect((await register(alice)).status).toBe(201);
-    const dp = makeDp(served.url, cp.token, cp.dir);
-    const call = () =>
-      dp.fetchHttp(
-        new Request(`http://gw${api.basePath}/store/inventory`, { headers: { "x-api-key": api.key! } }),
-        "127.0.0.1",
-      );
-
-    try {
-      await dp.start();
-      expect(dp.client.table!.trust.liveCount()).toBe(1);
-      // We can verify them; they cannot verify us. The handshake fails from the far side.
-      expect((await call()).status).toBe(502);
-
-      const created = await (
-        await cp.call("POST", "/api/certificates", {
-          cookie: alice,
-          body: {
-            environment: "dev",
-            applicationId: "application_platform",
-            name: "gateway-client",
-            certPem: client.certPem,
-            chainPem: intermediate.certPem,
-            keyPem: client.keyPem,
-          },
-        })
-      ).json();
-      const named = await cp.call("PUT", `/api/resources/${api.resourceId}/binding`, {
+    const api = await publishApi(cp, { backendUrl: FIXTURE_TLS_ORIGIN });
+    const created = await (
+      await cp.call("POST", "/api/certificates", {
         cookie: alice,
-        body: { environment: "dev", urls: [backendUrl], clientCertRef: created.id },
-      });
-      expect(named.status).toBe(200);
+        body: {
+          environment: "dev",
+          applicationId: "application_platform",
+          name: "gateway-client",
+          certPem: client.certPem,
+          chainPem: intermediate.certPem,
+          keyPem: client.keyPem,
+        },
+      })
+    ).json();
+    const named = await cp.call("PUT", `/api/resources/${api.resourceId}/binding`, {
+      cookie: alice,
+      body: { environment: "dev", urls: [FIXTURE_TLS_ORIGIN], clientCertRef: created.id },
+    });
+    expect(named.status).toBe(200);
 
-      expect(await dp.client.pollOnce()).toBe("updated");
-      expect((await call()).status).toBe(200);
-      // Still no exception anywhere: mutual TLS is verification on both sides, not a hole in it.
-      const exceptions = await (
-        await cp.call("GET", "/api/trust/exceptions", { cookie: alice })
-      ).json();
-      expect(exceptions.items).toEqual([]);
-      expect((await cp.call("PUT", `/api/resources/${api.resourceId}/binding`, {
-        cookie: alice,
-        body: { environment: "dev", urls: [`https://127.0.0.1:${wrongServer.port}`], clientCertRef: created.id },
-      })).status).toBe(200);
-      expect(await dp.client.pollOnce()).toBe("updated");
-      expect((await call()).status).toBe(502);
-    } finally {
-      dp.stop();
-      served.stop();
-      server.stop(true);
-      wrongServer.stop(true);
-    }
-  });
-
-  test("TEST is unaffected until the anchor is copied there", async () => {
-    const backend = tlsBackend();
-    const alice = await cp.login("alice");
-    const api = await publishApi(cp, { backendUrl: backend.url });
-    await register(alice);
-
-    // The TEST instance's own token, so this is really that environment's config.
-    const testToken = cp.app.db
-      .query<{ id: string }, []>(
-        `SELECT g.id FROM gateway_instance g JOIN target t ON t.id = g.target_id
-          WHERE t.environment = 'test'`,
-      )
-      .get();
-    expect(testToken).not.toBeNull();
-
-    // The dev document carries the anchor; the TEST document is what it was before.
     const { config } = await poll(cp);
-    expect(config!.trustAnchors).toHaveLength(1);
-    // Trusting a CA in another environment is another decision, and nothing propagates on its own.
-    expect(liveAnchorsFor(cp.app.db, "test")).toEqual([]);
-    expect(caBundleFor(cp.app.db, "test")).toBeNull();
-    void api;
-    backend.stop();
+    expect(config!.routes[0]!.backend.clientCertRef).toBe(created.id);
+    // Mutual TLS is verification on both sides, not a hole in it: no exception is written for it.
+    const exceptions = await (await cp.call("GET", "/api/trust/exceptions", { cookie: alice })).json();
+    expect(exceptions.items).toEqual([]);
   });
 
-  test("a skip-hostname exception still needs the chain, so the anchor is what makes it work", async () => {
-    // The certificate is valid, signed by our CA, and names a host this request does not use — the
-    // exact case `skip-hostname` exists for. Verification of the chain still happens, so without
-    // the anchor even the exception cannot save the call.
-    const backend = tlsBackend({ dnsNames: ["some-other-name.internal"], ipAddresses: [] });
-    const served = serveCp(cp);
+  test("a skip-hostname exception reaches the document with its expiry, and still needs the chain", async () => {
     const alice = await cp.login("alice");
-    const api = await publishApi(cp, { backendUrl: backend.url });
-    await cp.call("POST", "/api/trust/exceptions", {
+    const api = await publishApi(cp, { backendUrl: FIXTURE_TLS_ORIGIN });
+    const excepted = await cp.call("POST", "/api/trust/exceptions", {
       cookie: alice,
       body: {
         resourceId: api.resourceId,
@@ -534,53 +402,22 @@ describe("the gateway verifies through the anchor (G4)", () => {
         days: 7,
       },
     });
+    expect(excepted.status).toBe(201);
 
-    const dp = makeDp(served.url, cp.token, cp.dir);
-    const call = () =>
-      dp.fetchHttp(
-        new Request(`http://gw${api.basePath}/store/inventory`, { headers: { "x-api-key": api.key! } }),
-        "127.0.0.1",
-      );
-    try {
-      await dp.start();
-      expect(dp.client.table!.routes[0]!.backend.tls.mode).toBe("skip-hostname");
-      expect((await call()).status).toBe(502);
-
-      await register(alice);
-      await dp.client.pollOnce();
-      expect((await call()).status).toBe(200);
-    } finally {
-      dp.stop();
-      served.stop();
-      backend.stop();
-    }
+    const { config } = await poll(cp);
+    const tls = config!.routes[0]!.backend.tls;
+    expect(tls.mode).toBe("skip-hostname");
+    expect(Date.parse(tls.expiresAt!)).toBeGreaterThan(Date.now());
+    // The document carries no anchor for it: the chain is what the anchor is for, and that is a
+    // separate registration (the unknown-CA case above).
+    expect(config!.trustAnchors).toEqual([]);
   });
 
-  test("pinning requires a trusted chain and the configured leaf", async () => {
-    const leaf = generateCertificate({
-      cn: "pinned.internal",
-      issuer: ca,
-      ipAddresses: ["127.0.0.1"],
-    });
-    const server = Bun.serve({
-      port: 0,
-      tls: { cert: leaf.certPem, key: leaf.keyPem },
-      fetch: () => Response.json({ available: 1 }),
-    });
-    const differentLeaf = generateCertificate({
-      cn: "different.internal",
-      issuer: ca,
-      ipAddresses: ["127.0.0.1"],
-    });
-    const differentServer = Bun.serve({
-      port: 0,
-      tls: { cert: differentLeaf.certPem, key: differentLeaf.keyPem },
-      fetch: () => Response.json({ available: 2 }),
-    });
-    const served = serveCp(cp);
+  test("a pin reaches the document as the thumbprint of the leaf it was written for", async () => {
     const alice = await cp.login("alice");
-    const api = await publishApi(cp, { backendUrl: `https://127.0.0.1:${server.port}` });
-    await cp.call("POST", "/api/trust/exceptions", {
+    const leaf = generateCertificate({ cn: "pinned.internal", issuer: ca, ipAddresses: ["127.0.0.1"] });
+    const api = await publishApi(cp, { backendUrl: FIXTURE_TLS_ORIGIN });
+    const pinned = await cp.call("POST", "/api/trust/exceptions", {
       cookie: alice,
       body: {
         resourceId: api.resourceId,
@@ -591,38 +428,47 @@ describe("the gateway verifies through the anchor (G4)", () => {
         days: 7,
       },
     });
-    const dp = makeDp(served.url, cp.token, cp.dir);
-    const call = () => dp.fetchHttp(
-      new Request(`http://gw${api.basePath}/store/inventory`, { headers: { "x-api-key": api.key! } }),
-      "127.0.0.1",
-    );
-    try {
-      await dp.start();
-      expect((await call()).status).toBe(502);
-      expect((await register(alice)).status).toBe(201);
-      expect(await dp.client.pollOnce()).toBe("updated");
-      expect(dp.client.table!.trust.liveCount()).toBe(1);
-      expect((await call()).status).toBe(200);
-      expect((await cp.call("PUT", `/api/resources/${api.resourceId}/binding`, {
-        cookie: alice,
-        body: { environment: "dev", urls: [`https://127.0.0.1:${differentServer.port}`] },
-      })).status).toBe(200);
-      expect(await dp.client.pollOnce()).toBe("updated");
-      const wrongPin = await call();
-      expect(wrongPin.status).toBe(502);
-      expect(await wrongPin.text()).toContain("does not match the pinned thumbprint");
-    } finally {
-      dp.stop();
-      served.stop();
-      server.stop(true);
-      differentServer.stop(true);
-    }
+    expect(pinned.status).toBe(201);
+
+    const { config } = await poll(cp);
+    const tls = config!.routes[0]!.backend.tls;
+    expect(tls.mode).toBe("pin");
+    expect(tls.pinThumbprint).toBe(thumbprintOf(new X509Certificate(leaf.certPem)));
   });
 });
 
-// The gateway's trust set (system roots plus anchors, and an anchor dropped past its notAfter on the
-// instance's own clock) was data-plane/src/trust.ts. Its Rust counterparts are in data-plane-rust/src/backend_tls.rs
-// (the_platform_roots_are_on_unless_the_setting_is_zero, an_expired_anchor_leaves_the_trust_set_and_the_others_stay).
+describe("the gateway verifies through the anchor (G4)", () => {
+  /** A petstore-shaped TLS backend whose certificate no public store has heard of. */
+  function tlsBackend() {
+    const leaf = generateCertificate({
+      cn: "petstore.internal",
+      issuer: ca,
+      dnsNames: ["localhost", "petstore.internal"],
+      ipAddresses: ["127.0.0.1"],
+    });
+    const server = Bun.serve({
+      port: 0,
+      tls: { cert: leaf.certPem, key: leaf.keyPem },
+      fetch: () => Response.json({ available: 1 }),
+    });
+    return { server, url: `https://127.0.0.1:${server.port}`, stop: () => server.stop(true) };
+  }
+
+  test("TEST is unaffected until the anchor is copied there", async () => {
+    const backend = tlsBackend();
+    const alice = await cp.login("alice");
+    await publishApi(cp, { backendUrl: backend.url });
+    await register(alice);
+
+    // The dev document carries the anchor; the TEST document is what it was before.
+    const { config } = await poll(cp);
+    expect(config!.trustAnchors).toHaveLength(1);
+    // Trusting a CA in another environment is another decision, and nothing propagates on its own.
+    expect(liveAnchorsFor(cp.app.db, "test")).toEqual([]);
+    expect(caBundleFor(cp.app.db, "test")).toBeNull();
+    backend.stop();
+  });
+});
 
 // --------------------------------------------------------------------------- the control plane's own fetches
 

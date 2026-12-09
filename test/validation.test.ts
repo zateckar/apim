@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readArtifact } from "../control-plane/src/artifacts.ts";
-import { makeCp, makeDp, poll, publishApi, serveCp, setFleetSettings, startBackend, type TestCp } from "./helpers.ts";
-import type { DataPlane } from "../data-plane/src/server.ts";
+import { makeCp, poll, publishApi, setFleetSettings, type TestCp } from "./helpers.ts";
 import {
   FIXTURE_ORIGIN,
   Normaliser,
@@ -222,38 +221,31 @@ describe("the fixtures the Rust gateway loads", () => {
 
 describe("disabled requires a reason, and the reason reaches the config document", () => {
   test("a disabled request state without a reason is refused; with one, the document carries it", async () => {
-    const backend = startBackend();
-    const cpServer = serveCp(cp);
-    try {
-      const api = await publishApi(cp, { backendUrl: backend.url, spec: SPEC, basePath: "/shop" });
-      // No reason: refused at write time, not silently accepted.
-      const refused = await cp.call("PUT", `/api/resources/${api.resourceId}/policy/units/validate`, {
-        cookie: api.pavel,
-        body: { value: { request: "disabled" } },
-      });
-      expect(refused.status).toBe(400);
-      expect((await refused.json()).detail).toContain("downgradeReason");
+    const api = await publishApi(cp, { backendUrl: FIXTURE_ORIGIN, spec: SPEC, basePath: "/shop" });
+    // No reason: refused at write time, not silently accepted.
+    const refused = await cp.call("PUT", `/api/resources/${api.resourceId}/policy/units/validate`, {
+      cookie: api.pavel,
+      body: { value: { request: "disabled" } },
+    });
+    expect(refused.status).toBe(400);
+    expect((await refused.json()).detail).toContain("downgradeReason");
 
-      const accepted = await cp.call("PUT", `/api/resources/${api.resourceId}/policy/units/validate`, {
-        cookie: api.pavel,
-        body: {
-          value: {
-            request: "disabled",
-            downgradeReason: "the upstream contract is wrong and is being corrected in APIM-412",
-          },
+    const accepted = await cp.call("PUT", `/api/resources/${api.resourceId}/policy/units/validate`, {
+      cookie: api.pavel,
+      body: {
+        value: {
+          request: "disabled",
+          downgradeReason: "the upstream contract is wrong and is being corrected in APIM-412",
         },
-      });
-      expect(accepted.status).toBe(200);
+      },
+    });
+    expect(accepted.status).toBe(200);
 
-      const { config } = await poll(cp);
-      const unit = (config as unknown as { routes: Array<{ policy: { validate: Record<string, unknown> } }> })
-        .routes[0]!.policy.validate;
-      expect(unit.request).toBe("disabled");
-      expect(String(unit.downgradeReason)).toContain("APIM-412");
-    } finally {
-      backend.stop();
-      cpServer.stop();
-    }
+    const { config } = await poll(cp);
+    const unit = (config as unknown as { routes: Array<{ policy: { validate: Record<string, unknown> } }> })
+      .routes[0]!.policy.validate;
+    expect(unit.request).toBe("disabled");
+    expect(String(unit.downgradeReason)).toContain("APIM-412");
   });
 });
 
@@ -271,76 +263,5 @@ describe("what the instance reports", () => {
   });
 });
 
-// --------------------------------------------------------------------------- parity
-//
-// Kept in bun until the Rust gateway matches it. `data-plane-rust/src/tests/validation.rs` holds the
-// same assertion as `#[ignore = "parity: validation counters are cumulative, not subtracted on accept"]`.
-// The Rust gateway sends `observed` and `sampleDropped` as running totals (`config.rs`, the poll's
-// `telemetry.validation`), and `rejected` as totals that are never acknowledged; the spec
-// (`openspec/specs/data-plane-gateway/spec.md`, "Validation counters are acknowledged") says the
-// instance subtracts what each report carried. This is the only gateway case left in this file, and
-// it is the reason this file still imports the Bun gateway.
-
-let worldSeq = 0;
-
-interface World {
-  dp: DataPlane;
-  key: string;
-  basePath: string;
-  backend: ReturnType<typeof startBackend>;
-  stop: () => void;
-}
-
-async function world(policy: Record<string, unknown>): Promise<World> {
-  const basePath = `/shop-${++worldSeq}`;
-  const backend = startBackend(() => Response.json({ orderId: "ord_1" }));
-  const cpServer = serveCp(cp);
-  const api = await publishApi(cp, {
-    backendUrl: backend.url,
-    basePath,
-    spec: SPEC,
-    policy: { ...AUTH, ...policy },
-  });
-  const dp = makeDp(cpServer.url, cp.token, cp.dir, { name: `dp-${worldSeq}` });
-  await dp.start();
-  if (!dp.client.table) throw new Error(`config did not activate: ${dp.client.activationBlocked}`);
-  return {
-    dp,
-    key: api.key!,
-    basePath: api.basePath,
-    backend,
-    stop: () => {
-      dp.stop();
-      cpServer.stop();
-      backend.stop();
-    },
-  };
-}
-
-describe("validation counters are acknowledged (parity with the Rust gateway)", () => {
-  test("validation counters travel on the poll and are cleared when it is accepted", async () => {
-    const w = await world({ validate: { request: "blocking" } });
-    try {
-      await w.dp.fetchHttp(
-        new Request(`http://gw${w.basePath}/orders?channel=web`, {
-          method: "POST",
-          headers: { "content-type": "application/json", "x-api-key": w.key, "x-tenant": "acme" },
-          body: JSON.stringify({ sku: "nope", qty: 1 }),
-        }),
-        "127.0.0.1",
-      );
-      expect(w.dp.counters.snapshot().rejected).toBe(1);
-
-      expect(await w.dp.client.pollOnce()).not.toBe("error");
-      // Cleared, so a re-sent report cannot double-count.
-      expect(w.dp.counters.snapshot().rejected).toBe(0);
-
-      const process = cp.app.db
-        .query<{ process_json: string }, []>("SELECT process_json FROM gateway_instance LIMIT 1")
-        .get()!;
-      expect(JSON.parse(process.process_json).validation.rejected).toBe(1);
-    } finally {
-      w.stop();
-    }
-  });
-});
+// The gateway half of the counters (the poll's running totals, subtracted when accepted) is
+// data-plane-rust/src/tests/validation.rs, validation_counters_travel_on_the_poll_and_are_subtracted_when_it_is_accepted.

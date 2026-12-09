@@ -19,6 +19,7 @@ mod shutdown;
 mod soap;
 mod streaming;
 mod telemetry;
+mod trust;
 mod validation;
 mod versioning;
 

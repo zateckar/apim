@@ -1340,35 +1340,13 @@ where
     F: Fn(Request<Incoming>, SocketAddr) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Response<Body>> + Send + 'static,
 {
-    let (chain, key) = authority.leaf(vec![SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST))]);
-    let config = ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(chain, key)
-    .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(config));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        while let Ok((socket, peer)) = listener.accept().await {
-            let (acceptor, handler) = (acceptor.clone(), handler.clone());
-            tokio::spawn(async move {
-                let Ok(stream) = acceptor.accept(socket).await else {
-                    return;
-                };
-                let service = hyper::service::service_fn(move |request| {
-                    let reply = handler(request, peer);
-                    async { Ok::<_, Infallible>(reply.await) }
-                });
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service)
-                    .await;
-            });
-        }
-    });
+    let (address, server, _) = tls_origin_for(
+        authority,
+        vec![SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST))],
+        None,
+        handler,
+    )
+    .await;
     (address, server)
 }
 
@@ -1475,5 +1453,102 @@ impl FakeControl {
             .iter()
             .map(|(id, identity)| (id.clone(), Bytes::from(identity.to_string())))
             .collect();
+    }
+}
+
+// TLS origins, generalised: a leaf for any names, the pin a document would write for that leaf, and an
+// origin that verifies a client chain against roots the test holds. `tls_origin` is the loopback case.
+
+use rustls::{RootCertStore, server::WebPkiClientVerifier};
+
+/// A TLS origin of [`tls_origin_for`]: its address, its accept loop, and the pin for its leaf, in the form
+/// `ConfigBackendTls.pinThumbprint` takes (SHA-256 of the DER, lower-case byte pairs joined by colons).
+pub(crate) async fn tls_origin_for<F, Fut>(
+    authority: &TestAuthority,
+    names: Vec<SanType>,
+    client_roots: Option<RootCertStore>,
+    handler: F,
+) -> (SocketAddr, tokio::task::JoinHandle<()>, String)
+where
+    F: Fn(Request<Incoming>, SocketAddr) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = Response<Body>> + Send + 'static,
+{
+    let (chain, key) = authority.leaf(names);
+    let pin = Sha256::digest(chain[0].as_ref())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    let builder = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap();
+    let config = match client_roots {
+        Some(roots) => builder.with_client_cert_verifier(
+            WebPkiClientVerifier::builder(Arc::new(roots))
+                .build()
+                .unwrap(),
+        ),
+        None => builder.with_no_client_auth(),
+    }
+    .with_single_cert(chain, key)
+    .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((socket, peer)) = listener.accept().await {
+            let (acceptor, handler) = (acceptor.clone(), handler.clone());
+            tokio::spawn(async move {
+                let Ok(stream) = acceptor.accept(socket).await else {
+                    return;
+                };
+                let service = hyper::service::service_fn(move |request| {
+                    let reply = handler(request, peer);
+                    async { Ok::<_, Infallible>(reply.await) }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (address, server, pin)
+}
+
+impl TestAuthority {
+    /// The roots a server verifies a client chain against: this authority's own certificate.
+    pub(crate) fn roots(&self) -> RootCertStore {
+        let mut roots = RootCertStore::empty();
+        roots.add(self.cert.der().clone()).unwrap();
+        roots
+    }
+
+    /// An authority this one signs: the intermediate a client chain carries.
+    pub(crate) fn subordinate(&self, name: &str) -> TestAuthority {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::new()).unwrap();
+        params.distinguished_name.push(DnType::CommonName, name);
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+        TestAuthority { cert, key }
+    }
+
+    /// A client identity this authority issues, in the shape the control plane serves at
+    /// `/api/gateway/certificates/<id>`. The chain is this authority's certificate, which the gateway sends
+    /// after the leaf.
+    pub(crate) fn client_identity(&self, id: &str, name: &str) -> Value {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::new()).unwrap();
+        params.distinguished_name.push(DnType::CommonName, name);
+        let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+        json!({
+            "id": id,
+            "thumbprint": format!("{:X}", Sha256::digest(cert.der().as_ref())),
+            "certPem": cert.pem(),
+            "keyPem": key.serialize_pem(),
+            "chainPem": self.cert.pem(),
+        })
     }
 }

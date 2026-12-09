@@ -271,7 +271,6 @@ fn an_untrusted_peer_is_the_client_whatever_the_header_says() {
 }
 
 #[test]
-#[ignore = "parity: an untrusted IPv4-mapped peer keeps its ::ffff: spelling (data-plane-rust main.rs:683-698 returns the socket address as received); bun canonicalises it to 8.8.8.8 (shared/net.ts effectiveClientIp)"]
 fn an_untrusted_mapped_peer_is_recorded_in_its_canonical_ipv4_form() {
     assert_eq!(
         resolved("::ffff:8.8.8.8", None),

@@ -299,6 +299,10 @@ globally attachable nor overridable per operation.
 - GIVEN a `kafkaProduce` route
 - WHEN the request's content type is neither `application/json` nor a `+json` type
 - THEN it SHALL be refused with `415`, and nothing SHALL reach the backend
+- AND the refusal SHALL say what the route accepts: "this route produces a JSON record, so it accepts
+  application/json (got "<media type>")", with `nothing` where the request named no content type
+- AND a request with an empty body SHALL be refused `400` with "the request body is not acceptable
+  JSON: unexpected end of input"
 
 #### Scenario: The body does not parse
 

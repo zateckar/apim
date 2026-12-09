@@ -381,7 +381,6 @@ async fn blocking_validation_past_the_buffer_budget_sheds_503_and_never_forwards
 }
 
 #[tokio::test]
-#[ignore = "parity: a budget shed carries no Retry-After; the bun gateway sent one"]
 async fn a_budget_shed_tells_the_caller_when_to_retry() {
     let backend = origin().await;
     let plane = start(BUDGET, &backend).await;
@@ -390,7 +389,9 @@ async fn a_budget_shed_tells_the_caller_when_to_retry() {
         "x".repeat(1_500_000)
     );
     let answer = order(&plane, "budget-shed", &big).await;
-    assert!(answer.header("retry-after").is_some());
+    // exchange.ts: the request-side shed tells the caller to come back in a second.
+    assert_eq!(answer.header("retry-after"), Some("1"));
+    assert!(String::from_utf8_lossy(&answer.body).contains("body-buffer ceiling"));
 }
 
 #[test]

@@ -435,8 +435,11 @@ async fn a_backend_that_cannot_be_reached_writes_the_reason_and_the_gateway_sent
     let error = line["error"].as_str().unwrap();
     // The name and the message of the failure, which end the investigation and are not the caller's data.
     assert!(error.len() > 10, "{error}");
-    // A 5xx the gateway wrote carries its own sentence in the body field, which is the same reason.
-    assert_eq!(line["responseBody"], error);
+    // A 5xx the gateway wrote carries its own sentence in the body field, which is the same reason without the
+    // backend origin that `error` appends (Bun: the origin is in the line's `error`, not the response body).
+    let body = line["responseBody"].as_str().unwrap();
+    assert!(error.starts_with(body), "{body} / {error}");
+    assert!(!body.contains("(backend "), "{body}");
     assert_eq!(line["responseBodyTruncated"], false);
 }
 
@@ -445,7 +448,6 @@ async fn a_backend_that_cannot_be_reached_writes_the_reason_and_the_gateway_sent
 /// &error))` call in `main.rs`), though `exchange::error_text` documents the origin as appended by its
 /// caller. Bun: `test/accesslog.test.ts` ("a failure below HTTP") asserts the origin is in `error`.
 #[tokio::test]
-#[ignore = "parity: the backend-unreachable error omits the backend origin the Bun gateway appends"]
 async fn the_unreachable_line_names_the_backend_origin_that_failed() {
     let (plane, _backend, path) = logged("unreachable-origin", &[ACCESSLOG]).await;
     assert_eq!(

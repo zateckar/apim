@@ -362,7 +362,6 @@ async fn the_route_connection_ceiling_refuses_the_second_stream_with_503() {
 }
 
 #[tokio::test]
-#[ignore = "parity: Rust answers 'Gateway stream limit' with no Retry-After; Bun names the route ceiling and sends Retry-After 5 (bun streaming.test.ts 'the route's connection ceiling')"]
 async fn the_route_connection_ceiling_names_the_route_and_sends_retry_after() {
     let (first, first_body) = event_stream();
     let (second, second_body) = event_stream();
@@ -423,7 +422,6 @@ async fn the_instance_ceiling_refuses_the_second_stream_with_503() {
 }
 
 #[tokio::test]
-#[ignore = "parity: Rust's instance refusal reads 'Gateway stream limit'; Bun says this gateway instance is at its concurrent-stream ceiling (bun streaming.test.ts 'the instance ceiling names the instance')"]
 async fn the_instance_ceiling_names_the_instance() {
     let (first, first_body) = event_stream();
     let (second, second_body) = event_stream();
@@ -449,6 +447,8 @@ async fn the_instance_ceiling_names_the_instance() {
     assert!(refused.json()["detail"].as_str().is_some_and(|detail| {
         detail.contains("this gateway instance is at its concurrent-stream ceiling")
     }));
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused.header("retry-after"), Some("5"));
     drop((first, second));
 }
 
@@ -764,7 +764,6 @@ async fn the_route_upgrade_ceiling_refuses_a_second_upgrade_before_the_backend_s
 }
 
 #[tokio::test]
-#[ignore = "parity: Rust's refused upgrade reads 'Gateway stream limit' with no scope; Bun names the route ceiling (bun streaming.test.ts 'both upgrade ceilings')"]
 async fn the_route_upgrade_ceiling_names_the_route() {
     let origin = ws_origin(None).await;
     let mut plane = Plane::start(&[STREAMING], origin.addr).await;
@@ -785,6 +784,7 @@ async fn the_route_upgrade_ceiling_names_the_route() {
     assert!(refused.json()["detail"].as_str().is_some_and(|detail| {
         detail.contains("this route is at its concurrent-connection ceiling")
     }));
+    assert_eq!(refused.header("retry-after"), Some("5"));
 }
 
 #[tokio::test]

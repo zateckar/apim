@@ -113,6 +113,9 @@ async fn the_instance_ceiling_answer_names_the_instance() {
     let shed = call(address, "GET", "/it/solution/plain/pet", &[], "").await;
     assert_eq!(shed.json()["scope"], "instance");
     assert_eq!(shed.json()["maxInFlight"], 1);
+    // A route with no unit attached has no Retry-After of its own, so the instance answers one second
+    // (proxy.ts): the same sentence and header a route's ceiling gives, not a bare refusal.
+    assert_eq!(shed.header("retry-after"), Some("1"));
     release.send(true).unwrap();
     held.await.unwrap();
 }
@@ -137,7 +140,6 @@ async fn a_full_route_on_a_capped_instance_is_refused_with_503() {
 }
 
 #[tokio::test]
-#[ignore = "parity: Rust checks the instance ceiling before the route's, so a full route with a full instance is named as the instance (bun concurrency.test.ts 'the route ceiling is checked first')"]
 async fn the_route_ceiling_is_checked_before_the_instance_ceiling() {
     let (release, gate) = watch::channel(false);
     let origin = gated_origin(gate).await;

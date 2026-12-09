@@ -307,7 +307,6 @@ async fn an_unknown_tool_and_an_unknown_method_are_32601_and_never_reach_the_ser
 }
 
 #[tokio::test]
-#[ignore = "parity: an unknown RPC selector is answered 'Operation not found' (data-plane-rust main.rs:1500); bun names it: '\"tools/call:deletePet\" is not an operation this API declares' (data-plane/src/pipeline/operation.ts:140)"]
 async fn an_unknown_tool_names_the_selector_it_did_not_find() {
     let origin = Backend::full(fake_mcp).await;
     let plane = served(origin.addr).await;
@@ -343,7 +342,6 @@ async fn a_batch_is_refused_rather_than_partly_applied() {
 }
 
 #[tokio::test]
-#[ignore = "parity: a batch is refused as 'Expected a single JSON-RPC 2.0 request' (data-plane-rust rpc.rs:88-92); bun says 'batched JSON-RPC' (data-plane parseRpc)"]
 async fn a_batch_says_that_it_is_a_batch() {
     let origin = Backend::full(fake_mcp).await;
     let plane = served(origin.addr).await;
@@ -386,7 +384,6 @@ async fn a_body_that_is_not_json_is_32700_and_json_that_is_not_a_request_is_3260
 }
 
 #[tokio::test]
-#[ignore = "parity: a non-request names no field (data-plane-rust rpc.rs:88-92 says 'Expected a single JSON-RPC 2.0 request'); bun names the '\"jsonrpc\": \"2.0\"' member (data-plane parseRpc)"]
 async fn a_non_request_says_what_a_request_must_carry() {
     let origin = Backend::full(fake_mcp).await;
     let plane = served(origin.addr).await;
@@ -464,7 +461,6 @@ async fn get_without_passthrough_sse_is_405() {
 }
 
 #[tokio::test]
-#[ignore = "parity: GET on an mcp route without passthrough.sse answers 'This RPC route accepts POST' (data-plane-rust main.rs:1439); bun names passthrough.sse (data-plane/src/pipeline/operation.ts:152-154)"]
 async fn get_without_passthrough_sse_says_what_would_enable_it() {
     let origin = Backend::full(fake_mcp).await;
     let plane = served(origin.addr).await;

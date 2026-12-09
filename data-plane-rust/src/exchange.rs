@@ -109,6 +109,15 @@ pub fn mark_gateway_error(
 /// A transport error and its causes, in words, for the access line's `error`: the same shape the
 /// Bun gateway writes (`data-plane/src/pipeline/proxy.ts`), with the backend origin appended by the
 /// caller. A TLS failure usually arrives as a wrapper whose `source` is the reason.
+/// The origin of a backend URI as Bun writes it (`scheme://authority`), so the two gateways' lines and
+/// bodies name a backend the same way.
+fn origin_text(uri: &Uri) -> Option<String> {
+    match (uri.scheme_str(), uri.authority()) {
+        (Some(scheme), Some(authority)) => Some(format!("{scheme}://{authority}")),
+        (_, authority) => authority.map(|value| value.to_string()),
+    }
+}
+
 pub fn error_text(error: &(dyn std::error::Error + 'static)) -> String {
     let mut text = error.to_string();
     let mut cause = error.source();
@@ -216,6 +225,9 @@ pub struct Exchange {
     failure: Option<&'static str>,
     /// What the last failed backend attempt, or the timeout, says in words (`error_text`).
     transport: Option<String>,
+    /// The same words as the access line's `error` says them: a transport failure names its backend
+    /// as Bun's logged failure does (`... (backend <origin>)`). The 5xx body keeps `transport` alone.
+    transport_log: Option<String>,
     /// The sentence of the 5xx the gateway wrote for this request, if it wrote one.
     gateway: Option<String>,
     duration: Duration,
@@ -249,6 +261,7 @@ impl Exchange {
             origin: None,
             failure: None,
             transport: None,
+            transport_log: None,
             gateway: None,
             duration: Duration::ZERO,
             stream_note: None,
@@ -304,7 +317,29 @@ impl Exchange {
     /// What a failed backend attempt says, in words, for `error` and for the body of a 5xx it
     /// became. The last attempt's words stand, as they do in the Bun gateway.
     pub fn transport_reason(&mut self, text: String) {
+        self.transport_log = Some(text.clone());
         self.transport = Some(text);
+    }
+
+    /// A backend attempt that failed in the transport. The access line names the backend it failed
+    /// against, as Bun's logged failure does (proxy.ts, `logged.failure`); the answer's detail does not.
+    pub fn transport_failed(&mut self, text: String, uri: &Uri) {
+        self.transport_log = Some(match origin_text(uri) {
+            Some(origin) => format!("{text} (backend {origin})"),
+            None => text.clone(),
+        });
+        self.transport = Some(text);
+    }
+
+    /// A breaker refused an origin before any attempt was made. The last refusal is the pool's answer,
+    /// in Bun's sentence and with the origin it names (proxy.ts, `lastError`).
+    pub fn breaker_refused(&mut self, uri: &Uri) {
+        let origin = origin_text(uri);
+        self.transport = origin
+            .as_ref()
+            .map(|origin| format!("the circuit breaker is open for {origin}"));
+        self.transport_log = None;
+        self.origin = origin;
     }
 
     /// What the last failed backend attempt said, in words, if it said anything.
@@ -323,10 +358,12 @@ impl Exchange {
     /// A backend that did not answer within `after`, in the words a transport failure uses.
     pub fn backend_timeout(&mut self, after: Duration) {
         let origin = self.origin.as_deref().unwrap_or("unknown");
-        self.transport = Some(format!(
+        let text = format!(
             "the backend did not respond within {}ms (backend {origin})",
             after.as_millis()
-        ));
+        );
+        self.transport_log = Some(text.clone());
+        self.transport = Some(text);
     }
 
     pub fn request_body(&mut self, body: Incoming) -> RequestBody {
@@ -445,10 +482,7 @@ impl Exchange {
             .get_or_insert_with(|| (Instant::now(), None, None));
         // The origin as Bun writes it (`scheme://authority`), so the two gateways' lines agree, and so
         // a 502 or 504 body can name the backend whether or not the access log is on.
-        self.origin = match (uri.scheme_str(), uri.authority()) {
-            (Some(scheme), Some(authority)) => Some(format!("{scheme}://{authority}")),
-            (_, authority) => authority.map(|value| value.to_string()),
-        };
+        self.origin = origin_text(uri);
     }
 
     pub fn upstream_status(&mut self, status: Status) {
@@ -622,7 +656,7 @@ impl Exchange {
                 || (!self.status.is_success() && self.failure.is_some());
             let reason = failed
                 .then(|| {
-                    self.transport
+                    self.transport_log
                         .clone()
                         .or_else(|| self.gateway.clone())
                         .or_else(|| self.failure.map(str::to_owned))

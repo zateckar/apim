@@ -26,6 +26,7 @@ import {
   useAsync,
 } from "../components";
 import { httpStatusChip } from "../lib/status";
+import { subscribeHref } from "../lib/subscribe";
 
 /**
  * A byte count as a person reads one: `812 B`, `4.2 KB`, `256 KB`. The body limit used to be
@@ -102,17 +103,9 @@ interface Row {
 export function PlaygroundPanel({
   resourceId,
   environment,
-  onSubscribe,
 }: {
   resourceId: string;
   environment: string;
-  /**
-   * The owner path `[P1-10]`: a key is required and this caller holds no subscription for it.
-   * Opens a subscribe dialog in place — it must not navigate, because a button that navigates is
-   * the thing the house rule forbids. Without it the panel links to the catalogue's subscribe
-   * wizard instead, as a `Link`.
-   */
-  onSubscribe?: () => void;
 }) {
   const form = useAsync(
     () => api.get<PlaygroundForm>(`/api/playground/form?resourceId=${resourceId}&environment=${environment}`),
@@ -138,7 +131,6 @@ export function PlaygroundPanel({
       form={form.data}
       resourceId={resourceId}
       environment={environment}
-      onSubscribe={onSubscribe}
     />
   );
 }
@@ -185,12 +177,10 @@ function Console({
   form,
   resourceId,
   environment,
-  onSubscribe,
 }: {
   form: PlaygroundForm;
   resourceId: string;
   environment: string;
-  onSubscribe?: () => void;
 }) {
   const [operationId, setOperationId] = useState(form.operations[0]?.id ?? "");
   const [agentCard, setAgentCard] = useState(false);
@@ -343,16 +333,11 @@ function Console({
           </p>
           {/* "New subscription", the same words the Subscriptions panel uses for the same act.
               It read "Subscribe an application to this API", which named the wrong object: what is
-              subscribed to is the product carrying this API, which is what the dialog then asks. */}
-          {onSubscribe ? (
-            <button type="button" className="btn primary" onClick={onSubscribe}>
-              New subscription
-            </button>
-          ) : (
-            <Link className="btn primary" to={`/catalog/${resourceId}/subscribe`}>
-              New subscription
-            </Link>
-          )}
+              subscribed to is the product carrying this API, which the wizard then asks for. A link,
+              because it goes to the one subscribe flow, on the environment this panel is calling. */}
+          <Link className="btn primary" to={subscribeHref(resourceId, { environment })}>
+            New subscription
+          </Link>
         </Panel>
       )}
 

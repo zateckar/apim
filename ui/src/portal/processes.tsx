@@ -21,6 +21,7 @@ import {
 } from "../components";
 import { ALLOWED } from "../lib/capabilities";
 import { formatDateTime } from "../lib/datetime";
+import { subscribeHref } from "../lib/subscribe";
 import {
   integrationEventChip,
   kafkaGrantChip,
@@ -57,98 +58,6 @@ export function Activity({ items, loading = false }: { items: any[]; loading?: b
   </Panel>;
 }
 
-export function SubscribeDialog({
-  session: s,
-  resourceId,
-  close,
-}: {
-  session: Session;
-  resourceId: string;
-  close: () => void;
-}) {
-  const data = useAsync(
-      () => api.get<{ items: any[] }>("/api/products"),
-      [resourceId],
-    ),
-    w = useAction();
-  const [productId, setProduct] = useState(""),
-    [purpose, setPurpose] = useState(""),
-    [result, setResult] = useState<any>(null);
-  const products =
-    data.data?.items.filter(
-      (p) =>
-        p.lifecycle === "active" &&
-        p.members.some((m: any) => m.id === resourceId),
-    ) ?? [];
-  return (
-    <Modal title="Subscribe to a product" close={close}>
-      {result ? (
-        <>
-          <StatusChip chip={subscriptionChip(result.state)} />
-          <p>Your request is recorded. Its progress appears in Subscriptions.</p>
-          <button className="btn" onClick={close}>
-            Done
-          </button>
-        </>
-      ) : (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void w.run(async () =>
-              setResult(
-                await api.post("/api/subscriptions", {
-                  applicationId: s.application,
-                  productId: productId || products[0]?.id,
-                  environment: s.environment,
-                  purpose,
-                }),
-              ),
-            );
-          }}
-        >
-          <p>
-            For <strong>{s.applicationName(s.application)}</strong> in {envLabel(s.environment)}.
-            Another application's product needs its publisher's approval (simulated SkoNET).
-          </p>
-          <Notice kind="error">{data.error ?? w.error}</Notice>
-          {/* "No subscribable product" while the list was still on its way was the empty answer
-              given before the question had been asked. */}
-          {!data.data && !data.error ? <Skeleton rows={1} /> : products.length === 1 ? <p>Product: <strong>{products[0].name}</strong></p> : <Field label="Product">
-            <select
-              required
-              value={productId || products[0]?.id || ""}
-              onChange={(e) => setProduct(e.target.value)}
-            >
-              {!products.length && (
-                <option value="">No subscribable product</option>
-              )}
-              {products.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-          </Field>}
-          <Field label="Purpose" hint="3–500 characters: what your application will use this product for.">
-            <textarea
-              required
-              minLength={3}
-              maxLength={500}
-              value={purpose}
-              onChange={(e) => setPurpose(e.target.value)}
-            />
-          </Field>
-          <button
-            className="btn primary"
-            disabled={w.busy || !products.length || !s.application || purpose.trim().length < 3 || purpose.trim().length > 500}
-          >
-            Request subscription
-          </button>
-        </form>
-      )}
-    </Modal>
-  );
-}
 /**
  * Whether the signed-in person is on the *consumer* side of this subscription.
  *
@@ -191,8 +100,7 @@ export function Subscriptions({
     ),
     w = useAction();
   const [keyId, setKeyId] = useState<string | null>(null),
-    [withdraw, setWithdraw] = useState<any>(null),
-    [subscribing, setSubscribing] = useState(false);
+    [withdraw, setWithdraw] = useState<any>(null);
   const rows = (data.data?.items ?? []).filter(
     (r) =>
       r.environment === s.environment &&
@@ -226,10 +134,11 @@ export function Subscriptions({
           // of its callers, so a publisher testing their own route needs this too `[P1-10]`.
           //
           // Named for what is created, not for what it is against: a subscription is held against
-          // a product, and "Subscribe to this API" said the one thing the whole model denies.
-          <button className="btn primary" onClick={() => setSubscribing(true)}>
+          // a product, and "Subscribe to this API" said the one thing the whole model denies. A link
+          // to the wizard, the one subscribe flow, opened on this environment.
+          <Link className="btn primary" to={subscribeHref(resourceId, { environment: s.environment })}>
             <I.Key /> New subscription
-          </button>
+          </Link>
         ) : (
           <Link className="btn" to="/catalog"><I.Search /> Find a product</Link>
         )
@@ -306,26 +215,15 @@ export function Subscriptions({
           detail="A subscription is to a product in one environment, and its keys work only there."
           action={
             resourceId ? (
-              <button className="btn primary sm" onClick={() => setSubscribing(true)}>
+              <Link className="btn primary sm" to={subscribeHref(resourceId, { environment: s.environment })}>
                 New subscription
-              </button>
+              </Link>
             ) : (
               <Link className="btn sm" to="/catalog">
                 Find a product to subscribe to
               </Link>
             )
           }
-        />
-      )}
-      {subscribing && resourceId && (
-        <SubscribeDialog
-          session={s}
-          resourceId={resourceId}
-          close={() => {
-            setSubscribing(false);
-            // The request lands as a `pending` row in this very list, so it reloads on the way out.
-            data.reload();
-          }}
         />
       )}
       {keyRow && (

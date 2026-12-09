@@ -39,7 +39,7 @@ import { parse } from "yaml";
 import CodeMirror from "@uiw/react-codemirror";
 import { yaml } from "@codemirror/lang-yaml";
 import { command, listAll } from "./client";
-import { SubscribeDialog, Subscriptions } from "./processes";
+import { Subscriptions } from "./processes";
 import { parseWsdl } from "./lib/wsdl";
 import { OperationsCard, SkillsCard, SoapOperationsCard, ToolsCard } from "./components/OperationsCard";
 import { DefinitionDiagnostics } from "./components/DefinitionDiagnostics";
@@ -1005,8 +1005,7 @@ function EditorForm({
     [promote, setPromote] = useState(false),
     [version, setVersion] = useState(false),
     [certificate, setCertificate] = useState(stored.certificate),
-    [gateways, setGateways] = useState<string[]>(() => [...stored.gateways]),
-    [subscribe, setSubscribe] = useState(false);
+    [gateways, setGateways] = useState<string[]>(() => [...stored.gateways]);
   // The shell's heading names the object, not the kind of screen: two workspaces open in two tabs
   // were both "API workspace", and the version is half of which API it is.
   usePageTitle(`${d.resource.name} ${d.resource.apiVersion}`);
@@ -1612,19 +1611,8 @@ function EditorForm({
         )}
         {tab === "playground" && (
           <div className="native-legacy">
-            <PlaygroundPanel
-              resourceId={d.resource.id}
-              environment={s.environment}
-              onSubscribe={() => setSubscribe(true)}
-            />
+              <PlaygroundPanel resourceId={d.resource.id} environment={s.environment} />
           </div>
-        )}
-        {subscribe && (
-          <SubscribeDialog
-            session={s}
-            resourceId={d.resource.id}
-            close={() => setSubscribe(false)}
-          />
         )}
         {tab === "logs" && (
           <Panel title={`Request logs · ${ENV}`} className="native-legacy">

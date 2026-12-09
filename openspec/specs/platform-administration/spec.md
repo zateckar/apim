@@ -62,8 +62,8 @@ screen explains something about their own APIs.
 
 #### Scenario: A member deep-links into any other administration screen
 
-- GIVEN a member who opens Gateways, Gateway settings, External systems, People, one other person's
-  account, Telemetry or Audit
+- GIVEN a member who opens Gateways, one gateway's page, Gateway settings, External systems, People,
+  one other person's account, Telemetry or Audit
 - WHEN it renders
 - THEN the screen SHALL say it is for administrators, and SHALL link to the open screen that
   answers a member's version of the question: Health Status for the gateway screens, the dashboard
@@ -208,7 +208,50 @@ screen explains something about their own APIs.
   how many APIs are published on it and how many of its replicas are answering; adding a gateway and
   editing one's addresses and locality SHALL each be a dialog opened by a button, because a page an
   administrator came to read was otherwise three editable boxes per gateway
+- AND each gateway SHALL link to its own page (see *A gateway has a page of its own*), and the
+  Gateways screen SHALL NOT list its replicas: they are minted, revoked and read there, so a replica
+  table lives in one place rather than being drawn on two screens that can disagree
 - AND an environment with no gateway SHALL be an empty state whose action adds one
+
+### Requirement: A gateway has a page of its own
+
+The gateway's page is `/gateways/:environment/:gateway`. It is one screen with the gateway's addresses,
+replicas, settings and uptime, and the controls that belong to the gateway as a whole.
+
+#### Scenario: A gateway's page renders
+
+- GIVEN an administrator and a gateway in an environment
+- WHEN its page renders
+- THEN it SHALL show its internet and intranet addresses with copy buttons, its locality, and how
+  many APIs are published on it
+- AND it SHALL show whether its deployments are paused, with the pause or resume control
+- AND it SHALL list its replicas as Health Status does (config digest, last seen, requests, TLS key
+  exchange where the replica terminates TLS, and state with a refused config's reason inline), with
+  a Revoke control on each live replica and a mint control
+- AND it SHALL show the settings in force for this gateway, each with the layer it came from, and a
+  link that opens Gateway settings on this gateway's layer
+- AND it SHALL show this gateway's uptime strip for the last 24 hours, matched by its environment and
+  name, or an empty state saying none has reported
+
+#### Scenario: A gateway's page reads the same data as the screens it summarises
+
+- GIVEN a gateway's page and Health Status
+- WHEN both show one gateway's replicas
+- THEN they SHALL be drawn by the same component, so a replica's state, digest and refusal read the
+  same on both
+- AND the page SHALL add no endpoint: its addresses and counts come from the gateway list, its
+  replicas from the environment's health, its settings from the gateway-settings model, and its strip
+  from the synthetic history
+
+#### Scenario: A gateway's page is for administrators, and is reached from the screens that describe it
+
+- GIVEN a member who opens a gateway's page directly
+- WHEN it renders
+- THEN it SHALL say it is for administrators and link to Health Status, as the other administration
+  screens do
+- AND the page SHALL NOT be in the sidebar: it is reached from the Gateways list, from a gateway's
+  section on Health Status, and from a gateway's name on Gateway settings
+- AND the control plane SHALL refuse every change it makes on every request, as it does for the list
 
 #### Scenario: A gateway's deployments are paused or resumed
 
@@ -287,7 +330,7 @@ screen explains something about their own APIs.
 - THEN each SHALL show which configuration digest it has activated, when it was last seen, its
   process stats, and anything it has refused to activate — including a settings block its container
   cannot honour
-- AND its chip, on Health Status and on Gateways alike, SHALL be **Revoked**, **Not reporting**,
+- AND its chip, on Health Status and on a gateway's page alike, SHALL be **Revoked**, **Not reporting**,
   **Refused config**, **Catching up** or **Healthy**, worst first, with the underlying reason in the
   tooltip
 - AND **Refused config** SHALL be distinct from **Catching up**, because a replica that refused its

@@ -15,6 +15,7 @@ import { CredentialsView } from "./views/CredentialsView";
 import { ExternalSystemsView } from "./views/ExternalSystemsView";
 import { FixMePanel } from "./views/FixMePanel";
 import { GatewayAdminView } from "./views/GatewayAdminView";
+import { GatewayDetailView } from "./views/GatewayDetailView";
 import { GatewaySettingsView } from "./views/GatewaySettingsView";
 import { GatewayView } from "./views/GatewayView";
 import { GlobalPolicyView } from "./views/GlobalPolicyView";
@@ -131,6 +132,17 @@ export const SCREENS: Record<string, (context: ScreenContext) => ReactNode> = {
   // than a paragraph of prose with nowhere to go.
   gateways: ({ session }) =>
     session.user.isAdmin ? <GatewayAdminView /> : <AdministratorsOnly />,
+  // Keyed on the address so moving from one gateway to another discards its half-read state.
+  gateway: ({ match, session }) =>
+    session.user.isAdmin ? (
+      <GatewayDetailView
+        key={`${match.params.environment}/${match.params.gateway}`}
+        environment={match.params.environment!}
+        gateway={match.params.gateway!}
+      />
+    ) : (
+      <AdministratorsOnly />
+    ),
   "gateway-settings": ({ session }) =>
     session.user.isAdmin ? <GatewaySettingsView /> : <AdministratorsOnly />,
   integrations: ({ session }) =>

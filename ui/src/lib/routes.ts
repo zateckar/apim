@@ -366,6 +366,20 @@ export const ROUTES: RouteDef[] = [
     plainChrome: true,
   },
   {
+    // One gateway's own page. Reached from the Gateways list, a Health Status section or a gateway
+    // name on Gateway settings, so it has no sidebar entry of its own. Not `adminOnly`: that flag
+    // gates a sidebar link and requires an Administration entry; the screen itself answers a member
+    // with the open screen that answers their question (screens.tsx, AdministratorsOnly).
+    id: "gateway",
+    patterns: ["/gateways/:environment/:gateway"],
+    title: "Gateway",
+    parent: "gateways",
+    purpose:
+      "One gateway: where it answers, its replicas, the settings in force for it and where each comes from, and its uptime.",
+    scope: "global",
+    plainChrome: true,
+  },
+  {
     id: "gateway-settings",
     patterns: ["/gateway-settings"],
     title: "Gateway settings",

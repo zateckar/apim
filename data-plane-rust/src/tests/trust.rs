@@ -160,6 +160,7 @@ async fn a_pin_is_the_leaf_it_names_and_a_different_leaf_is_refused() {
     let (second, _) = origin(&authority, loopback(), None).await;
     let pinned = json!({"mode": "pin", "pinThumbprint": pin, "expiresAt": in_seconds(3600)});
 
+    let log = scratch_path("pin.log");
     let mut plane = Plane::start_documents(
         vec![
             // A pin needs a trusted chain as well as the leaf: without the anchor the call fails.
@@ -167,7 +168,7 @@ async fn a_pin_is_the_leaf_it_names_and_a_different_leaf_is_refused() {
             with_tls(fixture_tls(TRUST, first, &authority), pinned.clone()),
             with_tls(fixture_tls(TRUST, second, &authority), pinned),
         ],
-        |_| {},
+        |gateway| access_log_to(gateway, &log),
     )
     .await;
 
@@ -178,13 +179,23 @@ async fn a_pin_is_the_leaf_it_names_and_a_different_leaf_is_refused() {
     assert!(plane.poll().await.unwrap());
     assert_eq!(status(&plane).await, Status::OK);
 
-    // The same chain, a different leaf: the pin is what refuses it, and says so.
+    // The same chain, a different leaf: the pin refuses it. The caller's 502 names the transport failure
+    // and not the certificate's own sentence, which is the cause chain (data-plane-gateway spec, an
+    // unreachable backend); the access line keeps the cause beneath it.
     plane.fake.serve(2);
     assert!(plane.poll().await.unwrap());
     let refused = plane.get(PATH, &[("X-Api-Key", HELD)]).await;
     assert_eq!(refused.status, Status::BAD_GATEWAY);
+    let body = String::from_utf8_lossy(&refused.body);
+    assert!(body.contains("could not reach the backend"), "{body}");
+    assert!(!body.contains("pinned thumbprint"), "{body}");
+
+    eventually(async || log_lines(&log).len() >= 3).await;
+    let line = log_lines(&log).pop().unwrap();
+    let error = line["error"].as_str().unwrap();
     assert!(
-        String::from_utf8_lossy(&refused.body).contains("does not match the pinned thumbprint")
+        error.contains("does not match the pinned thumbprint"),
+        "{error}"
     );
 }
 

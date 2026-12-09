@@ -114,8 +114,8 @@ async fn mutated_plane(text: &str, origin: SocketAddr, mutate: impl FnOnce(&mut 
     plane
 }
 
-/// A reply from the origin. The gateway's own response() stamps no-store on what it answers itself, and a
-/// reply the origin gave must stay storable, so this one carries only what the origin wrote.
+/// A reply from the origin, carrying only the headers the origin wrote: a reply the origin gave must stay
+/// storable by any cache that would have stored it without the gateway in front.
 fn origin_reply(status: Status, media: &'static str, body: Bytes) -> Response<Body> {
     let mut reply = Response::new(full(body));
     *reply.status_mut() = status;

@@ -28,8 +28,13 @@ use time::{
 };
 use tokio::time::Instant;
 
-const MISSING: &str = "Backend credential is unavailable";
-const UNAVAILABLE: &str = "Backend token endpoint is unavailable";
+/// Bun's sentences for a backend credential that did not produce a credential (backend-auth.ts,
+/// `applyBackendAuth`). The endpoint's own status is not carried out of the shared identity transport, so every
+/// failed fetch is worded alike and the status is not named; the token path is open in parity-sweep-3.
+const UNAVAILABLE: &str =
+    "could not obtain a backend token: the token endpoint could not be reached";
+const NO_ACCESS_TOKEN: &str =
+    "could not obtain a backend token: the token endpoint returned no access_token";
 
 #[derive(Deserialize)]
 #[serde(
@@ -84,6 +89,8 @@ pub type TokenClients = HashMap<(String, String), Arc<TokenClient>>;
 pub struct OAuth {
     client: Option<Arc<TokenClient>>,
     invalidate_on: Vec<Status>,
+    /// The sentence for a provider the configuration does not hold (backend-auth.ts, `applyBackendAuth`).
+    refusal: String,
 }
 
 pub struct TokenClient {
@@ -99,6 +106,8 @@ pub struct TokenClient {
 struct TokenState {
     grant: Option<Arc<Grant>>,
     retry_at: Option<Instant>,
+    /// The sentence the last failed fetch gave, repeated while its retry is held back.
+    failure: String,
 }
 
 pub struct Grant {
@@ -132,7 +141,9 @@ impl TokenClient {
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
             .header(AUTHORIZATION, self.credential.clone())
             .body(full(self.post.clone().into()))
-            .map_err(|_| "Backend token request could not be constructed")
+            .map_err(
+                |_| "could not obtain a backend token: the token request could not be constructed",
+            )
     }
 
     fn grant(&self, response: &Value) -> Result<Arc<Grant>, &'static str> {
@@ -143,7 +154,7 @@ impl TokenClient {
                     && value.len() <= 16_384
                     && !value.bytes().any(|b| b.is_ascii_whitespace())
             })
-            .ok_or("Backend token response did not contain a valid access token")?;
+            .ok_or(NO_ACCESS_TOKEN)?;
         let ttl = response["expires_in"].as_u64().unwrap_or(300).min(86_400);
         let lifetime = Duration::from_secs(ttl)
             .saturating_sub(self.skew)
@@ -154,11 +165,11 @@ impl TokenClient {
         }))
     }
 
-    fn cached(&self) -> Result<Option<Arc<Grant>>, &'static str> {
+    fn cached(&self) -> Result<Option<Arc<Grant>>, String> {
         let state = self.state.lock().expect("token cache");
         let now = Instant::now();
         if state.retry_at.is_some_and(|until| now < until) {
-            return Err(UNAVAILABLE);
+            return Err(state.failure.clone());
         }
         Ok(state
             .grant
@@ -173,8 +184,8 @@ impl OAuth {
         &self,
         transport: &IdentityTransport,
         http: &Client,
-    ) -> Result<Arc<Grant>, &'static str> {
-        let client = self.client.as_ref().ok_or(MISSING)?;
+    ) -> Result<Arc<Grant>, String> {
+        let client = self.client.as_ref().ok_or_else(|| self.refusal.clone())?;
         if let Some(grant) = client.cached()? {
             return Ok(grant);
         }
@@ -182,11 +193,13 @@ impl OAuth {
         if let Some(grant) = client.cached()? {
             return Ok(grant);
         }
-        let grant = transport
-            .request(http, client.request()?)
-            .await
-            .map_err(|_| UNAVAILABLE)
-            .and_then(|response| client.grant(&response));
+        let grant = match client.request() {
+            Ok(request) => match transport.request(http, request).await {
+                Ok(response) => client.grant(&response).map_err(str::to_owned),
+                Err(_) => Err(UNAVAILABLE.to_owned()),
+            },
+            Err(reason) => Err(reason.to_owned()),
+        };
         let mut state = client.state.lock().expect("token cache");
         match grant {
             Ok(grant) => {
@@ -197,6 +210,7 @@ impl OAuth {
             Err(reason) => {
                 state.grant = None;
                 state.retry_at = Some(Instant::now() + Duration::from_secs(1));
+                state.failure = reason.clone();
                 Err(reason)
             }
         }
@@ -222,15 +236,19 @@ pub enum BackendAuth {
     Header {
         name: HeaderName,
         value: Option<HeaderValue>,
+        /// Bun's sentence when the registered credential is absent (backend-auth.ts).
+        refusal: String,
     },
     Query {
         name: String,
         value: Option<String>,
+        refusal: String,
     },
     Signature {
         date: HeaderName,
         service: String,
         signer: Option<(String, hmac::Key)>,
+        refusal: String,
     },
     OAuth(OAuth),
 }
@@ -255,6 +273,7 @@ impl BackendAuth {
                     .get(&credential_ref)
                     .map(|secret| credential(&format!("Basic {}", STANDARD.encode(secret))))
                     .transpose()?,
+                refusal: format!("credential \"{credential_ref}\" is not configured"),
             },
             WireAuth::ApiKey {
                 credential_ref,
@@ -262,14 +281,17 @@ impl BackendAuth {
                 name,
             } => {
                 let secret = references.secrets.get(&credential_ref);
+                let refusal = format!("credential \"{credential_ref}\" is not configured");
                 match location.as_str() {
                     "header" => Self::Header {
                         name: parse_header(&name)?,
                         value: secret.map(|secret| credential(secret)).transpose()?,
+                        refusal,
                     },
                     "query" if !name.is_empty() => Self::Query {
                         name,
                         value: secret.cloned(),
+                        refusal,
                     },
                     _ => return Err("unsupported backend API key location"),
                 }
@@ -300,6 +322,7 @@ impl BackendAuth {
                     date: parse_header(date_header.as_deref().unwrap_or("x-sa-date"))?,
                     service: service_shortcut,
                     signer,
+                    refusal: format!("HMAC scheme \"{scheme_ref}\" is not configured"),
                 }
             }
             WireAuth::Oauth2ClientCredentials {
@@ -307,6 +330,7 @@ impl BackendAuth {
                 scope,
                 invalidate_on_status,
             } => {
+                let refusal = format!("token provider \"{token_provider_ref}\" is not configured");
                 let client =
                     if let Some(provider) = references.token_providers.get(&token_provider_ref) {
                         use std::collections::hash_map::Entry;
@@ -335,17 +359,23 @@ impl BackendAuth {
                 Self::OAuth(OAuth {
                     client,
                     invalidate_on,
+                    refusal,
                 })
             }
         };
         Ok(Some(auth))
     }
 
-    pub fn query<'a>(&self, query: Option<&'a str>) -> Result<Option<Cow<'a, str>>, &'static str> {
-        let Self::Query { name, value } = self else {
+    pub fn query<'a>(&self, query: Option<&'a str>) -> Result<Option<Cow<'a, str>>, String> {
+        let Self::Query {
+            name,
+            value,
+            refusal,
+        } = self
+        else {
             return Ok(query.map(Cow::Borrowed));
         };
-        let value = value.as_deref().ok_or(MISSING)?;
+        let value = value.as_deref().ok_or_else(|| refusal.clone())?;
         let mut output = form_urlencoded::Serializer::new(String::new());
         output.extend_pairs(
             form_urlencoded::parse(query.unwrap_or_default().as_bytes())
@@ -364,23 +394,32 @@ impl BackendAuth {
         headers: &mut HeaderMap,
         method: &Method,
         template: &str,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), String> {
         match self {
-            Self::Header { name, value } => {
-                headers.insert(name, value.as_ref().ok_or(MISSING)?.clone());
+            Self::Header {
+                name,
+                value,
+                refusal,
+            } => {
+                headers.insert(name, value.as_ref().ok_or_else(|| refusal.clone())?.clone());
             }
             Self::Signature {
                 date,
                 service,
                 signer,
+                refusal,
             } => {
-                let (app, key) = signer.as_ref().ok_or(MISSING)?;
+                let (app, key) = signer.as_ref().ok_or_else(|| refusal.clone())?;
                 let now = http_date(OffsetDateTime::now_utc())
                     .ok_or("Backend signature date is unavailable")?;
                 let canonical =
                     format!("{method}\n\n\n\nx-sa-date:{now}\n/{app}/{service}{template}");
                 let signature = STANDARD.encode(hmac::sign(key, canonical.as_bytes()).as_ref());
-                headers.insert(date, HeaderValue::from_str(&now).map_err(|_| MISSING)?);
+                headers.insert(
+                    date,
+                    HeaderValue::from_str(&now)
+                        .map_err(|_| "Backend signature date is not a header value")?,
+                );
                 headers.insert(
                     AUTHORIZATION,
                     credential(&format!("SaKeyLite {app}:{signature}"))?,

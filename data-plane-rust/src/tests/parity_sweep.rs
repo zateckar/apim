@@ -20,6 +20,7 @@ const BUDGET_BUNDLE: &[u8] = include_bytes!("../testdata/validation_bundle.json"
 const ACCESSLOG: &str = include_str!("../testdata/accesslog.json");
 const KAFKA: &str = include_str!("../testdata/kafka.json");
 const KAFKA_ARTIFACTS: &str = include_str!("../testdata/kafka_artifacts.json");
+const KAFKA_CERTIFICATES: &str = include_str!("../testdata/kafka_certificates.json");
 
 /// The blocking-validation budget the validation fixture sets (`blockingBufferBudgetBytes`).
 const BUDGET_BYTES: usize = 1_048_576;
@@ -290,6 +291,9 @@ async fn a_malformed_produce_body_is_refused_by_the_reader_and_an_empty_one_as_n
     })
     .await;
     plane.fake.serve_artifacts(&artifacts(KAFKA_ARTIFACTS));
+    plane
+        .fake
+        .serve_certificates(&serde_json::from_str(KAFKA_CERTIFICATES).unwrap());
     assert!(plane.poll().await.unwrap());
     let path = format!("{SHARED}/topics/orders.created");
     let headers = [

@@ -1,18 +1,16 @@
-import { activeSubscription } from './helpers.ts';
+import { activeSubscription, poll } from "./helpers.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   FIXTURE_DOMAIN,
   denyRule,
   FIXTURE_SUBDOMAIN,
   makeCp,
-  makeDp,
-  serveCp,
   underDomain,
   type TestCp,
 } from "./helpers.ts";
+import { FIXTURE_ORIGIN, Normaliser, writeArtifact, writeFixture } from "./fixtures.ts";
 import { A2aAgent, startA2aAgent } from "../tools/a2a/agent.ts";
 import { AGENT_CARD_PATH, A2A_PROTOCOL_VERSION } from "../shared/a2a.ts";
-import type { DataPlane } from "../data-plane/src/server.ts";
 import type { Integrations } from "../control-plane/src/egress.ts";
 
 /**
@@ -223,25 +221,36 @@ describe("discovery", () => {
   });
 });
 
-// --------------------------------------------------------------------------- serving
+// --------------------------------------------------------------------------- the fixtures the gateway loads
 
-interface A2aWorld {
-  dp: DataPlane;
-  origin: ReturnType<typeof startAgent>;
-  key: string;
-  basePath: string;
-  resourceId: string;
-  stop: () => void;
+/**
+ * The A2A routes the Rust gateway serves (`data-plane-rust/src/tests/a2a.rs`, fixture `a2a.json`). Each is one
+ * agent with its own base path and subscription; the binding points at FIXTURE_ORIGIN, which the Rust side
+ * replaces with its own fake agent. Discovery above still runs against the real demo agent.
+ */
+const SERVED: Record<string, { basePath: string; visibility?: "listed" | "unlisted"; policy?: Record<string, unknown> }> = {
+  a2a: { basePath: "/a2a" },
+  "a2a-unlisted": { basePath: "/a2a-unlisted", visibility: "unlisted" },
+  "a2a-ipallow": { basePath: "/a2a-ipallow", policy: { ipAllow: ["10.0.0.0/8"] } },
+  "a2a-sse": { basePath: "/a2a-sse", policy: { passthrough: { sse: true } } },
+};
+
+/** The control plane's configuration as a poll that has never seen a document receives it. */
+async function fullConfig(plane: TestCp): Promise<Record<string, unknown>> {
+  const { config } = await poll(plane);
+  if (!config) throw new Error("the control plane did not answer a full poll");
+  return config as unknown as Record<string, unknown>;
 }
 
-async function world(
-  options: { policy?: Record<string, unknown>; visibility?: "listed" | "unlisted" } = {},
-): Promise<A2aWorld> {
-  const origin = startAgent();
-  const basePath = underDomain(`/a-${++seq}`, FIXTURE_DOMAIN, FIXTURE_SUBDOMAIN);
-  const { pavel, resourceId, response } = await publishA2a(origin.url);
+/** Publishes one agent, routes it, binds it to the fixture origin and subscribes a consumer to it. */
+async function serveAgent(
+  originUrl: string,
+  name: string,
+  basePath: string,
+  options: { visibility?: "listed" | "unlisted"; policy?: Record<string, unknown> },
+): Promise<string> {
+  const { pavel, resourceId, response } = await publishA2a(originUrl);
   if (response.status !== 201) throw new Error(`publish failed: ${await response.text()}`);
-
   if (options.visibility) {
     const current = await cp.call("GET", `/api/resources/${resourceId}`, { cookie: pavel });
     const patched = await cp.call("PATCH", `/api/resources/${resourceId}`, {
@@ -251,14 +260,13 @@ async function world(
     });
     if (!patched.ok) throw new Error(`visibility: ${patched.status} ${await patched.text()}`);
   }
-
   await cp.call("PUT", `/api/resources/${resourceId}/routes`, {
     cookie: pavel,
-    body: { environment: "dev", host: "*", basePath },
+    body: { environment: "dev", host: "*", basePath: underDomain(basePath, FIXTURE_DOMAIN, FIXTURE_SUBDOMAIN) },
   });
   await cp.call("PUT", `/api/resources/${resourceId}/binding`, {
     cookie: pavel,
-    body: { environment: "dev", urls: [origin.url] },
+    body: { environment: "dev", urls: [FIXTURE_ORIGIN] },
   });
   const units: Record<string, unknown> = {
     rewrite: { stripBasePath: true },
@@ -271,316 +279,55 @@ async function world(
       `/api/resources/${resourceId}/policy/units/${encodeURIComponent(unitKey)}`,
       { cookie: pavel, body: { value } },
     );
-    if (!written.ok) throw new Error(`policy ${unitKey}: ${written.status} ${await written.text()}`);
+    if (!written.ok) throw new Error(`${name} policy ${unitKey}: ${written.status} ${await written.text()}`);
   }
-
   const product = await (
     await cp.call("POST", "/api/products", {
       cookie: pavel,
-      body: { name: `a2a-product-${seq}`, applicationId: "application_platform", resourceIds: [resourceId] },
+      body: { name: `${name}-product`, applicationId: "application_platform", resourceIds: [resourceId] },
     })
   ).json();
   await cp.call("POST", `/api/resources/${resourceId}/releases`, {
     cookie: pavel,
     body: { revision: 1, environment: "dev" },
   });
-
   const clara = await cp.login("clara");
   const subscription = await activeSubscription(cp, clara, product.id);
-
-  const cpServer = serveCp(cp);
-  const dp = makeDp(cpServer.url, cp.token, cp.dir, { name: `a-${seq}` });
-  await dp.start();
-  if (!dp.client.table) throw new Error(`did not activate: ${dp.client.activationBlocked}`);
-
-  return {
-    dp,
-    origin,
-    key: subscription.primaryKey as string,
-    basePath,
-    resourceId,
-    stop: () => {
-      dp.stop();
-      cpServer.stop();
-      origin.stop();
-    },
-  };
+  return subscription.primaryKey as string;
 }
 
-async function rpc(
-  w: A2aWorld,
-  body: unknown,
-  init: { key?: string | null } = {},
-): Promise<{ response: Response; payload: Record<string, unknown> }> {
-  const headers: Record<string, string> = { "content-type": "application/json" };
-  const key = init.key === undefined ? w.key : init.key;
-  if (key) headers["x-api-key"] = key;
-  const response = await w.dp.fetchHttp(
-    new Request(`http://gw${w.basePath}`, { method: "POST", headers, body: JSON.stringify(body) }),
-    "127.0.0.1",
-  );
-  const text = await response.text();
-  return { response, payload: text ? (JSON.parse(text) as Record<string, unknown>) : {} };
+/**
+ * The compiled schema the document's routes reference, as the control plane serves it. The gateway downloads
+ * it by digest before it activates, so the fixture carries the bytes beside the document.
+ */
+async function writeArtifactOf(plane: TestCp, document: Record<string, unknown>, name: string, producer: string) {
+  const routes = document.routes as Array<{ artifacts?: Array<{ digest: string }> }>;
+  const digests = [...new Set(routes.flatMap((route) => (route.artifacts ?? []).map((artifact) => artifact.digest)))];
+  if (digests.length !== 1) throw new Error(`expected one artifact, found ${digests.length}`);
+  const served = await plane.call("GET", `/api/gateway/artifacts/${digests[0]}`, {
+    headers: { authorization: `Bearer ${plane.token}` },
+  });
+  if (!served.ok) throw new Error(`artifact ${digests[0]}: ${served.status}`);
+  await writeArtifact(name, await served.text(), producer);
 }
 
-function getCard(w: A2aWorld, key?: string): Promise<Response> {
-  return w.dp.fetchHttp(
-    new Request(`http://gw${w.basePath}${AGENT_CARD_PATH}`, {
-      headers: key ? { "x-api-key": key } : {},
-    }),
-    "127.0.0.1",
-  );
-}
-
-describe("the card the gateway serves", () => {
-  test("is the origin's, with the URL and the security schemes replaced by ours", async () => {
-    const w = await world();
+describe("the fixtures the Rust gateway loads", () => {
+  test("a2a.json is what this control plane produces for the agents the gateway tests serve", async () => {
+    const origin = startAgent();
     try {
-      const response = await getCard(w);
-      expect(response.status).toBe(200);
-      const card = await response.json();
-
-      // The whole point. A consumer that follows this card reaches the gateway.
-      expect(card.url).toBe(`http://gw${w.basePath}`);
-      expect(card.url).not.toContain(new URL(w.origin.url).port);
-      // And presents the key we issued, not a token the origin would have wanted.
-      expect(card.securitySchemes).toEqual({
-        subscriptionKey: {
-          type: "apiKey",
-          in: "header",
-          name: "x-api-key",
-          description: "A subscription key issued by the Integration Portal for this product.",
-        },
-      });
-      expect(card.security).toEqual([{ subscriptionKey: [] }]);
-
-      // Everything that describes what the agent *does* survives untouched: this is the same
-      // agent, reachable somewhere else.
-      expect(card.name).toBe("Shelter agent");
-      expect(card.capabilities).toEqual({ streaming: true });
-      expect(card.skills.map((s: { id: string }) => s.id)).toEqual(["pet-lookup", "adoption-advice"]);
-      expect(card.provider.organization).toBe("Petstore Shelter");
-
-      // Answered from config: the origin was never asked (it served exactly one card, at publish).
-      expect(w.origin.agent.stats.cardsServed).toBe(1);
-    } finally {
-      w.stop();
-    }
-  });
-
-  test("is public for a listed agent and needs the key for an unlisted one", async () => {
-    const listed = await world();
-    try {
-      expect((await getCard(listed)).status).toBe(200);
-    } finally {
-      listed.stop();
-    }
-
-    const unlisted = await world({ visibility: "unlisted" });
-    try {
-      // Discovery precedes credentials, but only for something meant to be discovered (`[R1-17]`).
-      expect((await getCard(unlisted)).status).toBe(401);
-      const withKey = await getCard(unlisted, unlisted.key);
-      expect(withKey.status).toBe(200);
-      expect((await withKey.json()).name).toBe("Shelter agent");
-    } finally {
-      unlisted.stop();
-    }
-  });
-
-  test("is served under the route's base path only", async () => {
-    const w = await world();
-    try {
-      const elsewhere = await w.dp.fetchHttp(
-        new Request(`http://gw${AGENT_CARD_PATH}`),
-        "127.0.0.1",
-      );
-      expect(elsewhere.status).toBe(404);
-    } finally {
-      w.stop();
-    }
-  });
-
-  test("ipAllow still applies to it, because it is served after step 5", async () => {
-    const w = await world({ policy: { ipAllow: ["10.0.0.0/8"] } });
-    try {
-      const denied = await w.dp.fetchHttp(
-        new Request(`http://gw${w.basePath}${AGENT_CARD_PATH}`),
-        "127.0.0.1",
-      );
-      expect(denied.status).toBe(403);
-      const allowed = await w.dp.fetchHttp(
-        new Request(`http://gw${w.basePath}${AGENT_CARD_PATH}`),
-        "10.1.2.3",
-      );
-      expect(allowed.status).toBe(200);
-    } finally {
-      w.stop();
-    }
-  });
-});
-
-describe("serving", () => {
-  test("message/send is proxied, validated and counted", async () => {
-    const w = await world();
-    try {
-      const { response, payload } = await rpc(w, {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "message/send",
-        params: {
-          message: {
-            role: "user",
-            kind: "message",
-            messageId: "m1",
-            parts: [{ kind: "text", text: "is doggie available?" }],
-          },
-        },
-      });
-      expect(response.status).toBe(200);
-      const status = (payload.result as { status: { message: { parts: Array<{ text: string }> } } })
-        .status;
-      expect(status.message.parts[0]!.text).toBe("doggie is available.");
-      expect(w.origin.agent.stats.calls["message/send"]).toBe(1);
-    } finally {
-      w.stop();
-    }
-  });
-
-  test("a malformed message is rejected here, with the JSON pointer that failed", async () => {
-    const w = await world();
-    try {
-      const { response, payload } = await rpc(w, {
-        jsonrpc: "2.0",
-        id: 2,
-        method: "message/send",
-        // `role` is required and `parts` must have at least one entry.
-        params: { message: { kind: "message", parts: [] } },
-      });
-      expect(response.status).toBe(400);
-      const error = payload.error as { code: number; message: string };
-      expect(error.code).toBe(-32602);
-      expect(error.message).toMatch(/role|parts/);
-      expect(w.origin.agent.stats.calls["message/send"]).toBeUndefined();
-    } finally {
-      w.stop();
-    }
-  });
-
-  test("message/stream without passthrough.sse is refused rather than buffered", async () => {
-    const w = await world();
-    try {
-      const { response, payload } = await rpc(w, {
-        jsonrpc: "2.0",
-        id: 3,
-        method: "message/stream",
-        params: {
-          message: { role: "user", kind: "message", parts: [{ kind: "text", text: "kitty?" }] },
-        },
-      });
-      // A gateway that proxied this would read the whole stream before answering, turning a
-      // stream into a single late response. Saying no is the honest answer.
-      expect(response.status).toBe(503);
-      expect((payload.error as { code: number }).code).toBe(-32004);
-      expect((payload.error as { message: string }).message).toContain("streaming is not enabled");
-      expect(w.origin.agent.stats.calls["message/stream"]).toBeUndefined();
-    } finally {
-      w.stop();
-    }
-  });
-
-  test("message/stream with passthrough.sse streams, event by event", async () => {
-    const w = await world({ policy: { passthrough: { sse: true } } });
-    try {
-      const response = await w.dp.fetchHttp(
-        new Request(`http://gw${w.basePath}`, {
-          method: "POST",
-          headers: { "content-type": "application/json", "x-api-key": w.key },
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 4,
-            method: "message/stream",
-            params: {
-              message: { role: "user", kind: "message", parts: [{ kind: "text", text: "kitty?" }] },
-            },
-          }),
-        }),
-        "127.0.0.1",
-      );
-      expect(response.status).toBe(200);
-      expect(response.headers.get("content-type")).toContain("text/event-stream");
-      expect(w.dp.streams.snapshot().open).toBe(1);
-
-      const reader = response.body!.getReader();
-      const decoder = new TextDecoder();
-      let text = "";
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        text += decoder.decode(value);
+      const keys: Record<string, string> = {};
+      for (const [name, served] of Object.entries(SERVED)) {
+        keys[name] = await serveAgent(origin.url, name, served.basePath, served);
       }
-      // Two states, in order, each a whole JSON-RPC response — a stream of answers rather than one
-      // answer delivered in pieces.
-      expect(text.indexOf('"working"')).toBeGreaterThan(-1);
-      expect(text.indexOf('"completed"')).toBeGreaterThan(text.indexOf('"working"'));
-      expect(text).toContain("kitty is pending.");
-      expect(w.dp.streams.snapshot().open).toBe(0);
+      const norm = new Normaliser();
+      for (const name of Object.keys(SERVED)) norm.key(keys[name]!, `sk_dev_fixture_${name}`);
+      // The card records the origin the publish fetched (`originUrl`), and that port changes every run:
+      // the fixture carries the placeholder instead, as every other backend in a fixture does.
+      const config = JSON.parse(JSON.stringify(await fullConfig(cp)).split(origin.url).join(FIXTURE_ORIGIN));
+      await writeFixture("a2a", norm.document(config), "test/a2a.test.ts");
+      await writeArtifactOf(cp, config, "a2a_artifact", "test/a2a.test.ts");
     } finally {
-      w.stop();
-    }
-  });
-
-  test("tasks/cancel on an unknown task is a JSON-RPC error, counted as rpc-error", async () => {
-    const w = await world();
-    try {
-      const { response, payload } = await rpc(w, {
-        jsonrpc: "2.0",
-        id: 5,
-        method: "tasks/cancel",
-        params: { id: "no-such-task" },
-      });
-      // The agent is working; the answer is "no such task". A 200 carrying an error, counted as
-      // the agent's answer rather than as the gateway's failure.
-      expect(response.status).toBe(200);
-      expect((payload.error as { code: number }).code).toBe(-32001);
-      const series = w.dp.telemetry
-        .snapshot()
-        .windows.flatMap((window) => window.series)
-        .filter((entry) => entry.resourceId === w.resourceId);
-      expect(series.some((entry) => entry.outcome === "rpc-error" && entry.status === 200)).toBe(true);
-    } finally {
-      w.stop();
-    }
-  });
-
-  test("a method the card never implied is -32601 and never reaches the agent", async () => {
-    const w = await world();
-    try {
-      const { response, payload } = await rpc(w, {
-        jsonrpc: "2.0",
-        id: 6,
-        method: "tasks/pushNotificationConfig/set",
-        params: { taskId: "t", pushNotificationConfig: { url: "http://elsewhere.invalid/hook" } },
-      });
-      expect(response.status).toBe(404);
-      expect((payload.error as { code: number }).code).toBe(-32601);
-      expect(w.origin.agent.stats.calls["tasks/pushNotificationConfig/set"]).toBeUndefined();
-    } finally {
-      w.stop();
-    }
-  });
-
-  test("GET on an a2a route that is not the card is 405, not the card", async () => {
-    const w = await world();
-    try {
-      const response = await w.dp.fetchHttp(
-        new Request(`http://gw${w.basePath}/anything`, { headers: { "x-api-key": w.key } }),
-        "127.0.0.1",
-      );
-      expect(response.status).toBe(405);
-      expect((await response.json()).error.message).toContain("accepts POST");
-    } finally {
-      w.stop();
+      origin.stop();
     }
   });
 });

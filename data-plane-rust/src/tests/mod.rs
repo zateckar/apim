@@ -1,3 +1,4 @@
+mod a2a;
 mod artifacts;
 mod backends;
 mod concurrency;
@@ -5,8 +6,10 @@ mod credentials;
 mod data_plane;
 mod harness;
 mod kafka;
+mod mcp;
 mod migration;
 mod policies;
+mod routing;
 mod shutdown;
 mod soap;
 mod streaming;

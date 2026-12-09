@@ -560,6 +560,7 @@ admitting stream limits through a snapshot change and enforce subscription revoc
 
 - **WHEN** the backend produces SSE body frames or accepts an HTTP/1.1 WebSocket handshake
 - **THEN** the gateway SHALL forward SSE frames incrementally or relay WebSocket text and binary messages in order
+- **AND** the client SHALL receive its `101` before the backend handshake is awaited, and messages the client sends before the backend opens SHALL be held, in order, up to the pending limits of `backend-integration-surface`, and delivered once it opens
 - **AND** the handshake deadline SHALL give way to the configured stream lifetime, idle and byte limits
 - **AND** new connections above the instance or route limit SHALL receive HTTP 503
 
@@ -812,6 +813,7 @@ SHALL bound all attempts.
 - **WHEN** the exchange deadline passes before the origin returns response headers
 - **THEN** the gateway SHALL count the attempt as a failure of that origin's circuit breaker
 - **AND** it SHALL NOT start another attempt and SHALL answer `504` whose detail names the time budget in milliseconds, as the Bun gateway does
+- **AND** a WebSocket upgrade is not answered `504`: the gateway SHALL answer the client `101` first and then close it `1011` with the reason `backend-timeout`, as `backend-integration-surface` describes, and the breaker SHALL NOT record that stalled handshake as an attempt it settled
 
 ### Requirement: Announce a deprecated route on each response
 

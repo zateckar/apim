@@ -8,8 +8,12 @@ use super::*;
 use futures_util::{SinkExt, StreamExt};
 use hyper::body::Incoming;
 use std::{net::SocketAddr, sync::atomic::Ordering::Relaxed, time::Duration as StdDuration};
-use tokio::sync::watch;
-use tokio_tungstenite::tungstenite::Message;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::watch,
+};
+use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 const STREAMING: &str = include_str!("../testdata/streaming.json");
 const STREAMING_PHASE1: &str = include_str!("../testdata/streaming_phase1.json");
@@ -493,31 +497,36 @@ async fn ws_listener(plane: &Plane) -> SocketAddr {
     listen_http1(plane.gateway.clone()).await
 }
 
-#[tokio::test]
-async fn a_stalled_upstream_upgrade_is_answered_504_when_its_route_deadline_expires() {
-    // The origin never releases the handshake. This gateway answers the upgrade request itself with
-    // 504 at the exchange deadline, so no 101 is ever sent (rust-gateway-qualification: "a pooled
-    // origin ... never answers ... SHALL answer 504"). Bun sent 101 and then closed with 1011.
-    let (_release, gate) = watch::channel(false);
-    let origin = ws_origin(Some(gate)).await;
-    let mut plane = Plane::start(&[STREAMING], origin.addr).await;
-    assert!(plane.poll().await.unwrap());
-    let address = ws_listener(&plane).await;
-    let key = fixture_key("ws-stall");
-
-    let refused = ws_connect(address, &at(&format!("/ws-stall/ws?key={key}"))).await;
-    match refused {
-        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
-            assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+/// An origin that reads each request and answers with `answer`, whatever it asked for: a backend
+/// that refuses the upgrade in its own words.
+async fn answering_origin(answer: &'static [u8]) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut request = vec![0; 8192];
+                let _ = socket.read(&mut request).await;
+                let _ = socket.write_all(answer).await;
+            });
         }
-        other => panic!("expected the upgrade to be refused with 504, got {other:?}"),
+    });
+    address
+}
+
+/// The close a client is left with: its code as a number, and its reason.
+async fn closed_with(socket: &mut WebSocketStream<TcpStream>) -> (u16, String) {
+    match socket.next().await {
+        Some(Ok(Message::Close(Some(frame)))) => (u16::from(frame.code), frame.reason.to_string()),
+        other => panic!("expected a close frame, got {other:?}"),
     }
-    assert_eq!(plane.gateway.streams.load(Relaxed), 0);
 }
 
 #[tokio::test]
-#[ignore = "parity: Rust sends no 101 before the backend upgrades, so the stalled upgrade is a 504 answer, not a 101 then close 1011 'backend-timeout' (bun streaming.test.ts 'a stalled upstream upgrade')"]
-async fn a_stalled_upstream_upgrade_closes_with_1011_when_its_route_deadline_expires() {
+async fn a_stalled_upstream_upgrade_is_answered_101_then_closes_1011_backend_timeout() {
+    // Bun writes the 101 as soon as the request side has run, and only then opens the backend. A backend
+    // that never releases its handshake therefore closes the client at the route's deadline, not with a
+    // 504 (backend-integration-surface, "An upstream WebSocket handshake stalls").
     let (_release, gate) = watch::channel(false);
     let origin = ws_origin(Some(gate)).await;
     let mut plane = Plane::start(&[STREAMING], origin.addr).await;
@@ -528,13 +537,103 @@ async fn a_stalled_upstream_upgrade_closes_with_1011_when_its_route_deadline_exp
     let mut socket = ws_connect(address, &at(&format!("/ws-stall/ws?key={key}")))
         .await
         .expect("the upgrade is accepted before the backend answers");
-    match socket.next().await {
-        Some(Ok(Message::Close(Some(frame)))) => {
-            assert_eq!(u16::from(frame.code), 1011);
-            assert_eq!(frame.reason.as_str(), "backend-timeout");
-        }
-        other => panic!("expected a 1011 close, got {other:?}"),
+    assert_eq!(
+        closed_with(&mut socket).await,
+        (1011, "backend-timeout".to_owned())
+    );
+    eventually(async || plane.gateway.streams.load(Relaxed) == 0).await;
+}
+
+#[tokio::test]
+async fn a_backend_that_refuses_the_upgrade_closes_the_client_1000_backend_after_the_101() {
+    let refusal = answering_origin(
+        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let mut plane = Plane::start(&[STREAMING], refusal).await;
+    assert!(plane.poll().await.unwrap());
+    let address = ws_listener(&plane).await;
+    let key = fixture_key("ws-plain");
+
+    let mut socket = ws_connect(address, &at(&format!("/ws-plain/ws?key={key}")))
+        .await
+        .expect("the client is switched before the backend has said anything");
+    assert_eq!(closed_with(&mut socket).await, (1000, "backend".to_owned()));
+}
+
+#[tokio::test]
+async fn a_backend_that_cannot_be_reached_closes_the_client_1000_backend_after_the_101() {
+    // A port nothing listens on: the connection is refused, which Bun sees as the socket's error.
+    let unreachable = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap()
+    };
+    let mut plane = Plane::start(&[STREAMING], unreachable).await;
+    assert!(plane.poll().await.unwrap());
+    let address = ws_listener(&plane).await;
+    let key = fixture_key("ws-plain");
+
+    let mut socket = ws_connect(address, &at(&format!("/ws-plain/ws?key={key}")))
+        .await
+        .expect("the client is switched before the backend has been reached");
+    assert_eq!(closed_with(&mut socket).await, (1000, "backend".to_owned()));
+}
+
+#[tokio::test]
+async fn messages_sent_before_the_backend_opens_arrive_in_order_once_it_does() {
+    // Bun holds the client's messages until the backend is open (stream.ts, `fromClient`), then sends
+    // them on in the order they came.
+    let (release, gate) = watch::channel(false);
+    let origin = ws_origin(Some(gate)).await;
+    let mut plane = Plane::start(&[STREAMING], origin.addr).await;
+    assert!(plane.poll().await.unwrap());
+    let address = ws_listener(&plane).await;
+    let key = fixture_key("ws-stall");
+
+    let mut socket = ws_connect(address, &at(&format!("/ws-stall/ws?key={key}")))
+        .await
+        .expect("the upgrade is accepted before the backend answers");
+    for text in ["first", "second", "third"] {
+        socket.send(Message::Text(text.into())).await.unwrap();
     }
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+    assert!(origin.received.lock().unwrap().is_empty());
+
+    release.send(true).unwrap();
+    for expected in ["echo:first", "echo:second", "echo:third"] {
+        match socket.next().await {
+            Some(Ok(Message::Text(text))) => assert_eq!(text.as_str(), expected),
+            other => panic!("expected {expected}, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        *origin.received.lock().unwrap(),
+        ["first", "second", "third"]
+    );
+}
+
+#[tokio::test]
+async fn a_client_that_floods_a_stalled_backend_is_closed_1013_before_it_opens() {
+    // The hold is bounded at 32 messages (stream.ts, MAX_PENDING_MESSAGES): one more is a backpressure
+    // close, and the backend is never opened for them.
+    let (_release, gate) = watch::channel(false);
+    let origin = ws_origin(Some(gate)).await;
+    let mut plane = Plane::start(&[STREAMING], origin.addr).await;
+    assert!(plane.poll().await.unwrap());
+    let address = ws_listener(&plane).await;
+    let key = fixture_key("ws-stall");
+
+    let mut socket = ws_connect(address, &at(&format!("/ws-stall/ws?key={key}")))
+        .await
+        .expect("the upgrade is accepted before the backend answers");
+    for n in 0..33 {
+        let _ = socket.send(Message::Text(format!("m{n}").into())).await;
+    }
+    assert_eq!(
+        closed_with(&mut socket).await,
+        (1013, "backpressure".to_owned())
+    );
+    assert!(origin.received.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

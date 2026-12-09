@@ -32,7 +32,7 @@ fn closed_report(plane: &Plane) -> Value {
         .telemetry
         .report(OffsetDateTime::now_utc() + Span::minutes(2), 15, 768 << 10)
         .value;
-    report["validation"] = plane.gateway.telemetry.validation(0, 0);
+    report["validation"] = serde_json::to_value(plane.gateway.telemetry.validation(0, 0)).unwrap();
     report
 }
 
@@ -336,9 +336,9 @@ async fn response_bytes_come_from_content_length_when_it_can_be_trusted_and_from
 }
 
 /// A gzip answer to a caller that negotiated nothing is delivered decoded, so the five thousand bytes are
-/// what the client receives and what is counted. Rust passes the compressed answer through instead.
+/// what the client receives and what is counted (openspec data-plane-gateway, "The caller negotiated no
+/// encoding"). The origin compresses although the gateway asked it not to.
 #[tokio::test]
-#[ignore = "parity: a gzip answer to a caller with no Accept-Encoding is passed through still encoded; Bun delivers it decoded (openspec data-plane-gateway, The caller negotiated no encoding)"]
 async fn a_gzip_answer_is_delivered_decoded_to_a_caller_that_asked_for_nothing() {
     let plain = "y".repeat(5000);
     let gzipped = gzip(plain.as_bytes());
@@ -418,9 +418,8 @@ async fn telemetry_switched_off_serves_traffic_and_reports_nothing() {
 }
 
 /// With telemetry off, health's top-level `requestsTotal` is telemetry's own count and stays zero, while
-/// `process.served` counts every answer. Rust counts `requestsTotal` regardless of the switch.
+/// `process.served` counts every answer (data-plane/src/server.ts:485 and :289).
 #[tokio::test]
-#[ignore = "parity: with DP_TELEMETRY off Rust still counts requestsTotal; Bun reports 0 (data-plane/src/server.ts:485 telemetry.requestsTotal, served counted separately)"]
 async fn switched_off_telemetry_leaves_requests_total_at_zero_while_served_counts() {
     let backend = Backend::echo().await;
     let mut plane = Plane::start(&[SWITCHED_OFF], backend.addr).await;

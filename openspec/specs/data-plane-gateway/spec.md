@@ -245,6 +245,9 @@ A configuration SHALL NOT be activated unless everything it needs is already hel
   `breakers` (the backends that are not closed, and no others), `responseCache`, and `process` with
   `pid`, `rssBytes`, `cpuUserMs`, `cpuSystemMs`, `uptimeSec` (from startup), `inFlight`,
   `peakInFlight` and `served`
+- AND `served` SHALL count every request the gateway answered, whatever telemetry is set to, while
+  `requestsTotal` SHALL count only the requests telemetry records, so it is zero with telemetry
+  switched off
 - AND a field with no counterpart in this runtime (the Bun heap and DNS cache, the concurrency gauge,
   the artifact cache) SHALL be absent rather than reported as zero
 
@@ -657,9 +660,11 @@ validate any response rather than whether it will validate this one.
 
 #### Scenario: Nothing on the response side needs the body
 
-- GIVEN a caller that sent an `Accept-Encoding`
+- GIVEN a caller that sent a non-empty `Accept-Encoding`
 - AND a route with response validation disabled, no response transform, no cache unit applying to
-  this request, a `kind` that is neither `mcp` nor `a2a`, and no `passthrough.sse`
+  this request, a `kind` that is neither `mcp` nor `a2a`, no `passthrough.sse`, and no access-log
+  body capture window open for the route (a captured body has to be read, so it is treated as one
+  that needs the body)
 - WHEN the request is forwarded
 - THEN the caller's `Accept-Encoding` SHALL be forwarded unchanged
 - AND the response body SHALL NOT be decoded, so the bytes the backend produced are the bytes the
@@ -671,12 +676,16 @@ validate any response rather than whether it will validate this one.
 
 #### Scenario: The caller negotiated no encoding
 
-- GIVEN a request with no `Accept-Encoding`
-- WHEN it is forwarded
-- THEN the response SHALL be delivered decoded, exactly as it was before this requirement existed
+- GIVEN a request with no `Accept-Encoding`, or an empty one
+- WHEN it is forwarded, whatever the route's response side needs
+- THEN its `Accept-Encoding` SHALL be set to `identity` on the backend request
+- AND the response SHALL be delivered decoded, exactly as it was before this requirement existed,
+  with `Content-Encoding` and `Content-Length` removed because they no longer describe the body
 - AND the reason SHALL be that the runtime supplies an `Accept-Encoding` of its own when a request
   carries none, so a caller that asked for nothing could otherwise be handed an encoding it never
   agreed to — and by the time that is visible, the chance to decode it has gone
+- AND a compressed body SHALL be decoded as it streams, so a body that inflates past the route's
+  body cap ends with an error rather than a shortened answer
 
 #### Scenario: Something on the response side needs the body
 
@@ -855,6 +864,8 @@ whoever sent the request — and it is the default unless the process says other
 - AND a body the gateway did not otherwise buffer SHALL be streamed to the backend as it arrives,
   with the copy read beside it and charged to the body-buffer budget; with no budget left the
   sample SHALL be dropped and counted, never the request
+- AND a cache miss whose body is too large to inspect SHALL be passed through to the caller unstored,
+  and counted as a sample dropped, as a sample the budget refused is (`response.ts`)
 - AND a body over the cap SHALL be refused `413` exactly as in enforcing mode, and SHALL NOT reach
   the backend as an empty body
 

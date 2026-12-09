@@ -829,7 +829,6 @@ async fn a_miss_too_large_to_inspect_streams_whole_and_is_not_stored() {
 }
 
 #[tokio::test]
-#[ignore = "parity: an uninspectable response is not counted as a sample drop (data-plane-rust/src/exchange.rs:478-482 streams it with no counter; bun data-plane/src/pipeline/response.ts:181 counts it; test/policies.test.ts:725)"]
 async fn a_miss_too_large_to_inspect_is_counted_as_a_sample_drop() {
     let (plane, _backend, _) = estate(&[POLICIES]).await;
     let payload = "0123456789abcdef".repeat(96 * 1024);
@@ -957,11 +956,9 @@ async fn a_compressed_body_is_forwarded_in_the_encoding_the_origin_chose_with_it
     assert_eq!(gunzip(&answer.body), payload().as_bytes());
 }
 
-/// The `Vary` half of a carried-through encoding. Spec data-plane-gateway/spec.md:651 requires
-/// `Accept-Encoding` in `Vary`; bun adds it (data-plane/src/pipeline/response.ts:285-290), Rust does
-/// not add it on this path (data-plane-rust/src/main.rs, response assembly near 1040).
+/// The `Vary` half of a carried-through encoding (openspec data-plane-gateway, "Carry a compressed
+/// response through untouched"; Bun adds it in data-plane/src/pipeline/response.ts `backendHeaders`).
 #[tokio::test]
-#[ignore = "parity: a carried-through gzip body gets no Accept-Encoding in Vary (data-plane-rust/src/main.rs:1040-1043; bun data-plane/src/pipeline/response.ts:285-290; spec data-plane-gateway/spec.md:651)"]
 async fn a_compressed_body_carries_accept_encoding_in_vary() {
     let (plane, _backend, _) = estate(&[POLICIES]).await;
     let answer = plane

@@ -1689,6 +1689,7 @@ async fn gateway_serving(settings: Value, mut route: Value) -> SocketAddr {
         peak_in_flight: AtomicUsize::new(0),
         poll: Arc::default(),
         requests_total: AtomicUsize::new(0),
+        served: AtomicUsize::new(0),
         id: AtomicUsize::new(0),
         run_id: "retry-policy".into(),
         name: "retry-policy".into(),

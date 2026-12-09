@@ -411,6 +411,12 @@ impl Exchange {
         }
     }
 
+    /// Whether this exchange is capturing its bodies. A captured body has to be read, so the backend
+    /// is asked for identity and a compressed answer is decoded (`mayCarryEncoding`, upstream.ts).
+    pub fn capturing(&self) -> bool {
+        self.capture
+    }
+
     pub fn forwarded_headers(&self, headers: &mut HeaderMap) {
         if self.capture {
             headers.insert(

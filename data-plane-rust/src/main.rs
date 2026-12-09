@@ -475,12 +475,22 @@ struct StreamDownload(Incoming);
 struct Reply {
     head: bool,
     paced: bool,
+    /// Whether the caller negotiated an encoding and nothing on the response side has to read the
+    /// body, so a compressed answer is carried through still encoded (`mayCarryEncoding` in
+    /// data-plane/src/pipeline/upstream.ts). When false a compressed answer is decoded here, as the
+    /// Bun runtime decodes it, because the caller did not ask to receive one.
+    carry: bool,
 }
 
 enum Delivery {
     Http,
     Sse(streaming::StreamRule, streaming::Slots),
-    WebSocket(streaming::Tunnel, streaming::StreamRule, streaming::Slots),
+    // Boxed: the tunnel holds the upgrade futures and is far larger than the other variants.
+    WebSocket(
+        Box<streaming::Tunnel>,
+        streaming::StreamRule,
+        streaming::Slots,
+    ),
 }
 
 impl HttpBody for StreamDownload {
@@ -582,7 +592,11 @@ struct Gateway {
     write_stall: Duration,
     in_flight: Arc<AtomicUsize>,
     peak_in_flight: AtomicUsize,
+    /// Telemetry's own count: requests recorded while telemetry is on (`requestsTotal` on the poll
+    /// and `/healthz`). Zero while counting is off, as Bun's `telemetry.requestsTotal` is.
     requests_total: AtomicUsize,
+    /// Every request this process answered, counted whether or not telemetry is on (`process.served`).
+    served: AtomicUsize,
     id: AtomicUsize,
     run_id: String,
     name: String,
@@ -895,7 +909,7 @@ impl Gateway {
         let mut process = process_stats();
         process["inFlight"] = json!(self.in_flight.load(Relaxed));
         process["peakInFlight"] = json!(self.peak_in_flight.load(Relaxed));
-        process["served"] = json!(self.requests_total.load(Relaxed));
+        process["served"] = json!(self.served.load(Relaxed));
         result["process"] = process;
         if let Some(config) = snapshot {
             result["routes"] = json!(config.total);
@@ -971,7 +985,7 @@ impl Gateway {
                 id.to_str().unwrap_or_default(),
             );
         }
-        self.requests_total.fetch_add(1, Relaxed);
+        self.served.fetch_add(1, Relaxed);
         let settings = snapshot.as_ref().map(|cfg| &cfg.settings);
         let telemetry = settings.is_none_or(|settings| settings.telemetry).then(|| {
             (
@@ -980,6 +994,10 @@ impl Gateway {
                 settings.map_or(15, |settings| settings.telemetry_max_windows_per_report),
             )
         });
+        // Telemetry's count, which Bun takes only when it records the request (`telemetry.record`).
+        if telemetry.is_some() {
+            self.requests_total.fetch_add(1, Relaxed);
+        }
         let mut observed = Exchange::new(
             started,
             telemetry,
@@ -2068,12 +2086,18 @@ impl Gateway {
         {
             parts.headers.remove(header::AUTHORIZATION);
         }
-        if cache.is_some()
-            || operation.response.is_some()
-            || rules.transform.is_some()
-            || rules.rpc.is_some()
-            || rules.streams.is_some_and(|streams| streams.sse)
-        {
+        // Bun's `mayCarryEncoding` (upstream.ts). The caller's own Accept-Encoding goes on unchanged
+        // only when the caller negotiated one and nothing here has to read the body; otherwise the
+        // backend is asked for identity, which is how a proxy that must read the body asks for one it
+        // can read (upstream.ts `outboundRequest`). A body the backend compresses anyway is decoded.
+        let carry = negotiated_encoding(&parts.headers)
+            && !(cache.is_some()
+                || operation.response.is_some()
+                || rules.transform.is_some()
+                || rules.rpc.is_some()
+                || rules.streams.is_some_and(|streams| streams.sse)
+                || observed.capturing());
+        if !carry {
             parts.headers.insert(
                 header::ACCEPT_ENCODING,
                 HeaderValue::from_static("identity"),
@@ -2149,6 +2173,48 @@ impl Gateway {
                 None
             };
             observed.forwarded_headers(&mut parts.headers);
+            if let Some((upgrade, rule, slots)) = websocket {
+                // Bun's order (server.ts, stream.ts): the whole request side has run, the 101 is written,
+                // and only then is the backend opened. A backend that stalls or refuses is therefore the
+                // client's close (1011 `backend-timeout`, or 1000 `backend`), not a 504 or a 502. The
+                // backend is the first origin whose breaker is not refusing (`firstBackend`), and no probe
+                // is taken or settled: a WebSocket reports nothing to the breaker.
+                let Some(index) = rules.origins.iter().position(|origin| {
+                    origin
+                        .breaker
+                        .as_ref()
+                        .is_none_or(|breaker| !breaker.refuses())
+                }) else {
+                    observed.outcome("pool-open");
+                    return Ok((
+                        errors.detail(
+                            Status::SERVICE_UNAVAILABLE,
+                            "every backend for this route is unavailable",
+                        ),
+                        Delivery::Http,
+                    ));
+                };
+                if index != 0 {
+                    parts.uri = upstream(&rules.origins[index].uri, upstream_path, query)
+                        .map_err(|_| Failure::Transport)?;
+                }
+                observed.upstream_attempt(&parts.uri);
+                let (switching, client_connection, expectation) = upgrade.switch();
+                let request = Request::from_parts(parts, full(Bytes::new()));
+                let connection = self.client.clone();
+                let secure = rules.secure.clone();
+                let backend: streaming::BackendUpgrade = Box::pin(async move {
+                    let response = open_upstream(&connection, secure.as_deref(), request)
+                        .await
+                        .ok();
+                    streaming::upgraded_backend(response, &expectation).await
+                });
+                let tunnel = streaming::Tunnel::new(client_connection, backend, op.timeout);
+                return Ok((
+                    switching,
+                    Delivery::WebSocket(Box::new(tunnel), rule, slots),
+                ));
+            }
             let request = Request::from_parts(parts, body);
             observed.upstream_attempt(request.uri());
             let result = self
@@ -2164,10 +2230,6 @@ impl Gateway {
             observed.upstream_status(result.status());
             if let (Some(oauth), Some(grant)) = (oauth, grant) {
                 oauth.reject(result.status(), &grant);
-            }
-            if let Some((upgrade, rule, slots)) = websocket {
-                let (response, tunnel) = upgrade.response(result).ok_or(Failure::Transport)?;
-                return Ok((response, Delivery::WebSocket(tunnel, rule, slots)));
             }
             if result.status() == Status::SWITCHING_PROTOCOLS {
                 return Err(Failure::Transport);
@@ -2193,7 +2255,11 @@ impl Gateway {
                         rules,
                         None,
                         &config.settings,
-                        Reply { head, paced: false },
+                        Reply {
+                            head,
+                            paced: false,
+                            carry,
+                        },
                         &mut response_issues,
                     )
                     .await?;
@@ -2212,7 +2278,7 @@ impl Gateway {
                     rules,
                     Some(operation),
                     &config.settings,
-                    Reply { head, paced },
+                    Reply { head, paced, carry },
                     &mut response_issues,
                 )
                 .await?;
@@ -2484,7 +2550,7 @@ impl Gateway {
         rules: &RouteRules,
         operation: Option<&OperationRules>,
         settings: &Settings,
-        Reply { head, paced }: Reply,
+        Reply { head, paced, carry }: Reply,
         issues: &mut Issues,
     ) -> Result<Response<Body>, Failure> {
         let (mut parts, mut original) = input.into_parts();
@@ -2649,7 +2715,24 @@ impl Gateway {
             parts
                 .headers
                 .insert("x-accel-buffering", HeaderValue::from_static("no"));
-            let body = StreamDownload(original).boxed_unsync();
+            // A compressed answer the caller did not ask for is decoded as it streams, as the Bun runtime
+            // decodes it (`mayCarryEncoding` is false). One the caller did ask for is carried through
+            // still encoded, with framing that describes it and `Vary` naming the request header it was
+            // chosen by (spec data-plane-gateway, "Carry a compressed response through untouched").
+            let body = match encoding(&parts.headers) {
+                Some(coding) if coding != ContentEncoding::Identity && !carry => {
+                    let body = compressed_body::DecodedDownload::new(original, coding, rules.cap)?;
+                    parts.headers.remove(header::CONTENT_ENCODING);
+                    parts.headers.remove(header::CONTENT_LENGTH);
+                    body.boxed_unsync()
+                }
+                _ => {
+                    if carry && parts.headers.contains_key(header::CONTENT_ENCODING) {
+                        vary_accept_encoding(&mut parts.headers);
+                    }
+                    StreamDownload(original).boxed_unsync()
+                }
+            };
             match validator {
                 Some((true, rule)) if !matches_media(&parts.headers, &["text/event-stream"]) => {
                     match self.observation(rule, rules, settings, &parts.headers) {
@@ -2683,7 +2766,13 @@ impl Gateway {
                 cache.put(key, rule, parts.status, &mut parts.headers, &bytes);
                 Ok(Response::from_parts(parts, full(bytes)))
             }
-            Inspection::Passthrough(response) => Ok(response),
+            // Too large, or no budget to read it: the answer is streamed whole and not stored, and the
+            // sample that would have been read is dropped and counted (Bun response.ts, the non-blocking
+            // `readResumable` limit, `sampleDropped`).
+            Inspection::Passthrough(response) => {
+                self.warning.dropped.fetch_add(1, Relaxed);
+                Ok(response)
+            }
         }
     }
 
@@ -2767,7 +2856,10 @@ impl Gateway {
         }
         let (mut parts, original) = match self.inspect_response(response, cap, budget).await? {
             Inspection::Complete(parts, bytes) => (parts, bytes),
-            Inspection::Passthrough(response) => return Ok(response),
+            Inspection::Passthrough(response) => {
+                self.warning.dropped.fetch_add(1, Relaxed);
+                return Ok(response);
+            }
         };
         let pool = self.bytes.clone();
         let (bytes, transformed) = tokio::task::spawn_blocking(move || {
@@ -2996,6 +3088,31 @@ fn encoding(headers: &HeaderMap) -> Option<ContentEncoding> {
     None
 }
 
+/// Whether the caller negotiated an encoding: an `Accept-Encoding` with something in it
+/// (`mayCarryEncoding`, upstream.ts). The runtime supplies one of its own when a request has none, so
+/// a caller that asked for nothing must not be handed a compressed body it never agreed to.
+fn negotiated_encoding(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .any(|value| value.to_str().is_ok_and(|text| !text.trim().is_empty()))
+}
+
+/// Adds `Accept-Encoding` to `Vary` (spec data-plane-gateway, "Carry a compressed response through
+/// untouched"), so no intermediary serves one caller's encoding to another. Bun does the same in
+/// `backendHeaders` (data-plane/src/pipeline/response.ts).
+fn vary_accept_encoding(headers: &mut HeaderMap) {
+    let named = headers
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|name| name.trim().eq_ignore_ascii_case("accept-encoding"));
+    if !named {
+        headers.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+}
+
 fn media_type(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(header::CONTENT_TYPE).iter();
     let value = values.next()?.to_str().ok()?;
@@ -3042,6 +3159,26 @@ fn upstream(base: &Uri, suffix: &str, query: Option<&str>) -> Result<Uri, BoxErr
     }
     parts.path_and_query = Some(path.parse()?);
     Ok(Uri::from_parts(parts)?)
+}
+
+/// One attempt at an origin, with no breaker, retry or pool choice: a WebSocket's upgrade is opened once
+/// (stream.ts). The TLS policy is the one `send_upstream` applies.
+async fn open_upstream(
+    client: &Client,
+    secure: Option<&backend_tls::SecureBackend>,
+    request: Request<Body>,
+) -> Result<Response<Incoming>, Failure> {
+    if request.uri().scheme_str() == Some("https") {
+        let mut detail = None;
+        return secure
+            .ok_or(Failure::Transport)?
+            .request(request, &mut detail)
+            .await;
+    }
+    client
+        .request(request)
+        .await
+        .map_err(|_| Failure::Transport)
 }
 
 fn strip_hops(headers: &mut HeaderMap) {
@@ -3607,6 +3744,7 @@ async fn serve() -> Result<(), BoxError> {
         in_flight: Arc::default(),
         peak_in_flight: AtomicUsize::new(0),
         requests_total: AtomicUsize::new(0),
+        served: AtomicUsize::new(0),
         id: AtomicUsize::new(0),
         run_id,
         name,

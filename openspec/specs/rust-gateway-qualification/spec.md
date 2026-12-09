@@ -895,3 +895,45 @@ Routes in one active snapshot SHALL share a JWKS cache by registered issuer.
 - **WHEN** a `POST` with a non-identity `Content-Encoding` reaches a SOAP, MCP or A2A route
 - **THEN** the gateway SHALL answer `400` with "Unsupported request content encoding", because the envelope or JSON-RPC document must be read as the backend will read it, and it cannot read a compressed one without a second decoder on the path
 
+### Requirement: Refuse at load the shapes the control plane refuses at write
+
+The control plane refuses these shapes when they are written (`backend-integration-surface`,
+`app-credentials`, `api-policy-controls`, `kafka-rest-proxy`). A document that reaches the gateway
+anyway, from an older build or a hand-edited file, SHALL be refused on the route it affects rather
+than served, so the two planes never disagree about what is allowed.
+
+#### Scenario: A client identity over an origin that is not HTTPS
+
+- **GIVEN** a route whose effective backend names a client certificate and has an origin that is not `https`
+- **WHEN** the configuration document is loaded
+- **THEN** the gateway SHALL refuse the route, answering `503` and calling no backend
+- **AND** it SHALL present the identity to no origin, because a client certificate written over plain HTTP is visible to whatever is on the path
+
+#### Scenario: A backend signing key that is not base64
+
+- **GIVEN** an `hmac` scheme whose application key is not canonical base64
+- **WHEN** a request selects a route that signs with it
+- **THEN** the gateway SHALL refuse the route with `503` and call no backend
+- **AND** it SHALL NOT sign with bytes nobody chose, which is what decoding a non-base64 key would produce
+
+#### Scenario: A Kafka produce operation without a topic
+
+- **GIVEN** a `kafkaProduce` route whose operation is not `POST`, or whose path has no `{topic}` parameter
+- **WHEN** a request selects it
+- **THEN** the gateway SHALL refuse the route with `503` and call no backend, including the shared Kafka proxy
+- **AND** the control plane SHALL refuse the same operation at publish, configure, policy write, promotion and render, so the gateway's refusal is a second check rather than the first
+
+#### Scenario: A topic name Kafka would refuse
+
+- **GIVEN** a `kafkaProduce` request whose topic segment is not a name Kafka allows (1 to 249 characters of letters, digits, `.`, `_` and `-`, and not `.` or `..`)
+- **WHEN** it is received
+- **THEN** the gateway SHALL refuse the request before it forwards it, answering `400` and calling no backend
+- **AND** the gateway SHALL forward a topic name Kafka allows even when it is outside the platform's own naming pattern, because the pattern is a publishing rule and not a Kafka rule
+
+#### Scenario: A JSON number Rust cannot represent
+
+- **GIVEN** a request body containing a JSON number whose value is outside the range a 64-bit float holds, such as `1e400`
+- **WHEN** a validated JSON body is read
+- **THEN** the gateway SHALL refuse it as an invalid JSON number, naming the path, before any schema rule is applied
+- **AND** the reason SHALL be that a value that overflows to infinity would pass a `number` rule and reach the backend as something the caller never sent
+

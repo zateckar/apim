@@ -1556,6 +1556,38 @@ export interface DocumentOptions {
    * (plan `[R2-17]`).
    */
   tier?: "resource" | "global";
+  /**
+   * The operations the API declares, when the caller knows them. A `kafkaProduce` route is checked
+   * against them: the gateway produces every operation's body to the topic named in its path, so each
+   * one must be a POST with a `{topic}` segment. Refused here so the gateway never has to answer 500
+   * for a route the control plane wrote (api-policy-controls, "The route's contract has no topic").
+   */
+  operations?: PolicyOperation[];
+}
+
+/** The routing facts of one declared operation that a unit's cross-checks read. */
+export interface PolicyOperation {
+  id: string;
+  method: string;
+  template: string;
+}
+
+/**
+ * The routing facts of a revision's stored operation index. An index that is absent or unreadable
+ * declares nothing to check against, so it yields none — the allowance an index compiled before the
+ * index existed has always had.
+ */
+export function operationsFromIndex(indexJson: string | null | undefined): PolicyOperation[] {
+  if (!indexJson) return [];
+  try {
+    return (JSON.parse(indexJson) as PolicyOperation[]).map((op) => ({
+      id: op.id,
+      method: op.method,
+      template: op.template,
+    }));
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -1661,6 +1693,19 @@ export function validateDocument(
     }
     if (opts.kind !== undefined && opts.kind !== "rest") {
       errors.push(`kafkaProduce: only valid on a rest API (this one is "${opts.kind}")`);
+    }
+    // The topic is the operation's `{topic}` path segment (kafka-rest-proxy). An operation without
+    // one has nowhere to write its record, so the route would answer for a configuration the
+    // control plane should never have saved. Checked here, where the contract is known, rather
+    // than at the gateway, which can only refuse it.
+    for (const operation of opts.operations ?? []) {
+      const hasTopic = operation.template.split("/").includes("{topic}");
+      if (operation.method.toUpperCase() !== "POST" || !hasTopic) {
+        errors.push(
+          `kafkaProduce: every operation must be POST with a {topic} path parameter, which names the ` +
+            `topic its record is written to; "${operation.id}" is ${operation.method.toUpperCase()} ${operation.template}`,
+        );
+      }
     }
   }
 

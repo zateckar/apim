@@ -92,7 +92,7 @@ describe("renewing a certificate", () => {
 
     const bound = await call("PUT", `/api/resources/${published.resourceId}/binding`, "pavel", {
       environment: "dev",
-      urls: ["http://127.0.0.1:9999"],
+      urls: ["https://127.0.0.1:9999"],
       clientCertRef: uploaded.id,
     });
     expect(bound.status).toBe(200);
@@ -218,6 +218,28 @@ describe("renewing a certificate", () => {
       keyPem: next.keyPem,
     });
     expect(response.status).toBe(404);
+  });
+});
+
+describe("binding a client identity", () => {
+  test("is refused over an origin that is not HTTPS, and the binding it would replace is left as it was", async () => {
+    // The gateway refuses a route that presents an identity over plain HTTP (rust-gateway-qualification,
+    // "A client identity over an origin that is not HTTPS"), so the control plane refuses to write one.
+    const published = await publishApi(cp, { name: "plain-api", backendUrl: "http://127.0.0.1:9998", subscribe: false });
+    const uploaded = await upload("plain-client", identity("plain-client", 1));
+
+    const refused = await call("PUT", `/api/resources/${published.resourceId}/binding`, "pavel", {
+      environment: "dev",
+      urls: ["http://127.0.0.1:9998"],
+      clientCertRef: uploaded.id,
+    });
+    expect(refused.status).toBe(400);
+    expect((await refused.json()).detail).toContain("a client identity is presented only over HTTPS");
+
+    const stored = cp.app.db
+      .query<{ backend_json: string }, [string]>("SELECT backend_json FROM binding WHERE resource_id = ? AND environment = 'dev'")
+      .get(published.resourceId)!;
+    expect(JSON.parse(stored.backend_json).clientCertRef).toBeUndefined();
   });
 });
 

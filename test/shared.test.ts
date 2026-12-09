@@ -9,6 +9,7 @@ import {
   lintDocument,
   lintPattern,
   MAX_TIMEOUT_MS,
+  operationsFromIndex,
   operationUnitKey,
   UNIT_CATALOGUE,
   validateDocument,
@@ -182,6 +183,27 @@ describe("kafkaProduce", () => {
       expect(validateUnit("kafkaProduce", value).join()).toContain("kafkaProduce.clusterId");
     }
     expect(validateUnit("kafkaProduce", "c1")).toEqual(["kafkaProduce: expected an object"]);
+  });
+
+  test("every operation of the contract must be a POST with a {topic}, when the contract is given", () => {
+    const contract = (template: string, method = "POST") => [{ id: "produce", method, template }];
+    const doc = { kafkaProduce: { clusterId: "c1" } };
+    expect(validateDocument(doc, { kind: "rest", operations: contract("/topics/{topic}") })).toEqual([]);
+    expect(validateDocument(doc, { kind: "rest", operations: contract("/events") }).join()).toContain(
+      '"produce" is POST /events',
+    );
+    expect(validateDocument(doc, { kind: "rest", operations: contract("/topics/{topic}", "PUT") }).join()).toContain(
+      '"produce" is PUT /topics/{topic}',
+    );
+    // With no contract there is nothing to check the unit against, so only the unit itself is judged.
+    expect(validateDocument(doc, { kind: "rest" })).toEqual([]);
+  });
+
+  test("an operation index that cannot be read declares nothing to check against", () => {
+    const index = JSON.stringify([{ id: "produce", method: "POST", template: "/topics/{topic}", schemaState: "ok" }]);
+    expect(operationsFromIndex(index)).toEqual([{ id: "produce", method: "POST", template: "/topics/{topic}" }]);
+    expect(operationsFromIndex(null)).toEqual([]);
+    expect(operationsFromIndex("not json")).toEqual([]);
   });
 
   test("an unknown field is refused, like in every unit", () => {

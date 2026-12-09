@@ -2304,12 +2304,16 @@ mod reader_and_xsd_tests {
         }
     }
 
-    // Bun's reader accepts an out-of-range literal (test/jsonschema.test.ts, the number list, was `1e400`);
-    // serde_json refuses it at validation.rs number(), so the Rust gateway refuses the body.
+    /// A number no IEEE double holds is not a JSON number this gateway will read: serde_json refuses the
+    /// literal at `number()` (validation.rs), so the body is refused as an invalid JSON number. The bun
+    /// reader that once accepted it as Infinity is being deleted, and a body the gateway cannot read as
+    /// a number has no meaning to validate (rust-gateway-qualification, "A JSON number Rust cannot represent").
     #[test]
-    #[ignore = "parity: bun's reader accepts 1e400 as Infinity; Rust refuses an out-of-range literal (validation.rs:1174)"]
-    fn an_out_of_range_number_is_accepted_as_bun_did() {
-        assert!(accepts(&structure(), "1e400"));
+    fn an_out_of_range_number_is_refused_as_an_invalid_json_number() {
+        assert!(!accepts(&structure(), "1e400"));
+        let (path, rule, message) = first(&structure(), "1e400");
+        assert_eq!((path.as_str(), rule), ("/", "json"));
+        assert!(message.contains("JSON number"), "{message}");
     }
 
     #[test]

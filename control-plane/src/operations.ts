@@ -29,13 +29,18 @@ import {
 } from "./api/common.ts";
 import { assertNotGenerated, revisionSource, writeRevision } from "./api/resources.ts";
 import { newId, nowIso, retryAt, type DB } from "./db.ts";
-import { validateDocument, type PolicyDocument } from "../../shared/policy.ts";
+import {
+  operationsFromIndex,
+  validateDocument,
+  type PolicyDocument,
+  type PolicyOperation,
+} from "../../shared/policy.ts";
 import { effectiveDocument, globalOverrideRefusal, globalUnitChanges, inheritedUnits } from "./globals.ts";
 import { domainError, domainPrefix, publishedPath } from "../../shared/domains.ts";
 import { normalizeBasePath, normalizeHost } from "../../shared/routing.ts";
 import { checkEgress } from "./egress.ts";
 import { denyRulesFor, egressScope } from "./deny-rules.ts";
-import { readPool, type PoolInput } from "./backend-pool.ts";
+import { assertIdentityOverHttps, readPool, type PoolInput } from "./backend-pool.ts";
 import {
   buildConfig,
   buildRoutes,
@@ -276,6 +281,20 @@ function queue(
     { status: 202 },
   );
 }
+/** The routing facts a spec declares, as the policy cross-checks read them. */
+function operationsOfModel(model: { operations: Array<{ operationId: string; method: string; path: string }> }): PolicyOperation[] {
+  return model.operations.map((op) => ({ id: op.operationId, method: op.method, template: op.path }));
+}
+
+/** The operation index a revision was compiled to, or null when it has none. */
+function revisionIndexOf(db: DB, revisionId: string): string | null {
+  return (
+    db
+      .query<{ index_json: string | null }, [string]>("SELECT index_json FROM revision WHERE id = ?")
+      .get(revisionId)?.index_json ?? null
+  );
+}
+
 async function settings(
   ctx: Ctx,
   body: PublishInput,
@@ -285,6 +304,7 @@ async function settings(
   apiVersion: string,
   defaults?: Snapshot,
   managed?: Record<string, unknown>,
+  operations: PolicyOperation[] = [],
 ): Promise<Omit<Snapshot, "revisionId">> {
   const h = normalizeHost(body.host ?? defaults?.host ?? "*");
   // The domain is the first segment of the address, not a label filed beside it, so the default
@@ -346,6 +366,7 @@ async function settings(
   }
   if (backend.clientCertRef) {
     assertClientCertificate(ctx, String(backend.clientCertRef), environment, body.applicationId ?? "");
+    assertIdentityOverHttps(backend.pool as ReadonlyArray<{ url: string }>, String(backend.clientCertRef));
   }
   const policy = { ...(body.policy ?? defaults?.policy ?? DEFAULT_POLICY) };
   // "Requires a subscription key" is the default, and whether an API may stop requiring one is an
@@ -429,7 +450,7 @@ async function settings(
       );
     }
   }
-  const errors = validateDocument(policy, { kind });
+  const errors = validateDocument(policy, { kind, operations });
   if (errors.length) throw badRequest(errors.join("; "));
   return {
     host: h.host,
@@ -659,7 +680,17 @@ export async function publishResource(
   // is a list, and one API without a domain is enough to make the grouping incomplete.
   const taxonomy = readTaxonomy(body, { domain: null, subdomain: null }, true);
   const source = await revisionSource(ctx, { kind }, body);
-  const config = await settings(ctx, body, kind, environment, taxonomy, version, undefined, options?.managed);
+  const config = await settings(
+    ctx,
+    body,
+    kind,
+    environment,
+    taxonomy,
+    version,
+    undefined,
+    options?.managed,
+    operationsOfModel(source.model),
+  );
   return ctx.app.db.transaction(() => {
     const duplicate = repeated(ctx, requestDigest, options);
     if (duplicate) return duplicate;
@@ -792,6 +823,12 @@ export async function configureResource(
     { domain: row.domain, subdomain: row.subdomain },
     true,
   );
+  // The new definition, when this save carries one, is read before the policy is checked: the policy
+  // is checked against the operations it will have, which a new definition may change.
+  const source =
+    body.spec !== undefined || body.specUrl || body.discoverUrl
+      ? await revisionSource(ctx, row, body)
+      : null;
   const config = await settings(
     ctx,
     { ...body, applicationId: row.application_id, name: row.name },
@@ -801,11 +838,8 @@ export async function configureResource(
     row.api_version,
     previous,
     options?.managed ?? managedUnitsFor(row),
+    source ? operationsOfModel(source.model) : operationsFromIndex(revisionIndexOf(ctx.app.db, previous.revisionId)),
   );
-  const source =
-    body.spec !== undefined || body.specUrl || body.discoverUrl
-      ? await revisionSource(ctx, row, body)
-      : null;
   return ctx.app.db.transaction(() => {
     if (!options?.generated) assertIfMatch(ctx, getResource(ctx, row.id));
     assertRouteFree(ctx, row.id, environment, config.host, config.basePath);
@@ -918,6 +952,7 @@ export async function promoteResource(
     row.api_version,
     defaults,
     options?.managed ?? managedUnitsFor(row),
+    operationsFromIndex(revisionIndexOf(ctx.app.db, source.revisionId)),
   );
   return ctx.app.db.transaction(() => {
     assertRouteFree(ctx, row.id, environment, config.host, config.basePath);

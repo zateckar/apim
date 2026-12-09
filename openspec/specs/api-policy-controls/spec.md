@@ -308,14 +308,17 @@ globally attachable nor overridable per operation.
 - AND the body SHALL be read buffered, under the same size cap and buffer budget as any body the
   gateway reads whole
 
-#### Scenario: The route's contract has no topic
+#### Scenario: The contract has no topic
 
-- GIVEN a `kafkaProduce` route whose matched operation has no `{topic}` path parameter
-- WHEN a request arrives
-- THEN it SHALL be answered `500` in the route's error shape, saying the contract needs a `{topic}`
-  path parameter, with the outcome `route-misconfigured`
-- AND the reason SHALL be that this is the API's configuration failing rather than the caller's
-  request, so it SHALL NOT read as a 4xx the caller could fix
+- GIVEN a `kafkaProduce` route, and an operation of its contract that is not a `POST` with a `{topic}`
+  path parameter, the record having nowhere to go
+- WHEN the policy is written, or a definition is uploaded or published against a route carrying the
+  unit
+- THEN the write SHALL be refused, naming the operation and what it is, so the control plane never
+  stores a route the gateway cannot write a record for
+- AND a gateway handed such a document anyway SHALL NOT call the proxy for that operation: it SHALL
+  answer `503` for it, because the fault is the route's and not the caller's
+  (rust-gateway-qualification, "A Kafka produce operation without a topic")
 
 ### Requirement: Edit policy as units, not as a document
 

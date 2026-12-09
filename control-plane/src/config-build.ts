@@ -446,7 +446,13 @@ function renderRow(
     // through the API — both writes validate the effective document — but a restored backup or a
     // hand-edited database can produce it, and an API that does not answer is visible while an API
     // answering under a document nobody validated is not (plan `[R4-02]`).
-    const problems = validateDocument(policy as Record<string, unknown>, { kind: row.kind });
+    const operations: ConfigOperation[] = row.index_json
+      ? (JSON.parse(row.index_json) as ConfigOperation[])
+      : [];
+    const problems = validateDocument(policy as Record<string, unknown>, {
+      kind: row.kind,
+      operations: operations.map((op) => ({ id: op.id, method: op.method, template: op.template })),
+    });
     if (problems.length > 0) {
       return {
         error: {
@@ -457,9 +463,6 @@ function renderRow(
       };
     }
 
-    const operations: ConfigOperation[] = row.index_json
-      ? (JSON.parse(row.index_json) as ConfigOperation[])
-      : [];
     const backend = readBackendPool(JSON.parse(row.backend_json));
 
     // The second enforcement point for an administrator's deny rules, and the one that makes them

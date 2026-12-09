@@ -16,6 +16,25 @@ export interface ReadPool {
 }
 
 /**
+ * A client identity is presented to a backend only over HTTPS. The gateway refuses a route that would
+ * present one over plain HTTP (data-plane-rust config.rs, "backend client identity requires HTTPS"),
+ * and a refused route answers every call with 503 — so the refusal belongs at the write, where the
+ * person who set the identity can see which origin to change (rust-gateway-qualification, "A client
+ * identity over an origin that is not HTTPS"). Applied to the effective pool, so a pool edited later
+ * is held to the same rule as one set with its identity.
+ */
+export function assertIdentityOverHttps(pool: ReadonlyArray<{ url: string }>, clientCertRef: string | undefined): void {
+  if (clientCertRef === undefined) return;
+  const plain = pool.find((entry) => !/^https:\/\//i.test(entry.url));
+  if (plain) {
+    throw badRequest(
+      `clientCertRef: a client identity is presented only over HTTPS, and ${plain.url} is not; ` +
+        "put the backend behind https, or bind it without a client certificate",
+    );
+  }
+}
+
+/**
  * One reader for the two write paths that set a backend pool — `PUT /api/resources/:id/binding` and
  * the native `configure`/`promote` commands. They validated the same thing separately once, which
  * is how a pool set through one and a pool set through the other came to mean slightly different

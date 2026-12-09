@@ -151,3 +151,24 @@ export class Normaliser {
     return value;
   }
 }
+
+/**
+ * Writes the bytes of a compiled bundle exactly as the control plane stores them. Its digest is the
+ * hash of these bytes, so there is no trailing newline and no re-encoding: the Rust side includes the
+ * file as it is and checks it against the digest its document names. Compared byte for byte unless
+ * `UPDATE_FIXTURES=1`, like {@link writeFixture}.
+ */
+export async function writeArtifactFixture(name: string, bytes: string, producer = DEFAULT_PRODUCER): Promise<void> {
+  const path = new URL(`${name}.json`, FIXTURE_DIR);
+  if (process.env.UPDATE_FIXTURES === "1") {
+    await Bun.write(path, bytes);
+    return;
+  }
+  const onDisk = (await Bun.file(path).exists()) ? (await Bun.file(path).text()).replace(/\r\n/g, "\n") : null;
+  if (onDisk !== bytes) {
+    throw new Error(
+      `data-plane-rust/src/testdata/${name}.json is ${onDisk === null ? "missing" : "out of date"}: ` +
+        `run UPDATE_FIXTURES=1 bun test ${producer}`,
+    );
+  }
+}

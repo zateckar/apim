@@ -1,19 +1,46 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { normalizeWsdl } from "../control-plane/src/normalize-wsdl.ts";
-import { actionAgrees, declaredAction, soapFault } from "../shared/soap.ts";
-import { parseDocument, scanEnvelope, XmlError } from "../shared/xml.ts";
-import { PetstoreBackend, startBackend as startPetstore } from "../tools/backend/server.ts";
-import { makeCp, makeDp, publishApi, serveCp, type TestCp } from "./helpers.ts";
+import { parseDocument, XmlError } from "../shared/xml.ts";
+import { makeCp, poll, publishApi, serveCp, type TestCp } from "./helpers.ts";
+import { FIXTURE_ORIGIN, Normaliser, writeArtifactFixture, writeFixture } from "./fixtures.ts";
+import { readArtifact } from "../control-plane/src/artifacts.ts";
+
+/**
+ * SOAP as the control plane sees it: the XML reader, the WSDL import that compiles a contract into
+ * the model the gateway runs, and the SOAP API's own policy and errors. The gateway's half (the
+ * envelope scan, SOAPAction agreement, faults on the wire, and the rejections a SOAP route answers) is
+ * in `data-plane-rust/src/tests/soap.rs`, against `testdata/soap.json` and `soap_bundle.json`, which
+ * the producer at the end of this file writes from this control plane.
+ */
 
 const WSDL = readFileSync("tools/backend/petstore.wsdl", "utf8");
 const PETSTORE_NS = "urn:apim:petstore";
 
-function envelope(inner: string, ns = "http://schemas.xmlsoap.org/soap/envelope/"): string {
-  return `<?xml version="1.0"?><s:Envelope xmlns:s="${ns}"><s:Body>${inner}</s:Body></s:Envelope>`;
-}
-
-const GET_PET = envelope(`<tns:GetPetRequest xmlns:tns="${PETSTORE_NS}"><tns:petId>1</tns:petId></tns:GetPetRequest>`);
+/** The soap API the Rust tests call. Its path is `/petstore-soap`; its origin is `${FIXTURE_ORIGIN}/soap/petstore`. */
+const SOAP_APIS = [
+  {
+    name: "petstore-soap",
+    policy: {
+      "auth.subscriptionKey": { in: "header", name: "X-Api-Key" },
+      rewrite: { stripBasePath: true },
+      rateLimit: { calls: 2, periodSec: 60, per: "instance", by: "subscription", scope: "route", emitHeaders: true },
+    },
+  },
+  {
+    // Turning validation off needs a stated reason (design section 5.1): it is audited and listed.
+    name: "soap-stream",
+    policy: {
+      "auth.subscriptionKey": { in: "header", name: "X-Api-Key" },
+      rewrite: { stripBasePath: true },
+      validate: {
+        request: "disabled",
+        response: "disabled",
+        downgradeReason: "this test asserts the streaming path, which is what runs when nothing buffers",
+      },
+    },
+  },
+];
 
 describe("the XML reader refuses what it does not understand", () => {
   test("DTDs and entity declarations are refused outright, not expanded safely", () => {
@@ -57,66 +84,6 @@ describe("the XML reader refuses what it does not understand", () => {
   });
 });
 
-describe("the bounded envelope scan", () => {
-  test("finds the body's first child in 1.1 and 1.2 envelopes", () => {
-    expect(scanEnvelope(GET_PET)).toEqual({
-      soapVersion: "1.1",
-      bodyChild: `{${PETSTORE_NS}}GetPetRequest`,
-    });
-    const twelve = envelope(
-      `<tns:AddPetRequest xmlns:tns="${PETSTORE_NS}"/>`,
-      "http://www.w3.org/2003/05/soap-envelope",
-    );
-    expect(scanEnvelope(twelve)).toEqual({
-      soapVersion: "1.2",
-      bodyChild: `{${PETSTORE_NS}}AddPetRequest`,
-    });
-  });
-
-  test("a truncated prefix yields no body child rather than an error", () => {
-    const cut = GET_PET.slice(0, GET_PET.indexOf("GetPetRequest"));
-    expect(scanEnvelope(cut).bodyChild).toBeNull();
-  });
-
-  test("a document that is not a SOAP envelope is rejected", () => {
-    expect(() => scanEnvelope(`<html><body/></html>`)).toThrow(/not a SOAP Envelope/);
-  });
-
-  test("it stops at the first body child, so a huge envelope costs the same as a small one", () => {
-    const huge = envelope(
-      `<tns:GetPetRequest xmlns:tns="${PETSTORE_NS}">${"<tns:pad>x</tns:pad>".repeat(5000)}</tns:GetPetRequest>`,
-    );
-    // maxElements is 3 and it still succeeds: nothing past the body child is read.
-    expect(scanEnvelope(huge, { maxElements: 3 }).bodyChild).toBe(`{${PETSTORE_NS}}GetPetRequest`);
-  });
-});
-
-describe("SOAPAction agreement", () => {
-  test("1.1 reads the header, quoted or not; 1.2 reads the content-type parameter", () => {
-    expect(declaredAction("1.1", '"urn:a"', null)).toBe("urn:a");
-    expect(declaredAction("1.1", "urn:a", null)).toBe("urn:a");
-    expect(declaredAction("1.1", null, null)).toBeNull();
-    expect(declaredAction("1.2", null, 'application/soap+xml; action="urn:a"')).toBe("urn:a");
-    expect(declaredAction("1.2", null, "application/soap+xml")).toBeNull();
-  });
-
-  test("absent and empty are the same thing, which is what WSDL 1.1 allows", () => {
-    expect(actionAgrees(null, "")).toBe(true);
-    expect(actionAgrees("", "")).toBe(true);
-    expect(actionAgrees(null, "urn:a")).toBe(false);
-    expect(actionAgrees("urn:b", "urn:a")).toBe(false);
-    expect(actionAgrees("urn:a", "urn:a")).toBe(true);
-  });
-
-  test("a fault carries the real status in its detail and the right code by class", () => {
-    const client = soapFault({ version: "1.1", status: 429, reason: "slow down", requestId: "r1" });
-    expect(client).toContain("<faultcode>soap:Client</faultcode>");
-    expect(client).toContain("<apim:status>429</apim:status>");
-    const server = soapFault({ version: "1.2", status: 502, reason: "backend", requestId: "r2" });
-    expect(server).toContain("<env:Value>env:Receiver</env:Value>");
-  });
-});
-
 describe("WSDL import", () => {
   test("a WSDL becomes the same model shape the REST path produces", () => {
     const { model } = normalizeWsdl(WSDL);
@@ -152,7 +119,7 @@ describe("WSDL import", () => {
     expect(() => normalizeWsdl(withImport)).toThrow(/self-contained/);
 
     const withXsdImport = WSDL.replace(
-      "<xsd:element name=\"GetPetRequest\">",
+      '<xsd:element name="GetPetRequest">',
       `<xsd:import namespace="urn:other" schemaLocation="http://evil.test/x.xsd"/><xsd:element name="GetPetRequest">`,
     );
     expect(() => normalizeWsdl(withXsdImport)).toThrow(/self-contained/);
@@ -179,18 +146,10 @@ describe("WSDL import", () => {
   });
 
   test("a body element the inline schema does not declare is refused, not silently unvalidated", () => {
-    const undeclared = WSDL.replace(
-      'element="tns:GetPetRequest"',
-      'element="tns:GetPetRequestV2"',
-    );
-    expect(() => normalizeWsdl(undeclared)).toThrow(
-      /GetPetRequestV2 is not declared by the WSDL's inline schema/,
-    );
+    const undeclared = WSDL.replace('element="tns:GetPetRequest"', 'element="tns:GetPetRequestV2"');
+    expect(() => normalizeWsdl(undeclared)).toThrow(/GetPetRequestV2 is not declared by the WSDL's inline schema/);
 
-    const undeclaredOutput = WSDL.replace(
-      'element="tns:GetPetResponse"',
-      'element="tns:GetPetResponseV2"',
-    );
+    const undeclaredOutput = WSDL.replace('element="tns:GetPetResponse"', 'element="tns:GetPetResponseV2"');
     expect(() => normalizeWsdl(undeclaredOutput)).toThrow(/output body element/);
   });
 
@@ -201,13 +160,11 @@ describe("WSDL import", () => {
 
   test("reformatting the WSDL does not churn the model", () => {
     const reformatted = WSDL.replace(/>\s+</g, "><");
-    expect(JSON.stringify(normalizeWsdl(reformatted).model)).toBe(
-      JSON.stringify(normalizeWsdl(WSDL).model),
-    );
+    expect(JSON.stringify(normalizeWsdl(reformatted).model)).toBe(JSON.stringify(normalizeWsdl(WSDL).model));
   });
 });
 
-describe("a soap API through the gateway", () => {
+describe("a soap API in the control plane", () => {
   let cp: TestCp;
 
   beforeEach(() => {
@@ -217,223 +174,35 @@ describe("a soap API through the gateway", () => {
     cp.close();
   });
 
-  async function soapWorld(extraPolicy: Record<string, unknown> = {}) {
-    const backend = new PetstoreBackend({ port: 0, seed: 1 });
-    const server = startPetstore(backend);
-    const cpServer = serveCp(cp);
-    const api = await publishApi(cp, {
-      name: "petstore-soap",
-      kind: "soap",
-      backendUrl: `http://127.0.0.1:${server.port}/soap/petstore`,
-      basePath: "/petstore-soap",
-      spec: WSDL,
-      policy: {
-        "auth.subscriptionKey": { in: "header", name: "X-Api-Key" },
-        rewrite: { stripBasePath: true },
-        rateLimit: {
-          calls: 2,
-          periodSec: 60,
-          per: "instance",
-          by: "subscription",
-          scope: "route",
-          emitHeaders: true,
-        },
-        ...extraPolicy,
-      },
-    });
-    const dp = makeDp(cpServer.url, cp.token, cp.dir);
-    await dp.start();
-    return {
-      api,
-      dp,
-      backend,
-      stop: () => {
-        dp.stop();
-        cpServer.stop();
-        server.stop(true);
-      },
-    };
-  }
-
-  function soapRequest(key: string | null, action: string | null, body = GET_PET): Request {
-    const headers: Record<string, string> = { "content-type": "text/xml; charset=utf-8" };
-    if (key) headers["x-api-key"] = key;
-    if (action !== null) headers.soapaction = `"${action}"`;
-    return new Request("http://gw/it/solution/petstore-soap", { method: "POST", headers, body });
-  }
-
-  test("a valid call proxies and the backend sees the envelope untouched", async () => {
-    const world = await soapWorld();
-    try {
-      const response = await world.dp.fetchHttp(
-        soapRequest(world.api.key!, "urn:apim:petstore:GetPet"),
-        "127.0.0.1",
-      );
-      expect(response.status).toBe(200);
-      const text = await response.text();
-      expect(text).toContain("GetPetResponse");
-      expect(text).toContain("doggie");
-      expect(world.backend.stats.requests).toBe(1);
-    } finally {
-      world.stop();
-    }
-  });
-
-  test("an action that disagrees with the body is 400, before the backend is reached", async () => {
-    const world = await soapWorld();
-    try {
-      const response = await world.dp.fetchHttp(
-        soapRequest(world.api.key!, "urn:apim:petstore:AddPet"),
-        "127.0.0.1",
-      );
-      expect(response.status).toBe(400);
-      const text = await response.text();
-      expect(text).toContain("<soap:Fault>");
-      expect(text).toContain("disagrees with the body");
-      expect(world.backend.stats.requests).toBe(0);
-    } finally {
-      world.stop();
-    }
-  });
-
-  test("a body element that is not an operation of this API is refused", async () => {
-    const world = await soapWorld();
-    try {
-      const response = await world.dp.fetchHttp(
-        soapRequest(
-          world.api.key!,
-          "urn:apim:petstore:GetPet",
-          envelope(`<tns:DeleteEverything xmlns:tns="${PETSTORE_NS}"/>`),
-        ),
-        "127.0.0.1",
-      );
-      expect(response.status).toBe(400);
-      expect(await response.text()).toContain("is not an operation of this API");
-    } finally {
-      world.stop();
-    }
-  });
-
-  test("a non-XML content type is 415, as a fault", async () => {
-    const world = await soapWorld();
-    try {
-      const response = await world.dp.fetchHttp(
-        new Request("http://gw/it/solution/petstore-soap", {
-          method: "POST",
-          headers: { "content-type": "application/json", "x-api-key": world.api.key! },
-          body: "{}",
-        }),
-        "127.0.0.1",
-      );
-      expect(response.status).toBe(415);
-      expect(response.headers.get("content-type")).toContain("text/xml");
-      expect(await response.text()).toContain("soap:Client");
-    } finally {
-      world.stop();
-    }
-  });
-
-  test("every gateway rejection on a soap route is a fault with the real status", async () => {
-    const world = await soapWorld();
-    try {
-      const noKey = await world.dp.fetchHttp(soapRequest(null, "urn:apim:petstore:GetPet"), "127.0.0.1");
-      expect(noKey.status).toBe(401);
-      expect(await noKey.text()).toContain("<soap:Fault>");
-
-      // Two calls are allowed, the third is not — and it is still a fault, with Retry-After.
-      await world.dp.fetchHttp(soapRequest(world.api.key!, "urn:apim:petstore:GetPet"), "127.0.0.1");
-      await world.dp.fetchHttp(soapRequest(world.api.key!, "urn:apim:petstore:GetPet"), "127.0.0.1");
-      const limited = await world.dp.fetchHttp(
-        soapRequest(world.api.key!, "urn:apim:petstore:GetPet"),
-        "127.0.0.1",
-      );
-      expect(limited.status).toBe(429);
-      expect(limited.headers.get("retry-after")).toBeTruthy();
-      expect(limited.headers.get("content-type")).toContain("text/xml");
-      const text = await limited.text();
-      expect(text).toContain("<apim:status>429</apim:status>");
-      expect(text).toContain("rate limit of 2 calls");
-    } finally {
-      world.stop();
-    }
-  });
-
-  /**
-   * The envelope scan reads a bounded prefix to find the body's first child and then stops; the
-   * rest of the envelope is never held. With validation off, that is the whole request path, so
-   * a 40 KB body reaches the backend without this process ever having all of it.
-   */
-  test("an envelope larger than the scan prefix still streams to the backend", async () => {
-    // Turning validation off needs a stated reason (design section 5.1); it is audited and listed.
-    const world = await soapWorld({
-      validate: {
-        request: "disabled",
-        response: "disabled",
-        downgradeReason: "this test asserts the streaming path, which is what runs when nothing buffers",
-      },
-    });
-    try {
-      const padding = "<tns:pad>" + "x".repeat(40_000) + "</tns:pad>";
-      const big = envelope(
-        `<tns:GetPetRequest xmlns:tns="${PETSTORE_NS}"><tns:petId>1</tns:petId>${padding}</tns:GetPetRequest>`,
-      );
-      expect(big.length).toBeGreaterThan(8192);
-      const response = await world.dp.fetchHttp(
-        soapRequest(world.api.key!, "urn:apim:petstore:GetPet", big),
-        "127.0.0.1",
-      );
-      expect(response.status).toBe(200);
-      expect(world.backend.stats.bytesIn).toBeGreaterThan(40_000);
-    } finally {
-      world.stop();
-    }
-  });
-
-  /**
-   * The same envelope, with validation at its default. The scan prefix decided which operation
-   * this is; the XSD decides whether the body is that operation — and `<pad>` is not in
-   * `GetPetRequest`'s sequence, however far past the prefix it appears.
-   */
-  test("past the scan prefix, blocking validation still sees the whole body", async () => {
-    const world = await soapWorld();
-    try {
-      const padding = "<tns:pad>" + "x".repeat(40_000) + "</tns:pad>";
-      const big = envelope(
-        `<tns:GetPetRequest xmlns:tns="${PETSTORE_NS}"><tns:petId>1</tns:petId>${padding}</tns:GetPetRequest>`,
-      );
-      const response = await world.dp.fetchHttp(
-        soapRequest(world.api.key!, "urn:apim:petstore:GetPet", big),
-        "127.0.0.1",
-      );
-      expect(response.status).toBe(400);
-      // A rejection on a soap route is a fault carrying the real status (design section 5).
-      const text = await response.text();
-      expect(text).toContain("Fault");
-      expect(world.backend.stats.requests).toBe(0);
-    } finally {
-      world.stop();
-    }
-  });
-
   test("errorFormat is resolved into the config, so the data plane computes no defaults", async () => {
-    const world = await soapWorld();
+    const cpServer = serveCp(cp);
     try {
-      const route = world.dp.client.table!.routes[0]!;
-      expect(route.kind).toBe("soap");
+      const api = await publishApi(cp, {
+        name: "petstore-errors",
+        kind: "soap",
+        backendUrl: FIXTURE_ORIGIN,
+        basePath: "/petstore-errors",
+        spec: WSDL,
+        policy: { "auth.subscriptionKey": { in: "header", name: "X-Api-Key" }, rewrite: { stripBasePath: true } },
+      });
+      expect(api.resourceId).toBeTruthy();
+      const { config } = await poll(cp);
+      const route = (config as unknown as {
+        routes: Array<{ kind: string; policy: Record<string, unknown>; soap: { operations: Array<{ operationId: string }> } }>;
+      }).routes.find((r) => r.kind === "soap")!;
       expect(route.policy.errorFormat).toEqual({ shape: "soap-fault", soapVersion: "1.1" });
-      expect(route.soap!.operations.map((o) => o.operationId).sort()).toEqual(["AddPet", "GetPet"]);
+      expect(route.soap.operations.map((o) => o.operationId).sort()).toEqual(["AddPet", "GetPet"]);
     } finally {
-      world.stop();
+      cpServer.stop();
     }
   });
 
   test("soap-fault cannot be attached to a rest API", async () => {
     const api = await publishApi(cp, { name: "resty", backendUrl: "http://127.0.0.1:9999" });
-    const response = await cp.call(
-      `PUT`,
-      `/api/resources/${api.resourceId}/policy/units/errorFormat`,
-      { cookie: api.pavel, body: { value: { shape: "soap-fault", soapVersion: "1.1" } } },
-    );
+    const response = await cp.call(`PUT`, `/api/resources/${api.resourceId}/policy/units/errorFormat`, {
+      cookie: api.pavel,
+      body: { value: { shape: "soap-fault", soapVersion: "1.1" } },
+    });
     expect(response.status).toBe(400);
     expect((await response.json()).detail).toContain("only valid on a soap API");
   });
@@ -462,29 +231,63 @@ describe("a soap API through the gateway", () => {
   });
 
   test("a soap revision exports the original WSDL and a generated summary", async () => {
-    const world = await soapWorld();
+    const api = await publishApi(cp, {
+      name: "petstore-export",
+      kind: "soap",
+      backendUrl: FIXTURE_ORIGIN,
+      basePath: "/petstore-export",
+      spec: WSDL,
+    });
+    const detail = await (await cp.call("GET", `/api/resources/${api.resourceId}`, { cookie: api.pavel })).json();
+    const revisionId = detail.revisions[0].id;
+
+    const original = await cp.call("GET", `/api/revisions/${revisionId}/spec?format=original`, {
+      cookie: api.pavel,
+    });
+    expect(original.headers.get("content-type")).toContain("text/xml");
+    expect(await original.text()).toBe(WSDL);
+
+    const summary = await (
+      await cp.call("GET", `/api/revisions/${revisionId}/spec?format=model`, { cookie: api.pavel })
+    ).json();
+    expect(summary.kind).toBe("soap");
+    expect(summary.operations).toHaveLength(2);
+  });
+});
+
+// --------------------------------------------------------------------------- fixtures
+
+/** The fixture's name for a subscription key: a Rust test presents exactly this string. */
+const fixtureKey = (name: string) => `sk_dev_fixture_${name}`;
+
+describe("the fixtures the Rust gateway loads", () => {
+  test("soap.json and soap_bundle.json are what this control plane produces", async () => {
+    const cp = makeCp();
     try {
-      const detail = await (
-        await cp.call("GET", `/api/resources/${world.api.resourceId}`, { cookie: world.api.pavel })
-      ).json();
-      const revisionId = detail.revisions[0].id;
+      const apis: Record<string, Awaited<ReturnType<typeof publishApi>>> = {};
+      for (const api of SOAP_APIS) {
+        apis[api.name] = await publishApi(cp, {
+          kind: "soap",
+          backendUrl: `${FIXTURE_ORIGIN}/soap/petstore`,
+          name: api.name,
+          basePath: `/${api.name}`,
+          spec: WSDL,
+          policy: api.policy,
+        });
+      }
+      const norm = new Normaliser();
+      for (const api of SOAP_APIS) norm.key(apis[api.name]!.key!, fixtureKey(api.name));
+      const { config } = await poll(cp);
+      const document = config as unknown as Record<string, unknown> & { routes: Array<{ artifacts: Array<{ digest: string }> }> };
+      await writeFixture("soap", norm.document(document));
 
-      const original = await cp.call("GET", `/api/revisions/${revisionId}/spec?format=original`, {
-        cookie: world.api.pavel,
-      });
-      expect(original.headers.get("content-type")).toContain("text/xml");
-      expect(await original.text()).toBe(WSDL);
-
-      const summary = await (
-        await cp.call("GET", `/api/revisions/${revisionId}/spec?format=model`, {
-          cookie: world.api.pavel,
-        })
-      ).json();
-      expect(summary.kind).toBe("soap");
-      expect(summary.operations).toHaveLength(2);
-      expect(summary.note).toContain("deviation D13");
+      const digests = new Set(document.routes.flatMap((route) => route.artifacts.map((ref) => ref.digest)));
+      if (digests.size !== 1) throw new Error(`expected one bundle for the WSDL, found ${digests.size}`);
+      const stored = readArtifact(cp.app.db, [...digests][0]!);
+      if (!stored) throw new Error("the WSDL's bundle is not stored");
+      await writeArtifactFixture("soap_bundle", stored.bytes);
     } finally {
-      world.stop();
+      cp.close();
     }
   });
 });

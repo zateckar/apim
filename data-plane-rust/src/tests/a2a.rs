@@ -5,12 +5,11 @@
 
 use super::*;
 use hyper::header;
-use sha2::{Digest, Sha256};
 use time::{Duration as TimeDuration, OffsetDateTime};
 
 const A2A: &str = include_str!("../testdata/a2a.json");
 /// The compiled schema the routes reference, served by digest (`test/a2a.test.ts`).
-const A2A_ARTIFACT: &str = include_str!("../testdata/a2a_artifact.json");
+const A2A_ARTIFACT: &[u8] = include_bytes!("../testdata/a2a_artifact.json");
 
 const CARD: &str = "/.well-known/agent-card.json";
 
@@ -76,7 +75,7 @@ fn fake_agent(request: &Seen) -> Response<Body> {
 
 /// The gateway serving the A2A fixture, polled once, against `origin`.
 async fn served(origin: SocketAddr) -> Plane {
-    let mut plane = Plane::start_with_artifacts(&[A2A], origin, &[A2A_ARTIFACT]).await;
+    let mut plane = plane_with_artifacts(&[A2A], &[A2A_ARTIFACT], origin).await;
     assert!(plane.poll().await.unwrap());
     plane
 }
@@ -194,12 +193,8 @@ async fn the_card_is_served_under_the_base_path_only() {
 /// The gateway behind a trusted proxy at 127.0.0.1, so a test can present any client address in
 /// `X-Forwarded-For` (the socket peer of every test connection is loopback).
 async fn served_behind_a_proxy(origin: SocketAddr) -> SocketAddr {
-    let digest = format!("sha256:{:x}", Sha256::digest(A2A_ARTIFACT.as_bytes()));
-    let fake = FakeControl::start_serving(
-        vec![fixture(A2A, origin)],
-        vec![(digest, A2A_ARTIFACT.to_owned())],
-    )
-    .await;
+    let fake = FakeControl::start(vec![fixture(A2A, origin)]).await;
+    fake.serve_artifact(A2A_ARTIFACT);
     let mut gateway = test_gateway("data-plane").build();
     gateway.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
     let mut control = fake.control("data-plane");

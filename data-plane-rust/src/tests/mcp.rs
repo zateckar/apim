@@ -12,7 +12,7 @@ use time::{Duration as TimeDuration, OffsetDateTime};
 
 const MCP: &str = include_str!("../testdata/mcp.json");
 /// The compiled schema the routes reference, served by digest (`test/mcp.test.ts`).
-const MCP_ARTIFACT: &str = include_str!("../testdata/mcp_artifact.json");
+const MCP_ARTIFACT: &[u8] = include_bytes!("../testdata/mcp_artifact.json");
 
 const SESSION: &str = "fixture-session";
 
@@ -128,7 +128,7 @@ fn post(request: &Seen) -> Response<Body> {
 
 /// The gateway serving the MCP fixture, polled once, against `origin`.
 async fn served(origin: SocketAddr) -> Plane {
-    let mut plane = Plane::start_with_artifacts(&[MCP], origin, &[MCP_ARTIFACT]).await;
+    let mut plane = plane_with_artifacts(&[MCP], &[MCP_ARTIFACT], origin).await;
     assert!(plane.poll().await.unwrap());
     plane
 }

@@ -101,9 +101,18 @@ impl Log {
 
 fn record_error(errors: &AtomicUsize, error: io::Error) {
     let count = errors.fetch_add(1, Relaxed) + 1;
-    if count.is_power_of_two() {
+    if sink_report_due(count) {
         eprintln!("gateway access log sink failed ({count}): {error}");
     }
+}
+
+/// Whether the `count`th sink error is reported on stderr. A sink that fails on every line (a full disk)
+/// would otherwise print once per line and flood the container log, so the first, second, fourth,
+/// eighth ... errors are reported and the rest are only counted (`accessLog.errors` on `/healthz`).
+/// The Bun gateway prints every failed write (`data-plane/src/accesslog.ts`); this is hardening, see
+/// openspec/specs/rust-gateway-qualification "A sink failure is reported on powers of two only".
+pub(crate) fn sink_report_due(count: usize) -> bool {
+    count.is_power_of_two()
 }
 
 enum Output {

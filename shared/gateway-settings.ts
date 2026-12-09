@@ -230,7 +230,7 @@ export const GATEWAY_SETTING_DEFS: {
     min: 0,
     max: 1000,
     label: "Access log generations",
-    purpose: "Rotated files kept, so the log's disk is (generations + 1) × the rotation size.",
+    purpose: "Rotated files kept, so the log's disk is (max(generations, 1) + 1) × the rotation size. At 0 one rotated file is still kept, because rotation renames the live file rather than deleting it.",
   },
   serverTiming: {
     env: "DP_SERVER_TIMING",

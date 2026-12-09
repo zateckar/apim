@@ -198,3 +198,44 @@ async fn keep_zero_renames_the_live_file_to_one_generation_and_does_not_truncate
     assert!(newest_in(&path) || newest_in(&dir.join("access.log.1")));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// parity-sweep-4 row 12 (O2): a failing sink reports on the powers of two only, so a sink that fails on every
+/// line does not flood stderr. Hardening, recorded in openspec/specs/rust-gateway-qualification.
+#[test]
+fn a_failing_sink_reports_its_errors_on_powers_of_two_only() {
+    let reported: Vec<usize> = (1..=1000)
+        .filter(|count| crate::access_log::sink_report_due(*count))
+        .collect();
+    assert_eq!(reported, vec![1, 2, 4, 8, 16, 32, 64, 128, 256, 512]);
+}
+
+/// parity-sweep-4 row 32 (O4): `/healthz` carries `trustAnchors` and the validation gauges under Bun's field names
+/// (`data-plane/src/server.ts` `health`). `validation` is what the next poll would carry, as Bun's
+/// `ValidationCounterSet.snapshot()` is. `queueDepth` and `poolDropped` are absent: this runtime has no sampling
+/// pool (the spec's "absent rather than zero" rule).
+#[tokio::test]
+async fn healthz_reports_live_trust_anchors_and_the_validation_gauges_under_bun_names() {
+    let authority = TestAuthority::new("corp-root");
+    let (address, _) = origin(&authority, loopback(), None).await;
+    let document = fixture_tls(TRUST, address, &authority);
+    let mut plane = Plane::start_documents(vec![document], |_| {}).await;
+    assert!(plane.poll().await.unwrap());
+    let health = plane.health().await;
+    assert_eq!(health["trustAnchors"], json!(1));
+    let validation = &health["validation"];
+    for key in [
+        "rejected",
+        "observed",
+        "sampleDropped",
+        "unavailable",
+        "budgetShed",
+        "blockingBytesInUse",
+        "blockingBudgetBytes",
+    ] {
+        assert!(validation[key].is_u64(), "{key} is a count in {validation}");
+    }
+    assert!(validation.get("queueDepth").is_none());
+    assert!(validation.get("poolDropped").is_none());
+    assert!(validation["blockingBudgetBytes"].as_u64().unwrap() > 0);
+    assert_eq!(validation["rejected"], json!(0));
+}

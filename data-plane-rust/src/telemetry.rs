@@ -52,6 +52,10 @@ struct State {
     dropped_series: u64,
     dropped_windows: u64,
     validation: ValidationTotals,
+    /// The validation totals the last accepted poll reported. A poll sends only what was counted after
+    /// them, and they move only when the control plane has accepted the report (`Counters.lean`, `Deltas`:
+    /// the snapshot is taken back on acknowledgement, not on sending). `/healthz` reports the same difference.
+    validation_acked: ValidationTotals,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Default)]
@@ -271,6 +275,16 @@ impl Telemetry {
             sample_dropped,
             ..state.validation
         }
+    }
+
+    /// The totals the last accepted poll reported, taken back from what is counted now.
+    pub fn validation_acked(&self) -> ValidationTotals {
+        self.0.lock().unwrap().validation_acked
+    }
+
+    /// Records the totals an accepted poll carried (`Control::poll_document`).
+    pub fn acknowledge_validation(&self, counted: ValidationTotals) {
+        self.0.lock().unwrap().validation_acked = counted;
     }
 
     pub fn acknowledge(&self, report: Report, accepted: &[String]) {

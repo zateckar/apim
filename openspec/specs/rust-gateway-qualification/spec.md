@@ -1028,6 +1028,13 @@ stated here, so the parity sweep can tell a recorded difference from a defect.
 - **WHEN** the next line is written
 - **THEN** the file SHALL be reopened and the line SHALL be written, as the Bun gateway does; the failure SHALL be reported as a sink error and SHALL NOT stop the lines being written
 
+#### Scenario: A sink failure is reported on powers of two only
+
+- **GIVEN** the access-log sink fails on every line, as a full disk does
+- **WHEN** its errors are reported on stderr
+- **THEN** the first, second, fourth, eighth ... error SHALL be printed, and the others SHALL only be counted into `accessLog.errors` on `/healthz`
+- **AND** this is hardening against a log flood; the Bun gateway prints every failed write, and the difference is deliberate
+
 #### Scenario: Gateway-only fields are additive
 
 - **GIVEN** a TLS-terminating listener on the Rust gateway

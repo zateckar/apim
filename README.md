@@ -472,7 +472,7 @@ file on a mounted volume when a shipper — Logstash, Filebeat — tails the fil
 |---|---|
 | `DP_ACCESS_LOG_PATH` (env, per container) | **One path per instance.** Two gateways writing one file would interleave their buffers and race each other's rotation, so put `DP_NAME` in the path. This is why it stayed a variable rather than becoming a fleet setting |
 | `accessLogMaxBytes` (setting) | How large the live file grows before it is rotated. `128 MiB` by default |
-| `accessLogKeep` (setting) | How many rotations are kept. `5` by default, so the volume has to hold `(keep + 1) × maxBytes` — about 768 MiB at the defaults, per instance |
+| `accessLogKeep` (setting) | How many rotations are kept. `5` by default, so the volume has to hold `(max(keep, 1) + 1) × maxBytes` — about 768 MiB at the defaults, per instance. At `0` one rotated file is still kept |
 
 **The gateway rotates the file itself, and does not want `logrotate` doing it too.** It renames and
 reopens (`access.log` → `access.log.1` → …), which is the mode a tailing shipper handles correctly:

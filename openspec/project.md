@@ -1110,7 +1110,7 @@ An out-of-range value is refused on write and clamped on read.
 | `telemetryMaxWindowsPerReport` | `TELEMETRY_MAX_WINDOWS_PER_REPORT` | `15` | 1 – 1440 |
 | `accessLog` | `DP_ACCESS_LOG` | `on` | flag, **sensitive**: off switches the log off entirely. There is no setting that thins it — the lines are a compliance record, so "all of them" and "none" are the only two states, and the change is audited behind a typed confirmation |
 | `accessLogMaxBytes` | `DP_ACCESS_LOG_MAX_BYTES` | `128 MiB` | 1 MiB – 8 GiB |
-| `accessLogKeep` | `DP_ACCESS_LOG_KEEP` | `5` | 0 – 1000; the log's disk is `(keep + 1) × maxBytes` |
+| `accessLogKeep` | `DP_ACCESS_LOG_KEEP` | `5` | 0 – 1000; the log's disk is `(max(keep, 1) + 1) × maxBytes`; at `0` one rotated generation is still kept |
 | `serverTiming` | `DP_SERVER_TIMING` | `off` | flag; answers every request with `Server-Timing: gw;dur=…, backend;dur=…`. Off by default because it discloses a backend's timing to a caller, but **not sensitive**: it exists to be switched on for the length of a measurement and off again |
 
 ## Configuration Files

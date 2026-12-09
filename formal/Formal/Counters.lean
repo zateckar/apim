@@ -24,8 +24,8 @@ At most one poll is in flight (`ConfigClient.lean`, `in_order`), so the model ha
 
 `guarded = true` is the code: `acknowledge(sent)` subtracts the snapshot the report carried
 (`data-plane/src/validate.ts` and `config-client.ts`), and the Rust gateway does the same by keeping
-the totals the last accepted poll reported (`data-plane-rust/src/config.rs` `validation_acked`, taken
-back in `poll_document` only after the answer is read, so a report that is not accepted is not
+the totals the last accepted poll reported (`data-plane-rust/src/telemetry.rs` `validation_acked`, taken
+back in `config.rs` `poll_document` only after the answer is read, so a report that is not accepted is not
 taken back). `clearAccepted(windows, readAtMs)` clears an accepted window only if it had already
 closed on the instance's own clock when the report was read. `guarded = false` is the code before
 the fix — `clear()` replaced the counter object, and every accepted window was deleted — kept in

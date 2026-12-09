@@ -248,8 +248,12 @@ A configuration SHALL NOT be activated unless everything it needs is already hel
 - AND `served` SHALL count every request the gateway answered, whatever telemetry is set to, while
   `requestsTotal` SHALL count only the requests telemetry records, so it is zero with telemetry
   switched off
+- AND the body SHALL carry `trustAnchors` (the anchors the document carries whose `notAfter` is still ahead)
+  and `validation` with `rejected`, `observed`, `sampleDropped`, `unavailable` and `budgetShed` (the counts
+  the next poll would carry, not yet accepted), `blockingBytesInUse` and `blockingBudgetBytes`
 - AND a field with no counterpart in this runtime (the Bun heap and DNS cache, the concurrency gauge,
-  the artifact cache) SHALL be absent rather than reported as zero
+  the artifact cache, and the validation `queueDepth` and `poolDropped`, which the Rust gateway has no
+  sampling pool to report) SHALL be absent rather than reported as zero
 
 #### Scenario: An HTTP/1.0 probe omits Host
 
@@ -1229,7 +1233,7 @@ with the same five fields, and the sentence a human reads SHALL say what was ref
 - THEN the file SHALL be **renamed** and a new one opened, keeping `accessLogKeep` generations
 - AND it SHALL NOT be truncated in place, because a tailing shipper loses whatever it had not read
 - AND with `accessLogKeep` at `0` the live file SHALL still be renamed to a single generation, as the
-  Bun gateway does, and not truncated
+  Bun gateway does, and not truncated; the log's disk is then `(max(accessLogKeep, 1) + 1) × accessLogMaxBytes`
 - AND a failed rotation SHALL reopen the file anyway, and the line that triggered it SHALL still be
   written, so a rotation problem never becomes a logging outage
 - AND one path SHALL serve one instance: two gateways sharing a path would interleave their buffers

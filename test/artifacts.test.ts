@@ -158,6 +158,32 @@ describe("the artifact channel", () => {
     }
   });
 
+  // parity-sweep-4 row 29: the Bun gateway percent-encodes the `:` of `sha256:`, the Rust gateway
+  // sends it raw. The router decodes each `:param` with decodeURIComponent, so both must be served.
+  test("the digest path is served with its colon raw or percent-encoded", async () => {
+    const backend = startBackend();
+    try {
+      await publishApi(cp, { backendUrl: backend.url, spec: SPEC });
+      const digest = cp.app.db
+        .query<{ artifact_digest: string }, []>(
+          "SELECT artifact_digest FROM revision WHERE artifact_digest != '' LIMIT 1",
+        )
+        .get()!.artifact_digest;
+      const auth = { headers: { authorization: `Bearer ${cp.token}` } };
+      const raw = await cp.call("GET", `/api/gateway/artifacts/${digest}`, auth);
+      const encoded = await cp.call(
+        "GET",
+        `/api/gateway/artifacts/${encodeURIComponent(digest)}`,
+        auth,
+      );
+      expect(raw.status).toBe(200);
+      expect(encoded.status).toBe(200);
+      expect(await raw.text()).toBe(await encoded.text());
+    } finally {
+      backend.stop();
+    }
+  });
+
   test("the channel is closed to a session cookie and to no credential at all", async () => {
     const backend = startBackend();
     try {

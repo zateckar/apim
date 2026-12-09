@@ -1,4 +1,4 @@
-//! The parity sweep: the answers the Bun gateway (`data-plane/src`) writes that the Rust gateway must write in
+//! The qualification sweep: the answers the gateway writes that it must keep writing in
 //! the same status, title, detail and headers. Each test cites the Bun file and line it holds the Rust gateway
 //! to. Where the qualification spec records a difference as Rust's own, the test asserts Rust's answer and says
 //! so in its comment.
@@ -137,7 +137,7 @@ async fn streamed(
 // ------------------------------------------------------------------------------------------- SOAP
 
 /// Bun reads a repeated SOAPAction the way `Headers.get` joins it, and compares the joined text with the
-/// operation's action (`pipeline/operation.ts:94-104`, `shared/soap.ts:41-46`). Two declarations that agree
+/// operation's action (the SOAP contract). Two declarations that agree
 /// with each other still disagree with the body, and the refusal names the joined text.
 #[tokio::test]
 async fn a_repeated_soapaction_is_read_joined_and_refused_as_a_disagreement_with_the_body() {
@@ -172,7 +172,7 @@ async fn a_repeated_soapaction_is_read_joined_and_refused_as_a_disagreement_with
 
 // ---------------------------------------------------------------- response-side validation buffer
 
-/// `pipeline/response.ts:161-175` and `:207-213`. A blocking response larger than its cap is refused with a 502
+/// The response stage, both blocks. A blocking response larger than its cap is refused with a 502
 /// in Bun's words, and the cap is the route's: the always block's 1 MiB on this fixture, which is the lower of
 /// the two limits the gateway applies. The response is never validated, so its body is not read as JSON.
 #[tokio::test]
@@ -209,7 +209,7 @@ async fn a_blocking_response_larger_than_its_cap_is_a_502_in_bun_words() {
     assert_eq!(answer.json()["type"], "about:blank");
 }
 
-/// `pipeline/response.ts:161-168`: the blocking response the budget cannot hold, worded as Bun words it. The
+/// The response stage: the blocking response the budget cannot hold, worded as Bun words it. The
 /// status is 503, not Bun's 502: `openspec/specs/rust-gateway-qualification` ("Blocking validation runs out of
 /// its shared buffering budget") records 503 for a request or a response, so the test asserts Rust's status.
 /// The budget is queue-less here, so a reservation that does not fit is refused at once; the production
@@ -255,9 +255,9 @@ async fn a_blocking_response_the_budget_cannot_hold_is_a_503_in_bun_words() {
 
 // --------------------------------------------------------------------------------- transport
 
-/// `pipeline/proxy.ts:257-263`. The 502's detail is `could not reach the backend: <message>`, where the message is
+/// The proxy stage: the 502's detail is `could not reach the backend: <message>`, where the message is
 /// the error's own; the cause beneath it belongs to the access line, not to the caller. The `backend` field names
-/// the origin (`proxy.ts:309`).
+/// the origin.
 #[tokio::test]
 async fn an_unreachable_backend_names_the_transport_message_and_not_its_cause() {
     let backend = Backend::echo().await;
@@ -279,8 +279,8 @@ async fn an_unreachable_backend_names_the_transport_message_and_not_its_cause() 
 
 // ------------------------------------------------------------------------------------- Kafka
 
-/// `pipeline/validation.ts:114-131` reads a non-empty JSON body before anything else, so a malformed record is
-/// refused with that reader's words, `path: message`. Only an empty body reaches `pipeline/upstream.ts:139-147`
+/// The validation stage reads a non-empty JSON body before anything else, so a malformed record is
+/// refused with that reader's words, `path: message`. Only an empty body reaches the upstream stage
 /// and gets "the request body is not acceptable JSON". Bun's `test/policies.test.ts:500-505` pins the same split.
 #[tokio::test]
 async fn a_malformed_produce_body_is_refused_by_the_reader_and_an_empty_one_as_not_acceptable_json()
@@ -316,7 +316,7 @@ async fn a_malformed_produce_body_is_refused_by_the_reader_and_an_empty_one_as_n
 
 // --------------------------------------------------------------------- compressed bodies cut short
 
-/// `pipeline/response.ts:deliverStream` decodes a body the caller did not negotiate as it streams. A body that
+/// The response stage's `deliverStream` decodes a body the caller did not negotiate as it streams. A body that
 /// ends inside its coding fails the response, for every coding the gateway decodes: gzip always did, and brotli
 /// and zstd did not until this sweep. Bun's runtime rejects the same body read (`fetch` resolves with the
 /// headers and the body read rejects), so a cut stream is never delivered as complete.
@@ -366,7 +366,7 @@ async fn a_compressed_body_cut_short_fails_the_response_in_every_coding() {
     }
 }
 
-/// `pipeline/response.ts:161-168` and `:419-434`. A blocking response that ends inside its coding is read by the
+/// The response stage, both blocks. A blocking response that ends inside its coding is read by the
 /// gateway before it is validated, and the read fails: Bun answers 502 with the body sentence (`failedBody`).
 #[tokio::test]
 async fn a_blocking_response_cut_inside_its_coding_is_a_502_saying_the_body_ended() {

@@ -85,7 +85,7 @@ struct WireBasic {
 
 pub(crate) struct Basic {
     expected: Option<String>,
-    /// The reference the policy names, for the 503 that says it is not configured (identity.ts `verifyBasic`).
+    /// The reference the policy names, for the 503 that says it is not configured (`verifyBasic`).
     credential_ref: String,
     challenge: HeaderValue,
     pub forward: bool,

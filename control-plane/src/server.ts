@@ -229,8 +229,7 @@ export function startServer(app: App, router = createRouter()) {
     port: app.config.port,
     idleTimeout: 60,
     /**
-     * The same reason as the gateway's (`data-plane/src/server.ts`): the runtime's development
-     * mode answers an uncaught error with the source around each frame and the file paths. Every
+     * The runtime's development mode answers an uncaught error with the source around each frame and the file paths. Every
      * `/api/**` failure is already shaped by `dispatch`, but the static branch below is outside it,
      * and this is the plane that holds the database.
      */

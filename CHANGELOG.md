@@ -20,6 +20,28 @@ Conventions, enforced by [`test/changelog.test.ts`](test/changelog.test.ts):
   bullet arrives as its brackets. This preamble is not an entry, so it may use whatever it likes.
 - Newest version first.
 
+**Unreleased.** Not yet a version, so it is written here as plain text rather than a `## ` heading:
+the portal reads its version from the newest heading, and this entry has none until it is cut.
+
+Removed:
+
+- The Bun gateway is gone. The Rust gateway in `data-plane-rust/` is the only gateway this
+  repository ships, and `scripts/gateway.ps1` builds and runs it for the local stack.
+- The settings `validateQueueDepth` and `artifactCacheMaxBytes`, and the `validate` keys
+  `maxConcurrent`, `onSaturated` and `logEvents`. Migration 23 drops any stored value; no gateway
+  read them.
+
+Changed:
+
+- A rule, precondition or authentication unit that names the hop's own framing or encoding header
+  is refused when it is saved, not when the configuration reaches a gateway.
+- A passthrough combination the gateway cannot serve is refused when it is saved.
+- A client identity over an origin that is not HTTPS, a non-base64 backend signing key, and a
+  `kafkaProduce` operation that is not a POST with a `{topic}` are refused when they are saved.
+- The container images are built for amd64 only.
+- The gateway's tests run under `cargo test` in `data-plane-rust/`; `bun test` covers the control
+  plane and the shared code.
+
 ## 1.4.1 - 21.09.2026
 
 The refusals that were not happening: a rate limit past its first hour, a backend that resolves

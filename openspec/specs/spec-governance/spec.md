@@ -15,7 +15,7 @@ in the same change set.
 
 #### Scenario: Existing capability changes
 
-- GIVEN a developer changes an existing module in `control-plane/`, `data-plane/`, `shared/` or `ui/`
+- GIVEN a developer changes an existing module in `control-plane/`, `data-plane-rust/`, `shared/` or `ui/`
 - WHEN that change affects behaviour, UX, API contracts, validation, configuration, routing, the
   gateway configuration document, or styling semantics
 - THEN the corresponding `openspec/specs/*/spec.md` files SHALL be updated in the same change

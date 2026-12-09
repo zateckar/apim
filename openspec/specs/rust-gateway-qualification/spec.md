@@ -391,7 +391,7 @@ The gateway SHALL activate supported REST, SOAP 1.1 and 1.2 document/literal, MC
 #### Scenario: An OpenAPI number declares bounds or a multiple
 
 - **GIVEN** a blocking JSON body schema or coerced request parameter declares numeric constraints
-- **WHEN** a number falls outside an inclusive or exclusive bound, is not a multiple within Bun's numeric tolerance, or is fractional for an integer type
+- **WHEN** a number falls outside an inclusive or exclusive bound, is not a multiple within the numeric tolerance, or is fractional for an integer type
 - **THEN** the gateway SHALL return HTTP 400 before proxying
 
 #### Scenario: An OpenAPI operation declares several response statuses
@@ -477,7 +477,7 @@ exchange upstream.
 
 - **WHEN** a route requires a subscription key
 - **THEN** an absent or unknown key SHALL return 401 and a key for another product SHALL return 403
-- **AND** each refusal's `detail` SHALL carry the sentence the Bun gateway writes: the 401 names the header or query parameter the key goes in, and the 403 says the product does not contain this API
+- **AND** each refusal's `detail` SHALL carry the sentence the gateway writes: the 401 names the header or query parameter the key goes in, and the 403 says the product does not contain this API
 - **AND** a valid key's header or all occurrences of its query parameter, and the Authorization header,
   SHALL be removed before proxying unless
   the policy explicitly allows forwarding credentials
@@ -522,7 +522,7 @@ The candidate SHALL build a dedicated verified backend transport for each client
 - **AND** drop each environment anchor when its own `notAfter` passes, on the instance clock, and keep every other anchor in the trust set
 - **AND** refuse to use a pool whose client identity has expired, for the routes presenting that identity only
 
-#### Scenario: A backend TLS exception relaxes verification as Bun does
+#### Scenario: A backend TLS exception relaxes verification
 
 - **GIVEN** a route whose backend `tls` mode is `pin`, `skip-hostname` or `insecure` with an `expiresAt`
 - **WHEN** a request is sent to that backend
@@ -539,7 +539,7 @@ The candidate SHALL build a dedicated verified backend transport for each client
 
 - **GIVEN** `TRUST_SYSTEM_ROOTS=0`
 - **WHEN** the trust set is composed at activation
-- **THEN** only the live anchors SHALL be trusted, and with no live anchor the platform roots SHALL still apply, as Bun's unset `ca` falls back to the platform default
+- **THEN** only the live anchors SHALL be trusted, and with no live anchor the platform roots SHALL still apply, which is the platform default for an unset `ca`
 - **AND** a document holding an anchor that is not exactly one certificate matching its thumbprint SHALL be refused whole
 
 #### Scenario: Origin and control-plane connections use the key-exchange policy
@@ -577,7 +577,7 @@ admitting stream limits through a snapshot change and enforce subscription revoc
 
 - **WHEN** an SSE or WebSocket exchange would exceed the instance's stream ceiling or its route's connection ceiling
 - **THEN** the gateway SHALL refuse it with HTTP 503 and `Retry-After: 5`, naming the ceiling that fired: "this gateway instance is at its concurrent-stream ceiling" or "this route is at its concurrent-connection ceiling"
-- **AND** the instance's ceiling SHALL be checked before the route's, as the Bun gateway checks them (`data-plane/src/stream.ts`, `StreamRegistry.admit`)
+- **AND** the instance's ceiling SHALL be checked before the route's
 
 #### Scenario: An active stream loses its subscription
 
@@ -636,14 +636,14 @@ namespace SHALL agree with the published binding version.
 - **WHEN** the declared action agrees with the operation selected from the envelope using the SOAPAction header for 1.1 or the media type action parameter for 1.2
 - **THEN** the gateway SHALL forward the inspected prefix and remaining body in order, enforcing the byte cap
 - **AND** a missing, mismatched or unsupported operation SHALL be rejected before proxying
-- **AND** a repeated SOAPAction header SHALL be read as its values joined with ", " (as Bun's `Headers.get` reads it), so a declared action that disagrees with the body is refused with a `400` whose detail is `the declared action "<declared>" disagrees with the body, which is <operation> (action "<bound>")`
-- **AND** a SOAP 1.2 declared action SHALL be the media type's `action` parameter, read as Bun reads it (quoted up to the next quote, or unquoted up to the next `;`, trimmed)
+- **AND** a repeated SOAPAction header SHALL be read as its values joined with ", ", so a declared action that disagrees with the body is refused with a `400` whose detail is `the declared action "<declared>" disagrees with the body, which is <operation> (action "<bound>")`
+- **AND** a SOAP 1.2 declared action SHALL be the media type's `action` parameter, read as quoted up to the next quote, or unquoted up to the next `;`, trimmed)
 
 #### Scenario: A WebSocket backend authenticated with OAuth
 
 - **GIVEN** a WebSocket route whose backend authentication is OAuth
 - **WHEN** the gateway opens the backend connection before answering `101`
-- **THEN** it SHALL obtain the token before the `101` and send it on the backend handshake, as an extra capability the Bun gateway does not have
+- **THEN** it SHALL obtain the token before the `101` and send it on the backend handshake
 - **AND** a token that cannot be obtained SHALL be answered with a `503` whose detail is the token reason, before any `101` is written
 
 #### Scenario: An operation is rejected with a SOAP fault
@@ -669,7 +669,7 @@ namespace SHALL agree with the published binding version.
 
 The gateway SHALL observe supported request and successful response schemas without using schema
 failures to reject an exchange. Request sampling SHALL honor configured size, cold-start and failure
-escalation policies, use the Bun SHA-256 decision for its configured rate and key, and bound the
+escalation policies, use the SHA-256 decision for its configured rate and key, and bound the
 tracked keys per active snapshot.
 
 #### Scenario: An observation fails or exceeds the shared budget
@@ -865,7 +865,7 @@ SHALL bound all attempts.
 - **GIVEN** an origin in a pool or behind a circuit breaker
 - **WHEN** the exchange deadline passes before the origin returns response headers
 - **THEN** the gateway SHALL count the attempt as a failure of that origin's circuit breaker
-- **AND** it SHALL NOT start another attempt and SHALL answer `504` whose detail names the time budget in milliseconds, as the Bun gateway does
+- **AND** it SHALL NOT start another attempt and SHALL answer `504` whose detail names the time budget in milliseconds
 - **AND** a WebSocket upgrade is not answered `504`: the gateway SHALL answer the client `101` first and then close it `1011` with the reason `backend-timeout`, as `backend-integration-surface` describes, and the breaker SHALL NOT record that stalled handshake as an attempt it settled
 
 ### Requirement: Announce a deprecated route on each response

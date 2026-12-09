@@ -185,7 +185,7 @@ impl Counters {
             }
             if used > rate.calls {
                 headers.insert("retry-after", HeaderValue::from(start + period - now));
-                // Bun's sentence and fields for the same refusal (`pipeline/inbound.ts` and `operation.ts`).
+                // Bun's sentence and fields for the same refusal .
                 let refusal = if operation.is_some() {
                     Refusal {
                         status: StatusCode::TOO_MANY_REQUESTS,

@@ -28,8 +28,7 @@ use time::{
 };
 use tokio::time::Instant;
 
-/// Bun's sentences for a backend credential that did not produce a credential (backend-auth.ts,
-/// `applyBackendAuth`). The endpoint's own status is not carried out of the shared identity transport, so every
+/// Bun's sentences for a backend credential that did not produce a credential (`applyBackendAuth`). The endpoint's own status is not carried out of the shared identity transport, so every
 /// failed fetch is worded alike and the status is not named; the token path is open in parity-sweep-3.
 const UNAVAILABLE: &str =
     "could not obtain a backend token: the token endpoint could not be reached";
@@ -89,7 +88,7 @@ pub type TokenClients = HashMap<(String, String), Arc<TokenClient>>;
 pub struct OAuth {
     client: Option<Arc<TokenClient>>,
     invalidate_on: Vec<Status>,
-    /// The sentence for a provider the configuration does not hold (backend-auth.ts, `applyBackendAuth`).
+    /// The sentence for a provider the configuration does not hold (`applyBackendAuth`).
     refusal: String,
 }
 
@@ -236,7 +235,7 @@ pub enum BackendAuth {
     Header {
         name: HeaderName,
         value: Option<HeaderValue>,
-        /// Bun's sentence when the registered credential is absent (backend-auth.ts).
+        /// Bun's sentence when the registered credential is absent.
         refusal: String,
     },
     Query {

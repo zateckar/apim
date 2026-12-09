@@ -22,7 +22,7 @@ struct WireRetry {
 pub struct Retry {
     pub attempts: usize,
     pub connect: bool,
-    /// `timeout` in `on`. Honoured as `data-plane/src/pipeline/proxy.ts` honours it: a timed-out
+    /// `timeout` in `on`. Honoured as the qualification contract states it: a timed-out
     /// attempt is repeated only while the exchange deadline has room, which `proxy_origins` checks
     /// before each attempt. Every attempt shares that one deadline, so in practice the condition
     /// never fires, and a timed-out attempt answers 504 (backend-integration-surface, "A request
@@ -37,7 +37,7 @@ impl Retry {
             serde_json::from_value(raw.clone()).map_err(|_| "invalid retry policy")?;
         // `idempotentOnly: false` stays refused. The control plane refuses it at publish, and the
         // spec says a write is never replayed (rust-gateway-qualification, "a write SHALL NOT be
-        // replayed"), which the Bun gateway does not honour (proxy.ts, `idempotentOnly !== false`).
+        // replayed"), which the Bun gateway does not honour (`idempotentOnly !== false`).
         if wire.idempotent_only == Some(false)
             || !(1..=8).contains(&wire.attempts)
             || wire.on.is_empty()
@@ -164,7 +164,7 @@ impl Breaker {
     }
 
     /// Whether the breaker refuses a request now, read without taking a probe: the test a WebSocket's
-    /// backend is chosen by (`firstBackend` in data-plane/src/pipeline/proxy.ts, `state !== "open"`).
+    /// backend is chosen by (the first backend whose breaker is not open).
     /// A WebSocket reports no outcome to the breaker, so nothing here settles anything.
     pub fn refuses(&self) -> bool {
         let Ok(state) = self.state.lock() else {

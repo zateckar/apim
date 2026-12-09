@@ -3,8 +3,9 @@
  *   .env.local          shared settings, loaded automatically by Bun from the repository root
  *   .data/env/<name>    one file per gateway, each with its own token and port
  *
- * A token never reaches argv (review V1-12), so `stack.ps1` starts each gateway with
- * `bun --env-file=.data/env/<name>`. Re-runnable: it mints fresh tokens each time.
+ * A token never reaches argv (review V1-12), so `stack.ps1` starts each gateway (the Rust gateway,
+ * data-plane-rust/) with the variables of `.data/env/<name>` in its environment. Re-runnable: it
+ * mints fresh tokens each time.
  *
  * Since v6 the gateways' ceilings are seeded into the *database* as fleet settings rather than
  * into those files, because that is where they live now.
@@ -39,16 +40,10 @@ const shared = [
   "TELEMETRY_FLUSH_INTERVAL_SEC=5",
   "TELEMETRY_RETENTION_HOURS=48",
   "",
-  "# shared data-plane settings; per-gateway token and port live in .data/env/<name>",
+  "# shared gateway settings; per-gateway token and port live in .data/env/<name>",
   "GATEWAY_CP_URL=http://localhost:8080",
   "POLL_INTERVAL_SEC=2",
   "TRUSTED_PROXY_CIDRS=",
-  "# The runtime's own outbound queue, which must not bind before the gateway's ceilings do.",
-  "# Left at its default, one slow backend delays every other route (reports/capacity-report.md).",
-  "# It stays here rather than becoming a fleet setting because the runtime reads it at startup:",
-  "# nothing the control plane sends can change it. It must be at least the maxConcurrentRequests",
-  "# setting seeded into the database below.",
-  "BUN_CONFIG_MAX_HTTP_REQUESTS=16384",
   "",
   "# The ceilings, the caches and the counters are the control plane's since v6, and are seeded",
   "# into the database rather than written here - one place for the whole fleet, changeable from",
@@ -119,9 +114,6 @@ for (const instance of instances) {
       `GATEWAY_ARTIFACT_CACHE=.data/dp-${instance.name}-artifacts`,
       "POLL_INTERVAL_SEC=2",
       "TRUSTED_PROXY_CIDRS=",
-      // At least the fleet's maxConcurrentRequests setting, seeded below. Read by the runtime at
-      // startup, so it cannot travel in the configuration document with the setting it pairs with.
-      "BUN_CONFIG_MAX_HTTP_REQUESTS=16384",
       "",
     ].join("\n"),
   );

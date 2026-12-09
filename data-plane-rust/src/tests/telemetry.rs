@@ -418,7 +418,7 @@ async fn telemetry_switched_off_serves_traffic_and_reports_nothing() {
 }
 
 /// With telemetry off, health's top-level `requestsTotal` is telemetry's own count and stays zero, while
-/// `process.served` counts every answer (data-plane/src/server.ts:485 and :289).
+/// `process.served` counts every answer (rust-gateway-qualification, the telemetry requirements).
 #[tokio::test]
 async fn switched_off_telemetry_leaves_requests_total_at_zero_while_served_counts() {
     let backend = Backend::echo().await;

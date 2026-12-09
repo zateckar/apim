@@ -403,7 +403,6 @@ export const DEFAULT_TIMEOUT_MS = 120_000;
 export const MAX_TIMEOUT_MS = 240_000;
 /** Deviation D8: JS RegExp backtracks where design section 5.6 assumed RE2. */
 export const MAX_PATTERN_LENGTH = 200;
-export const PATTERN_VALUE_MAX_BYTES = 1024;
 /** The ceiling a single route may claim of one instance. Above it, use more instances. */
 export const MAX_ROUTE_IN_FLIGHT = 100_000;
 
@@ -486,11 +485,6 @@ export function parseAppCredentialRef(
 }
 
 const HTTP_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"];
-const IDEMPOTENT_METHODS = new Set(["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"]);
-
-export function isIdempotent(method: string): boolean {
-  return IDEMPOTENT_METHODS.has(method.toUpperCase());
-}
 
 // ---------------------------------------------------------------------------- helpers
 

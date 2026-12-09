@@ -255,7 +255,7 @@ pub struct SubscriptionKey {
     source: KeySource,
     /// The parameter's name as the control plane wrote it. The header form is lowercased inside
     /// `HeaderName`, but the refusal names it the way the operator did, as Bun's does
-    /// (`data-plane/src/pipeline/inbound.ts`, "a subscription key is required in the X-Api-Key header").
+    /// (rust-gateway-qualification, "a subscription key is required in the X-Api-Key header").
     name: String,
     pub forward: bool,
     products: Vec<String>,
@@ -2083,7 +2083,7 @@ pub struct PollView {
 
 impl PollStatus {
     /// The poll interval, from which "stale" is judged: three intervals, and at least ten seconds,
-    /// as the Bun gateway judges it (`data-plane/src/server.ts`, `health`).
+    /// as the gateway judges it (rust-gateway-qualification, the `/healthz` requirements).
     pub fn set_interval(&self, interval: Duration) {
         if let Ok(mut stale_after) = self.stale_after.lock() {
             *stale_after = Some((interval * 3).max(Duration::from_secs(10)));
@@ -2562,7 +2562,7 @@ impl Control {
         // The control plane answered with a body: from here on a failure is a document refused.
         self.answered = true;
         let envelope: Envelope<'_> = serde_json::from_slice(&bytes).map_err(ControlError::retry)?;
-        // Accepted: what this report carried is taken back, and no more (Bun config-client.ts,
+        // Accepted: what this report carried is taken back, and no more (Bun,
         // `acknowledge(sentValidation)`).
         if let Some(counted) = validation_sent {
             self.validation_acked = counted;

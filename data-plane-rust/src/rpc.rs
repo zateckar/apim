@@ -67,7 +67,7 @@ impl Kind {
     }
 }
 
-/// Why a body is not one JSON-RPC request. The words are Bun's (`shared/jsonrpc.ts`, `parseRpc`), so
+/// Why a body is not one JSON-RPC request. The words are Bun's (`parseRpc`), so
 /// an operator sees the same sentence from either gateway.
 const BATCH: &str = "batched JSON-RPC requests are not accepted: policy, counting and validation apply per \
      call, and a batch would be authorized and counted as one";

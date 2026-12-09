@@ -2,6 +2,7 @@ mod access_log;
 mod data_plane;
 mod fleet;
 mod harness;
+mod incremental;
 mod migration;
 mod quota;
 mod telemetry;

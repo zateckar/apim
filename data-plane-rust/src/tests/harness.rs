@@ -147,6 +147,9 @@ struct FakeState {
     /// The fleet quota aggregates every reply carries (`quotaAggregates`), set by
     /// [`FakeControl::serve_aggregates`].
     aggregates: Vec<Value>,
+    /// The delta answered to an instance that holds its `base` and asks for one (see
+    /// [`FakeControl::serve_delta`]).
+    delta: Option<Value>,
 }
 
 impl FakeControl {
@@ -262,6 +265,19 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
     let document = state.phases[state.phase].clone();
     // The gateway applies aggregates before it looks at the document, so an unchanged reply carries them too.
     let aggregates = state.aggregates.clone();
+    // A delta, to an instance that holds the document it is a difference from and asks for one.
+    if let Some(delta) = state.delta.clone()
+        && poll["instance"]["acceptsDelta"] == true
+        && poll["instance"]["activeDigest"] == delta["base"]
+    {
+        return response(
+            Status::OK,
+            "application/json",
+            json!({"delta": delta, "quotaAggregates": aggregates})
+                .to_string()
+                .into(),
+        );
+    }
     if poll["instance"]["activeDigest"] == document["digest"] {
         return response(
             Status::OK,
@@ -777,5 +793,33 @@ impl FakeControl {
     /// windowStart, count}`). Served on the next poll, changed or not.
     pub(crate) fn serve_aggregates(&self, aggregates: Vec<Value>) {
         self.state.lock().unwrap().aggregates = aggregates;
+    }
+
+    /// The delta answered to an instance that holds its `base` and asks for one (`acceptsDelta`). `None`
+    /// answers in full from the phase again.
+    pub(crate) fn serve_delta(&self, delta: Option<Value>) {
+        self.state.lock().unwrap().delta = delta;
+    }
+}
+
+impl Plane {
+    /// [`Plane::start`] for documents that are already sealed: served exactly as they are, because a
+    /// delta names their digests and a re-seal with this test's origin would change them.
+    pub(crate) async fn start_sealed(documents: Vec<Value>) -> Self {
+        let fake = FakeControl::start(documents.clone()).await;
+        let gateway = test_gateway("data-plane").build_arc();
+        let control = fake
+            .control("data-plane")
+            .with_status(gateway.poll.clone())
+            .with_counters(gateway.counters.clone());
+        let (address, listener) = listen(gateway.clone()).await;
+        Self {
+            gateway,
+            control: Some(control),
+            fake,
+            address,
+            documents,
+            _listener: listener,
+        }
     }
 }

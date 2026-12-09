@@ -119,24 +119,39 @@ impl IdentityTransport {
         http: &Client,
         request: Request<Body>,
     ) -> Result<Value, Reject> {
-        let _slot = self.pending.try_acquire().map_err(|_| INVALID)?;
+        self.exchange(http, request).await.map_err(|_| INVALID)
+    }
+
+    /// `request`, but a reply that is not a success carries its status out (`Err(Some(status))`), so the backend
+    /// token path can say `the token endpoint returned HTTP <status>`. `Err(None)` is
+    /// every other failure, which `request` reports as it always has.
+    pub(crate) async fn exchange(
+        &self,
+        http: &Client,
+        request: Request<Body>,
+    ) -> Result<Value, Option<Status>> {
+        let _slot = self.pending.try_acquire().map_err(|_| None)?;
         timeout(Duration::from_secs(5), async {
             let response = if request.uri().scheme_str() == Some("https") {
-                self.https.as_ref().ok_or(INVALID)?.request(request).await
+                self.https
+                    .as_ref()
+                    .ok_or(None)?
+                    .request(request)
+                    .await
+                    .map_err(|_| None)?
             } else {
-                http.request(request).await
-            }
-            .map_err(|_| INVALID)?;
+                http.request(request).await.map_err(|_| None)?
+            };
             if !response.status().is_success() {
-                return Err(INVALID);
+                return Err(Some(response.status()));
             }
             let bytes = collect(&mut response.into_body(), MAX_REPLY, true)
                 .await
-                .map_err(|_| INVALID)?;
-            serde_json::from_slice(&bytes).map_err(|_| INVALID)
+                .map_err(|_| None)?;
+            serde_json::from_slice(&bytes).map_err(|_| None)
         })
         .await
-        .map_err(|_| INVALID)?
+        .map_err(|_| None)?
     }
 }
 

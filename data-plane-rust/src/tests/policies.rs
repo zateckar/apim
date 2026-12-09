@@ -204,6 +204,11 @@ fn origin_answer(hooks: &Hooks, seen: &Seen) -> Response<Body> {
                 .insert("x-internal", HeaderValue::from_static("leaky"));
             reply
         }
+        "soap-broken" => origin_reply(
+            Status::OK,
+            "text/xml; charset=utf-8",
+            Bytes::from_static(b"<plain>not an envelope</plain>"),
+        ),
         "soap" => origin_reply(
             Status::OK,
             "text/xml; charset=utf-8",
@@ -1729,5 +1734,109 @@ async fn client_certificate_refusals_are_worded_as_bun_words_them() {
     assert_eq!(
         detail_of(&other_ca),
         "the client certificate's issuer is not allowed here"
+    );
+}
+
+/// A zero TTL writes an entry that is expired from the start, and the answer
+/// still says `x-cache: miss`. Nothing is kept, so the origin is asked every time.
+#[tokio::test]
+async fn a_zero_ttl_answers_miss_and_keeps_nothing() {
+    let hooks = Arc::new(Hooks::default());
+    let backend = origin(&hooks).await;
+    let mut plane = mutated_plane(POLICIES, backend.addr, |document| {
+        for route in document["routes"].as_array_mut().unwrap() {
+            if route["resourceName"] == "cache-hits" {
+                route["policy"]["cache"]["ttlSec"] = json!(0);
+            }
+        }
+    })
+    .await;
+    assert!(plane.poll().await.unwrap());
+    for _ in 0..2 {
+        let answer = plane.get("/cache-hits/orders", &[]).await;
+        assert_eq!(answer.status, StatusCode::OK);
+        assert_eq!(answer.header("x-cache"), Some("miss"));
+    }
+    assert_eq!(to(&backend, "cache-hits").len(), 2);
+}
+
+/// Hardening (qualification spec, "Cache bounded REST responses within one snapshot"): a request that carries a
+/// body is never answered from the cache, so the origin sees each one. Bun would look a GET with a body up.
+#[tokio::test]
+async fn a_get_that_carries_a_body_is_never_answered_from_the_cache() {
+    let (plane, backend, _) = estate(&[POLICIES]).await;
+    for _ in 0..2 {
+        let answer = call(
+            plane.address,
+            "GET",
+            &at("/cache-hits/orders"),
+            &[("content-type", "application/json")],
+            "{}",
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK);
+    }
+    assert_eq!(to(&backend, "cache-hits").len(), 2);
+}
+
+/// The gateway's policy headers are written before a route's
+/// `headers.response` rules, so a rule's `set` wins over the deprecation the gateway announces.
+#[tokio::test]
+async fn a_response_rule_sets_over_the_gateways_own_policy_header() {
+    let hooks = Arc::new(Hooks::default());
+    let backend = origin(&hooks).await;
+    let mut plane = mutated_plane(POLICIES, backend.addr, |document| {
+        for route in document["routes"].as_array_mut().unwrap() {
+            if route["resourceName"] == "resp-headers" {
+                route["lifecycle"] = json!("deprecated");
+                route["policy"]["headers.response"]["set"]["Deprecation"] = json!("rule");
+            }
+        }
+    })
+    .await;
+    assert!(plane.poll().await.unwrap());
+    let answer = plane.get("/resp-headers/orders", &[]).await;
+    assert_eq!(answer.header("deprecation"), Some("rule"));
+    assert_eq!(answer.header("x-served-by"), Some("gw"));
+}
+
+/// A body the transform cannot read is not converted; the caller gets
+/// the origin's bytes under the origin's content type, and the failure is not a 5xx.
+#[tokio::test]
+async fn a_response_the_transform_cannot_read_is_passed_through_unconverted() {
+    let hooks = Arc::new(Hooks::default());
+    let backend = origin(&hooks).await;
+    let mut plane = mutated_plane(POLICIES, backend.addr, |document| {
+        for route in document["routes"].as_array_mut().unwrap() {
+            if route["resourceName"] == "soap" {
+                let url = route["backend"]["pool"][0]["url"]
+                    .as_str()
+                    .unwrap()
+                    .replace("/soap", "/soap-broken");
+                route["backend"]["pool"][0]["url"] = json!(url);
+            }
+        }
+    })
+    .await;
+    assert!(plane.poll().await.unwrap());
+    let key = fixture_key("soap");
+    let answer = call(
+        plane.address,
+        "POST",
+        &at("/soap"),
+        &[
+            ("content-type", "text/xml; charset=utf-8"),
+            ("x-api-key", key.as_str()),
+            ("soapaction", r#""urn:apim:petstore:GetPet""#),
+        ],
+        r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><tns:GetPetRequest xmlns:tns="urn:apim:petstore"><tns:petId>1</tns:petId></tns:GetPetRequest></s:Body></s:Envelope>"#,
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.body.as_ref(), &b"<plain>not an envelope</plain>"[..]);
+    assert!(
+        answer
+            .header("content-type")
+            .is_some_and(|value| value.contains("text/xml"))
     );
 }

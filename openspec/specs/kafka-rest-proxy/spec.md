@@ -227,3 +227,28 @@ The topic's schema, type and certificate are `kafka-workspace`'s; the `kafkaProd
   topic it produces to
 - AND the shared proxy SHALL NOT be listed to anybody but an administrator, because it is unlisted
   and nobody else owns it
+
+### Requirement: A topic's API presents its identity over HTTPS and nowhere else
+
+The topic's API is bound to the shared proxy through the gateway's own published address, and it
+presents the topic's certificate there. A client identity is presented only over HTTPS
+(backend-integration-surface, "A client identity is never written over plain HTTP"), so the platform
+SHALL NOT bind a topic's API to a proxy address that is not `https`.
+
+#### Scenario: The shared proxy is published over plain HTTP
+
+- GIVEN a TEST or PROD gateway whose published address is `http`
+- WHEN a topic's API is promoted there
+- THEN the promotion SHALL be refused, naming the address that must become HTTPS
+- AND the shared proxy itself, which carries no identity, MAY still be published over HTTP
+
+#### Scenario: A record's topic is named by Kafka's rule at the gateway
+
+- GIVEN a produce to `…/topics/{topic}`
+- WHEN the topic name is one Kafka itself allows (1 to 249 characters of letters, digits, `.`, `_`,
+  `-`, and not `.` or `..`)
+- THEN the gateway SHALL forward it to the proxy's topic path
+- AND a name Kafka does not allow SHALL be refused by the gateway before the proxy is called, with a
+  `400`
+- AND every topic the platform creates SHALL match the stricter platform pattern, so the gateway
+  refuses no topic the platform could have made

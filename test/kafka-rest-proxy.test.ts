@@ -4,7 +4,6 @@ import { runDueJobs } from "../control-plane/src/jobs.ts";
 import { grantMembership } from "../control-plane/src/principals.ts";
 import { runKeyExpiry } from "../control-plane/src/key-expiry.ts";
 import { platformKafkaKey, rotatePlatformKeys } from "../control-plane/src/kafka-proxy.ts";
-import { startDataPlane } from "../data-plane/src/server.ts";
 import {
   PLATFORM_KAFKA_KEY_REF,
   topicApiBlockers,
@@ -12,9 +11,8 @@ import {
   topicApiName,
   topicSchemaError,
 } from "../shared/kafka-proxy.ts";
-import { KafkaRest, startKafkaRest } from "../tools/kafka-rest/server.ts";
-import { activeSubscription, makeCp, makeDp, poll, serveCp, type TestCp } from "./helpers.ts";
-import { FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
+import { activeSubscription, makeCp, poll, type TestCp } from "./helpers.ts";
+import { FIXTURE_TLS_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
 import { generateCertificate } from "./x509.ts";
 
 /**
@@ -110,6 +108,20 @@ async function topic(cookie: string, body: Record<string, unknown> = {}) {
   return created.id as string;
 }
 
+/**
+ * A shared proxy's address that is HTTPS, as the platform requires for a topic's identity. The control
+ * plane never calls it in these tests — it stores the address — so a listener that answers is enough.
+ */
+function startProxyTls() {
+  const identity = generateCertificate({ cn: "kafka-rest", ipAddresses: ["127.0.0.1"] });
+  const server = Bun.serve({
+    port: 0,
+    tls: { cert: identity.certPem, key: identity.keyPem },
+    fetch: () => Response.json({ ok: true }),
+  });
+  return { url: `https://127.0.0.1:${server.port}`, stop: () => server.stop(true) };
+}
+
 async function sharedProxy(alice: string, backendUrl: string, environment = "test") {
   const response = await cp.call("POST", "/api/kafka/proxy/shared", {
     cookie: alice,
@@ -175,42 +187,37 @@ describe("the generated contract", () => {
   });
 });
 
-describe("a record through two hops", () => {
-  test("produced to the topic, checked against its schema first, written as a Confluent v3 record", async () => {
-    const kafka = new KafkaRest({ port: 0, quiet: true });
-    const kafkaServer = startKafkaRest(kafka);
-    const cpServer = serveCp(cp);
-    // TEST, where Kafka starts: there is no DEV cluster, so no DEV topic or shared proxy either.
-    const testToken = cp.instances.find((i) => i.environment === "test")!.token;
-    const dp = makeDp(cpServer.url, testToken, cp.dir, { name: "kafka-1" });
-    const gateway = startDataPlane(dp);
+// The gateway half of the two-hop chain is `a_record_is_checked_against_its_schema_then_produced` in
+// data-plane-rust/src/tests/kafka.rs: the record is checked, produced with the platform's key, and the
+// schema and key refusals are answered there by a gateway that is really listening. What the platform
+// writes (who may set the proxy up, where it lives, what the topic's API is bound to) is decided here.
+describe("a record through two hops: the platform's half", () => {
+  test("the shared proxy is the platform's and lives in TEST; the topic's API is bound to it with the topic's identity over HTTPS", async () => {
+    const proxy = startProxyTls();
+    // The topic's API calls the shared proxy through the gateway's own published address, so that
+    // address is the origin the topic's certificate is presented to: it has to be HTTPS.
+    const gatewayUrl = "https://127.0.0.1:18443";
+    cp.app.db.run("UPDATE target SET public_url = ?, intranet_url = NULL WHERE environment = 'test'", [gatewayUrl]);
     try {
-      const gatewayUrl = `http://127.0.0.1:${gateway.port}`;
-      // The shared proxy's address is the gateway's own: the second hop calls it like a consumer.
-      cp.app.db.run("UPDATE target SET public_url = ?, intranet_url = NULL WHERE environment = 'test'", [gatewayUrl]);
-      await dp.start();
-
       const alice = await cp.login("alice");
       const pavel = await cp.login("pavel");
-      const clara = await cp.login("clara");
-
       // A member cannot set the shared proxy up: it is the platform's, and the platform has no members.
       const refused = await cp.call("POST", "/api/kafka/proxy/shared", {
         cookie: pavel,
         headers: idem(),
-        body: { environment: "test", backendUrl: `http://127.0.0.1:${kafkaServer.port}`, clusterId: "local-cluster" },
+        body: { environment: "test", backendUrl: proxy.url, clusterId: "local-cluster" },
       });
       expect(refused.status).toBe(403);
       // Kafka has no DEV, so neither does the proxy in front of it; it starts in TEST.
       const inDev = await cp.call("POST", "/api/kafka/proxy/shared", {
         cookie: alice,
         headers: idem(),
-        body: { environment: "dev", backendUrl: `http://127.0.0.1:${kafkaServer.port}`, clusterId: "local-cluster" },
+        body: { environment: "dev", backendUrl: proxy.url, clusterId: "local-cluster" },
       });
       expect(inDev.status).toBe(400);
       expect((await inDev.json()).detail).toContain("TEST and PROD only");
 
-      await sharedProxy(alice, `http://127.0.0.1:${kafkaServer.port}`);
+      await sharedProxy(alice, proxy.url);
       expect(platformKafkaKey(cp.app.db, cp.app.kek, "test")).toMatch(/^sk_test_/);
 
       const certificateId = await certificate(pavel);
@@ -235,59 +242,24 @@ describe("a record through two hops", () => {
         .get()!;
       expect(shared).toEqual({ application_id: "platform", visibility: "unlisted" });
 
-      const product = cp.app.db
-        .query<{ product_id: string }, [string]>("SELECT product_id FROM product_member WHERE resource_id = ?")
-        .get(resourceId)!.product_id;
-      const subscription = await activeSubscription(cp, clara, product, "application_orders", "test");
       const basePath = cp.app.db
         .query<{ base_path: string }, [string]>("SELECT base_path FROM route WHERE resource_id = ? AND environment = 'test'")
         .get(resourceId)!.base_path;
+      expect(basePath).toBe("/sales/orders/kafka-orders-created/v1");
 
-      const produce = (body: unknown, key: string | null = subscription.primaryKey) =>
-        fetch(`${gatewayUrl}${basePath}/topics/${TOPIC}`, {
-          method: "POST",
-          headers: { "content-type": "application/json", ...(key ? { "x-api-key": key } : {}) },
-          body: JSON.stringify(body),
-        });
-
-      // The gateway polls every 50 ms; wait for the document that carries the consumer's key.
-      let answered: Response | null = null;
-      for (let i = 0; i < 100; i++) {
-        answered = await produce({ orderId: "o-1", amount: 12.5 });
-        if (answered.status !== 401 && answered.status !== 404) break;
-        await Bun.sleep(50);
-      }
-      expect(answered!.status).toBe(200);
-      const written = await answered!.json();
-      expect(written.topic_name).toBe(TOPIC);
-      expect(written.offset).toBe(0);
-      expect(kafka.topics.get(TOPIC)!.map((r) => r.data)).toEqual([{ orderId: "o-1", amount: 12.5 }]);
-
-      // A record the topic would not accept never leaves the first hop.
-      const invalid = await produce({ amount: -1 });
-      expect(invalid.status).toBe(400);
-      expect(kafka.topics.get(TOPIC)).toHaveLength(1);
-
-      // Without a key, neither hop answers — and the shared proxy refuses a consumer's own key, which
-      // the gateway knows but not as a subscription to it: nobody but the platform subscribes there.
-      expect((await produce({ orderId: "o-2" }, null)).status).toBe(401);
-      const sharedBase = cp.app.db
-        .query<{ base_path: string }, []>(
-          "SELECT base_path FROM route r JOIN resource x ON x.id = r.resource_id WHERE x.platform_role = 'kafka-proxy'",
-        )
-        .get()!.base_path;
-      const direct = await fetch(`${gatewayUrl}${sharedBase}/topics/${TOPIC}`, {
-        method: "POST",
-        headers: { "content-type": "application/json", "x-api-key": subscription.primaryKey },
-        body: JSON.stringify({ orderId: "o-3" }),
-      });
-      expect(direct.status).toBe(403);
-      expect(kafka.topics.get(TOPIC)).toHaveLength(1);
+      // The topic's API presents the topic's certificate to the proxy, and only over HTTPS: the control
+      // plane refuses to write that identity over any other origin (assertIdentityOverHttps), and the
+      // gateway refuses it there too (rust-gateway-qualification, "A client identity over an origin that is
+      // not HTTPS").
+      const binding = JSON.parse(
+        cp.app.db
+          .query<{ backend_json: string }, [string]>("SELECT backend_json FROM binding WHERE resource_id = ? AND environment = 'test'")
+          .get(resourceId)!.backend_json,
+      ) as { pool: Array<{ url: string }>; clientCertRef?: string };
+      expect(binding.clientCertRef).toBe(certificateId);
+      expect(binding.pool.map((entry) => entry.url)).toEqual([`${gatewayUrl}/it/operation/kafka-rest-proxy/v1`]);
     } finally {
-      dp.stop();
-      gateway.stop(true);
-      cpServer.stop();
-      kafkaServer.stop(true);
+      proxy.stop();
     }
   });
 });
@@ -312,18 +284,18 @@ describe("the portal's own application", () => {
 
 describe("what only the platform writes", () => {
   async function world() {
-    const kafka = new KafkaRest({ port: 0, quiet: true });
-    const kafkaServer = startKafkaRest(kafka);
-    cp.app.db.run("UPDATE target SET public_url = 'http://127.0.0.1:18081', intranet_url = NULL WHERE environment = 'test'");
+    const proxy = startProxyTls();
+    // The topic's API presents its identity to the gateway's own address, so that address is HTTPS.
+    cp.app.db.run("UPDATE target SET public_url = 'https://127.0.0.1:18081', intranet_url = NULL WHERE environment = 'test'");
     const alice = await cp.login("alice");
     const pavel = await cp.login("pavel");
-    await sharedProxy(alice, `http://127.0.0.1:${kafkaServer.port}`);
+    await sharedProxy(alice, proxy.url);
     const certificateId = await certificate(pavel);
     const topicId = await topic(pavel, { certificateId });
     const resourceId = await topicApi(pavel, topicId);
     const etag = async () =>
       (await cp.call("GET", `/api/resources/${resourceId}/editor?environment=test`, { cookie: pavel })).json();
-    return { alice, pavel, topicId, resourceId, certificateId, etag, stop: () => kafkaServer.stop(true) };
+    return { alice, pavel, topicId, resourceId, certificateId, etag, stop: () => proxy.stop() };
   }
 
   test("nobody names the platform's key on an API of their own", async () => {
@@ -465,10 +437,10 @@ describe("the fixtures the Rust gateway loads", () => {
     const pavel = await cp.login("pavel");
     const clara = await cp.login("clara");
     // The gateway's own address is the one the topic's API calls. The Rust test has one plane and one
-    // origin, so both hops land on the origin: the topic API's hop is checked there, and the two-hop
-    // chain stays in the bun case below.
-    cp.app.db.run("UPDATE target SET public_url = ?, intranet_url = NULL WHERE environment = 'test'", [FIXTURE_ORIGIN]);
-    await sharedProxy(alice, FIXTURE_ORIGIN, "test");
+    // origin, so both hops land on that origin, which answers as the REST Proxy does; the topic API's
+    // hop is checked there (data-plane-rust/src/tests/kafka.rs).
+    cp.app.db.run("UPDATE target SET public_url = ?, intranet_url = NULL WHERE environment = 'test'", [FIXTURE_TLS_ORIGIN]);
+    await sharedProxy(alice, FIXTURE_TLS_ORIGIN, "test");
     const certificateId = await certificate(pavel, "test", FIXTURE_CERT);
     const topicId = await topic(pavel, { certificateId });
     const resourceId = await topicApi(pavel, topicId);
@@ -505,5 +477,19 @@ describe("the fixtures the Rust gateway loads", () => {
       artifacts[digest] = await response.text();
     }
     await writeFixture("kafka_artifacts", artifacts);
+
+    // The client identities the document names, as `GET /api/gateway/certificates/:id` answers them. The
+    // gateway fetches an identity by id, so a fixture without these would refuse the topic's route. Keyed
+    // by the same alias the document carries.
+    const identities: Record<string, unknown> = {};
+    for (const certificate of config.certificates as unknown as { id: string }[]) {
+      const response = await cp.call("GET", `/api/gateway/certificates/${certificate.id}`, {
+        headers: { authorization: `Bearer ${instance.token}` },
+      });
+      if (!response.ok) throw new Error(`certificate ${certificate.id}: ${response.status}`);
+      const identity = (await response.json()) as { id: string };
+      identities[norm.id(certificate.id)] = { ...identity, id: norm.id(certificate.id) };
+    }
+    await writeFixture("kafka_certificates", identities);
   });
 });

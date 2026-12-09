@@ -4,7 +4,9 @@ import {
   lintDocument,
   OPERATION_OVERRIDABLE,
   parseOperationUnitKey,
+  operationsFromIndex,
   POLICY_UNITS,
+  type PolicyOperation,
   validateDocument,
   validateUnit,
 } from "../../../shared/policy.ts";
@@ -15,7 +17,7 @@ import { API_VERSION_PATTERN, REACHED_FLEET_STATES, RESOURCE_KINDS } from "../..
 import type { ApiModel, OriginalFormat } from "../../../shared/types.ts";
 import { type BackendPool } from "../../../shared/backend.ts";
 import type { ConfigOperation } from "../../../shared/config-doc.ts";
-import { readPool } from "../backend-pool.ts";
+import { assertIdentityOverHttps, readPool } from "../backend-pool.ts";
 import { looksLikeWsdl, normalizeWsdl, toSoapSummary } from "../normalize-wsdl.ts";
 import { discoverA2a, looksLikeAgentCard, normalizeA2a } from "../normalize-a2a.ts";
 import { discoverMcp, looksLikeMcpManifest, normalizeMcp } from "../normalize-mcp.ts";
@@ -24,7 +26,7 @@ import { resourceAttention } from "../attention.ts";
 import { writeAudit } from "../audit.ts";
 import { can, capabilitiesFor } from "../auth.ts";
 import { policyFor } from "../config-build.ts";
-import { newId, nowIso } from "../db.ts";
+import { type DB, newId, nowIso } from "../db.ts";
 import { boundedFetch, readBounded } from "../egress.ts";
 import { egressScope } from "../deny-rules.ts";
 import { enqueueJob, runDueJobs } from "../jobs.ts";
@@ -124,6 +126,16 @@ function assertApiVersion(value: string): void {
       "apiVersion: use v followed by a positive integer, for example v1 or v2 (maximum 32 characters)",
     );
   }
+}
+
+/** The operations the API's latest revision declares, for a policy write to check itself against. */
+export function latestOperations(db: DB, resourceId: string): PolicyOperation[] {
+  const row = db
+    .query<{ index_json: string | null }, [string]>(
+      "SELECT index_json FROM revision WHERE resource_id = ? ORDER BY rev DESC LIMIT 1",
+    )
+    .get(resourceId);
+  return operationsFromIndex(row?.index_json);
 }
 
 /**
@@ -1720,6 +1732,7 @@ export function registerResourceRoutes(router: Router): void {
     if (body.clientCertRef !== undefined && body.clientCertRef !== null) {
       clientCertRef = String(body.clientCertRef);
       assertClientCertificate(ctx, clientCertRef, environment, row.application_id);
+      assertIdentityOverHttps(pool, clientCertRef);
     }
 
     const backend: BackendPool = {
@@ -1838,7 +1851,10 @@ export function registerResourceRoutes(router: Router): void {
       unknown
     >;
     // `errorFormat` is the first unit whose legality depends on the variant, so the kind travels.
-    const docErrors = validateDocument(assembled, { kind: row.kind });
+    const docErrors = validateDocument(assembled, {
+      kind: row.kind,
+      operations: latestOperations(ctx.app.db, row.id),
+    });
     if (docErrors.length > 0) throw badRequest(docErrors.join("; "));
 
     const at = nowIso();
@@ -1888,7 +1904,10 @@ export function registerResourceRoutes(router: Router): void {
       );
       if (moved.length > 0) throw forbidden(globalOverrideRefusal(environment, moved));
     }
-    const errors = validateDocument(remaining, { kind: row.kind });
+    const errors = validateDocument(remaining, {
+      kind: row.kind,
+      operations: latestOperations(ctx.app.db, row.id),
+    });
     if (errors.length > 0) {
       throw conflict(`detaching ${unitKey} would leave an invalid document: ${errors.join("; ")}`);
     }

@@ -9,6 +9,7 @@ import {
   mappedIpv4,
 } from "../../shared/net.ts";
 import { badRequest } from "./errors.ts";
+import { isCanonicalBase64 } from "../../shared/base64.ts";
 
 /**
  * Design section 5.3, as revised in v1.4.0: moving a URL out of policy does not close SSRF, because
@@ -207,6 +208,15 @@ export function validateIntegrations(integrations: Integrations, path: string): 
   for (const [name, scheme] of Object.entries(integrations.hmacSchemes ?? {})) {
     secret(scheme.appIdRef, `hmacSchemes.${name}.appIdRef`);
     secret(scheme.appKeyRef, `hmacSchemes.${name}.appKeyRef`);
+    // The key is decoded before it signs anything, so a value that is not base64 would sign with bytes
+    // nobody chose. Refused at startup, naming the variable, as the other wrong values are.
+    const key = scheme.appKeyRef === undefined ? null : resolveSecret(integrations, scheme.appKeyRef);
+    if (key !== null && !isCanonicalBase64(key)) {
+      errors.push(
+        `hmacSchemes.${name}.appKeyRef: the value of "${scheme.appKeyRef}" is not base64, and the ` +
+          "SA-Key-Lite key is decoded before it signs",
+      );
+    }
   }
   if (errors.length > 0) {
     throw new Error(`${path}: ${errors.join("; ")}`);

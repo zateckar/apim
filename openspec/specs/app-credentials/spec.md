@@ -87,6 +87,14 @@ estate believes.
 - AND an `hmac` credential SHALL NOT resolve as a plain secret, because presenting a signing key as
   a bearer value is not what it signs
 
+#### Scenario: An hmac application key is refused unless it is base64
+
+- GIVEN an `hmac` credential being saved
+- WHEN its application key is not base64 in its canonical form (padded or unpadded, with the final
+  bits zero)
+- THEN the save SHALL be refused, saying the key is written in base64
+- AND the key SHALL NOT be echoed back in the refusal, since it is a secret
+
 #### Scenario: A credential is promoted with its API
 
 - GIVEN a policy promoted from one environment to the next

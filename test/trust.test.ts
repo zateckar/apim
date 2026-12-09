@@ -201,7 +201,7 @@ describe("the certificate store", () => {
       const api = await publishApi(cp, { backendUrl: backend.url });
       const bound = await cp.call("PUT", `/api/resources/${api.resourceId}/binding`, {
         cookie: api.pavel,
-        body: { environment: "dev", urls: [backend.url], clientCertRef: created.id },
+        body: { environment: "dev", urls: ["https://127.0.0.1:9443"], clientCertRef: created.id },
       });
       expect(bound.status).toBe(200);
 
@@ -241,7 +241,7 @@ describe("the certificate store", () => {
 
       const bound = await cp.call("PUT", `/api/resources/${api.resourceId}/binding`, {
         cookie: api.pavel,
-        body: { environment: "dev", urls: [backend.url], clientCertRef: created.id },
+        body: { environment: "dev", urls: ["https://127.0.0.1:9443"], clientCertRef: created.id },
       });
       expect(bound.status).toBe(200);
 
@@ -281,7 +281,7 @@ describe("the certificate store", () => {
 
       const bound = await cp.call("PUT", `/api/resources/${api.resourceId}/binding`, {
         cookie: alice,
-        body: { environment: "dev", urls: [backend.url], clientCertRef: created.id },
+        body: { environment: "dev", urls: ["https://127.0.0.1:9443"], clientCertRef: created.id },
       });
       expect(bound.status).toBe(400);
       expect((await bound.json()).detail).toContain("must belong to the API's own application");
@@ -297,7 +297,7 @@ describe("the certificate store", () => {
       const bind = (clientCertRef: string) =>
         cp.call("PUT", `/api/resources/${api.resourceId}/binding`, {
           cookie: api.pavel,
-          body: { environment: "dev", urls: [backend.url], clientCertRef },
+          body: { environment: "dev", urls: ["https://127.0.0.1:9443"], clientCertRef },
         });
 
       const stale = await (await upload(api.pavel, { name: "stale-identity" })).response.json();

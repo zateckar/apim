@@ -1,5 +1,5 @@
 import { digestOf } from "../../shared/canonical.ts";
-import { validateDocument } from "../../shared/policy.ts";
+import { operationsFromIndex, validateDocument } from "../../shared/policy.ts";
 import type { Blocker, PolicyPlanEntry, ReleasePlan } from "../../shared/promotion.ts";
 import { REACHED_FLEET_STATES } from "../../shared/types.ts";
 import { nowIso, type DB } from "./db.ts";
@@ -120,7 +120,14 @@ export function computePlan(app: App, input: PlanInput): ReleasePlan {
 
   const merged: Record<string, unknown> = Object.fromEntries(targetUnits);
   for (const entry of create) merged[entry.unit] = entry.value;
-  const mergeErrors = validateDocument(merged, { kind: input.resource.kind });
+  // The operations the release carries: the policy is checked against the API it is released with.
+  const revisionIndex = db
+    .query<{ index_json: string | null }, [string]>("SELECT index_json FROM revision WHERE id = ?")
+    .get(input.revision.id);
+  const mergeErrors = validateDocument(merged, {
+    kind: input.resource.kind,
+    operations: operationsFromIndex(revisionIndex?.index_json),
+  });
   if (mergeErrors.length > 0) {
     blockers.push({
       code: "invalid-merge",

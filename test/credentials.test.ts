@@ -142,14 +142,14 @@ describe("resolving a reference", () => {
     const pavel = await cp.login("pavel");
     await add(pavel, { name: "pair", kind: "basic", principal: "alice", secret: "s3cret" });
     await add(pavel, { name: "apikey", kind: "secret", secret: "k-123" });
-    await add(pavel, { name: "signer", kind: "hmac", principal: "app-42", secret: "key-99" });
+    await add(pavel, { name: "signer", kind: "hmac", principal: "app-42", secret: "a2V5LTk5" });
 
     const vault = credentialVault(cp.app.db, cp.app.kek, "dev");
     expect(vault.secret("app:application_platform:pair")).toBe("alice:s3cret");
     expect(vault.secret("app:application_platform:apikey")).toBe("k-123");
     expect(vault.hmac("app:application_platform:signer")).toEqual({
       appId: "app-42",
-      appKey: "key-99",
+      appKey: "a2V5LTk5",
     });
     // Presenting a signing key as a bearer value is not what it signs, so it does not answer here.
     expect(vault.secret("app:application_platform:signer")).toBeNull();
@@ -174,6 +174,19 @@ describe("resolving a reference", () => {
     const vault = credentialVault(cp.app.db, cp.app.kek, "dev");
     expect(vault.secret("app:application_platform:backend")).toBe("platform-secret");
     expect(vault.secret("app:application_orders:backend")).toBe("orders-secret");
+  });
+
+  test("an hmac key that is not base64 is refused at write, and the same key in base64 is kept", async () => {
+    // The gateway decodes the key before it signs, so a plain-text key would sign with bytes nobody
+    // chose. The refusal is here, where the person who saved it can correct it.
+    const pavel = await cp.login("pavel");
+    const refused = await add(pavel, { name: "signer-plain", kind: "hmac", principal: "app-42", secret: "key-99" });
+    expect(refused.status).toBe(400);
+    expect((await refused.json()).detail).toContain("expected the application key in base64");
+    expect(credentialVault(cp.app.db, cp.app.kek, "dev").hmac("app:application_platform:signer-plain")).toBeNull();
+
+    const accepted = await add(pavel, { name: "signer", kind: "hmac", principal: "app-42", secret: "a2V5LTk5" });
+    expect(accepted.status).toBe(201);
   });
 
   test("a secret-only reference accepts both forms; an issuer accepts only the administrator's", () => {

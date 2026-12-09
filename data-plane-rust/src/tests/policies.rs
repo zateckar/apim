@@ -98,8 +98,23 @@ async fn plane_configured(
     plane
 }
 
+/// A plane over one fixture, with `mutate` applied to its document first and the document re-sealed. For
+/// the shapes the control plane will not write any more: the gateway must refuse them itself, so a test
+/// of that refusal has to hand it the shape directly.
+async fn mutated_plane(text: &str, origin: SocketAddr, mutate: impl FnOnce(&mut Value)) -> Plane {
+    let mut document = fixture(text, origin);
+    mutate(&mut document);
+    let plane = Plane::start_documents(vec![sealed(document)], |gateway| {
+        gateway.body_buffers = Some(Arc::new(body_buffer::Pool::default()));
+    })
+    .await;
+    plane
+        .fake
+        .serve_artifacts(&serde_json::from_str(ARTIFACTS).unwrap());
+    plane
+}
+
 /// A reply from the origin. The gateway's own response() stamps no-store on what it answers itself, and a
-/// reply the origin gave must stay storable, so this one carries only what the origin wrote.
 /// reply the origin gave must stay storable, so this one carries only what the origin wrote.
 fn origin_reply(status: Status, media: &'static str, body: Bytes) -> Response<Body> {
     let mut reply = Response::new(full(body));
@@ -1240,12 +1255,10 @@ async fn a_token_endpoint_that_is_down_fails_the_request_closed() {
     assert!(to(&backend, "ba-dead").is_empty());
 }
 
-/// The fixture's `sa-key` is not base64 ("s3cr3t-key"). Bun decodes it leniently
-/// (data-plane/src/backend-auth.ts:213, `Buffer.from(key, "base64")`), so it signs with whatever
-/// bytes that yields; Rust refuses the scheme at compile (data-plane-rust/src/backend_auth.rs:282-292)
-/// and the route answers 503. The spec names no key encoding, so neither is pinned yet.
+/// The fixture's application key is base64 of "s3cr3t-key" (`czNjcjN0LWtleQ==`), the form the control
+/// plane writes (validateIntegrations, shared/base64.ts), and the gateway decodes it before it signs. The
+/// key itself, in either spelling, never travels.
 #[tokio::test]
-#[ignore = "parity: a non-base64 HMAC application key is refused by Rust at compile (data-plane-rust/src/backend_auth.rs:287-292 \"invalid backend signing key\") but signed by bun (data-plane/src/backend-auth.ts:213)"]
 async fn hmac_sa_key_lite_signs_the_outbound_request() {
     let (plane, backend, _) = estate(&[POLICIES]).await;
     assert_eq!(
@@ -1262,6 +1275,28 @@ async fn hmac_sa_key_lite_signs_the_outbound_request() {
     let everything = format!("{:?}", seen.headers);
     assert!(everything.contains("APP123"));
     assert!(!everything.contains("s3cr3t-key"));
+    assert!(!everything.contains("czNjcjN0LWtleQ"));
+}
+
+/// Rust's refusal of a signing key that is not base64. The control plane will not write one: the
+/// operator's `sharedSecrets` value is checked at startup, and an application's HMAC key at write
+/// (validateIntegrations, credentials). A document that carries the plain text anyway is refused at
+/// compile (data-plane-rust backend_auth.rs, "invalid backend signing key"), so the route answers 503
+/// and its origin is never reached. Bun signed with whatever bytes a lenient decode yielded.
+#[tokio::test]
+async fn a_backend_signing_key_that_is_not_base64_is_refused_and_the_origin_is_never_called() {
+    let hooks = Arc::new(Hooks::default());
+    let backend = origin(&hooks).await;
+    let mut plane = mutated_plane(POLICIES, backend.addr, |document| {
+        document["references"]["hmacSchemes"]["safmec"]["appKey"] = json!("s3cr3t-key");
+    })
+    .await;
+    assert!(plane.poll().await.unwrap());
+    assert_eq!(
+        plane.get("/ba-hmac/orders", &[]).await.status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(to(&backend, "ba-hmac").is_empty());
 }
 
 #[tokio::test]
@@ -1374,8 +1409,8 @@ async fn a_json_subtype_is_sent_to_the_proxy_as_plain_json() {
 
 #[tokio::test]
 async fn a_topic_outside_the_kafka_name_pattern_is_refused_before_the_proxy() {
-    // `a b` is not a Kafka topic name: shared/kafka.ts TOPIC_NAME_PATTERN, and Rust's `kafka_name`
-    // (data-plane-rust/src/config.rs:1119) agree on that, so the gateway refuses it itself.
+    // `a b` is not a Kafka topic name: Kafka's own rule (config.rs `kafka_name`) refuses the space, so the
+    // gateway refuses it before the proxy is called. The platform's pattern refuses it too.
     let (plane, backend, _) = estate(&[POLICIES]).await;
     let answer = produce(
         &plane,
@@ -1389,24 +1424,25 @@ async fn a_topic_outside_the_kafka_name_pattern_is_refused_before_the_proxy() {
     assert!(to(&backend, "kafka").is_empty());
 }
 
-/// Bun forwards whatever the topic segment decodes to, percent-encoded again, without checking the
-/// name (data-plane/src/pipeline/upstream.ts:116-117). Rust refuses it first, as the test above
-/// asserts; this is the bun half, kept so the difference stays visible.
+/// The gateway's rule is Kafka's own (config.rs `kafka_name`: 1 to 249 characters of letters, digits,
+/// `.`, `_` and `-`, and not `.` or `..`), which is wider than the platform's topic pattern
+/// (shared/kafka.ts `TOPIC_NAME_PATTERN`, which must start with a letter or digit). Every name the
+/// platform can create is therefore one the gateway forwards; a name Kafka allows that the platform
+/// would not create is forwarded too, and the proxy decides it.
 #[tokio::test]
-#[ignore = "parity: bun forwards a topic name outside the Kafka name pattern, Rust refuses it (data-plane/src/pipeline/upstream.ts:116-117 vs data-plane-rust/src/main.rs:1549-1552, config.rs:1119; test/policies.test.ts:1438)"]
-async fn the_topic_is_encoded_into_the_proxys_path() {
+async fn a_topic_name_kafka_allows_is_forwarded_even_outside_the_platforms_pattern() {
     let (plane, backend, _) = estate(&[POLICIES]).await;
     let answer = produce(
         &plane,
         "kafka",
-        "/topics/a%20b",
+        "/topics/_ops",
         "application/json",
         r#"{"id":"x"}"#,
     )
     .await;
     assert_eq!(answer.status, StatusCode::OK);
     let seen = &to(&backend, "kafka")[0];
-    assert_eq!(path_of(seen), "/kafka/v3/clusters/c1/topics/a%20b/records");
+    assert_eq!(path_of(seen), "/kafka/v3/clusters/c1/topics/_ops/records");
 }
 
 #[tokio::test]
@@ -1492,12 +1528,36 @@ async fn a_kafka_refusal_names_what_it_wants() {
     assert!(text(&empty).contains("not acceptable JSON"));
 }
 
-/// Spec api-policy-controls/spec.md:311-318 answers `500 route-misconfigured`. Rust refuses the
-/// operation at compile instead, so the route answers 503 (data-plane-rust/src/config.rs:1542-1543).
+/// An operation with no `{topic}` has nowhere to write its record. The control plane refuses that shape at
+/// write (api-policy-controls, "The route's contract has no topic"), so this is the gateway's own refusal
+/// of a document that carries it anyway: the operation is not served (data-plane-rust config.rs, a
+/// `kafkaProduce` operation must be a POST with a topic parameter), the route answers 503 rather than
+/// blaming the caller, and nothing reaches the proxy. Bun answered 500 route-misconfigured for the same
+/// document; the control plane now never writes it, so that answer is no longer a state a gateway reaches.
 #[tokio::test]
-#[ignore = "parity: an operation with no {topic} is refused at compile and answers 503 in Rust (data-plane-rust/src/config.rs:1542-1543), where spec api-policy-controls/spec.md:311-318 and bun (data-plane/src/pipeline/upstream.ts:118-125) answer 500 route-misconfigured"]
-async fn an_operation_with_no_topic_is_the_routes_configuration_failing_500_not_the_callers_4xx() {
-    let (plane, backend, _) = estate(&[POLICIES]).await;
+async fn an_operation_with_no_topic_is_refused_by_the_gateway_and_never_reaches_the_proxy() {
+    let hooks = Arc::new(Hooks::default());
+    let backend = origin(&hooks).await;
+    // The contract the control plane would refuse at write: a second operation with nowhere to take its
+    // topic from, added to the kafka route beside its produce.
+    let mut plane = mutated_plane(POLICIES, backend.addr, |document| {
+        for route in document["routes"].as_array_mut().unwrap() {
+            if !route["basePath"]
+                .as_str()
+                .is_some_and(|base| base.ends_with("/kafka"))
+            {
+                continue;
+            }
+            route["operations"].as_array_mut().unwrap().push(json!({
+                "id": "produceSomewhere",
+                "method": "POST",
+                "schemaState": "ok",
+                "template": "/events",
+            }));
+        }
+    })
+    .await;
+    assert!(plane.poll().await.unwrap());
     let answer = produce(
         &plane,
         "kafka",
@@ -1506,12 +1566,6 @@ async fn an_operation_with_no_topic_is_the_routes_configuration_failing_500_not_
         r#"{"id":"x"}"#,
     )
     .await;
-    assert_eq!(answer.status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        answer
-            .header("content-type")
-            .is_some_and(|value| value.contains("application/problem+json"))
-    );
-    assert!(text(&answer).contains("{topic} path parameter"));
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(to(&backend, "kafka").is_empty());
 }

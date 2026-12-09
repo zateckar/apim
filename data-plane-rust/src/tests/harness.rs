@@ -144,6 +144,8 @@ struct FakeState {
     polls: Vec<Value>,
     /// Bundles served at `GET /api/gateway/artifacts/<digest>`, by digest. See `serve_artifact`.
     artifacts: HashMap<String, Bytes>,
+    /// Client identities served at `GET /api/gateway/certificates/<id>`, by id. See `serve_certificates`.
+    certificates: HashMap<String, Bytes>,
     /// The fleet quota aggregates every reply carries (`quotaAggregates`), set by
     /// [`FakeControl::serve_aggregates`].
     aggregates: Vec<Value>,
@@ -227,6 +229,17 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
     if let Some(digest) = request.uri().path().strip_prefix("/api/gateway/artifacts/") {
         let state = state.lock().unwrap();
         return match state.artifacts.get(digest) {
+            Some(bytes) => response(Status::OK, "application/json", bytes.clone()),
+            None => response(Status::NOT_FOUND, "application/json", "{}".into()),
+        };
+    }
+    if let Some(id) = request
+        .uri()
+        .path()
+        .strip_prefix("/api/gateway/certificates/")
+    {
+        let state = state.lock().unwrap();
+        return match state.certificates.get(id) {
             Some(bytes) => response(Status::OK, "application/json", bytes.clone()),
             None => response(Status::NOT_FOUND, "application/json", "{}".into()),
         };
@@ -1253,6 +1266,214 @@ impl FakeControl {
                     Bytes::from(text.as_str().expect("artifact text").to_owned()),
                 )
             })
+            .collect();
+    }
+}
+
+// --------------------------------------------------------------------------------------------------
+// TLS origins: an HTTPS origin the test makes, trusted by an anchor the test puts in the document. A
+// backend's client identity and its server verification are both decided by the gateway, so a test
+// that needs either needs a real chain, not a plain origin. Appended here like the rest of the plumbing.
+
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, SanType};
+use rustls::{
+    ServerConfig,
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+};
+use std::net::{IpAddr, Ipv4Addr};
+use tokio_rustls::TlsAcceptor;
+
+/// The placeholder for an HTTPS origin in a fixture (`test/fixtures.ts`, `FIXTURE_TLS_ORIGIN`).
+pub(crate) const FIXTURE_TLS_ORIGIN: &str = "https://127.0.0.1:1";
+
+/// A certificate authority a test makes for one run: the anchor a document carries to trust it, and
+/// the leaves it issues to the TLS origins the test serves.
+pub(crate) struct TestAuthority {
+    cert: rcgen::Certificate,
+    key: KeyPair,
+}
+
+impl TestAuthority {
+    pub(crate) fn new(name: &str) -> Self {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::new()).unwrap();
+        params.distinguished_name.push(DnType::CommonName, name);
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let cert = params.self_signed(&key).unwrap();
+        Self { cert, key }
+    }
+
+    /// The anchor a document carries for this authority, live for a day.
+    pub(crate) fn anchor(&self) -> Value {
+        self.anchor_until(time::OffsetDateTime::now_utc() + time::Duration::days(1))
+    }
+
+    /// The anchor, dropped by the gateway on its own clock once `expires` has passed.
+    pub(crate) fn anchor_until(&self, expires: time::OffsetDateTime) -> Value {
+        json!({
+            "thumbprint": format!("{:X}", Sha256::digest(self.cert.der().as_ref())),
+            "notAfter": expires.format(&time::format_description::well_known::Rfc3339).unwrap(),
+            "pem": self.cert.pem(),
+        })
+    }
+
+    /// A leaf for `names` issued by this authority, with the key a listener presents.
+    fn leaf(&self, names: Vec<SanType>) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::new()).unwrap();
+        params.subject_alt_names = names;
+        let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+        (
+            vec![cert.der().clone()],
+            PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+    }
+}
+
+/// A TLS listener on loopback whose leaf `authority` issued, answering `handler` as [`local_http`]
+/// does. The returned handle is the accept loop; abort it to stop serving.
+pub(crate) async fn tls_origin<F, Fut>(
+    authority: &TestAuthority,
+    handler: F,
+) -> (SocketAddr, tokio::task::JoinHandle<()>)
+where
+    F: Fn(Request<Incoming>, SocketAddr) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = Response<Body>> + Send + 'static,
+{
+    let (chain, key) = authority.leaf(vec![SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST))]);
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(chain, key)
+    .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((socket, peer)) = listener.accept().await {
+            let (acceptor, handler) = (acceptor.clone(), handler.clone());
+            tokio::spawn(async move {
+                let Ok(stream) = acceptor.accept(socket).await else {
+                    return;
+                };
+                let service = hyper::service::service_fn(move |request| {
+                    let reply = handler(request, peer);
+                    async { Ok::<_, Infallible>(reply.await) }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (address, server)
+}
+
+impl Backend {
+    /// [`Backend::start`] over HTTPS: the same recording, behind a TLS origin `authority` issued.
+    pub(crate) async fn start_tls(
+        authority: &TestAuthority,
+        answer: impl Fn(&Seen) -> Reply + Clone + Send + 'static,
+    ) -> Self {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (addr, server) = tls_origin(authority, {
+            let seen = seen.clone();
+            move |request: Request<Incoming>, _| {
+                let (seen, answer) = (seen.clone(), answer.clone());
+                async move {
+                    let (parts, mut incoming) = request.into_parts();
+                    let body = collect(&mut incoming, 8 << 20, true)
+                        .await
+                        .unwrap_or_default();
+                    let target = parts
+                        .uri
+                        .path_and_query()
+                        .map_or("/", |value| value.as_str())
+                        .to_owned();
+                    let entry = Seen {
+                        method: parts.method.to_string(),
+                        target,
+                        headers: parts.headers,
+                        body,
+                    };
+                    seen.lock().unwrap().push(entry.clone());
+                    let (delay, status, content_type, body) = answer(&entry);
+                    tokio::time::sleep(delay).await;
+                    response(status, content_type, body)
+                }
+            }
+        })
+        .await;
+        Self {
+            addr,
+            seen,
+            _server: server,
+        }
+    }
+}
+
+/// [`fixture`] for an HTTPS origin: the placeholder [`FIXTURE_TLS_ORIGIN`] becomes `origin`, the document
+/// trusts `authority` through an anchor it carries, and it is re-sealed so its digest is the new one.
+pub(crate) fn fixture_tls(text: &str, origin: SocketAddr, authority: &TestAuthority) -> Value {
+    let text = replace_origin(text, FIXTURE_TLS_ORIGIN, &format!("https://{origin}"));
+    let mut document: Value = serde_json::from_str(&text).expect("a fixture is JSON");
+    document["trustAnchors"]
+        .as_array_mut()
+        .expect("a fixture carries its trust anchors")
+        .push(authority.anchor());
+    sealed(document)
+}
+
+impl Plane {
+    /// [`Plane::start_configured`] over documents already loaded with [`fixture_tls`].
+    pub(crate) async fn start_documents(
+        documents: Vec<Value>,
+        configure: impl FnOnce(&mut Gateway),
+    ) -> Self {
+        let fake = FakeControl::start(documents.clone()).await;
+        let mut gateway = test_gateway("data-plane").build();
+        configure(&mut gateway);
+        let gateway = Arc::new(gateway);
+        let control = fake
+            .control("data-plane")
+            .with_client_certificates(!gateway.trusted_proxies.is_empty())
+            .with_status(gateway.poll.clone())
+            .with_counters(gateway.counters.clone());
+        let (address, listener) = listen(gateway.clone()).await;
+        Self {
+            gateway,
+            control: Some(control),
+            fake,
+            address,
+            documents,
+            _listener: listener,
+        }
+    }
+}
+
+/// [`fixture`] with the HTTPS placeholder pointed at a plain HTTP origin, and no anchor: the shape the
+/// control plane refuses to write when a client identity sits on it (`assertIdentityOverHttps`). It
+/// exists so a test can show what the gateway does with a document of that shape anyway.
+pub(crate) fn fixture_over_plain_http(text: &str, origin: SocketAddr) -> Value {
+    let text = replace_origin(text, FIXTURE_TLS_ORIGIN, &format!("http://{origin}"));
+    sealed(serde_json::from_str(&text).expect("a fixture is JSON"))
+}
+
+impl FakeControl {
+    /// The client identities this control plane serves at `GET /api/gateway/certificates/<id>`, by id, as
+    /// the object a fixture writes (`<name>_certificates.json`: each value is the response body the control
+    /// plane answers with, `{id, thumbprint, certPem, keyPem, chainPem?}`). A route's identity is fetched by
+    /// id, so a document that names one is refused with a 404 unless this is served. Replaces the map.
+    pub(crate) fn serve_certificates(&self, certificates: &Value) {
+        let mut state = self.state.lock().unwrap();
+        state.certificates = certificates
+            .as_object()
+            .expect("certificates are an object of id to identity")
+            .iter()
+            .map(|(id, identity)| (id.clone(), Bytes::from(identity.to_string())))
             .collect();
     }
 }

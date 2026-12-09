@@ -46,13 +46,13 @@ who may see a key, and what each side of the relationship is allowed to do to th
 
 #### Scenario: A control that starts a subscription is labelled
 
-- GIVEN any control that opens the subscribe dialog or the subscribe wizard, wherever it appears —
-  a subscription list, an API's workspace, the playground
+- GIVEN any control that starts a subscription, wherever it appears — a subscription list, an API's
+  workspace, the playground, the catalogue listing
 - WHEN it renders
 - THEN it SHALL be named for the thing being created, **New subscription**, and SHALL NOT name the
   API as the thing subscribed to
 - AND the reason SHALL be that "Subscribe to this API" states the one thing the model denies: the
-  subscription is held against a product, which is what the dialog then asks the reader to choose
+  subscription is held against a product, which is what the wizard then asks the reader to choose
 - AND a control that merely goes looking SHALL say what it will find — a product, not an API
 
 #### Scenario: A product is defined
@@ -108,9 +108,9 @@ who may see a key, and what each side of the relationship is allowed to do to th
   the state and the purpose
 - AND a primary key SHALL be minted, encrypted at rest, and never returned by this call
 
-#### Scenario: The same dialog is reached two ways
+#### Scenario: The wizard and the direct endpoint reach one function
 
-- GIVEN the Catalog's Subscribe dialog, which posts with the product in the path, and the direct
+- GIVEN the subscribe wizard, which posts with the product in the path, and the direct
   subscriptions endpoint
 - WHEN either is used
 - THEN both SHALL go through **one** function
@@ -121,9 +121,10 @@ who may see a key, and what each side of the relationship is allowed to do to th
 
 - GIVEN an API's workspace with its subscriptions panel showing
 - WHEN the reader wants access to that API
-- THEN the panel SHALL offer subscribing to it directly, both in its head and from its empty state
-- AND the offered products SHALL be the ones containing that API, so the API is never re-chosen
-- AND the panel SHALL re-read when the dialog closes, because the request lands as a row in it
+- THEN the panel SHALL offer **New subscription** directly, both in its head and from its empty
+  state, linking to the subscribe wizard for that API
+- AND the wizard SHALL offer the products containing that API, so the API is never re-chosen
+- AND the panel SHALL read its list again when it is shown, because the request lands as a row in it
 - AND the reason SHALL be that the answer to "how do I get a key for this" was a trip to the
   catalogue to search for the thing already on screen — including for the API's own publisher, who
   needs a subscription like anybody else to call it
@@ -459,6 +460,57 @@ who may see a key, and what each side of the relationship is allowed to do to th
 - AND a single subscribable product SHALL be stated without a redundant picker
 - AND purpose length SHALL gate submission
 
+### Requirement: There is one subscribe flow
+
+#### Scenario: Every control that starts a subscription opens the wizard
+
+- GIVEN any control that starts a subscription for a resource — the Subscriptions screen, an API's
+  subscriptions panel, the playground, the catalogue listing
+- WHEN it is activated
+- THEN it SHALL navigate to the subscribe wizard for that resource, carrying the environment the
+  reader is looking at as `environment`
+- AND it SHALL NOT open a dialog
+- AND the reason SHALL be that a second dialog had no environment choice, no limits and different
+  wording, so the same act was asked two ways and a reader who started it one way got a different
+  form from one who started it the other
+
+#### Scenario: A subscription is started with no resource chosen
+
+- GIVEN the Subscriptions screen, which lists the selected application's own subscriptions
+- WHEN the reader wants a new one
+- THEN the control SHALL go to the Catalog, labelled for what it will find — a product — and SHALL
+  NOT name an API
+- AND the reason SHALL be that the resource is what the reader has not yet chosen, so the Catalog is
+  where that choice is made
+
+#### Scenario: The wizard opens where the address asks
+
+- GIVEN an address carrying `environment` and `product`
+- WHEN the wizard opens
+- THEN the environment SHALL be preselected when it is one of the portal's environments, and the
+  session's environment otherwise
+- AND the product SHALL be preselected when it contains the resource, and the first product
+  otherwise
+- AND the choice SHALL be made once, at mount, so a later change of address does not move it
+
+#### Scenario: The submit button names the outcome
+
+- GIVEN the wizard's form, with the consuming application and the resource's publisher
+- WHEN the submit button renders
+- THEN it SHALL read **Subscribe** when the consuming application is the publisher, because the
+  subscription is granted at once
+- AND it SHALL read **Request access** otherwise, because the publisher decides
+- AND the reason SHALL be that a button reading "Subscribe" followed by a completion panel reading
+  "Request sent" told the reader the act had been done when it had only been asked for
+
+#### Scenario: A request is made
+
+- GIVEN a subscription request that has been created
+- WHEN the wizard shows its completion panel
+- THEN the line naming the consuming application SHALL NOT render, because the request is no longer
+  the reader's to change
+- AND the panel SHALL say who decides and what happens next
+
 ### Requirement: Subscribe from Catalog for the selected application
 
 #### Scenario: A Catalog subscription is started
@@ -466,10 +518,11 @@ who may see a key, and what each side of the relationship is allowed to do to th
 - GIVEN an application selected in the main menu that the user may act for
 - WHEN the user subscribes from Catalog
 - THEN the form SHALL use that application automatically and display its name
-- AND one form SHALL show the environment choices and purpose field with a Subscribe action, without wizard steps
+- AND one form SHALL show the environment choices and purpose field with a submit action labelled
+  **Subscribe** or **Request access** as the outcome requires, without wizard steps
 - AND the environment SHALL default to the current session environment, with unpublished environments disabled and submission blocked until a live environment is selected
 - AND the environment choice SHALL be the portal's segmented control, each disabled environment
-  carrying its reason as a line on the screen, and the reason the Subscribe action is disabled
+  carrying its reason as a line on the screen, and the reason the submit action is disabled
   SHALL be written beside it
 - AND the page title SHALL read "New subscription for <resource>" once the resource has loaded
 - AND a product picker SHALL appear only when there is more than one product

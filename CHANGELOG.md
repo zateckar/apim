@@ -42,6 +42,9 @@ Removed:
 
 Changed:
 
+- **New subscription** opens the one subscribe form everywhere, with the environment you are looking at
+  already chosen. Its button reads **Request access** when the publisher must approve, and **Subscribe**
+  when your own application owns the product.
 - A rule, precondition or authentication unit that names the hop's own framing or encoding header
   is refused when it is saved, not when the configuration reaches a gateway.
 - A passthrough combination the gateway cannot serve is refused when it is saved.

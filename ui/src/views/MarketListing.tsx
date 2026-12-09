@@ -231,8 +231,6 @@ function TryIt({ item, meta }: { item: MarketListingDetail; meta: Meta }) {
           <EnvironmentPicker chain={live} value={environment} onChange={setEnvironment} />
         </div>
       )}
-      {/* No `onSubscribe`: without it the panel offers a link to the wizard, and a control that
-          navigates is a link rather than a button. */}
       <PlaygroundPanel resourceId={item.id} environment={environment} />
     </>
   );

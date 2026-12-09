@@ -22,11 +22,17 @@ import {
   usePageTitle,
 } from "../components";
 import { perPeriod } from "./SubscriptionView";
+import { subscribeAsk, subscribeOutcome } from "../lib/subscribe";
 
 /**
  * The shell supplies the consumer application (api-subscription-management, "Subscribe from
  * Catalog for the selected application"). Environment and purpose fit in one form.
  * Limits come from the effective policy so consumers see what they are agreeing to.
+ *
+ * This is the only subscribe flow (api-subscription-management, "There is one subscribe flow"): the
+ * Subscriptions screen, an API's workspace and the playground all link here, and the address says
+ * which environment and product to open on. It is read once, at mount, so a later change of the
+ * address does not move a choice the reader has already made.
  */
 export function SubscribeWizard({ resourceId, session }: { resourceId: string; session: Session }) {
   const listing = useAsync(() => api.get<MarketListingDetail>(`/api/catalog/${resourceId}`), [resourceId]);
@@ -38,6 +44,7 @@ export function SubscribeWizard({ resourceId, session }: { resourceId: string; s
   usePageTitle(listing.data ? `New subscription for ${listing.data.title}` : null);
 
   const [done, setDone] = useState<{ id: string; state: string; warnings: string[]; environment: string } | null>(null);
+  const [ask] = useState(() => subscribeAsk(window.location.search, session.meta.chain));
 
   if (listing.error) return <Notice kind="error">{listing.error}</Notice>;
   if (!listing.data) return <Skeleton rows={6} />;
@@ -64,10 +71,14 @@ export function SubscribeWizard({ resourceId, session }: { resourceId: string; s
 
   return (
     <>
-      <p className="muted">
-        Subscribing as <strong>{application.name}</strong> to a product containing{" "}
-        <Link to={`/catalog/${resourceId}`}>{api_.title} {api_.apiVersion}</Link>.
-      </p>
+      {/* Said until the request is made, and not after: once it is, the completion panel says who
+          decides, and "Subscribing as" would repeat an act that has already happened. */}
+      {!done && (
+        <p className="muted">
+          Subscribing as <strong>{application.name}</strong> to a product containing{" "}
+          <Link to={`/catalog/${resourceId}`}>{api_.title} {api_.apiVersion}</Link>.
+        </p>
+      )}
 
       {done ? (
         <Requested
@@ -84,6 +95,7 @@ export function SubscribeWizard({ resourceId, session }: { resourceId: string; s
           session={session}
           listing={api_}
           application={application}
+          ask={ask}
           onSubscribed={(id, state, warnings, environment) => setDone({ id, state, warnings, environment })}
         />
       )}
@@ -96,18 +108,24 @@ function SubscriptionForm({
   session,
   listing: api_,
   application,
+  ask,
   onSubscribed,
 }: {
   resourceId: string;
   session: Session;
   listing: MarketListingDetail;
   application: Pick<Application, "id" | "name">;
+  ask: { environment?: string; product?: string };
   onSubscribed: (id: string, state: string, warnings: string[], environment: string) => void;
 }) {
-  const [environment, setEnvironment] = useState(session.environment);
-  const [productId, setProductId] = useState("");
+  const [environment, setEnvironment] = useState(ask.environment ?? session.environment);
+  const [productId, setProductId] = useState(ask.product ?? "");
   const live = api_.endpoints.filter((endpoint) => endpoint.live).map((endpoint) => endpoint.environment);
   const product = api_.products.find((product) => product.id === productId) ?? api_.products[0]!;
+  // The label names the outcome the server will reach, so "Request access" is never followed by a
+  // grant and "Subscribe" never by a wait (api-subscription-management, "Approve access, except to
+  // your own product"). The completion panel says the same thing afterwards.
+  const outcome = subscribeOutcome(application.id, api_.applicationId);
 
   // The publisher reads this before deciding, and it is the only thing on the approval request that
   // is not a machine-generated id. The server requires 3–500 characters (api-subscription-management,
@@ -259,7 +277,7 @@ function SubscriptionForm({
               });
             }}
           >
-            Subscribe
+            {outcome.submit}
           </button>
           {blocked && <span className="action-reason">{blocked}</span>}
         </div>

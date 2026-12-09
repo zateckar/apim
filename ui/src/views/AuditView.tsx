@@ -1,8 +1,9 @@
 import { api } from "../api";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Refresh } from "../portal/icons";
-import { Panel, Link, Notice, Skeleton, EmptyState, StatusChip, TextField, useAsync } from "../components";
+import { Panel, Link, Notice, Skeleton, EmptyState, StatusChip, TextField, describe } from "../components";
 import { formatDateTime } from "../lib/datetime";
+import { auditActionLabel } from "../lib/audit-actions";
 import { auditOutcomeChip } from "../lib/status";
 
 interface AuditRow {
@@ -19,10 +20,27 @@ interface AuditRow {
   detail: string | null;
 }
 
-/** How many the control plane is asked for, and what the search is stated to cover. */
-const LOADED = 200;
-/** How many rows are drawn at a time. Two hundred rows of a wide table is a page nobody scans. */
+interface AuditPage {
+  items: AuditRow[];
+  nextCursor: string | null;
+}
+
+/** How many rows one request asks for, and how many a "Load more" adds. */
 export const PAGE = 50;
+
+/**
+ * What the filter bar holds. Every field is text, because that is what an input gives back; the
+ * server does the reading of a date or a code, and says so in a 400 when it cannot.
+ */
+export interface AuditFilters {
+  action: string;
+  actor: string;
+  from: string;
+  to: string;
+  text: string;
+}
+
+const NO_FILTERS: AuditFilters = { action: "", actor: "", from: "", to: "", text: "" };
 
 /**
  * Where a subject can be looked at, from the `kind:id` the audit row stores. Only the kinds with a
@@ -46,54 +64,181 @@ export function subjectHref(subject: string): string | null {
   }
 }
 
-/** The loaded rows a search keeps: names as well as the ids, since the names are what is shown. */
-export function matchAudit(rows: AuditRow[], query: string): AuditRow[] {
-  const wanted = query.trim().toLowerCase();
-  if (!wanted) return rows;
-  return rows.filter((row) =>
-    [row.actor, row.actorName, row.action, row.subject, row.subjectName, row.outcome]
-      .filter(Boolean)
-      .join(" ")
-      .toLowerCase()
-      .includes(wanted),
-  );
+/**
+ * The query string the list and the export share. A blank field is left out, so the server is asked
+ * only what was typed, and a date the person has not finished typing is not sent as a half-date.
+ */
+export function auditQuery(filters: AuditFilters): URLSearchParams {
+  const params = new URLSearchParams();
+  const fields: Array<[string, string]> = [
+    ["action", filters.action],
+    ["actor", filters.actor],
+    ["from", filters.from],
+    ["to", filters.to],
+    ["q", filters.text],
+  ];
+  for (const [name, value] of fields) {
+    const trimmed = value.trim();
+    if (trimmed) params.set(name, trimmed);
+  }
+  return params;
+}
+
+function isFiltered(filters: AuditFilters): boolean {
+  return Object.values(filters).some((value) => value.trim() !== "");
+}
+
+/**
+ * The value as it stood `ms` after it last changed. A search is sent once the typing pauses rather
+ * than once per letter, and the screen keeps showing the last answer until the new one arrives.
+ */
+function useSettled<T>(value: T, ms: number): T {
+  const [settled, setSettled] = useState(value);
+  useEffect(() => {
+    const timer = setTimeout(() => setSettled(value), ms);
+    return () => clearTimeout(timer);
+  }, [value, ms]);
+  return settled;
 }
 
 export function AuditView() {
-  const audit = useAsync(() => api.get<{ items: AuditRow[] }>(`/api/audit?limit=${LOADED}`), []);
-  const [query, setQuery] = useState("");
-  const [shown, setShown] = useState(PAGE);
-  const loaded = audit.data?.items ?? [];
-  const rows = matchAudit(loaded, query);
-  const visible = rows.slice(0, shown);
+  const [filters, setFilters] = useState<AuditFilters>(NO_FILTERS);
+  const settled = useSettled(filters, 300);
+  const [items, setItems] = useState<AuditRow[]>([]);
+  const [next, setNext] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [moreError, setMoreError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [refreshes, setRefreshes] = useState(0);
+  // Each first page starts a new generation. An answer from an earlier one, for a search the person
+  // has since changed, is dropped rather than drawn under the filters now shown.
+  const generation = useRef(0);
+  const filtered = isFiltered(settled);
+
+  useEffect(() => {
+    const id = ++generation.current;
+    setItems([]);
+    setNext(null);
+    setError(null);
+    setMoreError(null);
+    setLoading(true);
+    const params = auditQuery(settled);
+    params.set("limit", String(PAGE));
+    api
+      .get<AuditPage>(`/api/audit?${params}`)
+      .then((page) => {
+        if (id !== generation.current) return;
+        setItems(page.items);
+        setNext(page.nextCursor);
+      })
+      .catch((err) => {
+        if (id === generation.current) setError(describe(err));
+      })
+      .finally(() => {
+        if (id === generation.current) setLoading(false);
+      });
+  }, [settled, refreshes]);
+
+  function loadMore() {
+    if (!next) return;
+    const id = generation.current;
+    const params = auditQuery(settled);
+    params.set("limit", String(PAGE));
+    params.set("cursor", next);
+    setLoadingMore(true);
+    setMoreError(null);
+    api
+      .get<AuditPage>(`/api/audit?${params}`)
+      .then((page) => {
+        if (id !== generation.current) return;
+        setItems((rows) => [...rows, ...page.items]);
+        setNext(page.nextCursor);
+      })
+      .catch((err) => {
+        if (id === generation.current) setMoreError(describe(err));
+      })
+      .finally(() => {
+        if (id === generation.current) setLoadingMore(false);
+      });
+  }
+
+  async function exportCsv() {
+    setExporting(true);
+    setExportError(null);
+    try {
+      const text = await api.getText(`/api/audit/export?${auditQuery(settled)}`);
+      // A byte-order mark first, so a spreadsheet reads the names in the file as UTF-8 and not as
+      // the local code page.
+      const url = URL.createObjectURL(new Blob(["\uFEFF", text], { type: "text/csv;charset=utf-8" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `audit-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setExportError(describe(err));
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  const set = (field: keyof AuditFilters) => (value: string) =>
+    setFilters((current) => ({ ...current, [field]: value }));
 
   return (
     <>
       <div className="directory-toolbar audit-toolbar">
         <TextField
-          label="Search recent events"
-          value={query}
-          onChange={(next) => {
-            setQuery(next);
-            // A new search starts at its own first page, not wherever the last one was scrolled to.
-            setShown(PAGE);
-          }}
-          placeholder="Actor, action, subject or outcome"
+          label="Search events"
+          value={filters.text}
+          onChange={set("text")}
+          placeholder="Actor, action, subject, outcome or a name"
         />
+        <TextField
+          label="Action"
+          value={filters.action}
+          onChange={set("action")}
+          placeholder="resource.create, or resource. for all of them"
+        />
+        <TextField label="Actor" value={filters.actor} onChange={set("actor")} placeholder="User id" />
+        <TextField label="From" type="date" value={filters.from} onChange={set("from")} />
+        <TextField label="To" type="date" value={filters.to} onChange={set("to")} />
+        {filtered && (
+          <button type="button" className="btn" onClick={() => setFilters(NO_FILTERS)}>Clear filters</button>
+        )}
+        <button type="button" className="btn" onClick={() => setRefreshes((n) => n + 1)}><Refresh /> Refresh events</button>
+      </div>
+      <div className="native-actions">
         <span className="muted small">
-          {query.trim() ? `${rows.length} matching of ` : ""}the latest {loaded.length} events · search covers at most {LOADED}
+          {filtered ? "Filters search the whole audit log." : "Showing the whole audit log, newest first."}
         </span>
-        <button type="button" className="btn" onClick={audit.reload}><Refresh /> Refresh events</button>
+        <button type="button" className="btn sm" onClick={exportCsv} disabled={exporting}>
+          {exporting ? "Exporting…" : "Export CSV"}
+        </button>
       </div>
       {/* The failure is said once, here; the table is not drawn under it, so nothing claims the
           audit is empty when it could not be read (`platform-administration`, *Directory or audit
           reads fail*). */}
-      <Notice kind="error">{audit.error}</Notice>
-      {!audit.error && (
+      <Notice kind="error">{error}</Notice>
+      <Notice kind="error">{exportError}</Notice>
+      {!error && (
         <Panel>
-          {audit.loading && !audit.data ? <Skeleton rows={5} /> : loaded.length === 0 ? (
-            <EmptyState title="No audit events yet" detail="Sign-ins and changes to the platform appear here." action={<button type="button" className="btn sm" onClick={audit.reload}>Refresh events</button>} />
-          ) : rows.length === 0 ? <EmptyState title="No matching events" detail={`Search covers the latest ${LOADED} events loaded here.`} action={<button type="button" className="btn" onClick={() => setQuery("")}>Clear search</button>} /> : (
+          {loading && items.length === 0 ? <Skeleton rows={5} /> : items.length === 0 ? (
+            filtered ? (
+              <EmptyState
+                title="No matching events"
+                detail="The filters search the whole audit log, not only the latest events."
+                action={<button type="button" className="btn" onClick={() => setFilters(NO_FILTERS)}>Clear filters</button>}
+              />
+            ) : (
+              <EmptyState title="No audit events yet" detail="Sign-ins and changes to the platform appear here." action={<button type="button" className="btn sm" onClick={() => setRefreshes((n) => n + 1)}>Refresh events</button>} />
+            )
+          ) : (
             <>
               <table>
                 <thead>
@@ -107,21 +252,23 @@ export function AuditView() {
                   </tr>
                 </thead>
                 <tbody>
-                  {visible.map((row) => (
+                  {items.map((row) => (
                     <AuditLine key={row.id} row={row} />
                   ))}
                 </tbody>
               </table>
               <div className="native-actions">
                 <span className="muted small">
-                  Showing {visible.length} of {rows.length}
+                  Showing {items.length} event{items.length === 1 ? "" : "s"}
+                  {next ? ", with more to load" : ""}
                 </span>
-                {visible.length < rows.length && (
-                  <button type="button" className="btn sm" onClick={() => setShown(shown + PAGE)}>
-                    Show {Math.min(PAGE, rows.length - visible.length)} more
+                {next && (
+                  <button type="button" className="btn sm" onClick={loadMore} disabled={loadingMore}>
+                    {loadingMore ? "Loading…" : "Load more"}
                   </button>
                 )}
               </div>
+              <Notice kind="error">{moreError}</Notice>
             </>
           )}
         </Panel>
@@ -131,8 +278,8 @@ export function AuditView() {
 }
 
 /**
- * One event. The name is what a person reads and the id is what they search the logs for, so both
- * are here — the name first, the id beneath it in the monospace secondary line `[P2-03]`.
+ * One event. The action is said in words, with its code beneath it in the monospace secondary line,
+ * the same pairing as the actor and the subject: a person reads the name and a search uses the code.
  */
 function AuditLine({ row }: { row: AuditRow }) {
   const actorNamed = row.actorName && row.actorName !== row.actor;
@@ -151,7 +298,10 @@ function AuditLine({ row }: { row: AuditRow }) {
           <span className="mono">{row.actor}</span>
         )}
       </td>
-      <td className="mono">{row.action}</td>
+      <td>
+        <span>{auditActionLabel(row.action)}</span>
+        <div className="mono small muted">{row.action}</div>
+      </td>
       <td>
         {row.subjectName ? (
           <>

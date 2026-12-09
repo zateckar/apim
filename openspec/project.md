@@ -378,7 +378,7 @@ defines — see *Policy Vocabulary* and `api-policy-controls`.
 | GET | `/api/dashboard` | ses |
 | GET | `/api/operations` · `/api/operations/:id` | ses |
 | GET | `/api/jobs/:id` | ses |
-| GET | `/api/audit` | ses |
+| GET | `/api/audit` · `/api/audit/export` | ses (admin) |
 | GET | `/api/logs` · `/api/logs/histogram` | ses |
 | GET · POST | `/api/logs/body-capture` | ses |
 | DELETE | `/api/logs/body-capture/:id` | ses |
@@ -947,6 +947,7 @@ Two constants bound what a line may contain:
 |---|---|---|
 | `MAX_LOGGED_BODY_BYTES` | 8 KiB | `shared/config-doc.ts` — the cap the gateway enforces on a captured body and the portal quotes when a window is opened |
 | `MAX_BODY_CAPTURE_MINUTES` | 60 | `control-plane/src/api/logs.ts` — the longest window the portal will open, refused rather than clamped past it |
+| `AUDIT_EXPORT_MAX_ROWS` | 5000 | `control-plane/src/audit.ts` — the most events one audit CSV export will hold; a filter that matches more is refused, not truncated |
 
 ## Environment Variables
 

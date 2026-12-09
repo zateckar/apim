@@ -314,17 +314,49 @@ screen explains something about their own APIs.
 
 - GIVEN recorded audit events
 - WHEN Audit is opened
-- THEN it SHALL load the latest 200 events with date and time, actor, action, subject and outcome
-- AND it SHALL draw them 50 at a time, saying how many of the loaded or matching events are shown,
-  with a Show more action while any remain
+- THEN it SHALL show the newest events first, with date and time, actor, action, subject and outcome
+- AND it SHALL request them 50 at a time and offer Load more while the log holds older events, saying how many are shown
 - AND the actor and the subject SHALL be shown by name where the control plane can name them — a
   person, an API, an application, a product — linked to their screen where they have one, with the
   stored id beneath in monospace; a subject with no name SHALL be shown as stored
+- AND the action SHALL be shown in words, with its code beneath in monospace; a code the screen does
+  not name SHALL be shown in words made from the code itself
 - AND the outcome SHALL be a status chip in words: Succeeded, Refused, Failed
 - AND each nonempty detail SHALL be available through a View details disclosure rather than expanded JSON in every row
 - AND loading SHALL show a skeleton, and an empty audit SHALL offer Refresh events
-- AND a search control SHALL filter the loaded events by actor, action, subject and outcome — names as well as ids — state that it searches at most the latest 200 events, and offer Clear search when nothing matches
 - AND Refresh events SHALL remain available above a populated table
+
+#### Scenario: The audit is filtered on the server
+
+- GIVEN an administrator filtering the audit
+- WHEN they set an action, an actor, a date range or a search
+- THEN the filter SHALL be applied by the control plane over the whole log, not over the events already loaded
+- AND an action SHALL match its code exactly, or every code under a prefix when it ends in a dot (`subscription.`)
+- AND an actor SHALL match a principal id, and a subject SHALL match a stored `kind:id` exactly
+- AND a date range SHALL be inclusive at both ends, a bare date standing for the whole of that day in UTC
+- AND a search SHALL match, without regard to case, the action, the actor, the subject, the outcome, and
+  the display names of the actor and of the subject — and its wildcard characters SHALL be searched for, not obeyed
+- AND a filter the control plane cannot read SHALL be refused with `400` naming the parameter
+- AND when no filter is set, the screen SHALL say it is showing the whole log
+- AND a search with no matches SHALL say so and offer Clear filters
+
+#### Scenario: The audit is paged without drifting
+
+- GIVEN a reader paging through the audit
+- WHEN a page is requested with the `nextCursor` of the one before
+- THEN the page SHALL be the events strictly older than the last one already returned
+- AND an event recorded while the reader pages SHALL NOT repeat or shift an event they have not yet seen
+- AND events that share a timestamp SHALL each appear once
+- AND the reason SHALL be that the audit is written constantly, so an offset would repeat or skip events as new ones arrive
+
+#### Scenario: The audit is exported
+
+- GIVEN an administrator with filters set
+- WHEN Export CSV is chosen
+- THEN the file SHALL hold every event the filters match, newest first, with the same columns the screen shows, the names beside the ids
+- AND a cell that a spreadsheet would read as a formula SHALL be written as text
+- AND when the filters match more than 5000 events the export SHALL be refused with `400` and SHALL NOT be cut short, and the screen SHALL say so rather than offer a partial file
+- AND the export SHALL be administrator-only, enforced by the control plane on every request
 
 ### Requirement: Check directory and gateway drafts before submission
 

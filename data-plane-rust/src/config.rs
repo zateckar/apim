@@ -30,7 +30,7 @@ use hyper::{
     HeaderMap, Method, Request, StatusCode, Uri,
     header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue},
 };
-use serde::{Deserialize, de::IgnoredAny};
+use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
@@ -113,9 +113,9 @@ pub struct Settings {
 
 impl Settings {
     /// The settings this gateway enforces, under the names the fleet gives them
-    /// (`shared/gateway-settings.ts`), for `/healthz`. A setting this build does not enforce is
-    /// left out rather than reported as in force: `validateQueueDepth` and `artifactCacheMaxBytes`
-    /// have no Rust counterpart yet (openspec data-plane-gateway, Gateway settings in force).
+    /// (`shared/gateway-settings.ts`), for `/healthz`. Every key the document's `settings` block
+    /// carries is in force here: the two the Bun gateway alone enforced were removed from the
+    /// table, so none is left out (openspec gateway-settings, "An instance reports what it is enforcing").
     pub fn in_force(&self) -> Value {
         json!({
             "maxConcurrentRequests": self.max_concurrent_requests,
@@ -475,15 +475,6 @@ struct OperationValidation {
     sample: Option<Sampling>,
     #[serde(default, rename = "downgradeReason")]
     _downgrade_reason: Option<String>,
-    // Accepted by shared/policy.ts and carried on the wire, and read by neither gateway: the route's
-    // `validate` ignores them too. They are named here so the operation is not refused for a key
-    // every other validate unit may carry (see the spec's "Operation validation carries no-op keys").
-    #[serde(default, rename = "maxConcurrent")]
-    _max_concurrent: Option<IgnoredAny>,
-    #[serde(default, rename = "onSaturated")]
-    _on_saturated: Option<IgnoredAny>,
-    #[serde(default, rename = "logEvents")]
-    _log_events: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]

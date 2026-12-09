@@ -68,10 +68,8 @@ export interface GatewaySettings {
   maxBodyBytes: number;
   blockingBufferBudgetBytes: number;
   validatePoolSize: number;
-  validateQueueDepth: number;
   responseCacheMaxEntries: number;
   responseCacheMaxBytes: number;
-  artifactCacheMaxBytes: number;
   jwksMinRefetchSec: number;
   telemetry: boolean;
   telemetryMaxSeries: number;
@@ -145,15 +143,6 @@ export const GATEWAY_SETTING_DEFS: {
     label: "Validation pool",
     purpose: "Warning-mode validation samples processed at once, off the request path.",
   },
-  validateQueueDepth: {
-    env: "VALIDATE_QUEUE_DEPTH",
-    kind: "count",
-    default: 256,
-    min: 1,
-    max: 100_000,
-    label: "Validation queue",
-    purpose: "Samples waiting for the pool. Past it a sample is counted as dropped, not held.",
-  },
   responseCacheMaxEntries: {
     env: "RESPONSE_CACHE_MAX_ENTRIES",
     kind: "count",
@@ -173,17 +162,6 @@ export const GATEWAY_SETTING_DEFS: {
     max: 8192 * MIB,
     label: "Response cache size",
     purpose: "Bytes the response cache may hold, whichever ceiling is reached first.",
-  },
-  artifactCacheMaxBytes: {
-    env: "ARTIFACT_CACHE_MAX_BYTES",
-    kind: "bytes",
-    default: 512 * MIB,
-    min: MIB,
-    max: 8192 * MIB,
-    label: "Artifact cache size",
-    purpose:
-      "Disk for compiled validators and backend client certificates. Too small for the estate's " +
-      "schemas and activation stalls, so the fleet view names it when it does.",
   },
   jwksMinRefetchSec: {
     env: "JWKS_MIN_REFETCH_SEC",

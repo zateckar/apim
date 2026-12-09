@@ -951,16 +951,20 @@ async fn passthrough_combinations_follow_what_the_gateway_runs() {
 }
 
 #[tokio::test]
-async fn operation_validate_carries_the_no_op_keys_without_refusing_the_operation() {
+async fn operation_validate_with_a_removed_key_refuses_that_operation_only() {
+    // maxConcurrent, onSaturated and logEvents were removed from the vocabulary: no gateway read
+    // them, and the control plane no longer writes them, so one arriving is refused, not skipped.
+    // The refusal is the operation's own: its sibling operation on the same API is still served.
     let backend = echo_backend().await;
     let snapshot = compile(vec![
         json!({"kind":"rest","host":"*","basePath":"/scoped","lifecycle":"active",
         "policy":{
             "validate":json_validation(),
-            "operations[\"read\"].validate":{"maxConcurrent":4,"onSaturated":"skip",
-                "logEvents":{"includeBodyExcerptBytes":0}}},
+            "operations[\"read\"].validate":{"maxConcurrent":4}},
         "backend":{"pool":[{"url":format!("http://{backend}/backend")}],"tls":{"mode":"verify"}},
-        "operations":[{"id":"read","method":"GET","template":"/x","schemaState":"no-schema"}],
+        "operations":[
+            {"id":"read","method":"GET","template":"/x","schemaState":"no-schema"},
+            {"id":"other","method":"GET","template":"/y","schemaState":"no-schema"}],
         "artifacts":[]}),
     ])
     .await;
@@ -971,13 +975,18 @@ async fn operation_validate_carries_the_no_op_keys_without_refusing_the_operatio
         .as_ref()
         .ok()
         .unwrap();
-    let operation = rules
+    let refused = rules
         .operation(&hyper::Method::GET, "/x")
         .expect("the declared operation");
+    let reason = format!("{:?}", refused.rules.as_ref().err());
     assert!(
-        operation.rules.is_ok(),
-        "the operation is served, not refused"
+        reason.contains("unsupported operation validation policy"),
+        "{reason}"
     );
+    let served = rules
+        .operation(&hyper::Method::GET, "/y")
+        .expect("the sibling operation");
+    assert!(served.rules.is_ok(), "the API's other operation is served");
 }
 
 #[test]
@@ -1747,16 +1756,29 @@ async fn gateway_serving(settings: Value, mut route: Value) -> SocketAddr {
 #[test]
 fn a_retired_setting_in_the_environment_refuses_to_start() {
     let refused = crate::assert_no_retired_settings(|name| {
-        (name == "VALIDATE_QUEUE_DEPTH").then(|| "4".to_owned())
+        (name == "VALIDATE_POOL_SIZE").then(|| "4".to_owned())
     })
     .unwrap_err()
     .to_string();
     assert!(
-        refused.contains("VALIDATE_QUEUE_DEPTH is now the \"validateQueueDepth\" gateway setting"),
+        refused.contains("VALIDATE_POOL_SIZE is now the \"validatePoolSize\" gateway setting"),
         "{refused}"
     );
     assert!(crate::assert_no_retired_settings(|_| Some(String::new())).is_ok());
     assert!(crate::assert_no_retired_settings(|_| None).is_ok());
+}
+
+#[test]
+fn a_removed_setting_in_the_environment_refuses_to_start() {
+    // Removed outright rather than moved to the portal: nothing reads these any longer, so the
+    // refusal says so instead of naming a replacement.
+    for name in ["VALIDATE_QUEUE_DEPTH", "ARTIFACT_CACHE_MAX_BYTES"] {
+        let refused =
+            crate::assert_no_retired_settings(|set| (set == name).then(|| "1".to_owned()))
+                .unwrap_err()
+                .to_string();
+        assert!(refused.contains(&format!("{name} is removed")), "{refused}");
+    }
 }
 
 #[test]

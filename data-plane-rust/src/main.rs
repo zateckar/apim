@@ -701,13 +701,16 @@ impl IngressPeer {
         }
     }
 
+    /// The client's address, canonical as `effectiveClientIp` (shared/net.ts) makes it: a dual-stack
+    /// listener's `::ffff:a.b.c.d` is the IPv4 address it stands for, in the log, the allowlist and the
+    /// rate-limit keys alike.
     fn client_ip(self, headers: &HeaderMap, proxies: &[ipnet::IpNet]) -> IpAddr {
         let fallback = match self {
             Self::Unix => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            Self::Tcp(ip) => ip,
+            Self::Tcp(ip) => ip.to_canonical(),
         };
         if self.trusted(proxies) {
-            policies::forwarded_client_ip(fallback, headers, proxies)
+            policies::forwarded_client_ip(fallback, headers, proxies).to_canonical()
         } else {
             fallback
         }
@@ -1129,15 +1132,39 @@ impl Gateway {
         };
         observed.route(&route.log);
         observed.redact_key(&ingress_uri, route.log.query_key.as_deref());
+        // Built before the ceilings, so a refusal at either is in the route's own error format.
+        let mut errors = rpc::Errors {
+            format: route.error_format,
+            request_id: id.to_str().unwrap_or_default(),
+            id: Value::Null,
+        };
+        let concurrency = route
+            .rules
+            .as_ref()
+            .ok()
+            .and_then(|rules| rules.admission.concurrency.as_ref());
         let Some(flight) = Charge::new(&self.in_flight, 1, config.settings.max_concurrent_requests)
         else {
+            // Bun's gate checks the route's own ceiling before the instance's (concurrency.ts,
+            // `tryAcquire`): a full route on a full instance is named as the route, which is the
+            // statement about that backend, not about the whole gateway.
+            if let Some(gate) = concurrency.filter(|gate| gate.counter.load(Relaxed) >= gate.limit)
+            {
+                observed.outcome("route-saturated");
+                return shed_route(&errors, gate);
+            }
             observed.outcome("instance-saturated");
-            return problem_with(
+            let mut reply = errors.detail_with(
                 Status::SERVICE_UNAVAILABLE,
                 "this gateway instance is at its concurrent-request ceiling; the request was shed rather than queued",
-                request_id,
                 json!({"maxInFlight": config.settings.max_concurrent_requests, "scope": "instance"}),
             );
+            // proxy.ts: the route's own Retry-After when the route has a unit, and one second when not.
+            let retry_after = concurrency.map_or(HeaderValue::from_static("1"), |gate| {
+                gate.retry_after.clone()
+            });
+            reply.headers_mut().insert(header::RETRY_AFTER, retry_after);
+            return reply;
         };
         // `/healthz`'s peakInFlight: the high-water mark, read where a request takes its slot.
         self.peak_in_flight
@@ -1148,11 +1175,6 @@ impl Gateway {
                 policy_headers.insert("sunset", sunset.clone());
             }
         }
-        let mut errors = rpc::Errors {
-            format: route.error_format,
-            request_id: id.to_str().unwrap_or_default(),
-            id: Value::Null,
-        };
         let Ok(rules) = &route.rules else {
             return errors.problem(
                 Status::SERVICE_UNAVAILABLE,
@@ -1357,10 +1379,12 @@ impl Gateway {
         let budget = config.settings.blocking_buffer_budget_bytes;
         let optimized = self.optimized;
         let op = if let Some(kind) = rules.rpc {
-            if suffix != "/" {
-                return errors.problem(Status::NOT_FOUND, "RPC endpoint not found");
-            }
             if request.method() == hyper::Method::POST {
+                // A body posted under a sub-path is not an RPC endpoint; any other method is answered by
+                // the method's own refusal below, whatever the path (operation.ts).
+                if suffix != "/" {
+                    return errors.problem(Status::NOT_FOUND, "RPC endpoint not found");
+                }
                 if !matches!(encoding(request.headers()), Some(ContentEncoding::Identity)) {
                     return errors
                         .problem(Status::BAD_REQUEST, "Unsupported request content encoding");
@@ -1381,11 +1405,7 @@ impl Gateway {
                     .await
                 else {
                     self.bytes.reject(body_admission::Reservation::Request);
-                    observed.outcome("validate-budget");
-                    return errors.problem(
-                        Status::SERVICE_UNAVAILABLE,
-                        "Gateway validation buffer limit",
-                    );
+                    return body_budget_shed(&errors, observed);
                 };
                 let body = match tokio::time::timeout_at(
                     body_deadline,
@@ -1430,31 +1450,58 @@ impl Gateway {
                     Err(message) => return errors.rpc(Status::BAD_REQUEST, -32600, message),
                 };
                 errors.id = call.id;
+                // Bun's order (operation.ts): an undeclared method is named before a stream is refused.
+                let Some(found) = rules.rpc_operation(&call.selector) else {
+                    observed.outcome("rpc-unknown-method");
+                    return errors.problem(
+                        Status::NOT_FOUND,
+                        &format!(
+                            "\"{}\" is not an operation this API declares",
+                            call.selector
+                        ),
+                    );
+                };
                 if kind.is_stream_method(&call.selector)
                     && rules.streams.is_none_or(|stream| !stream.sse)
                 {
+                    observed.outcome("rpc-unknown-method");
                     return errors.problem(
                         Status::SERVICE_UNAVAILABLE,
-                        "Streaming is not enabled for this route",
+                        "streaming is not enabled for this route",
                     );
                 }
                 rpc_body = Some(Bytes::from_owner(ChargedBytes {
                     bytes: body,
                     _charge: charge,
                 }));
-                rules.rpc_operation(&call.selector)
+                Some(found)
             } else if kind == rpc::Kind::Mcp
                 && matches!(
                     *request.method(),
                     hyper::Method::GET | hyper::Method::DELETE
                 )
+                && suffix == "/"
                 && let Some(session) = rules.rpc_session.as_ref()
             {
                 Some(session)
             } else {
-                // Stateless: the server offers no stream to GET and no session to DELETE, and says so.
-                let mut reply =
-                    errors.problem(Status::METHOD_NOT_ALLOWED, "This RPC route accepts POST");
+                // Stateless: the server offers no stream to GET and no session to DELETE, and says so
+                // in Bun's words (operation.ts): the stream and the session end need `passthrough.sse`.
+                observed.outcome("no-route");
+                let message = if kind == rpc::Kind::Mcp
+                    && matches!(
+                        *request.method(),
+                        hyper::Method::GET | hyper::Method::DELETE
+                    ) {
+                    format!(
+                        "{} on an mcp route opens the server→client stream or ends a session, which need \
+                         passthrough.sse; without it this route accepts POST only",
+                        request.method()
+                    )
+                } else {
+                    format!("this {} route accepts POST", kind.name())
+                };
+                let mut reply = errors.problem(Status::METHOD_NOT_ALLOWED, &message);
                 reply
                     .headers_mut()
                     .insert(header::ALLOW, HeaderValue::from_static("POST"));
@@ -1464,7 +1511,14 @@ impl Gateway {
             (route.soap, rules.soap_prefix)
         {
             if request.method() != hyper::Method::POST || suffix != "/" {
-                return errors.problem(Status::NOT_FOUND, "Operation not found");
+                observed.outcome("no-operation");
+                return errors.problem(
+                    Status::NOT_FOUND,
+                    &format!(
+                        "\"{} {suffix}\" is not an operation this API declares",
+                        request.method()
+                    ),
+                );
             }
             if !matches!(encoding(request.headers()), Some(ContentEncoding::Identity)) {
                 return errors.problem(Status::BAD_REQUEST, "Unsupported request content encoding");
@@ -1501,21 +1555,36 @@ impl Gateway {
                 Ok(action) => action,
                 Err(()) => return errors.problem(Status::BAD_REQUEST, "Invalid SOAP action"),
             };
-            if op.is_none_or(|op| declared != op.action.as_deref().unwrap_or_default()) {
+            // An element the contract does not declare is named as Bun names it (operation.ts); an action
+            // that disagrees with a declared element is the SOAP mismatch.
+            let Some(op) = op else {
+                observed.outcome("soap-mismatch");
+                return errors.problem(
+                    Status::BAD_REQUEST,
+                    &format!("the envelope body element {element} is not an operation of this API"),
+                );
+            };
+            if declared != op.action.as_deref().unwrap_or_default() {
                 return errors.problem(
                     Status::BAD_REQUEST,
                     "SOAPAction and Body do not match an operation",
                 );
             }
-            op
+            Some(op)
         } else {
             rules.operation(request.method(), suffix)
         };
         let Some(op) = op else {
-            if rules.rpc.is_some() {
-                observed.outcome("rpc-unknown-method");
-            }
-            return errors.problem(Status::NOT_FOUND, "Operation not found");
+            // REST (and a SOAP route's non-POST, above): the same sentence every protocol's undeclared
+            // answer uses, with the method and path the caller sent (operation.ts).
+            observed.outcome("no-operation");
+            return errors.problem(
+                Status::NOT_FOUND,
+                &format!(
+                    "\"{} {suffix}\" is not an operation this API declares",
+                    request.method()
+                ),
+            );
         };
         observed.operation(&op.id);
         if !op.id.is_empty()
@@ -1587,9 +1656,20 @@ impl Gateway {
                 request.headers(),
                 &["application/json", "application/*+json"],
             ) {
+                // Bun's sentence (upstream.ts), naming the media type the caller sent.
+                let media = request
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.split(';').next())
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| "nothing".to_owned());
                 return errors.problem(
                     Status::UNSUPPORTED_MEDIA_TYPE,
-                    "Kafka produce requires a JSON body",
+                    &format!(
+                        "this route produces a JSON record, so it accepts application/json (got \"{media}\")"
+                    ),
                 );
             }
             kafka_path = format!("/v3/clusters/{cluster}/topics/{topic}/records");
@@ -1610,7 +1690,11 @@ impl Gateway {
         let head = request.method() == hyper::Method::HEAD;
         let has_body = rpc_body.is_some() || !prefix.is_empty() || !original.is_end_stream();
         if kafka.is_some() && !has_body {
-            return errors.problem(Status::BAD_REQUEST, "Kafka produce requires a JSON body");
+            // An empty body is what the JSON reader refuses first (upstream.ts, readJsonBody).
+            return errors.problem(
+                Status::BAD_REQUEST,
+                "the request body is not acceptable JSON: unexpected end of input",
+            );
         }
         let cache = operation
             .cache
@@ -1676,18 +1760,7 @@ impl Gateway {
         let route_flight = if let Some(gate) = &admission.concurrency {
             let Some(charge) = Charge::new(&gate.counter, 1, gate.limit) else {
                 observed.outcome("route-saturated");
-                let mut reply = errors.detail_with(
-                    Status::SERVICE_UNAVAILABLE,
-                    &format!(
-                        "this route already has {} requests in flight to its backends on this instance; the request was shed rather than queued",
-                        gate.limit
-                    ),
-                    json!({"maxInFlight": gate.limit, "scope": "route"}),
-                );
-                reply
-                    .headers_mut()
-                    .insert(header::RETRY_AFTER, gate.retry_after.clone());
-                return reply;
+                return shed_route(&errors, gate);
             };
             Some(charge)
         } else {
@@ -1695,12 +1768,16 @@ impl Gateway {
         };
         let websocket = if let Some(upgrade) = upgrade {
             let rule = rules.streams.expect("WebSocket policy was checked");
-            let Some(slots) = rule.reserve(
+            let slots = match rule.reserve(
                 &self.streams,
                 config.settings.max_concurrent_upgrades,
                 &rules.stream_count,
-            ) else {
-                return errors.problem(Status::SERVICE_UNAVAILABLE, "Gateway stream limit");
+            ) {
+                Ok(slots) => slots,
+                Err(ceiling) => {
+                    observed.outcome(ceiling.outcome());
+                    return ceiling.refusal(&errors);
+                }
             };
             Some((upgrade, rule, slots))
         } else {
@@ -1794,13 +1871,8 @@ impl Gateway {
                 return errors.problem(Status::PAYLOAD_TOO_LARGE, &too_large_declared(rules.cap));
             }
             let body_deadline = Instant::now() + Duration::from_secs(240);
-            let budget_refusal = |errors: &rpc::Errors, observed: &mut Exchange| {
-                observed.outcome("validate-budget");
-                errors.problem(
-                    Status::SERVICE_UNAVAILABLE,
-                    "Gateway validation buffer limit",
-                )
-            };
+            let budget_refusal =
+                |errors: &rpc::Errors, observed: &mut Exchange| body_budget_shed(errors, observed);
             let on_arrival = charged_on_arrival(length);
             // A large body claims its declared length from a bounded share before any bytes are
             // charged, so partially received bodies cannot fill the budget and wait on each other.
@@ -1910,11 +1982,7 @@ impl Gateway {
                 };
                 let Some(charge) = self.bytes.try_charge(length, budget) else {
                     self.bytes.reject(body_admission::Reservation::Request);
-                    observed.outcome("validate-budget");
-                    return errors.problem(
-                        Status::SERVICE_UNAVAILABLE,
-                        "Gateway validation buffer limit",
-                    );
+                    return body_budget_shed(&errors, observed);
                 };
                 let mut record = BytesMut::with_capacity(length);
                 record.extend_from_slice(KAFKA_RECORD);
@@ -2170,15 +2238,16 @@ impl Gateway {
                 rule.sse && !head && matches_media(result.headers(), &["text/event-stream"])
             });
             if let Some(rule) = event_rule {
-                let Some(slots) = rule.reserve(
+                let slots = match rule.reserve(
                     &self.streams,
                     config.settings.max_concurrent_upgrades,
                     &rules.stream_count,
-                ) else {
-                    return Ok((
-                        errors.problem(Status::SERVICE_UNAVAILABLE, "Gateway stream limit"),
-                        Delivery::Http,
-                    ));
+                ) {
+                    Ok(slots) => slots,
+                    Err(ceiling) => {
+                        observed.outcome(ceiling.outcome());
+                        return Ok((ceiling.refusal(&errors), Delivery::Http));
+                    }
                 };
                 let mut response = self
                     .finish(
@@ -2281,8 +2350,29 @@ impl Gateway {
                 }
                 if matches!(cause, Failure::Pool) {
                     observed.outcome("pool-open");
-                    return errors
-                        .problem(Status::SERVICE_UNAVAILABLE, "No eligible backend origin");
+                    // proxy.ts: the last refusing breaker's sentence, and a Retry-After from the soonest
+                    // any refusing breaker admits a probe again, never less than a second.
+                    let soonest = rules
+                        .origins
+                        .iter()
+                        .filter_map(|origin| origin.breaker.as_ref()?.reopens_in())
+                        .min()
+                        .unwrap_or_default();
+                    let retry_after = soonest.as_millis().div_ceil(1000).max(1);
+                    let detail = observed
+                        .transport_text()
+                        .unwrap_or("no backend accepted the request")
+                        .to_owned();
+                    let mut reply = errors.detail_with(
+                        Status::SERVICE_UNAVAILABLE,
+                        &detail,
+                        observed.backend_extra(),
+                    );
+                    reply.headers_mut().insert(
+                        header::RETRY_AFTER,
+                        HeaderValue::from(u64::try_from(retry_after).unwrap_or(u64::MAX)),
+                    );
+                    return reply;
                 }
                 if exceeded.is_some_and(|limit| limit.load(Relaxed)) {
                     return errors.problem(
@@ -2359,6 +2449,7 @@ impl Gateway {
                     // last-error is the pool's answer if nothing else follows. The next origin
                     // is still tried, which is the pool failover this route has always had.
                     remaining = remaining.saturating_sub(1);
+                    observed.breaker_refused(&origin.uri);
                     last = Err(Failure::Pool);
                     continue;
                 };
@@ -2433,6 +2524,7 @@ impl Gateway {
         request: Request<Body>,
         observed: &mut Exchange,
     ) -> Result<Response<Incoming>, Failure> {
+        let uri = request.uri().clone();
         if request.uri().scheme_str() == Some("https") {
             let mut detail = None;
             let result = rules
@@ -2442,12 +2534,12 @@ impl Gateway {
                 .request(request, &mut detail)
                 .await;
             if let Some(text) = detail {
-                observed.transport_reason(text);
+                observed.transport_failed(text, &uri);
             }
             return result;
         }
         self.client.request(request).await.map_err(|error| {
-            observed.transport_reason(exchange::error_text(&error));
+            observed.transport_failed(exchange::error_text(&error), &uri);
             Failure::Transport
         })
     }
@@ -3304,6 +3396,38 @@ fn soap_fault(
     response(code, media, format!(r#"<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="{namespace}"><s:Body><s:Fault>{fault}</s:Fault></s:Body></s:Envelope>"#).into())
 }
 
+/// A route's own concurrency ceiling refused the request (proxy.ts): the limit is named, and the
+/// Retry-After is the unit's own.
+fn shed_route(errors: &rpc::Errors<'_>, gate: &policies::Concurrency) -> Response<Body> {
+    let mut reply = errors.detail_with(
+        Status::SERVICE_UNAVAILABLE,
+        &format!(
+            "this route already has {} requests in flight to its backends on this instance; the request was shed rather than queued",
+            gate.limit
+        ),
+        json!({"maxInFlight": gate.limit, "scope": "route"}),
+    );
+    reply
+        .headers_mut()
+        .insert(header::RETRY_AFTER, gate.retry_after.clone());
+    reply
+}
+
+/// The request-side body-buffer ceiling refused a body that could not be held for inspection
+/// (exchange.ts): the caller is told to come back in a second. A response that cannot be buffered is
+/// a different answer, a 502 with no Retry-After (response.ts), and is not this one.
+fn body_budget_shed(errors: &rpc::Errors<'_>, observed: &mut Exchange) -> Response<Body> {
+    observed.outcome("validate-budget");
+    let mut reply = errors.problem(
+        Status::SERVICE_UNAVAILABLE,
+        "this gateway is at its body-buffer ceiling; the request was shed before it could be inspected",
+    );
+    reply
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    reply
+}
+
 fn process_stats() -> Value {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // getrusage writes a rusage for the current process when it succeeds.
@@ -3339,10 +3463,8 @@ const RETIRED_SETTINGS: &[(&str, &str)] = &[
     ("maxBodyBytes", "MAX_BODY_BYTES"),
     ("blockingBufferBudgetBytes", "BLOCKING_BUFFER_BUDGET_BYTES"),
     ("validatePoolSize", "VALIDATE_POOL_SIZE"),
-    ("validateQueueDepth", "VALIDATE_QUEUE_DEPTH"),
     ("responseCacheMaxEntries", "RESPONSE_CACHE_MAX_ENTRIES"),
     ("responseCacheMaxBytes", "RESPONSE_CACHE_MAX_BYTES"),
-    ("artifactCacheMaxBytes", "ARTIFACT_CACHE_MAX_BYTES"),
     ("jwksMinRefetchSec", "JWKS_MIN_REFETCH_SEC"),
     ("telemetry", "DP_TELEMETRY"),
     ("telemetryMaxSeries", "TELEMETRY_MAX_SERIES"),
@@ -3356,20 +3478,37 @@ const RETIRED_SETTINGS: &[(&str, &str)] = &[
     ("serverTiming", "DP_SERVER_TIMING"),
 ];
 
+/// Variables whose settings were removed outright: no gateway reads them any longer, so there is no
+/// replacement to name. The Bun gateway was the only reader of both, until it was retired.
+const REMOVED_VARIABLES: &[(&str, &str)] = &[
+    ("validateQueueDepth", "VALIDATE_QUEUE_DEPTH"),
+    ("artifactCacheMaxBytes", "ARTIFACT_CACHE_MAX_BYTES"),
+];
+
 /// The Bun gateway's `assertNoRetiredSettings`: a retired variable that is set refuses the start,
 /// naming the variable and the setting that replaced it, so a fleet never serves with a limit its
-/// own compose file appears to set and does not.
+/// own compose file appears to set and does not. A removed variable refuses the same way, saying
+/// it is removed, for the same reason.
 fn assert_no_retired_settings(variable: impl Fn(&str) -> Option<String>) -> Result<(), BoxError> {
-    let found: Vec<String> = RETIRED_SETTINGS
+    let set = |name: &str| variable(name).is_some_and(|value| !value.is_empty());
+    let mut found: Vec<String> = RETIRED_SETTINGS
         .iter()
-        .filter(|(_, name)| variable(name).is_some_and(|value| !value.is_empty()))
+        .filter(|(_, name)| set(name))
         .map(|(key, name)| format!("{name} is now the \"{key}\" gateway setting"))
         .collect();
+    found.extend(
+        REMOVED_VARIABLES
+            .iter()
+            .filter(|(_, name)| set(name))
+            .map(|(key, name)| {
+                format!("{name} is removed: the \"{key}\" setting no longer exists")
+            }),
+    );
     if found.is_empty() {
         return Ok(());
     }
     Err(format!(
-        "{} retired environment variable(s) are set on this gateway:\n  {}\nThese are decided by the control plane now and travel in the configuration document, so every gateway in a fleet has one value and it is visible in one place. Set them on the portal's gateway settings — fleet-wide, per environment, or on this gateway alone — and remove them from this container's environment. Until then this gateway refuses to start rather than serve with a limit its own compose file appears to set and does not.",
+        "{} retired or removed environment variable(s) are set on this gateway:\n  {}\nRetired settings are decided by the control plane now and travel in the configuration document, so every gateway in a fleet has one value and it is visible in one place: set those on the portal's gateway settings — fleet-wide, per environment, or on this gateway alone. Removed settings have no replacement. Remove every variable listed from this container's environment. Until then this gateway refuses to start rather than serve with a limit its own compose file appears to set and does not.",
         found.len(),
         found.join("\n  ")
     )

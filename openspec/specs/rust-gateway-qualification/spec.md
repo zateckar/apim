@@ -452,6 +452,13 @@ authentication, per-route concurrency and static header API keys for backends.
 - **THEN** the gateway SHALL return HTTP 503 with Retry-After
 - **AND** completed bodies and disconnected clients SHALL release admission
 
+#### Scenario: The instance's concurrent-request ceiling is full
+
+- **WHEN** the instance holds its maximum of concurrent requests and a request arrives
+- **THEN** the gateway SHALL return HTTP 503, shed rather than queued, with the detail "this gateway instance is at its concurrent-request ceiling" and `scope` `instance`
+- **AND** its `Retry-After` SHALL be the route's concurrency unit's, or one second when the route has no unit
+- **AND** a route whose own ceiling is also full SHALL be named as the route, because that is the statement about its backend, not about the gateway
+
 ### Requirement: Enforce subscription keys
 
 The Rust gateway SHALL check header and query subscription keys against the current snapshot before sending an
@@ -556,6 +563,12 @@ admitting stream limits through a snapshot change and enforce subscription revoc
 - **AND** the client SHALL receive its `101` before the backend handshake is awaited, and messages the client sends before the backend opens SHALL be held, in order, up to the pending limits of `backend-integration-surface`, and delivered once it opens
 - **AND** the handshake deadline SHALL give way to the configured stream lifetime, idle and byte limits
 - **AND** new connections above the instance or route limit SHALL receive HTTP 503
+
+#### Scenario: A stream or upgrade is refused at a ceiling
+
+- **WHEN** an SSE or WebSocket exchange would exceed the instance's stream ceiling or its route's connection ceiling
+- **THEN** the gateway SHALL refuse it with HTTP 503 and `Retry-After: 5`, naming the ceiling that fired: "this gateway instance is at its concurrent-stream ceiling" or "this route is at its concurrent-connection ceiling"
+- **AND** the instance's ceiling SHALL be checked before the route's, as the Bun gateway checks them (`data-plane/src/stream.ts`, `StreamRegistry.admit`)
 
 #### Scenario: An active stream loses its subscription
 
@@ -787,6 +800,12 @@ SHALL bound all attempts.
   gateway does
 - **AND** a write SHALL NOT be replayed, nor a body that streamed upstream
 - **AND** an abandoned half-open probe SHALL release its slot
+
+#### Scenario: Every origin of a pool is behind an open circuit breaker
+
+- **WHEN** a request finds no origin whose breaker admits an attempt
+- **THEN** the gateway SHALL return HTTP 503 with the detail "the circuit breaker is open for <origin>", naming the last refusing origin as `backend`
+- **AND** `Retry-After` SHALL be the seconds, at least one, until the soonest refusing breaker admits a probe
 
 #### Scenario: A pooled origin accepts the request and never answers
 

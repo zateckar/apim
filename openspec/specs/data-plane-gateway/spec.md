@@ -404,6 +404,12 @@ unvalidated as well, since validation has no schema without an operation.
 - WHEN a REST route meets an undeclared path
 - THEN it SHALL refuse too, so that "this API declares what it serves" holds for every variant
   rather than three of the four
+- AND each refusal SHALL say what was not declared, in its variant's terms: `"<METHOD> <path>" is not
+  an operation this API declares` (`404`) for REST, `"<selector>" is not an operation this API
+  declares` (`404`) for MCP and A2A, and `the envelope body element <name> is not an operation of this
+  API` (`400`) for SOAP
+- AND a method other than `POST` on an A2A route SHALL be refused `405` "this a2a route accepts POST",
+  unless it is the agent card's `GET`
 
 ### Requirement: Forward to the backend by concatenation
 
@@ -491,7 +497,9 @@ the backend reads is the gateway's.
 - THEN windows SHALL be **fixed**, aligned to `periodSec` from the UTC epoch, so "when does my
   limit reset" is answerable without explaining a sliding window
 - AND the `calls + 1`-th request in a window SHALL be rejected with the limit, the remaining count,
-  the reset time and a `Retry-After` of at least one second
+  the reset time and a `Retry-After` of at least one second, and its detail SHALL state the allowance
+  ("rate limit of N calls per Ps exceeded for this subscription", or "for this operation" for an
+  operation's own limit)
 - AND the counter SHALL be per instance, uncoordinated, unpersisted and unreported, so an instance
   enforces correctly on its first request after boot
 - AND the fleet ceiling SHALL therefore be `calls × instances`, which the portal states rather than
@@ -724,7 +732,8 @@ whoever sent the request — and it is the default unless the process says other
 
 - GIVEN a route that reads its request body for structure checks, validation or operation selection
 - WHEN the request body cannot fit in the shared body-buffer budget
-- THEN the gateway SHALL refuse it with `503` before forwarding
+- THEN the gateway SHALL refuse it with `503` before forwarding, saying the body-buffer ceiling was
+  reached so the request was shed before it could be inspected, with `Retry-After: 1`
 - AND a request that fits SHALL keep its retained bytes charged through retries
 - AND a queued warning sample SHALL remain charged until validated or dropped
 - AND a body interrupted while being read SHALL be distinguished from a body that exceeds its cap
@@ -764,8 +773,8 @@ whoever sent the request — and it is the default unless the process says other
 
 #### Scenario: Concurrency ceilings are reached
 
-- GIVEN the `maxConcurrentRequests`, `maxConcurrentUpgrades`, `validatePoolSize`,
-  `validateQueueDepth` or `blockingBufferBudgetBytes` setting
+- GIVEN the `maxConcurrentRequests`, `maxConcurrentUpgrades`, `validatePoolSize` or
+  `blockingBufferBudgetBytes` setting
 - WHEN one is reached
 - THEN the excess SHALL be refused or shed with a stated status, and counted
 - AND a validation sample that does not fit SHALL be counted rather than allowed to hold memory
@@ -842,7 +851,8 @@ whoever sent the request — and it is the default unless the process says other
 - GIVEN a `validate` unit in enforcing mode and a body that does not match the schema
 - WHEN the request arrives
 - THEN it SHALL be refused, with the failure described in the problem document
-- AND the excerpt included SHALL be bounded by `maxIncludeBodyExcerptBytes`
+- AND the validation log record SHALL NOT include the payload, so a log line never carries the body
+  that failed validation
 
 #### Scenario: A route validates in warning mode
 

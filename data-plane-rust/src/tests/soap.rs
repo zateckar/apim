@@ -368,7 +368,6 @@ async fn every_gateway_rejection_on_a_soap_route_is_a_fault_with_the_real_status
 }
 
 #[tokio::test]
-#[ignore = "parity: the rate-limit fault says 'Subscriber rate limit exceeded', not the allowance it enforces"]
 async fn a_rate_limit_fault_states_the_allowance() {
     let backend = origin().await;
     let plane = start(&backend).await;

@@ -77,18 +77,20 @@ impl StreamRule {
         Ok(rule)
     }
 
+    /// Takes the instance's slot and then the route's, as Bun's `StreamRegistry.admit` (stream.ts)
+    /// checks them, and says which one refused.
     pub fn reserve(
         &self,
         total: &Arc<AtomicUsize>,
         cap: usize,
         route: &Arc<AtomicUsize>,
-    ) -> Option<Slots> {
-        let total = Charge::new(total, 1, cap)?;
+    ) -> Result<Slots, Ceiling> {
+        let total = Charge::new(total, 1, cap).ok_or(Ceiling::Instance)?;
         let route = match self.max_concurrent_connections {
-            Some(limit) => Some(Charge::new(route, 1, limit)?),
+            Some(limit) => Some(Charge::new(route, 1, limit).ok_or(Ceiling::Route)?),
             None => None,
         };
-        Some(Slots {
+        Ok(Slots {
             _total: total,
             _route: route,
         })
@@ -104,6 +106,38 @@ impl StreamRule {
 pub struct Slots {
     _total: Charge,
     _route: Option<Charge>,
+}
+
+/// Which ceiling refused a stream or an upgrade. Bun names the two apart (`pipeline/response.ts`,
+/// `upstream.ts`) because which one fired is the whole diagnosis: one says buy more instances, the other
+/// says raise this route's limit (plan [R3-09]).
+#[derive(Clone, Copy)]
+pub enum Ceiling {
+    Route,
+    Instance,
+}
+
+impl Ceiling {
+    /// The outcome the access line and the counters carry (`shared/telemetry.ts`).
+    pub fn outcome(self) -> &'static str {
+        match self {
+            Self::Route => "upgrade-rejected",
+            Self::Instance => "upgrade-saturated",
+        }
+    }
+
+    /// Bun's answer: a 503 in the route's error format, saying which ceiling, and when to come back.
+    pub fn refusal(self, errors: &crate::rpc::Errors<'_>) -> Response<Body> {
+        let message = match self {
+            Self::Route => "this route is at its concurrent-connection ceiling",
+            Self::Instance => "this gateway instance is at its concurrent-stream ceiling",
+        };
+        let mut reply = errors.problem(StatusCode::SERVICE_UNAVAILABLE, message);
+        reply
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        reply
+    }
 }
 
 #[derive(Default)]

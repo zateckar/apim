@@ -196,8 +196,6 @@ export interface ConfigLimits {
   validation: {
     maxBodyBytes: number;
     minSampleRate: number;
-    maxConcurrent: number;
-    maxIncludeBodyExcerptBytes: number;
   };
 }
 

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { canonicalJson, digestOf } from "../shared/canonical.ts";
 import { hashSubscriptionKey } from "../shared/keys.ts";
-import { canonicalIp, effectiveClientIp, ipInCidr } from "../shared/net.ts";
+import { canonicalIp, ipInCidr } from "../shared/net.ts";
 import {
   DEFAULT_TIMEOUT_MS,
   FRAMING_HEADERS,
@@ -14,16 +14,8 @@ import {
   validateDocument,
   validateUnit,
 } from "../shared/policy.ts";
-import {
-  joinBackend,
-  hostKey,
-  normalizeBasePath,
-  normalizeHost,
-  pathMatchesBase,
-  stripBasePath,
-} from "../shared/routing.ts";
-import { render, templateErrorsDeep } from "../shared/template.ts";
-import { RateLimiter } from "../data-plane/src/ratelimit.ts";
+import { normalizeBasePath, normalizeHost } from "../shared/routing.ts";
+import { templateErrorsDeep } from "../shared/template.ts";
 import { normalizeSpec, toOpenApi31, assertSelfContained } from "../control-plane/src/normalize.ts";
 import { MINI_SPEC } from "./helpers.ts";
 import { pollBody } from "../control-plane/src/api/gateway.ts";
@@ -263,19 +255,15 @@ describe("pattern linter (deviation D8: no RE2 in Bun)", () => {
 });
 
 describe("templates", () => {
-  test("render substitutes from the closed set", () => {
-    expect(render("hi ${subscription.name} at ${environment}", {
-      "subscription.name": "orders-app -> petstore",
-      environment: "dev",
-    })).toBe("hi orders-app -> petstore at dev");
-  });
-
+  // render's substitution is the gateway's: data-plane-rust/src/tests/routing.rs.
   test("deep validation reports the path of the offending string", () => {
     expect(templateErrorsDeep({ a: { b: ["${nope}"] } }, "body").join()).toContain("body.a.b[0]");
   });
 });
 
 describe("routing rules", () => {
+  // The gateway's own rules (host key, segment match, strip, backend join) are asserted in
+  // data-plane-rust/src/tests/routing.rs, against the same declarations.
   test("base paths are normalized", () => {
     expect(normalizeBasePath("/petstore/").basePath).toBe("/petstore");
     expect(normalizeBasePath("petstore").errors.join()).toContain('must start with "/"');
@@ -287,63 +275,6 @@ describe("routing rules", () => {
   test("hosts are normalized and default to the wildcard", () => {
     expect(normalizeHost(undefined).host).toBe("*");
     expect(normalizeHost("API.Example.COM").host).toBe("api.example.com");
-    expect(hostKey("api.example.com:8081")).toBe("api.example.com");
-    expect(hostKey("[::1]:8081")).toBe("[::1]");
-  });
-
-  test("a base path matches only at a segment boundary", () => {
-    expect(pathMatchesBase("/petstore", "/petstore")).toBe(true);
-    expect(pathMatchesBase("/petstore/pet/1", "/petstore")).toBe(true);
-    expect(pathMatchesBase("/petstoreXYZ", "/petstore")).toBe(false);
-    expect(pathMatchesBase("/anything", "/")).toBe(true);
-  });
-
-  test("stripping the base path always leaves an absolute path", () => {
-    expect(stripBasePath("/petstore/pet/1", "/petstore")).toBe("/pet/1");
-    expect(stripBasePath("/petstore", "/petstore")).toBe("/");
-    expect(stripBasePath("/pet/1", "/")).toBe("/pet/1");
-  });
-
-  test("the backend's own path segment survives the join", () => {
-    expect(joinBackend("https://petstore.swagger.io/v2", "/pet/1", "?x=1")).toBe(
-      "https://petstore.swagger.io/v2/pet/1?x=1",
-    );
-    expect(joinBackend("https://host/v2/", "/pet", "")).toBe("https://host/v2/pet");
-    expect(joinBackend("http://host:8080", "/", "")).toBe("http://host:8080/");
-  });
-});
-
-describe("rate limiter", () => {
-  test("the calls+1-th request in a window is rejected", () => {
-    const limiter = new RateLimiter();
-    const now = 1_000_000_000_000;
-    expect(limiter.check("k", 3, 60, now).allowed).toBe(true);
-    expect(limiter.check("k", 3, 60, now).allowed).toBe(true);
-    const third = limiter.check("k", 3, 60, now);
-    expect(third.allowed).toBe(true);
-    expect(third.remaining).toBe(0);
-    const fourth = limiter.check("k", 3, 60, now);
-    expect(fourth.allowed).toBe(false);
-    expect(fourth.remaining).toBe(0);
-    expect(fourth.retryAfter).toBeGreaterThan(0);
-  });
-
-  test("windows are fixed and aligned to the UTC epoch", () => {
-    const limiter = new RateLimiter();
-    const period = 60;
-    const inWindow = 1_000_000_020_000;
-    const verdict = limiter.check("k", 1, period, inWindow);
-    expect(verdict.reset * 1000).toBe(Math.floor(inWindow / 60_000) * 60_000 + 60_000);
-    expect(limiter.check("k", 1, period, inWindow).allowed).toBe(false);
-    // next window: allowed again
-    expect(limiter.check("k", 1, period, inWindow + 60_000).allowed).toBe(true);
-  });
-
-  test("keys are independent", () => {
-    const limiter = new RateLimiter();
-    const now = 1_000_000_000_000;
-    limiter.check("a", 1, 60, now);
-    expect(limiter.check("b", 1, 60, now).allowed).toBe(true);
   });
 });
 
@@ -605,36 +536,5 @@ describe("key hashing and CIDRs", () => {
     expect(ipInCidr("::ffff:8.8.8.8", "10.0.0.0/8")).toBe(false);
     // Still not a match, because it is not an IPv4 address wearing a prefix.
     expect(ipInCidr("2001:db8::1", "10.0.0.0/8")).toBe(false);
-  });
-
-  describe("the effective client IP behind a proxy", () => {
-    const cidrs = ["10.89.1.0/24", "127.0.0.1/32"];
-
-    test("a mapped peer is still a trusted proxy, so the forwarded chain is read", () => {
-      expect(effectiveClientIp("203.0.113.9", "::ffff:10.89.1.1", cidrs)).toBe("203.0.113.9");
-      expect(effectiveClientIp("203.0.113.9", "10.89.1.1", cidrs)).toBe("203.0.113.9");
-    });
-
-    test("an untrusted peer is returned canonicalised, header or no header", () => {
-      expect(effectiveClientIp("203.0.113.9", "::ffff:8.8.8.8", cidrs)).toBe("8.8.8.8");
-      expect(effectiveClientIp(null, "::ffff:8.8.8.8", cidrs)).toBe("8.8.8.8");
-      // No boundary configured: the header is never evidence, and the peer is still canonical.
-      expect(effectiveClientIp("203.0.113.9", "::ffff:8.8.8.8", [])).toBe("8.8.8.8");
-    });
-
-    test("the chain is read from the right, skipping trusted hops in either spelling", () => {
-      expect(effectiveClientIp("203.0.113.9, ::ffff:10.89.1.7", "::ffff:10.89.1.1", cidrs)).toBe(
-        "203.0.113.9",
-      );
-      // A spoofed leftmost entry does not win.
-      expect(effectiveClientIp("10.0.0.1, 203.0.113.9", "::ffff:10.89.1.1", cidrs)).toBe(
-        "203.0.113.9",
-      );
-    });
-
-    test("every hop trusted, or an unusable header, falls back to the canonical peer", () => {
-      expect(effectiveClientIp("::ffff:10.89.1.7", "::ffff:10.89.1.1", cidrs)).toBe("10.89.1.1");
-      expect(effectiveClientIp("not-an-address", "::ffff:10.89.1.1", cidrs)).toBe("10.89.1.1");
-    });
   });
 });

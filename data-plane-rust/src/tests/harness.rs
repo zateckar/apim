@@ -141,6 +141,8 @@ struct FakeState {
     phase: usize,
     refusal: Option<(u16, String, String)>,
     polls: Vec<Value>,
+    /// Compiled artifacts by digest, served on `GET /api/gateway/artifacts/:digest`.
+    artifacts: Vec<(String, String)>,
 }
 
 impl FakeControl {
@@ -214,6 +216,14 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
         != Some(CONTROL_AUTH.as_bytes())
     {
         return response(Status::UNAUTHORIZED, "application/json", "{}".into());
+    }
+    if let Some(digest) = request.uri().path().strip_prefix("/api/gateway/artifacts/") {
+        // A compiled artifact, served by digest beside the polls (see `FakeControl::start_serving`).
+        let known = state.lock().unwrap();
+        return match known.artifacts.iter().find(|(name, _)| name == digest) {
+            Some((_, body)) => response(Status::OK, "application/json", body.clone().into()),
+            None => response(Status::NOT_FOUND, "application/json", "{}".into()),
+        };
     }
     if request.uri().path() != "/api/gateway/poll" {
         return response(Status::NOT_FOUND, "application/json", "{}".into());
@@ -669,5 +679,108 @@ impl Plane {
     pub(crate) async fn health(&self) -> Value {
         // Not `get`: that prefixes the fixture domain, and `/healthz` is answered at the root.
         call(self.address, "GET", "/healthz", &[], "").await.json()
+    }
+}
+
+impl Backend {
+    /// A backend whose answer is a whole response rather than a [`Reply`], for the protocols that set a
+    /// header a `Reply` cannot carry (an MCP session id) or answer with a body that does not end (an SSE
+    /// stream a test cancels). The request is recorded as [`Backend::start`] records it.
+    pub(crate) async fn respond(
+        answer: impl Fn(&Seen) -> Response<Body> + Clone + Send + 'static,
+    ) -> Self {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (addr, server) = local_http({
+            let seen = seen.clone();
+            move |request: Request<Incoming>, _| {
+                let (seen, answer) = (seen.clone(), answer.clone());
+                async move {
+                    let (parts, mut incoming) = request.into_parts();
+                    let body = collect(&mut incoming, 8 << 20, true)
+                        .await
+                        .unwrap_or_default();
+                    let target = parts
+                        .uri
+                        .path_and_query()
+                        .map_or("/", |value| value.as_str())
+                        .to_owned();
+                    let entry = Seen {
+                        method: parts.method.to_string(),
+                        target,
+                        headers: parts.headers,
+                        body,
+                    };
+                    seen.lock().unwrap().push(entry.clone());
+                    answer(&entry)
+                }
+            }
+        })
+        .await;
+        Self {
+            addr,
+            seen,
+            _server: server,
+        }
+    }
+}
+
+impl FakeControl {
+    /// [`FakeControl::start`], serving `artifacts` (digest and body) by digest beside the polls.
+    pub(crate) async fn start_serving(
+        phases: Vec<Value>,
+        artifacts: Vec<(String, String)>,
+    ) -> Self {
+        let state = Arc::new(Mutex::new(FakeState {
+            phases,
+            artifacts,
+            ..FakeState::default()
+        }));
+        let (address, server) = local_http({
+            let state = state.clone();
+            move |request: Request<Incoming>, _| {
+                let state = state.clone();
+                async move { answer(&state, request).await }
+            }
+        })
+        .await;
+        Self {
+            url: format!("http://{address}"),
+            state,
+            server,
+        }
+    }
+}
+
+impl Plane {
+    /// [`Plane::start`] for documents whose routes carry compiled artifacts. Each body is keyed by the digest
+    /// it hashes to, which is the digest the document names, so the gateway's download is checked for real.
+    pub(crate) async fn start_with_artifacts(
+        texts: &[&str],
+        backend: SocketAddr,
+        artifacts: &[&str],
+    ) -> Self {
+        let documents: Vec<Value> = texts.iter().map(|text| fixture(text, backend)).collect();
+        let keyed = artifacts
+            .iter()
+            .map(|body| {
+                (
+                    format!("sha256:{:x}", Sha256::digest(body.as_bytes())),
+                    (*body).to_owned(),
+                )
+            })
+            .collect();
+        let fake = FakeControl::start_serving(documents.clone(), keyed).await;
+        let gateway = test_gateway("data-plane").build_arc();
+        // One poll status shared by the poll and `/healthz`, as `main` wires them.
+        let control = fake.control("data-plane").with_status(gateway.poll.clone());
+        let (address, listener) = listen(gateway.clone()).await;
+        Self {
+            gateway,
+            control: Some(control),
+            fake,
+            address,
+            documents,
+            _listener: listener,
+        }
     }
 }

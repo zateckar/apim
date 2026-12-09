@@ -1,6 +1,9 @@
+mod a2a;
 mod data_plane;
 mod harness;
+mod mcp;
 mod migration;
+mod routing;
 
 pub(crate) use harness::*;
 

@@ -1,19 +1,17 @@
-import { activeSubscription } from './helpers.ts';
+import { activeSubscription, poll } from "./helpers.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   FIXTURE_DOMAIN,
   denyRule,
   FIXTURE_SUBDOMAIN,
   makeCp,
-  makeDp,
-  serveCp,
   underDomain,
   type TestCp,
 } from "./helpers.ts";
+import { FIXTURE_ORIGIN, Normaliser, writeArtifact, writeFixture } from "./fixtures.ts";
 import { McpServer, startMcpServer } from "../tools/mcp/server.ts";
-import type { DataPlane } from "../data-plane/src/server.ts";
 import type { Integrations } from "../control-plane/src/egress.ts";
-import { MCP_PROTOCOL_VERSION, MCP_SESSION_HEADER } from "../shared/mcp.ts";
+import { MCP_PROTOCOL_VERSION } from "../shared/mcp.ts";
 
 /**
  * Goal 4: publish an existing MCP server and subscribe to it like an API.
@@ -313,32 +311,55 @@ describe("regenerate", () => {
   });
 });
 
-// --------------------------------------------------------------------------- serving
+// --------------------------------------------------------------------------- the fixtures the gateway loads
 
-interface McpWorld {
-  dp: DataPlane;
-  origin: ReturnType<typeof startServer>;
-  key: string;
-  basePath: string;
-  resourceId: string;
-  stop: () => void;
+/**
+ * The MCP routes the Rust gateway serves (`data-plane-rust/src/tests/mcp.rs`, fixture `mcp.json`). Each is
+ * one MCP resource with its own base path and subscription. The binding points at FIXTURE_ORIGIN, which
+ * the Rust side replaces with its own fake MCP server; discovery above still runs against the real one.
+ */
+const SERVED: Record<string, { basePath: string; policy: Record<string, unknown> }> = {
+  mcp: { basePath: "/mcp", policy: {} },
+  "mcp-sse": { basePath: "/mcp-sse", policy: { passthrough: { sse: true } } },
+  "mcp-limited": {
+    basePath: "/mcp-limited",
+    policy: {
+      'operations["tools/call:getPet"].rateLimit': {
+        calls: 1,
+        periodSec: 60,
+        per: "instance",
+        by: "subscription",
+        scope: "route",
+      },
+    },
+  },
+};
+
+/** The control plane's configuration as a poll that has never seen a document receives it. */
+async function fullConfig(plane: TestCp): Promise<Record<string, unknown>> {
+  const { config } = await poll(plane);
+  if (!config) throw new Error("the control plane did not answer a full poll");
+  return config as unknown as Record<string, unknown>;
 }
 
-async function world(policy: Record<string, unknown> = {}): Promise<McpWorld> {
-  const origin = startServer();
-  const basePath = underDomain(`/m-${++seq}`, FIXTURE_DOMAIN, FIXTURE_SUBDOMAIN);
-  const { pavel, resourceId, response } = await publishMcp(origin.url);
+/** Publishes one MCP server, routes it, binds it to the fixture origin and subscribes a consumer to it. */
+async function serveMcp(
+  originUrl: string,
+  name: string,
+  basePath: string,
+  policy: Record<string, unknown>,
+): Promise<string> {
+  const { pavel, resourceId, response } = await publishMcp(originUrl);
   if (response.status !== 201) throw new Error(`publish failed: ${await response.text()}`);
-
   await cp.call("PUT", `/api/resources/${resourceId}/routes`, {
     cookie: pavel,
-    body: { environment: "dev", host: "*", basePath },
+    body: { environment: "dev", host: "*", basePath: underDomain(basePath, FIXTURE_DOMAIN, FIXTURE_SUBDOMAIN) },
   });
   await cp.call("PUT", `/api/resources/${resourceId}/binding`, {
     cookie: pavel,
-    body: { environment: "dev", urls: [new URL(origin.url).origin] },
+    body: { environment: "dev", urls: [FIXTURE_ORIGIN] },
   });
-  // `rewrite.path` rather than `stripBasePath`: the origin serves JSON-RPC at /mcp and the route's
+  // `rewrite.path` rather than `stripBasePath` alone: the origin serves JSON-RPC at /mcp and the route's
   // base path is where consumers find it here. One endpoint, two names.
   const units: Record<string, unknown> = {
     rewrite: { stripBasePath: true, path: "/mcp" },
@@ -351,343 +372,53 @@ async function world(policy: Record<string, unknown> = {}): Promise<McpWorld> {
       `/api/resources/${resourceId}/policy/units/${encodeURIComponent(unitKey)}`,
       { cookie: pavel, body: { value } },
     );
-    if (!written.ok) throw new Error(`policy ${unitKey}: ${written.status} ${await written.text()}`);
+    if (!written.ok) throw new Error(`${name} policy ${unitKey}: ${written.status} ${await written.text()}`);
   }
-
   const product = await (
     await cp.call("POST", "/api/products", {
       cookie: pavel,
-      body: { name: `mcp-product-${seq}`, applicationId: "application_platform", resourceIds: [resourceId] },
+      body: { name: `${name}-product`, applicationId: "application_platform", resourceIds: [resourceId] },
     })
   ).json();
   await cp.call("POST", `/api/resources/${resourceId}/releases`, {
     cookie: pavel,
     body: { revision: 1, environment: "dev" },
   });
-
   const clara = await cp.login("clara");
   const subscription = await activeSubscription(cp, clara, product.id);
-
-  const cpServer = serveCp(cp);
-  const dp = makeDp(cpServer.url, cp.token, cp.dir, { name: `m-${seq}` });
-  await dp.start();
-  if (!dp.client.table) throw new Error(`did not activate: ${dp.client.activationBlocked}`);
-
-  return {
-    dp,
-    origin,
-    key: subscription.primaryKey as string,
-    basePath,
-    resourceId,
-    stop: () => {
-      dp.stop();
-      cpServer.stop();
-      origin.stop();
-    },
-  };
-}
-
-/** One JSON-RPC call through the gateway. */
-async function rpc(
-  w: McpWorld,
-  body: unknown,
-  init: { key?: string | null; headers?: Record<string, string>; raw?: boolean } = {},
-): Promise<{ response: Response; payload: Record<string, unknown> }> {
-  const headers: Record<string, string> = { "content-type": "application/json", ...init.headers };
-  const key = init.key === undefined ? w.key : init.key;
-  if (key) headers["x-api-key"] = key;
-  // `raw` sends `body` as the text it is, for the bodies that are not JSON at all.
-  const sent = init.raw ? String(body) : JSON.stringify(body);
-  const response = await w.dp.fetchHttp(
-    new Request(`http://gw${w.basePath}`, { method: "POST", headers, body: sent }),
-    "127.0.0.1",
-  );
-  const text = await response.text();
-  return { response, payload: text ? (JSON.parse(text) as Record<string, unknown>) : {} };
+  return subscription.primaryKey as string;
 }
 
 /**
- * The handshake, as a header to carry. The demo server requires the session it minted on every
- * later call — as a real one does — so this is also the assertion that `Mcp-Session-Id` survives
- * both directions of the proxy without the gateway knowing what it is (plan `[R2-14]`).
+ * The compiled schema the document's routes reference, as the control plane serves it. The gateway downloads
+ * it by digest before it activates, so the fixture carries the bytes beside the document.
  */
-async function session(w: McpWorld): Promise<Record<string, string>> {
-  const init = await rpc(w, {
-    jsonrpc: "2.0",
-    id: 0,
-    method: "initialize",
-    params: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {} },
+async function writeArtifactOf(plane: TestCp, document: Record<string, unknown>, name: string, producer: string) {
+  const routes = document.routes as Array<{ artifacts?: Array<{ digest: string }> }>;
+  const digests = [...new Set(routes.flatMap((route) => (route.artifacts ?? []).map((artifact) => artifact.digest)))];
+  if (digests.length !== 1) throw new Error(`expected one artifact, found ${digests.length}`);
+  const served = await plane.call("GET", `/api/gateway/artifacts/${digests[0]}`, {
+    headers: { authorization: `Bearer ${plane.token}` },
   });
-  const id = init.response.headers.get(MCP_SESSION_HEADER);
-  if (!id) throw new Error(`initialize minted no session (HTTP ${init.response.status})`);
-  return { [MCP_SESSION_HEADER]: id };
+  if (!served.ok) throw new Error(`artifact ${digests[0]}: ${served.status}`);
+  await writeArtifact(name, await served.text(), producer);
 }
 
-describe("serving", () => {
-  test("initialize, tools/list and tools/call all work through the gateway", async () => {
-    const w = await world();
+describe("the fixtures the Rust gateway loads", () => {
+  test("mcp.json is what this control plane produces for the routes the gateway tests serve", async () => {
+    const origin = startServer();
     try {
-      const init = await rpc(w, {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {} },
-      });
-      expect(init.response.status).toBe(200);
-      const session = init.response.headers.get(MCP_SESSION_HEADER);
-      // The session header is copied both ways with no special handling — it is just a header the
-      // proxy does not consider hop-by-hop (plan `[R2-14]`).
-      expect(session).toBeTruthy();
-      expect((init.payload.result as Record<string, unknown>).serverInfo).toEqual({
-        name: "petstore-mcp",
-        version: "1.0.0",
-      });
-
-      const listed = await rpc(
-        w,
-        { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
-        { headers: { [MCP_SESSION_HEADER]: session! } },
-      );
-      expect(listed.response.status).toBe(200);
-      const tools = (listed.payload.result as { tools: Array<{ name: string }> }).tools;
-      expect(tools.map((t) => t.name).sort()).toEqual(["addPet", "getPet", "listInventory"]);
-
-      const called = await rpc(
-        w,
-        {
-          jsonrpc: "2.0",
-          id: 3,
-          method: "tools/call",
-          params: { name: "getPet", arguments: { petId: 1 } },
-        },
-        { headers: { [MCP_SESSION_HEADER]: session! } },
-      );
-      expect(called.response.status).toBe(200);
-      const content = (called.payload.result as { content: Array<{ text: string }> }).content;
-      expect(JSON.parse(content[0]!.text)).toEqual({ id: 1, name: "doggie", status: "available" });
+      const keys: Record<string, string> = {};
+      for (const [name, served] of Object.entries(SERVED)) {
+        keys[name] = await serveMcp(origin.url, name, served.basePath, served.policy);
+      }
+      const norm = new Normaliser();
+      for (const name of Object.keys(SERVED)) norm.key(keys[name]!, `sk_dev_fixture_${name}`);
+      const document = await fullConfig(cp);
+      await writeFixture("mcp", norm.document(document), "test/mcp.test.ts");
+      await writeArtifactOf(cp, document, "mcp_artifact", "test/mcp.test.ts");
     } finally {
-      w.stop();
-    }
-  });
-
-  test("a rejection is a JSON-RPC error, not problem+json", async () => {
-    const w = await world();
-    try {
-      const { response, payload } = await rpc(
-        w,
-        { jsonrpc: "2.0", id: 7, method: "tools/list", params: {} },
-        { key: null },
-      );
-      // The status is real, because an edge proxy reads nothing else — and the body is JSON-RPC,
-      // because an MCP client reads nothing else (plan section 9.3, `[R4-05]`).
-      expect(response.status).toBe(401);
-      expect(response.headers.get("content-type")).toContain("application/json");
-      expect(payload.jsonrpc).toBe("2.0");
-      expect((payload.error as { code: number }).code).toBe(-32001);
-      expect(payload.type).toBeUndefined();
-      // The id is the request's, because the body had already been parsed when the rejection was
-      // decided… except here it had not: authentication is step 6 and parsing is step 11.
-      expect(payload.id).toBeNull();
-      expect(w.origin.server.stats.calls["tools/list"]).toBe(1); // discovery only
-    } finally {
-      w.stop();
-    }
-  });
-
-  test("each tool's inputSchema is enforced before the server is reached", async () => {
-    const w = await world();
-    try {
-      const before = w.origin.server.stats.calls["tools/call"] ?? 0;
-      const { response, payload } = await rpc(w, {
-        jsonrpc: "2.0",
-        id: 4,
-        method: "tools/call",
-        params: { name: "getPet", arguments: { petId: "one" } },
-      });
-      expect(response.status).toBe(400);
-      const error = payload.error as { code: number; message: string; data?: Record<string, unknown> };
-      expect(error.code).toBe(-32602);
-      expect(error.message).toContain("petId");
-      // Rejected here, so the server never saw it — which is the whole reason validation is at the
-      // gateway rather than in every server.
-      expect(w.origin.server.stats.calls["tools/call"] ?? 0).toBe(before);
-      // The id is the request's now, because the body was parsed before the rejection was decided.
-      expect(payload.id).toBe(4);
-    } finally {
-      w.stop();
-    }
-  });
-
-  test("an unknown tool and an unknown method are -32601 and never reach the server", async () => {
-    const w = await world();
-    try {
-      const before = w.origin.server.stats.calls["tools/call"] ?? 0;
-      const unknownTool = await rpc(w, {
-        jsonrpc: "2.0",
-        id: 5,
-        method: "tools/call",
-        params: { name: "deletePet", arguments: {} },
-      });
-      expect(unknownTool.response.status).toBe(404);
-      expect((unknownTool.payload.error as { code: number }).code).toBe(-32601);
-      expect((unknownTool.payload.error as { message: string }).message).toContain("tools/call:deletePet");
-
-      const unknownMethod = await rpc(w, { jsonrpc: "2.0", id: 6, method: "sampling/createMessage" });
-      expect(unknownMethod.response.status).toBe(404);
-      expect((unknownMethod.payload.error as { code: number }).code).toBe(-32601);
-
-      expect(w.origin.server.stats.calls["tools/call"] ?? 0).toBe(before);
-      expect(w.origin.server.stats.calls["sampling/createMessage"]).toBeUndefined();
-    } finally {
-      w.stop();
-    }
-  });
-
-  test("a batch is refused rather than partly applied", async () => {
-    const w = await world();
-    try {
-      const { response, payload } = await rpc(w, [
-        { jsonrpc: "2.0", id: 1, method: "ping" },
-        { jsonrpc: "2.0", id: 2, method: "ping" },
-      ]);
-      expect(response.status).toBe(400);
-      expect((payload.error as { message: string }).message).toContain("batched JSON-RPC");
-      expect((payload.error as { code: number }).code).toBe(-32600);
-    } finally {
-      w.stop();
-    }
-  });
-
-  /**
-   * Three 400s, three different JSON-RPC errors. The code used to be derived from the status alone,
-   * so text that was not JSON was answered -32602 "invalid params", which sends a client looking
-   * at arguments it may never have got as far as sending.
-   */
-  test("a body that is not JSON is -32700, and JSON that is not a request is -32600", async () => {
-    const w = await world();
-    try {
-      const garbled = await rpc(w, '{"jsonrpc": "2.0", "id": 1, "method": ', { raw: true });
-      expect(garbled.response.status).toBe(400);
-      expect((garbled.payload.error as { code: number }).code).toBe(-32700);
-      // Nothing was parsed, so there is no id to answer with.
-      expect(garbled.payload.id).toBeNull();
-
-      const notARequest = await rpc(w, { id: 2, method: "tools/list" });
-      expect(notARequest.response.status).toBe(400);
-      expect((notARequest.payload.error as { code: number }).code).toBe(-32600);
-      expect((notARequest.payload.error as { message: string }).message).toContain('"jsonrpc": "2.0"');
-    } finally {
-      w.stop();
-    }
-  });
-
-  test("a JSON-RPC error from the server is 200 and counted as rpc-error, not upstream-error", async () => {
-    const w = await world();
-    try {
-      const { response, payload } = await rpc(
-        w,
-        { jsonrpc: "2.0", id: 8, method: "resources/read", params: { uri: "pet://nope" } },
-        { headers: await session(w) },
-      );
-      // The server is working correctly; the answer is "no". Both facts have to survive.
-      expect(response.status).toBe(200);
-      expect((payload.error as { code: number }).code).toBe(-32602);
-
-      const outcomes = w.dp.telemetry
-        .snapshot()
-        .windows.flatMap((window) => window.series)
-        .filter((series) => series.resourceId === w.resourceId);
-      expect(outcomes.some((s) => s.outcome === "rpc-error" && s.status === 200)).toBe(true);
-      expect(outcomes.some((s) => s.outcome === "upstream-error")).toBe(false);
-    } finally {
-      w.stop();
-    }
-  });
-
-  test("per-operation policy is per tool", async () => {
-    const w = await world({
-      'operations["tools/call:getPet"].rateLimit': {
-        calls: 1,
-        periodSec: 60,
-        per: "instance",
-        by: "subscription",
-        scope: "route",
-      },
-    });
-    try {
-      const headers = await session(w);
-      const call = () =>
-        rpc(
-          w,
-          {
-            jsonrpc: "2.0",
-            id: 9,
-            method: "tools/call",
-            params: { name: "getPet", arguments: { petId: 1 } },
-          },
-          { headers },
-        );
-      expect((await call()).response.status).toBe(200);
-      const limited = await call();
-      expect(limited.response.status).toBe(429);
-      expect((limited.payload.error as { code: number }).code).toBe(-32003);
-
-      // A different tool on the same route is unaffected: the limit is the operation's.
-      const other = await rpc(
-        w,
-        { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "listInventory", arguments: {} } },
-        { headers },
-      );
-      expect(other.response.status).toBe(200);
-    } finally {
-      w.stop();
-    }
-  });
-
-  test("GET and DELETE need passthrough.sse, and say so when it is missing", async () => {
-    const w = await world();
-    try {
-      const refused = await w.dp.fetchHttp(
-        new Request(`http://gw${w.basePath}`, {
-          headers: { "x-api-key": w.key, accept: "text/event-stream" },
-        }),
-        "127.0.0.1",
-      );
-      expect(refused.status).toBe(405);
-      const payload = await refused.json();
-      expect((payload.error as { message: string }).message).toContain("passthrough.sse");
-    } finally {
-      w.stop();
-    }
-  });
-
-  test("with passthrough.sse the server→client stream is proxied and DELETE ends the session", async () => {
-    const w = await world({ passthrough: { sse: true } });
-    try {
-      const stream = await w.dp.fetchHttp(
-        new Request(`http://gw${w.basePath}`, {
-          headers: { "x-api-key": w.key, accept: "text/event-stream" },
-        }),
-        "127.0.0.1",
-      );
-      expect(stream.status).toBe(200);
-      expect(stream.headers.get("content-type")).toContain("text/event-stream");
-      const reader = stream.body!.getReader();
-      const first = await reader.read();
-      expect(new TextDecoder().decode(first.value)).toBe(": open\n\n");
-      expect(w.dp.streams.snapshot().open).toBe(1);
-      await reader.cancel();
-
-      const ended = await w.dp.fetchHttp(
-        new Request(`http://gw${w.basePath}`, {
-          method: "DELETE",
-          headers: { "x-api-key": w.key, [MCP_SESSION_HEADER]: "whatever" },
-        }),
-        "127.0.0.1",
-      );
-      expect(ended.status).toBe(204);
-    } finally {
-      w.stop();
+      origin.stop();
     }
   });
 });

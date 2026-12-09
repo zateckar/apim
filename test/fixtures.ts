@@ -60,6 +60,26 @@ export async function writeFixture(name: string, document: unknown, producer = D
   }
 }
 
+/**
+ * Writes a compiled artifact exactly as the control plane serves it (`GET /api/gateway/artifacts/:digest`),
+ * byte for byte: the gateway checks the digest of what it downloads, so nothing is re-serialised here.
+ * Under `UPDATE_FIXTURES=1` it writes; otherwise it throws unless the file on disk is identical.
+ */
+export async function writeArtifact(name: string, text: string, producer = DEFAULT_PRODUCER): Promise<void> {
+  const path = new URL(`${name}.json`, FIXTURE_DIR);
+  if (process.env.UPDATE_FIXTURES === "1") {
+    await Bun.write(path, text);
+    return;
+  }
+  const onDisk = (await Bun.file(path).exists()) ? (await Bun.file(path).text()).replace(/\r\n/g, "\n") : null;
+  if (onDisk !== text) {
+    throw new Error(
+      `data-plane-rust/src/testdata/${name}.json is ${onDisk === null ? "missing" : "out of date"}: ` +
+        `run UPDATE_FIXTURES=1 bun test ${producer}`,
+    );
+  }
+}
+
 /** Reads a fixture the Rust side wrote (`poll_report*.json`), for the replay tests. */
 export async function readFixture(name: string): Promise<unknown> {
   return JSON.parse(await Bun.file(new URL(`${name}.json`, FIXTURE_DIR)).text());

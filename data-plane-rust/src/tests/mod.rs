@@ -1,6 +1,9 @@
+mod artifacts;
 mod data_plane;
 mod harness;
 mod migration;
+mod soap;
+mod validation;
 
 pub(crate) use harness::*;
 

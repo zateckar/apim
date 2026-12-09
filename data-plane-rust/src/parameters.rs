@@ -431,4 +431,26 @@ mod tests {
         assert_eq!(params.request_issues(&headers, &uri, "").items.len(), 1);
         assert_eq!(params.response_issues(&headers).items.len(), 1);
     }
+
+    #[test]
+    fn a_declared_type_coerces_the_raw_parameter_and_a_string_is_left_alone() {
+        let number = Coercion::for_schema(&serde_json::json!({"type": ["integer"]}));
+        assert_eq!(number.convert("42").as_f64(), Some(42.0));
+        assert_eq!(number.convert("abc"), Value::String("abc".into()));
+        let flag = Coercion::for_schema(&serde_json::json!({"type": ["boolean"]}));
+        assert_eq!(flag.convert("true"), Value::Bool(true));
+        let list = Coercion::for_schema(
+            &serde_json::json!({"type": ["array"], "items": {"type": ["integer"]}}),
+        );
+        let items: Vec<_> = list
+            .convert("1,2")
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(Value::as_f64)
+            .collect();
+        assert_eq!(items, vec![Some(1.0), Some(2.0)]);
+        let text = Coercion::for_schema(&serde_json::json!({"type": ["string"]}));
+        assert_eq!(text.convert("a,b"), Value::String("a,b".into()));
+    }
 }

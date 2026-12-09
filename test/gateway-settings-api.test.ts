@@ -281,9 +281,6 @@ describe("a running gateway", () => {
     expect(fleetApplied(cp.app, "dev")).toBe(true);
   });
 
-  // A document whose ceiling this container's Bun runtime cannot honour (BUN_CONFIG_MAX_HTTP_REQUESTS) is
-  // refused and the last one kept: a Bun-runtime limit with no Rust counterpart, so it is dropped.
-
   test("comes back on the fleet's settings after a restart during an outage", async () => {
     // The gateway's half (a restarted instance with the control plane down serves on the settings it saved)
     // is data-plane-rust/src/tests/gateway_settings.rs. Here: the fleet's settings are what it is handed.

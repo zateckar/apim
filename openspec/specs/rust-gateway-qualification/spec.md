@@ -162,7 +162,7 @@ The Rust gateway SHALL report bounded per-resource telemetry through its normal 
 - **WHEN** the tunnel closes
 - **THEN** the gateway SHALL record one terminal access line with the route, handshake status and closure reason
 - **AND** the route telemetry SHALL count forwarded WebSocket payload bytes in each direction without recording those payloads
-- **AND** the terminal line SHALL carry the closure reason as `closeReason`, the key the Bun gateway's stream line uses (`data-plane/src/stream.ts`, `finish`, at 01bef54), and as `note`; the gateway writes one terminal exchange line with the handshake status where the Bun gateway writes a stream line with `kind` `websocket` and no status (recorded difference: one line per session)
+- **AND** the terminal line SHALL carry the closure reason as `closeReason`, the key the stream line carries, and as `note`; the gateway writes one terminal exchange line with the handshake status where a stream line with `kind` `websocket` and no status would be written (recorded difference: one line per session)
 
 
 #### Scenario: An SSE response ends
@@ -306,14 +306,14 @@ The Rust gateway SHALL bound blocking request and response buffers and validate 
 - **THEN** the gateway SHALL close the connection and release every blocking-budget byte its responses held
 - **AND** an idle connection, or one whose peer keeps accepting bytes however slowly, SHALL NOT be closed by this limit
 - **AND** on an HTTP/2 connection a validated response SHALL be handed to the stream in chunks of at most 64 KiB, and a stream that takes no chunk for that long SHALL be reset and its buffer released while the connection's other streams continue
-- **AND** the Bun gateway has no write-stall limit; its idle socket limit is 120 seconds (`idleTimeout` in `data-plane/src/server.ts`, at 01bef54), so this limit is a deliberate hardening that releases a stalled client's budget sooner
+- **AND** a write-stall limit is a deliberate hardening: the idle socket limit is 120 seconds (`idleTimeout`), and this one releases a stalled client's budget sooner
 
 #### Scenario: A buffering proxy fronts the gateway
 
 - **WHEN** the gateway sends a response it did not buffer for blocking validation
 - **THEN** it SHALL mark it `X-Accel-Buffering: no`, so a buffering proxy relays it as it arrives
 - **AND** a complete, validated response SHALL carry no such mark, so the proxy may take all of it at once and the gateway release its budget bytes
-- **AND** the Bun gateway sets no such mark on any response, so the mark is hardening
+- **AND** no such mark is set on any other response, so the mark is hardening
 
 #### Scenario: A buffered body carries trailers
 
@@ -370,7 +370,7 @@ The gateway SHALL activate supported REST, SOAP 1.1 and 1.2 document/literal, MC
 - **WHEN** the client requests the A2A card or eligible MCP session operation
 - **THEN** the gateway SHALL rewrite the card to its own route with gateway credentials and enforce private access for unlisted cards
 - **AND** the card SHALL honor a single HTTP or HTTPS scheme header from a configured trusted ingress peer
-- **AND** the card SHALL be JSON with a charset, and SHALL carry `cache-control: public, max-age=60` only when the card is public; a card that needs a subscription key SHALL NOT be marked public, although the Bun gateway marks it (`inbound.ts`, `agentCardResponse`, at 01bef54), because a shared cache could otherwise serve a keyed card to a caller without the key (recorded hardening)
+- **AND** the card SHALL be JSON with a charset, and SHALL carry `cache-control: public, max-age=60` only when the card is public; a card that needs a subscription key SHALL NOT be marked public, because a shared cache could otherwise serve a keyed card to a caller without the key (recorded hardening)
 - **AND** MCP session GET and DELETE and A2A streaming methods SHALL require explicit SSE passthrough before proxying
 
 #### Scenario: An operation requires a feature outside the qualification
@@ -378,7 +378,7 @@ The gateway SHALL activate supported REST, SOAP 1.1 and 1.2 document/literal, MC
 - **GIVEN** this candidate is deployed on its HTTP/1.1 qualification transport
 - **WHEN** a route requires an unsupported authentication mechanism, warning sampling configuration, schema feature, TLS verification exception, backend pool or upgrade protocol
 - **THEN** the gateway SHALL reject the route or operation before it reaches the origin
-- **AND** an operation whose compiled rules this gateway cannot serve SHALL be answered with HTTP 503 `Operation requires a different gateway`, before the origin; a route it cannot serve SHALL be answered with HTTP 503 `Route requires a different gateway` (the Bun gateway's sentence for a generated MCP route, `data-plane/src/pipeline/operation.ts`, at 01bef54). The Bun gateway serves every operation, so the operation sentence is this gateway's own
+- **AND** an operation whose compiled rules this gateway cannot serve SHALL be answered with HTTP 503 `Operation requires a different gateway`, before the origin; a route it cannot serve SHALL be answered with HTTP 503 `Route requires a different gateway` (the sentence for a generated MCP route). Every operation is served elsewhere, so the operation sentence is this gateway's own
 
 #### Scenario: An operation template competes with a literal path
 
@@ -473,7 +473,7 @@ authentication, per-route concurrency and static header API keys for backends.
 - **THEN** the gateway SHALL return HTTP 503, shed rather than queued, with the detail "this gateway instance is at its concurrent-request ceiling" and `scope` `instance`
 - **AND** its `Retry-After` SHALL be the route's concurrency unit's, or one second when the route has no unit
 - **AND** a route whose own ceiling is also full SHALL be named as the route, because that is the statement about its backend, not about the gateway
-- **AND** the instance's ceiling SHALL be checked before the operation is resolved, the credential is read or the body is inspected, so a request at saturation is 503 even where the Bun gateway would answer 404 or 401 first (recorded hardening: the Bun gateway gates at the proxy, after its inbound checks, `data-plane/src/pipeline/proxy.ts`, at 01bef54)
+- **AND** the instance's ceiling SHALL be checked before the operation is resolved, the credential is read or the body is inspected, so a request at saturation is 503 even where an inbound check would answer 404 or 401 first (recorded hardening: the proxy gate runs after the inbound checks)
 
 ### Requirement: Enforce subscription keys
 
@@ -507,7 +507,7 @@ quota counts in the v6 poll. Applicable operation limits SHALL apply in addition
 
 - **GIVEN** a poll reports an aggregate for a window whose start is later than this gateway's clock, which a control plane whose clock is ahead produces at a window boundary
 - **WHEN** the aggregate is applied
-- **THEN** the gateway SHALL keep the count for that window, as the Bun gateway stored it at once, rather than dropping it until the clock reaches the window
+- **THEN** the gateway SHALL keep the count for that window, stored at once, rather than dropping it until the clock reaches the window
 
 #### Scenario: A subscriber exhausts its per-instance fixed window
 
@@ -571,7 +571,7 @@ The gateway SHALL stream REST operations with explicitly disabled request and re
 
 - **WHEN** a supported REST operation forwards a request or response body
 - **THEN** the gateway SHALL forward data incrementally while enforcing the configured request byte cap and exchange deadline
-- **AND** reject upgrades outside a configured WebSocket route, and a WebSocket upgrade that carries a body, with HTTP 400 `Unsupported protocol upgrade` (hardening: the Bun gateway forwards such a request as an ordinary one, `data-plane/src/pipeline/upstream.ts`, `upgradeFor`)
+- **AND** reject upgrades outside a configured WebSocket route, and a WebSocket upgrade that carries a body, with HTTP 400 `Unsupported protocol upgrade` (hardening: such a request is otherwise forwarded as an ordinary one, `upgradeFor`)
 
 ### Requirement: Supervise event streams and WebSockets
 
@@ -597,17 +597,24 @@ admitting stream limits through a snapshot change and enforce subscription revoc
 - **WHEN** an activated snapshot omits the subscription that admitted the stream
 - **THEN** SSE SHALL end and the gateway SHALL send WebSocket close code 1008
 
-#### Scenario: A WebSocket session closes with the code and reason the Bun gateway writes
+#### Scenario: A WebSocket session closes with the code and reason the gateway writes
 
-- **WHEN** a WebSocket tunnel ends (`data-plane/src/stream.ts`, `finish`)
+- **WHEN** a WebSocket tunnel ends
 - **THEN** the client SHALL be closed with `1000 idle` at the idle limit, `1000 max-connection` at the lifetime, `1000 shutdown` on gateway shutdown, `1000 byte-budget` at the byte budget, `1000 backend` when the backend closes after the upgrade, `1011 backend-timeout` when the backend handshake outlives its deadline, `1013 backpressure` when the client's pending messages overflow, and `1008` on revocation
 - **AND** the gateway SHALL close the backend without a status code, and SHALL send nothing to a client that has already closed
-- **AND** the terminal access line SHALL record the side that ended the stream in its `note`, `backend` or `client` as the Bun gateway does
+- **AND** the terminal access line SHALL record the side that ended the stream in its `note`, `backend` or `client`
 - **AND** the idle and lifetime timers SHALL run from the `101`, through the backend handshake, and client ping and pong frames SHALL NOT count as activity
+
+#### Scenario: A WebSocket client that cannot keep up is closed 1013 after ten seconds
+
+- **WHEN** a client's send buffer does not take the next message of the tunnel
+- **THEN** the gateway SHALL wait up to ten seconds for the buffer before it closes the client with `1013 backpressure`, and the terminal access line SHALL record the reason `backpressure`
+- **AND** a client that takes the message within that wait SHALL NOT be closed for being slow
+- **AND** `streaming::a_client_that_stops_reading_is_closed_1013_after_the_send_wait` SHALL pin the wait and the end of the tunnel after it; the client sees the `1013` frame or a connection reset, since the reset can discard the frame while the client still has input unread
 
 ### Requirement: Refuse declared bodies, media types and envelopes before authentication
 
-The gateway SHALL refuse a request whose declared length exceeds its ceiling, or whose media type the route does not declare, before it authenticates the caller, and SHALL word each refusal as the Bun gateway does (`data-plane/src/pipeline/inbound.ts`, step 3).
+The gateway SHALL refuse a request whose declared length exceeds its ceiling, or whose media type the route does not declare, before it authenticates the caller, and SHALL word each refusal with the inbound step 3 sentence.
 
 #### Scenario: A declared body over the ceiling names the ceiling that owns the cap
 
@@ -619,39 +626,39 @@ The gateway SHALL refuse a request whose declared length exceeds its ceiling, or
 
 - **WHEN** a request body without a declared length grows past the cap in force
 - **THEN** the gateway SHALL answer HTTP 413 `body larger than <cap> bytes (enforced while streaming; <owner>)`, where `<owner>` is the owner the declared refusal names
-- **AND** the Bun gateway answers `(enforced while streaming)` with no owner (`data-plane/src/pipeline/exchange.ts`, at 01bef54); the owner is named so a caller learns which ceiling to raise (recorded difference)
+- **AND** the sentence `(enforced while streaming)` carries no owner; the owner is named so a caller learns which ceiling to raise (recorded difference)
 
 #### Scenario: A SOAP body over limits.xml.maxBytes
 
 - **GIVEN** a SOAP route whose `limits.xml.maxBytes` is the smallest of the route's `validate.always.maxBodyBytes`, the gateway's `maxBodyBytes` and that limit
 - **WHEN** a request body, declared or streamed, is larger than `limits.xml.maxBytes`
 - **THEN** the gateway SHALL answer HTTP 413 `body larger than <N> bytes (this API's limits.xml.maxBytes)`, whether or not the route's schema is enabled
-- **AND** the Bun gateway applies `xml.maxBytes` to the prefix it scans (`data-plane/src/pipeline/operation.ts`, at 01bef54) and, when it validates, to the whole document (`pipeline/validation.ts`), but does not cap a body whose schema is disabled at it (recorded hardening: the gateway bounds every SOAP body by the XML limit)
+- **AND** `xml.maxBytes` applies to the prefix that is scanned and, when the body validates, to the whole document, and a body whose schema is disabled is not capped by it (recorded hardening: the gateway bounds every SOAP body by the XML limit)
 
 #### Scenario: A media type the route does not declare
 
 - **WHEN** a request with a body carries a Content-Type that the route's declared media types do not match
 - **THEN** the gateway SHALL answer HTTP 415 `this route accepts only <types joined by " or "> (got "<media type>")`, with `got "nothing"` when the request has no Content-Type
-- **AND** media matching SHALL follow Bun's `mediaTypeOf` and `matchesMedia`: the type and subtype lowercased with parameters ignored, matched exactly, by `*/*`, by `type/*`, or by `type/*+suffix`
+- **AND** media matching SHALL follow the media-type rules (`mediaTypeOf` and `matchesMedia`): the type and subtype lowercased with parameters ignored, matched exactly, by `*/*`, by `type/*`, or by `type/*+suffix`
 
 #### Scenario: A panic while answering is the generic 500
 
 - **WHEN** handling a request panics
-- **THEN** the gateway SHALL answer HTTP 500 with the problem detail `the gateway failed while handling this request`, carrying a generated problem id, and SHALL NOT disclose the panic message (`data-plane/src/server.ts`, `error`)
+- **THEN** the gateway SHALL answer HTTP 500 with the problem detail `the gateway failed while handling this request`, carrying a generated problem id, and SHALL NOT disclose the panic message
 
 #### Scenario: A CORS preflight is answered without the origin
 
 - **WHEN** a CORS preflight is answered
 - **THEN** the gateway SHALL answer HTTP 204 without contacting the backend
-- **AND** it SHALL NOT send a `Content-Length` header on the 204, which RFC 9110 section 8.6 forbids and which the runtime removes; Bun's `content-length: 0` on the same answer is therefore a hardening difference
+- **AND** it SHALL NOT send a `Content-Length` header on the 204, which RFC 9110 section 8.6 forbids and which the runtime removes; a `content-length: 0` on the same answer is therefore not sent
 
 ### Requirement: Select SOAP operations before streaming#### Scenario: A WebSocket tunnel ends
 
 - **GIVEN** an admitted WebSocket tunnel
 - **WHEN** the backend closes the tunnel
-- **THEN** the client SHALL receive close code 1000 with reason `backend`, and the backend's own code and reason SHALL NOT be relayed (`data-plane/src/stream.ts`, `upstream.onclose`, at 01bef54)
+- **THEN** the client SHALL receive close code 1000 with reason `backend`, and the backend's own code and reason SHALL NOT be relayed
 - **WHEN** the client closes the tunnel
-- **THEN** the client SHALL receive no close frame, and the backend SHALL receive a close with no status (the Bun gateway calls `upstream.close()` without arguments, which a live Bun probe measured as code 1005 at the receiving side)
+- **THEN** the client SHALL receive no close frame, and the backend SHALL receive a close with no status (the close carries no arguments, which a live probe measured as code 1005 at the receiving side)
 - **WHEN** the gateway ends the tunnel for `shutdown`, `idle`, `max-connection` or `byte-budget`
 - **THEN** the client SHALL receive close code 1000 with that reason, and the backend SHALL receive a close with no status
 - **AND** a ping or pong frame from either side SHALL NOT count as activity for the idle limit, because the runtime answers those frames without calling the bridge
@@ -680,7 +687,7 @@ namespace SHALL agree with the published binding version.
 
 - **WHEN** the prefix ends before the envelope's root start tag
 - **THEN** the gateway SHALL answer HTTP 400 `the SOAP envelope was rejected: no SOAP Envelope found in the scanned prefix`
-- **AND** when the prefix has a root but no body child, it SHALL answer HTTP 400 `no operation element was found in the first <N> bytes of the envelope`, the two sentences Bun's scanner and operation step give (`shared/xml.ts`, `scanEnvelope`, and `pipeline/operation.ts`, at 01bef54)
+- **AND** when the prefix has a root but no body child, it SHALL answer HTTP 400 `no operation element was found in the first <N> bytes of the envelope`, the two sentences the scanner and operation step give (`shared/xml.ts`, `scanEnvelope`)
 
 #### Scenario: A WebSocket backend authenticated with OAuth
 
@@ -1075,21 +1082,21 @@ pinning test, not a parity fix.
   certificate the gateway did not establish itself
 - **AND** a trusted proxy's certificate assertion SHALL be read for `auth.mtls` and SHALL NOT be passed to the
   origin
-- **AND** the pinning test is `parity_upstream::a_callers_forwarded_and_client_certificate_headers_never_reach_the_backend`
+- **AND** the pinning test is `upstream_contract::a_callers_forwarded_and_client_certificate_headers_never_reach_the_backend`
 
 #### Scenario: A trusted proxy's forwarded scheme is honoured
 
 - **GIVEN** a peer inside `TRUSTED_PROXY_CIDRS`
 - **WHEN** it sends a single `X-Forwarded-Proto` of `http` or `https`
 - **THEN** the origin SHALL read that scheme, and from any other peer the origin SHALL read the gateway's own
-- **AND** the pinning test is `parity_upstream::a_trusted_proxys_forwarded_proto_is_honoured_and_an_untrusted_callers_is_not`
+- **AND** the pinning test is `upstream_contract::a_trusted_proxys_forwarded_proto_is_honoured_and_an_untrusted_callers_is_not`
 
 #### Scenario: A failed backend-token fetch is held for one second
 
 - **WHEN** a backend token fetch fails
 - **THEN** the gateway SHALL NOT ask the token endpoint again for one second, and each request in that second SHALL
   read the same sentence as the failed fetch
-- **AND** the pinning test is `parity_upstream::a_token_endpoint_refusal_names_its_status_and_is_not_refetched_within_a_second`
+- **AND** the pinning test is `upstream_contract::a_token_endpoint_refusal_names_its_status_and_is_not_refetched_within_a_second`
 
 #### Scenario: A backend token is capped and must be one header value
 
@@ -1115,13 +1122,13 @@ pinning test, not a parity fix.
 - **AND** the reference gateway leaves a custom header in place; this difference is recorded here as the Rust rule
   (`Authorization` itself follows the reference rule in `data-plane-gateway`)
 
-### Requirement: Match the Bun gateway's observable contract for the access line, the poll report and the asset channel
+### Requirement: The access line, the poll report and the asset channel keep their observable contract
 
-The Rust gateway SHALL write the same access line, poll report and asset requests as the Bun gateway,
+The Rust gateway SHALL write the access line, poll report and asset requests with the shape the control plane reads,
 field for field, except for the hardening this requirement names. Each difference below is deliberate and
 stated here, so the parity sweep can tell a recorded difference from a defect.
 
-#### Scenario: A stream is attributed as the Bun gateway attributes it
+#### Scenario: A stream is attributed by the telemetry rules
 
 - **GIVEN** a WebSocket or SSE exchange that closes with outcome `stream-closed`
 - **WHEN** route telemetry counts it
@@ -1132,7 +1139,7 @@ stated here, so the parity sweep can tell a recorded difference from a defect.
 
 - **GIVEN** `telemetryMaxSeries` series already held across the windows the instance has not yet had acknowledged
 - **WHEN** a new series arrives in any window
-- **THEN** it SHALL fold into the overflow series and count toward `droppedSeries`, as the Bun gateway's `seriesCount` bound does
+- **THEN** it SHALL fold into the overflow series and count toward `droppedSeries`, as the `seriesCount` bound does
 - **AND** the ceiling SHALL NOT be applied per minute, which would let `telemetryMaxWindowsPerReport` times `telemetryMaxSeries` series reach one report
 
 #### Scenario: A validation line names the revision
@@ -1148,62 +1155,62 @@ stated here, so the parity sweep can tell a recorded difference from a defect.
 - **THEN** the document SHALL be blocked with the reason, and the instance SHALL NOT be decommissioned, because only the poll revokes an instance
 - **AND** a client certificate whose thumbprint is not the one the document names SHALL be refused rather than held under the name it was requested by
 
-#### Scenario: Startup refuses what the Bun gateway accepted and misread
+#### Scenario: Startup refuses settings it cannot read
 
-- **GIVEN** `GATEWAY_CP_URL` unset, `DP_PORT` not a port number, `POLL_INTERVAL_SEC` not a positive integer, a `TRUSTED_PROXY_CIDRS` entry that is not an IP prefix, or a `TRUSTED_PROXY_CLIENT_CERT_HEADERS` pair with no `=`, no value, or a header name another pair already uses (the Bun gateway skips the first two without a word and accepts the third)
+- **GIVEN** `GATEWAY_CP_URL` unset, `DP_PORT` not a port number, `POLL_INTERVAL_SEC` not a positive integer, a `TRUSTED_PROXY_CIDRS` entry that is not an IP prefix, or a `TRUSTED_PROXY_CLIENT_CERT_HEADERS` pair with no `=`, no value, or a header name another pair already uses (each is refused rather than skipped or silently accepted)
 - **WHEN** the Rust gateway starts
 - **THEN** it SHALL exit with a message naming the variable, rather than polling a default such as `http://localhost:8080`, listening on a value it could not parse, or trusting a proxy network it cannot read
-- **AND** the Bun gateway's defaults for `DP_PORT` and `POLL_INTERVAL_SEC` (`8081`, `2`) SHALL NOT be applied by the Rust gateway; its Compose file sets `POLL_INTERVAL_SEC` to `5`, as `openspec/project.md` records
+- **AND** the defaults `8081` and `2` for `DP_PORT` and `POLL_INTERVAL_SEC` SHALL NOT be applied by the Rust gateway; its Compose file sets `POLL_INTERVAL_SEC` to `5`, as `openspec/project.md` records
 
 #### Scenario: The control plane is reached under a path prefix
 
 - **GIVEN** `GATEWAY_CP_URL` names an HTTP or HTTPS origin with a path, such as `https://host/prefix`
 - **WHEN** the Rust gateway polls the control plane or fetches an artifact or certificate
-- **THEN** every request SHALL go under that path, as the Bun gateway's requests do
-- **AND** a trailing slash SHALL be dropped, so the prefix and each request path join with one `/`; the Bun gateway would send `//api/...`, which a control plane does not route. A query, a fragment or user information SHALL still refuse startup
+- **THEN** every request SHALL go under that path
+- **AND** a trailing slash SHALL be dropped, so the prefix and each request path join with one `/`; a naive join would send `//api/...`, which a control plane does not route. A query, a fragment or user information SHALL still refuse startup
 
 #### Scenario: An empty token file is refused rather than read as unset
 
 - **GIVEN** `GATEWAY_TOKEN_FILE` is set to an empty value
 - **WHEN** the Rust gateway starts
 - **THEN** it SHALL exit with a message naming `GATEWAY_TOKEN_FILE`, and SHALL NOT fall back to `GATEWAY_TOKEN`
-- **AND** the Bun gateway reads an empty file variable as unset and uses `GATEWAY_TOKEN`; this is a deliberate difference, because a deployment that set the file variable has a credential it meant to supply, and a silent fallback would poll with a different one
+- **AND** an empty file variable is not read as unset and does not fall back to `GATEWAY_TOKEN`; this is a deliberate difference, because a deployment that set the file variable has a credential it meant to supply, and a silent fallback would poll with a different one
 
 #### Scenario: The access-log file is private to the process
 
 - **GIVEN** `DP_ACCESS_LOG_PATH` names a file the Rust gateway creates
 - **WHEN** it creates or rotates it
-- **THEN** the file SHALL be created with mode `0600`, because its lines name every caller; the Bun gateway leaves the mode to the umask
+- **THEN** the file SHALL be created with mode `0600`, because its lines name every caller; the mode is not left to the umask
 
 #### Scenario: A failed rotation does not drop the lines that follow it
 
 - **GIVEN** the live access-log file has reached `accessLogMaxBytes` and a rename in the rotation fails
 - **WHEN** the next line is written
-- **THEN** the file SHALL be reopened and the line SHALL be written, as the Bun gateway does; the failure SHALL be reported as a sink error and SHALL NOT stop the lines being written
+- **THEN** the file SHALL be reopened and the line SHALL be written; the failure SHALL be reported as a sink error and SHALL NOT stop the lines being written
 
 #### Scenario: A sink failure is reported on powers of two only
 
 - **GIVEN** the access-log sink fails on every line, as a full disk does
 - **WHEN** its errors are reported on stderr
 - **THEN** the first, second, fourth, eighth ... error SHALL be printed, and the others SHALL only be counted into `accessLog.errors` on `/healthz`
-- **AND** this is hardening against a log flood; the Bun gateway prints every failed write, and the difference is deliberate
+- **AND** this is hardening against a log flood; failures are reported on powers of two only, and the difference is deliberate
 
 #### Scenario: A 413 on the poll report sends less, and an accepted report restores the size
 
 - **GIVEN** the control plane answers a poll report with `413`
 - **WHEN** the next report is built
-- **THEN** the Rust gateway SHALL halve its report byte budget, never below 2 KiB, where the Bun gateway halves its window count; both send less, and the byte budget is the mechanism this runtime has
-- **AND** an accepted report SHALL restore the full budget, as the Bun gateway's `clearAccepted` resets its window batch
+- **THEN** the Rust gateway SHALL halve its report byte budget, never below 2 KiB, where the window count is halved elsewhere; both send less, and the byte budget is the mechanism this runtime has
+- **AND** an accepted report SHALL restore the full budget, as `clearAccepted` resets its window batch
 
 #### Scenario: A retried success carries no error
 
 - **GIVEN** a backend attempt that fails and a retry that succeeds
 - **WHEN** the access line is written for the `2xx` answer
 - **THEN** `error` SHALL be absent or `null`, because the request did not fail
-- **AND** the Bun gateway keeps the first attempt's transport message in `error` on that line (`proxy.ts`, `logged.failure`, set in each failed attempt and never cleared); this is a deliberate difference
+- **AND** the first attempt's transport message is not kept in `error` on that line; this is a deliberate difference
 
 #### Scenario: Gateway-only fields are additive
 
 - **GIVEN** a TLS-terminating listener on the Rust gateway
 - **WHEN** an access line is written
-- **THEN** it MAY carry `tls.kxGroup`, which the Bun gateway does not write; no control-plane reader depends on it
+- **THEN** it MAY carry `tls.kxGroup`, which no other gateway writes; no control-plane reader depends on it

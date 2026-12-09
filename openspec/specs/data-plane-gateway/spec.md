@@ -268,7 +268,7 @@ A configuration SHALL NOT be activated unless everything it needs is already hel
 - AND the body SHALL carry `trustAnchors` (the anchors the document carries whose `notAfter` is still ahead)
   and `validation` with `rejected`, `observed`, `sampleDropped`, `unavailable` and `budgetShed` (the counts
   the next poll would carry, not yet accepted), `blockingBytesInUse` and `blockingBudgetBytes`
-- AND a field with no counterpart in this runtime (the Bun heap and DNS cache, the concurrency gauge,
+- AND a field with no counterpart in this runtime (the heap and DNS cache, the concurrency gauge,
   the artifact cache, and the validation `queueDepth` and `poolDropped`, which the Rust gateway has no
   sampling pool to report) SHALL be absent rather than reported as zero
 
@@ -1063,7 +1063,7 @@ whose change is a typed confirmation and a named audit entry (see `gateway-setti
 
 - GIVEN a request the gateway refused itself, whatever the refusal
 - WHEN its line is written
-- THEN `note` SHALL carry the refusal's outcome, as the Bun gateway's `deny` passed it
+- THEN `note` SHALL carry the refusal's outcome, as the refusal path passed it
 - AND a refusal by a precondition SHALL carry `precondition:<check>` in `note`, naming the header or query parameter, `clientCert` or `operation` the check reads
 - AND a served answer, or one a backend produced, SHALL carry no `note` unless its stream closed and named the side that closed it, or its response body was interrupted
 
@@ -1264,8 +1264,7 @@ with the same five fields, and the sentence a human reads SHALL say what was ref
 
 - GIVEN a request carrying more than one `traceparent`, or more than one `tracestate`
 - WHEN it is handled
-- THEN the values SHALL be read as one, joined with `, `, as a repeated header reads in the runtime
-  the Bun gateway ran on
+- THEN the values SHALL be read as one, joined with `, `, as a repeated header reads under `Headers.get`
 - AND a repeated `traceparent` is one malformed value, so the trace starts again rather than
   continuing either caller value
 - AND a repeated `tracestate` on a continued trace is carried as that one joined value
@@ -1305,8 +1304,7 @@ with the same five fields, and the sentence a human reads SHALL say what was ref
 - WHEN it is rotated
 - THEN the file SHALL be **renamed** and a new one opened, keeping `accessLogKeep` generations
 - AND it SHALL NOT be truncated in place, because a tailing shipper loses whatever it had not read
-- AND with `accessLogKeep` at `0` the live file SHALL still be renamed to a single generation, as the
-  Bun gateway does, and not truncated; the log's disk is then `(max(accessLogKeep, 1) + 1) × accessLogMaxBytes`
+- AND with `accessLogKeep` at `0` the live file SHALL still be renamed to a single generation, and not truncated; the log's disk is then `(max(accessLogKeep, 1) + 1) × accessLogMaxBytes`
 - AND a failed rotation SHALL reopen the file anyway, and the line that triggered it SHALL still be
   written, so a rotation problem never becomes a logging outage
 - AND one path SHALL serve one instance: two gateways sharing a path would interleave their buffers

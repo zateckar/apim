@@ -911,7 +911,7 @@ async fn the_instance_upgrade_ceiling_is_separate_from_the_routes() {
 }
 
 #[tokio::test]
-async fn shutdown_closes_every_open_stream_with_1001() {
+async fn shutdown_closes_every_open_stream_with_1000() {
     let origin = ws_origin(None).await;
     let mut plane = Plane::start(&[STREAMING], origin.addr).await;
     assert!(plane.poll().await.unwrap());
@@ -931,7 +931,7 @@ async fn shutdown_closes_every_open_stream_with_1001() {
         .send_modify(|access| access.stopping = true);
     match socket.next().await {
         Some(Ok(Message::Close(Some(frame)))) => {
-            assert_eq!(u16::from(frame.code), 1001);
+            assert_eq!(u16::from(frame.code), 1000);
             assert_eq!(frame.reason.as_str(), "shutdown");
         }
         other => panic!("expected a shutdown close, got {other:?}"),

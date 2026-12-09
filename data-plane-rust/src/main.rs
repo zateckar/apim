@@ -65,7 +65,7 @@ use std::{
     sync::{
         Arc, LazyLock,
         atomic::{
-            AtomicBool, AtomicUsize,
+            AtomicBool, AtomicU64, AtomicUsize,
             Ordering::{Relaxed, SeqCst},
         },
     },
@@ -292,18 +292,18 @@ async fn read_soap_operation(
     depth: usize,
     elements: usize,
     cap: usize,
-) -> Result<(Bytes, String), ReadError> {
+) -> Result<(Bytes, String), SoapFault> {
     let mut saved = BytesMut::new();
     while let Some(frame) = body.frame().await {
         let data = frame
-            .map_err(|_| ReadError::Peer)?
+            .map_err(|_| SoapFault::Read(ReadError::Peer))?
             .into_data()
-            .map_err(|_| ReadError::Peer)?;
+            .map_err(|_| SoapFault::Read(ReadError::Peer))?;
         if data.is_empty() {
             continue;
         }
         if data.len() > cap - saved.len() {
-            return Err(ReadError::Size);
+            return Err(SoapFault::Read(ReadError::Size));
         }
         let assembling = !saved.is_empty();
         let buffer = if assembling {
@@ -314,7 +314,7 @@ async fn read_soap_operation(
         };
         let inspect = &buffer[..buffer.len().min(max_prefix)];
         if let Some(element) =
-            soap_element(inspect, version, depth, elements).map_err(|_| ReadError::Peer)?
+            soap_element(inspect, version, depth, elements).map_err(SoapFault::Envelope)?
         {
             let prefix = if assembling { saved.freeze() } else { data };
             return Ok((prefix, element));
@@ -326,7 +326,18 @@ async fn read_soap_operation(
             saved.extend_from_slice(&data);
         }
     }
-    Err(ReadError::Peer)
+    Err(SoapFault::NoElement)
+}
+
+/// Why a SOAP operation could not be read from the prefix of its envelope (`pipeline/operation.ts`): the
+/// body failed, the scanner refused the envelope, or the prefix ended before a body child.
+#[derive(Debug)]
+enum SoapFault {
+    Read(ReadError),
+    /// The scanner's sentence, after "the SOAP envelope was rejected: ".
+    Envelope(String),
+    /// No body child in the first `max_prefix` bytes, or the body ended first.
+    NoElement,
 }
 
 async fn discard(body: &mut Incoming, cap: usize) -> bool {
@@ -1188,6 +1199,38 @@ impl Gateway {
                 &self.bytes,
             );
         }
+        // Bun's inbound step 3 (pipeline/inbound.ts): the declared length and the content type are read from the
+        // headers before the IP allowlist, CORS and authentication, so a body refused for its size or type is
+        // refused whoever sent it. A chunked body declares no length, and its streamed cap is enforced where it is read.
+        if let Some(original) = input.as_mut() {
+            if input_length(original, 0).is_some_and(|n| n > rules.cap) {
+                return errors.problem(
+                    Status::PAYLOAD_TOO_LARGE,
+                    &too_large_declared(rules.cap, rules.cap_owner),
+                );
+            }
+            // Bun's `hasBody` (pipeline/exchange.ts): a body on any method but GET and HEAD.
+            let has_body = !matches!(*request.method(), hyper::Method::GET | hyper::Method::HEAD)
+                && !original.is_end_stream();
+            if has_body
+                && !rules.media.is_empty()
+                && !matches_media(request.headers(), &rules.media)
+            {
+                let media = media_of(request.headers());
+                let got = if media.is_empty() {
+                    "nothing"
+                } else {
+                    media.as_str()
+                };
+                return errors.problem(
+                    Status::UNSUPPORTED_MEDIA_TYPE,
+                    &format!(
+                        "this route accepts only {} (got \"{got}\")",
+                        rules.media.join(" or ")
+                    ),
+                );
+            }
+        }
         let client_ip = peer.client_ip(request.headers(), &self.trusted_proxies);
         let admission = &rules.admission;
         if let Some(cors) = &admission.cors {
@@ -1354,25 +1397,22 @@ impl Gateway {
         };
         let suffix = if suffix.is_empty() { "/" } else { suffix };
         let original = input.as_mut().expect("request body is available");
-        let upgrade = if request.headers().contains_key(header::UPGRADE) {
-            if rules.streams.is_none_or(|rule| !rule.websocket) || !original.is_end_stream() {
-                return errors.problem(Status::BAD_REQUEST, "Unsupported protocol upgrade");
-            }
-            let Some(upgrade) = streaming::Upgrade::request(&mut request) else {
-                return errors.problem(Status::BAD_REQUEST, "Invalid WebSocket handshake");
-            };
-            Some(upgrade)
-        } else {
-            None
-        };
-        if !original.is_end_stream()
-            && !rules.media.is_empty()
-            && !matches_media(request.headers(), &rules.media)
-        {
-            return errors.problem(
-                Status::UNSUPPORTED_MEDIA_TYPE,
-                "Request content type failed validation",
-            );
+        // Bun takes a request as a WebSocket upgrade only on a route that allows one and that asks for it with
+        // `Upgrade: websocket` (pipeline/upstream.ts, `upgradeFor`). Any other upgrade on a route without a
+        // WebSocket is refused (spec rust-gateway-qualification, "Forward explicitly unvalidated REST streams");
+        // on a WebSocket route another protocol is an ordinary request, as Bun has it. The handshake itself is
+        // checked once the ceiling has admitted it, below, as Bun's runtime checks it after `upgradeFor`.
+        let websocket_route = rules.streams.is_some_and(|rule| rule.websocket);
+        if request.headers().contains_key(header::UPGRADE) && !websocket_route {
+            return errors.problem(Status::BAD_REQUEST, "Unsupported protocol upgrade");
+        }
+        let wants_websocket = websocket_route
+            && request
+                .headers()
+                .get(header::UPGRADE)
+                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"));
+        if wants_websocket && !original.is_end_stream() {
+            return errors.problem(Status::BAD_REQUEST, "Unsupported protocol upgrade");
         }
         let mut prefix = Bytes::new();
         let mut rpc_body = None;
@@ -1391,8 +1431,10 @@ impl Gateway {
                 }
                 let length = input_length(original, 0);
                 if length.is_some_and(|n| n > rules.cap) {
-                    return errors
-                        .problem(Status::PAYLOAD_TOO_LARGE, &too_large_declared(rules.cap));
+                    return errors.problem(
+                        Status::PAYLOAD_TOO_LARGE,
+                        &too_large_declared(rules.cap, rules.cap_owner),
+                    );
                 }
                 let body_deadline = Instant::now() + Duration::from_secs(240);
                 let Some(charge) = self
@@ -1524,7 +1566,10 @@ impl Gateway {
                 return errors.problem(Status::BAD_REQUEST, "Unsupported request content encoding");
             }
             if input_length(original, 0).is_some_and(|n| n > rules.cap) {
-                return errors.problem(Status::PAYLOAD_TOO_LARGE, &too_large_declared(rules.cap));
+                return errors.problem(
+                    Status::PAYLOAD_TOO_LARGE,
+                    &too_large_declared(rules.cap, rules.cap_owner),
+                );
             }
             let element = match timeout(
                 Duration::from_secs(240),
@@ -1536,14 +1581,32 @@ impl Gateway {
                     prefix = bytes;
                     element
                 }
-                Ok(Err(ReadError::Size)) => {
+                Ok(Err(SoapFault::Read(ReadError::Size))) => {
                     return errors.problem(
                         Status::PAYLOAD_TOO_LARGE,
                         &too_large_while_streaming(rules.cap),
                     );
                 }
-                Ok(Err(ReadError::Peer | ReadError::Budget)) => {
+                Ok(Err(SoapFault::Read(ReadError::Peer | ReadError::Budget))) => {
                     return errors.problem(Status::BAD_REQUEST, "Invalid SOAP operation envelope");
+                }
+                // Bun's two refusals while it reads the envelope (operation.ts): the scanner's, and the
+                // prefix that held no operation element. Both are `soap-mismatch`.
+                Ok(Err(SoapFault::Envelope(message))) => {
+                    observed.outcome("soap-mismatch");
+                    return errors.problem(
+                        Status::BAD_REQUEST,
+                        &format!("the SOAP envelope was rejected: {message}"),
+                    );
+                }
+                Ok(Err(SoapFault::NoElement)) => {
+                    observed.outcome("soap-mismatch");
+                    return errors.problem(
+                        Status::BAD_REQUEST,
+                        &format!(
+                            "no operation element was found in the first {max_prefix} bytes of the envelope"
+                        ),
+                    );
                 }
                 Err(_) => {
                     return errors
@@ -1774,7 +1837,7 @@ impl Gateway {
         } else {
             None
         };
-        let websocket = if let Some(upgrade) = upgrade {
+        let websocket = if wants_websocket {
             let rule = rules.streams.expect("WebSocket policy was checked");
             let slots = match rule.reserve(
                 &self.streams,
@@ -1786,6 +1849,14 @@ impl Gateway {
                     observed.outcome(ceiling.outcome());
                     return ceiling.refusal(&errors);
                 }
+            };
+            // Bun answers a handshake its runtime refuses only after `upgradeFor` has admitted the stream
+            // (server.ts, `fetch`): the 400 names the passthrough, and nothing was registered.
+            let Some(upgrade) = streaming::Upgrade::request(&mut request) else {
+                return errors.problem(
+                    Status::BAD_REQUEST,
+                    "this route is a WebSocket passthrough and the upgrade could not be completed",
+                );
             };
             Some((upgrade, rule, slots))
         } else {
@@ -1876,7 +1947,10 @@ impl Gateway {
             let length = input_length(original, prefix.len());
             let large_request = length.is_some_and(|size| size >= 8 * 1024 * 1024);
             if length.is_some_and(|n| n > rules.cap) {
-                return errors.problem(Status::PAYLOAD_TOO_LARGE, &too_large_declared(rules.cap));
+                return errors.problem(
+                    Status::PAYLOAD_TOO_LARGE,
+                    &too_large_declared(rules.cap, rules.cap_owner),
+                );
             }
             let body_deadline = Instant::now() + Duration::from_secs(240);
             let budget_refusal =
@@ -2012,7 +2086,10 @@ impl Gateway {
             request.map(|_| full(body))
         } else if operation.stream_request && has_body {
             if input_length(original, prefix.len()).is_some_and(|n| n > rules.cap) {
-                return errors.problem(Status::PAYLOAD_TOO_LARGE, &too_large_declared(rules.cap));
+                return errors.problem(
+                    Status::PAYLOAD_TOO_LARGE,
+                    &too_large_declared(rules.cap, rules.cap_owner),
+                );
             }
             let over_limit = Arc::new(AtomicBool::new(false));
             exceeded = Some(over_limit.clone());
@@ -3155,21 +3232,45 @@ fn media_type(headers: &HeaderMap) -> Option<&str> {
         .then(|| value.split(';').next().unwrap_or_default().trim())
 }
 
+/// Bun's `mediaTypeOf` (shared/soap.ts): the Content-Type's type and subtype, lowercased, with its parameters
+/// dropped. Repeated headers are joined as `Headers.get` joins them, so they are read as one value. Empty when
+/// there is no Content-Type.
+fn media_of(headers: &HeaderMap) -> String {
+    let joined = headers
+        .get_all(header::CONTENT_TYPE)
+        .iter()
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+        .collect::<Vec<_>>()
+        .join(", ");
+    joined
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Bun's `matchesMedia` (pipeline/wire.ts) over `media_of`: the media type against each pattern, both lowercased.
+/// A pattern is the type itself, `*/*`, `type/*`, or `type/*+suffix`, where the suffix is matched as Bun matches
+/// it (the media type ends with the suffix after its `+`). An absent media type matches nothing.
 fn matches_media(headers: &HeaderMap, patterns: &[impl AsRef<str>]) -> bool {
-    let Some(media) = media_type(headers) else {
+    let media = media_of(headers);
+    if media.is_empty() {
         return false;
-    };
+    }
     patterns.iter().any(|pattern| {
-        let pattern = pattern.as_ref();
-        media.eq_ignore_ascii_case(pattern)
-            || pattern.split_once("/*").is_some_and(|(major, suffix)| {
-                media.split_once('/').is_some_and(|(m, sub)| {
-                    m.eq_ignore_ascii_case(major)
-                        && sub.len() >= suffix.len()
-                        && sub.as_bytes()[sub.len() - suffix.len()..]
-                            .eq_ignore_ascii_case(suffix.as_bytes())
-                })
-            })
+        let pattern = pattern.as_ref().to_ascii_lowercase();
+        if pattern == media || pattern == "*/*" {
+            return true;
+        }
+        if let Some(major) = pattern.strip_suffix("/*") {
+            return media.starts_with(&format!("{major}/"));
+        }
+        if let Some(star) = pattern.find('*').filter(|_| pattern.contains("*+")) {
+            let suffix = &pattern[star + 1..];
+            return media.starts_with(&pattern[..star]) && media.ends_with(&suffix[1..]);
+        }
+        false
     })
 }
 
@@ -3287,6 +3388,27 @@ pub(crate) fn problem(code: Status, detail: &str, request_id: &str) -> Response<
     problem_with(code, detail, request_id, Value::Null)
 }
 
+/// Ids for the answers a panic produced, which have no request id of their own to echo.
+static UNHANDLED: AtomicU64 = AtomicU64::new(1);
+
+/// Bun's uncaught-error answer (server.ts, `error`): a panic while a request is answered is a `500` in the
+/// problem format, with a generic sentence that says nothing of the panic, and an id that ties the answer to
+/// the line in the log that carries the message. Without this a panicking request is a dropped connection.
+pub(crate) async fn answered(answer: impl Future<Output = Response<Body>>) -> Response<Body> {
+    match futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(answer)).await {
+        Ok(response) => response,
+        Err(_) => {
+            let id = format!("unhandled-{:x}", UNHANDLED.fetch_add(1, Relaxed));
+            eprintln!("[gateway] unhandled error ({id})");
+            problem(
+                Status::INTERNAL_SERVER_ERROR,
+                "the gateway failed while handling this request",
+                &id,
+            )
+        }
+    }
+}
+
 /// `problem`, with the fields a refusal adds on top (Bun's `extra`: a rate limit's `limit`, a backend's
 /// `backend` origin). Extra fields follow the five, as they do in Bun's spread.
 pub(crate) fn problem_with(
@@ -3319,9 +3441,10 @@ pub(crate) fn too_large_while_streaming(cap: usize) -> String {
     format!("body larger than {cap} bytes (enforced while streaming)")
 }
 
-/// A body whose declared length is over the cap, refused before it is read (`pipeline/inbound.ts`, step 3).
-pub(crate) fn too_large_declared(cap: usize) -> String {
-    format!("body larger than {cap} bytes (declared Content-Length)")
+/// A body whose declared length is over the cap, refused before it is read (`pipeline/inbound.ts`, step 3). The
+/// owner says which ceiling the cap is, as Bun's sentence does.
+pub(crate) fn too_large_declared(cap: usize, owner: &str) -> String {
+    format!("body larger than {cap} bytes ({owner})")
 }
 
 /// The 504 for a backend that did not answer within the operation's budget (`pipeline/proxy.ts`). The
@@ -3989,7 +4112,7 @@ async fn serve_peer<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
             {
                 request.headers_mut().insert(header::HOST, host);
             }
-            Ok::<_, std::convert::Infallible>(gateway.handle(request, peer).await)
+            Ok::<_, std::convert::Infallible>(answered(gateway.handle(request, peer)).await)
         }
     });
     let connection_window = match protocol {

@@ -1,10 +1,11 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { AccessLogWriter } from "../data-plane/src/accesslog.ts";
+import { describe, expect, test } from "bun:test";
 import { DEFAULT_GRACE_MS, drain, onShutdown } from "../shared/shutdown.ts";
-import { makeCp, makeDp, publishApi, serveCp, startBackend, type TestCp } from "./helpers.ts";
+
+/*
+ * The access log's flush on an orderly stop is a gateway behaviour: `data-plane-rust/src/tests/
+ * shutdown.rs` tests that the log task writes what was queued when the last sender goes, and the
+ * gateway's stop waits for that task. The Bun gateway's `AccessLogWriter` is not tested here.
+ */
 
 /**
  * Orderly shutdown.
@@ -18,16 +19,6 @@ import { makeCp, makeDp, publishApi, serveCp, startBackend, type TestCp } from "
  * behaviour: it is the one fact whose absence caused the outage, and the one a future refactor
  * could quietly remove without failing anything else.
  */
-
-let logDir: string;
-
-beforeAll(() => {
-  logDir = mkdtempSync(join(tmpdir(), "apim-shutdown-"));
-});
-
-afterAll(() => {
-  rmSync(logDir, { recursive: true, force: true });
-});
 
 /** A signal is emitted rather than raised: raising one would take the test runner with it. */
 function raise(signal: "SIGTERM" | "SIGINT"): void {
@@ -166,53 +157,3 @@ describe("draining a listener", () => {
   });
 });
 
-/**
- * The behaviour the whole change is for. `AccessLogWriter` buffers, so a line written and not
- * flushed is only in memory — which is correct, and is exactly why the shutdown path has to close
- * it. These drive the real `RotatingFileSink`: a stub would pass whether or not a line reached disk.
- */
-describe("the access log survives an orderly shutdown", () => {
-  test("close() writes a buffered line that no flush interval has reached yet", () => {
-    const path = join(logDir, "close.log");
-    // No flush timer at all, so nothing but `close()` can put this line on disk.
-    const writer = new AccessLogWriter({ path, flushIntervalMs: 0 });
-    writer.write({ requestId: "r1", status: 200 });
-    expect(existsSync(path) ? readFileSync(path, "utf8") : "").toBe("");
-    writer.close();
-    const lines = readFileSync(path, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    expect(lines).toEqual([{ requestId: "r1", status: 200 }]);
-  });
-
-  test("the gateway's own stop() flushes it, which is what the signal handler calls", async () => {
-    const path = join(logDir, "dp-stop.log");
-    const cp = makeCp();
-    const backend = startBackend();
-    const cpServer = serveCp(cp);
-    try {
-      await publishApi(cp, { backendUrl: backend.url });
-      const dp = makeDp(cpServer.url, cp.token, cp.dir, {
-        name: "shutdown-1",
-        quiet: false,
-        accessLogPath: path,
-      });
-      await dp.start();
-      // A request the gateway refuses is still a line: "a call arrived and was rejected" is the
-      // compliance question more often than "a call succeeded", and it needs no subscription here.
-      await dp.fetchHttp(new Request("http://gw/nothing-here"), "203.0.113.9");
-      expect(dp.accessLog).not.toBeNull();
-      expect(dp.accessLog!.lines).toBeGreaterThan(0);
-      // Buffered, not written: this is the state a SIGKILL used to throw away on every deploy.
-      expect(existsSync(path) ? readFileSync(path, "utf8") : "").toBe("");
-
-      dp.stop();
-
-      const written = readFileSync(path, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-      expect(written.length).toBe(dp.accessLog!.lines);
-      expect(written[0]!.path).toBe("/nothing-here");
-    } finally {
-      cpServer.stop();
-      backend.stop();
-      cp.close();
-    }
-  });
-});

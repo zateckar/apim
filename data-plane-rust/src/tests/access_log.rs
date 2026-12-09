@@ -29,7 +29,7 @@ async fn logged(name: &str, texts: &[&str]) -> (Plane, Backend, std::path::PathB
     let path = scratch_path(&format!("{name}.log"));
     let mut plane =
         Plane::start_configured(texts, backend.addr, |gateway| access_log_to(gateway, &path)).await;
-    plane.fake.serve_artifacts(artifacts(ARTIFACTS));
+    plane.fake.serve_artifacts(&artifacts(ARTIFACTS));
     assert!(plane.poll().await.unwrap());
     (plane, backend, path)
 }

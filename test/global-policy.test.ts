@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { GLOBAL_UNITS } from "../shared/policy.ts";
 import { runOperations } from "../control-plane/src/operations.ts";
-import { makeCp, makeDp, poll, publishApi, serveCp, startBackend, type TestCp } from "./helpers.ts";
+import { makeCp, poll, publishApi, startBackend, type TestCp } from "./helpers.ts";
 
 /**
  * Goal 2: a policy attached to an environment applies to every API in it, and an API's own policy
@@ -526,32 +526,21 @@ describe("what the global screen reports", () => {
 
   test("the gateway serves the merged document, with no knowledge of the tier", async () => {
     const backend = startBackend();
-    const cpServer = serveCp(cp);
     try {
       const alice = await cp.login("alice");
-      const api = await publishApi(cp, {
+      await publishApi(cp, {
         backendUrl: backend.url,
         basePath: "/merged",
         policy: { "auth.subscriptionKey": KEY_UNIT, rewrite: { stripBasePath: true } },
       });
       await setGlobal(alice, "headers.response", { set: { "X-Estate": "vw" } });
 
-      const dp = makeDp(cpServer.url, cp.token, cp.dir);
-      await dp.start();
-      try {
-        const response = await dp.fetchHttp(
-          new Request("http://gw/it/solution/merged/store/inventory", { headers: { "x-api-key": api.key! } }),
-          "127.0.0.1",
-        );
-        expect(response.status).toBe(200);
-        // The data plane received one document and cannot tell which tier a unit came from —
-        // which is what keeps the merge in one place.
-        expect(response.headers.get("x-estate")).toBe("vw");
-      } finally {
-        dp.stop();
-      }
+      // The gateway receives one document and cannot tell which tier a unit came from, which is what
+      // keeps the merge in one place: the unit is in the route's own policy, and nothing else marks it.
+      const { config } = await poll(cp);
+      const route = config!.routes.find((candidate) => candidate.basePath.endsWith("/merged"))!;
+      expect(route.policy["headers.response"]).toEqual({ set: { "X-Estate": "vw" } });
     } finally {
-      cpServer.stop();
       backend.stop();
     }
   });

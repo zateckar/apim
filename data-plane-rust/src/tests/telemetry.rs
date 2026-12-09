@@ -138,7 +138,7 @@ fn status_of_target(target: &str) -> u16 {
 async fn the_gateway_counts_what_it_serves_and_reports_one_series_per_exit() {
     let backend = Backend::echo().await;
     let mut plane = Plane::start(&[TELEMETRY], backend.addr).await;
-    plane.fake.serve_artifacts(artifacts(TELEMETRY_ARTIFACTS));
+    plane.fake.serve_artifacts(&artifacts(TELEMETRY_ARTIFACTS));
     assert!(plane.poll().await.unwrap());
     let held = fixture_key("counted");
     let keyed = [("X-Api-Key", held.as_str())];
@@ -186,7 +186,7 @@ async fn the_gateway_counts_what_it_serves_and_reports_one_series_per_exit() {
 async fn a_rejected_request_attributes_its_whole_duration_to_the_gateway() {
     let backend = Backend::echo().await;
     let mut plane = Plane::start(&[TELEMETRY], backend.addr).await;
-    plane.fake.serve_artifacts(artifacts(TELEMETRY_ARTIFACTS));
+    plane.fake.serve_artifacts(&artifacts(TELEMETRY_ARTIFACTS));
     assert!(plane.poll().await.unwrap());
 
     // No key: refused at the authentication step, and the backend is never reached.
@@ -232,7 +232,7 @@ async fn a_slow_backend_moves_total_latency_and_leaves_the_gateways_share_alone(
     })
     .await;
     let mut plane = Plane::start(&[TELEMETRY], backend.addr).await;
-    plane.fake.serve_artifacts(artifacts(TELEMETRY_ARTIFACTS));
+    plane.fake.serve_artifacts(&artifacts(TELEMETRY_ARTIFACTS));
     assert!(plane.poll().await.unwrap());
     let held = fixture_key("attributed");
     for _ in 0..2 {
@@ -265,7 +265,7 @@ async fn a_slow_backend_moves_total_latency_and_leaves_the_gateways_share_alone(
 async fn a_missing_key_is_counted_as_no_key() {
     let backend = Backend::echo().await;
     let mut plane = Plane::start(&[TELEMETRY], backend.addr).await;
-    plane.fake.serve_artifacts(artifacts(TELEMETRY_ARTIFACTS));
+    plane.fake.serve_artifacts(&artifacts(TELEMETRY_ARTIFACTS));
     assert!(plane.poll().await.unwrap());
     assert_eq!(
         plane.get("/refused/pet", &[]).await.status,
@@ -315,7 +315,7 @@ async fn response_bytes_come_from_content_length_when_it_can_be_trusted_and_from
     })
     .await;
     let mut plane = Plane::start(&[TELEMETRY], origin).await;
-    plane.fake.serve_artifacts(artifacts(TELEMETRY_ARTIFACTS));
+    plane.fake.serve_artifacts(&artifacts(TELEMETRY_ARTIFACTS));
     assert!(plane.poll().await.unwrap());
 
     // What is counted is what the client was sent, whichever way the body was measured: the declared
@@ -353,7 +353,7 @@ async fn a_gzip_answer_is_delivered_decoded_to_a_caller_that_asked_for_nothing()
     })
     .await;
     let mut plane = Plane::start(&[TELEMETRY], origin).await;
-    plane.fake.serve_artifacts(artifacts(TELEMETRY_ARTIFACTS));
+    plane.fake.serve_artifacts(&artifacts(TELEMETRY_ARTIFACTS));
     assert!(plane.poll().await.unwrap());
 
     let response = plane.get("/sized/gzip", &[]).await;
@@ -378,7 +378,7 @@ async fn an_access_log_switched_off_writes_no_line_and_still_counts() {
         access_log_to(gateway, &path)
     })
     .await;
-    plane.fake.serve_artifacts(artifacts(QUIET_ARTIFACTS));
+    plane.fake.serve_artifacts(&artifacts(QUIET_ARTIFACTS));
     assert!(plane.poll().await.unwrap());
 
     assert_eq!(plane.get("/logged/pet", &[]).await.status, StatusCode::OK);
@@ -404,7 +404,7 @@ async fn telemetry_switched_off_serves_traffic_and_reports_nothing() {
     })
     .await;
     let mut plane = Plane::start(&[SWITCHED_OFF], backend.addr).await;
-    plane.fake.serve_artifacts(artifacts(OFF_ARTIFACTS));
+    plane.fake.serve_artifacts(&artifacts(OFF_ARTIFACTS));
     assert!(plane.poll().await.unwrap());
 
     let response = plane.get("/quiet/pet", &[]).await;
@@ -424,7 +424,7 @@ async fn telemetry_switched_off_serves_traffic_and_reports_nothing() {
 async fn switched_off_telemetry_leaves_requests_total_at_zero_while_served_counts() {
     let backend = Backend::echo().await;
     let mut plane = Plane::start(&[SWITCHED_OFF], backend.addr).await;
-    plane.fake.serve_artifacts(artifacts(OFF_ARTIFACTS));
+    plane.fake.serve_artifacts(&artifacts(OFF_ARTIFACTS));
     assert!(plane.poll().await.unwrap());
     assert_eq!(plane.get("/quiet/pet", &[]).await.status, StatusCode::OK);
 
@@ -444,7 +444,7 @@ async fn past_the_series_cap_further_keys_fold_into_one_and_the_drop_is_counted(
     })
     .await;
     let mut plane = Plane::start(&[CAPPED], origin).await;
-    plane.fake.serve_artifacts(artifacts(CAPPED_ARTIFACTS));
+    plane.fake.serve_artifacts(&artifacts(CAPPED_ARTIFACTS));
     assert!(plane.poll().await.unwrap());
     // The status comes from the path, so four requests are four distinct keys.
     for status in [200, 404, 500, 503] {

@@ -1,13 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import {
-  makeCp,
-  makeDp,
-  MINI_SPEC,
-  publishApi,
-  serveCp,
-  startBackend,
-  type TestCp,
-} from "./helpers.ts";
+import { makeCp, MINI_SPEC, poll, publishApi, startBackend, type TestCp } from "./helpers.ts";
+import { FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
 
 /**
  * G2: a consumer-visible version is a resource, so two versions are two rows, two routes and two
@@ -24,9 +17,10 @@ afterEach(() => {
 });
 
 describe("versions are resources", () => {
+  // The gateway's half (both versions answer, each on its own route) is in
+  // `data-plane-rust/src/tests/versioning.rs`, on the document the fixture test writes.
   test("two versions of one API are live at once, from different revisions", async () => {
     const backend = startBackend();
-    const cpServer = serveCp(cp);
     try {
       const v1 = await publishApi(cp, {
         name: "petstore",
@@ -61,27 +55,15 @@ describe("versions are resources", () => {
       });
       expect(release.status).toBe(202);
 
-      const dp = makeDp(cpServer.url, cp.token, cp.dir);
-      try {
-        await dp.start();
-        const one = await dp.fetchHttp(new Request("http://gw/it/solution/petstore/v1/store/inventory"), "127.0.0.1");
-        const two = await dp.fetchHttp(new Request("http://gw/it/solution/petstore/v2/store/inventory"), "127.0.0.1");
-        expect(one.status).toBe(200);
-        expect(two.status).toBe(200);
-
-        // Longest base path wins, and each version reached its own route.
-        expect(backend.requests).toHaveLength(2);
-        expect(backend.requests[0]!.path).toBe("/store/inventory");
-        expect(dp.client.table!.routes.map((r) => r.basePath).sort()).toEqual([
-          "/it/solution/petstore/v1",
-          "/it/solution/petstore/v2",
-        ]);
-        expect(dp.client.table!.routes.map((r) => r.apiVersion).sort()).toEqual(["v1", "v2"]);
-      } finally {
-        dp.stop();
-      }
+      // Each version is its own route, under its own base path.
+      const { config } = await poll(cp);
+      const routes = (config as unknown as { routes: { basePath: string; apiVersion: string }[] }).routes;
+      expect(routes.map((r) => r.basePath).sort()).toEqual([
+        "/it/solution/petstore/v1",
+        "/it/solution/petstore/v2",
+      ]);
+      expect(routes.map((r) => r.apiVersion).sort()).toEqual(["v1", "v2"]);
     } finally {
-      cpServer.stop();
       backend.stop();
     }
   });
@@ -232,7 +214,6 @@ describe("versions are resources", () => {
 describe("lifecycle (design section 4.2)", () => {
   test("a deprecated version answers with Deprecation and Sunset, including on a rejection", async () => {
     const backend = startBackend();
-    const cpServer = serveCp(cp);
     try {
       const api = await publishApi(cp, {
         name: "sunsetting",
@@ -253,27 +234,16 @@ describe("lifecycle (design section 4.2)", () => {
       });
       expect(patched.status).toBe(200);
 
-      const dp = makeDp(cpServer.url, cp.token, cp.dir);
-      try {
-        await dp.start();
-        const ok = await dp.fetchHttp(
-          new Request("http://gw/it/solution/sunsetting/pet", { headers: { "x-api-key": api.key! } }),
-          "127.0.0.1",
-        );
-        expect(ok.status).toBe(200);
-        expect(ok.headers.get("deprecation")).toBe("true");
-        expect(ok.headers.get("sunset")).toBe("Fri, 01 Jan 2027 00:00:00 GMT");
-
-        // A consumer being rejected still needs to know the version is going away.
-        const denied = await dp.fetchHttp(new Request("http://gw/it/solution/sunsetting/pet"), "127.0.0.1");
-        expect(denied.status).toBe(401);
-        expect(denied.headers.get("deprecation")).toBe("true");
-        expect(denied.headers.get("sunset")).toBe("Fri, 01 Jan 2027 00:00:00 GMT");
-      } finally {
-        dp.stop();
-      }
+      // The gateway's half (Deprecation and Sunset on a 200 and on a 401) is in
+      // `data-plane-rust/src/tests/versioning.rs`.
+      const { config } = await poll(cp);
+      const routes = (config as unknown as {
+        routes: { basePath: string; lifecycle: string; sunsetAt: string | null }[];
+      }).routes;
+      const route = routes.find((r) => r.basePath === "/it/solution/sunsetting")!;
+      expect(route.lifecycle).toBe("deprecated");
+      expect(route.sunsetAt).toBe("2027-01-01T00:00:00.000Z");
     } finally {
-      cpServer.stop();
       backend.stop();
     }
   });
@@ -337,5 +307,60 @@ describe("lifecycle (design section 4.2)", () => {
       body: { productId: product.id, applicationId: application.id, environment: "dev", purpose: "Lifecycle test" },
     });
     expect(response.status).toBe(409);
+  });
+});
+
+describe("the fixtures the Rust gateway loads", () => {
+  test("versioning.json is what this control plane produces", async () => {
+    const norm = new Normaliser();
+    const v1 = await publishApi(cp, {
+      name: "petstore",
+      apiVersion: "v1",
+      backendUrl: FIXTURE_ORIGIN,
+      basePath: "/petstore/v1",
+      policy: { rewrite: { stripBasePath: true } },
+    });
+    const created = await cp.call("POST", `/api/resources/${v1.resourceId}/versions`, {
+      cookie: v1.pavel,
+      body: { apiVersion: "v2", copyPolicyFrom: "dev", createRoutes: true },
+    });
+    const v2 = await created.json();
+    await cp.call("PUT", `/api/resources/${v2.id}/binding`, {
+      cookie: v1.pavel,
+      body: { environment: "dev", urls: [FIXTURE_ORIGIN] },
+    });
+    await cp.call("PUT", `/api/products/${v1.productId}/members`, {
+      cookie: v1.pavel,
+      body: { resourceIds: [v1.resourceId, v2.id] },
+    });
+    await cp.call("POST", `/api/resources/${v2.id}/releases`, {
+      cookie: v1.pavel,
+      body: { revision: 1, environment: "dev" },
+    });
+
+    const sunsetting = await publishApi(cp, {
+      name: "sunsetting",
+      backendUrl: FIXTURE_ORIGIN,
+      basePath: "/sunsetting",
+      policy: {
+        "auth.subscriptionKey": { in: "header", name: "X-Api-Key" },
+        rewrite: { stripBasePath: true },
+      },
+    });
+    const current = await (
+      await cp.call("GET", `/api/resources/${sunsetting.resourceId}`, { cookie: sunsetting.pavel })
+    ).json();
+    const patched = await cp.call("PATCH", `/api/resources/${sunsetting.resourceId}`, {
+      cookie: sunsetting.pavel,
+      headers: { "if-match": current.etag },
+      body: { lifecycle: "deprecated", sunsetAt: "2027-01-01T00:00:00.000Z" },
+    });
+    expect(patched.status).toBe(200);
+
+    const { config } = await poll(cp);
+    if (!config) throw new Error("the control plane did not answer a full poll");
+    norm.key(v1.key!, "sk_dev_fixture_petstore");
+    norm.key(sunsetting.key!, "sk_dev_fixture_sunsetting");
+    await writeFixture("versioning", norm.document(config as unknown as Record<string, unknown>));
   });
 });

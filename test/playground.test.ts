@@ -3,17 +3,8 @@ import { readFileSync } from "node:fs";
 import { A2A_PROTOCOL_VERSION } from "../shared/a2a.ts";
 import type { TargetDef } from "../control-plane/src/config.ts";
 import { prunePlaygroundHistory } from "../control-plane/src/retention.ts";
-import { startDataPlane } from "../data-plane/src/server.ts";
-import { PetstoreBackend, startBackend as startPetstore } from "../tools/backend/server.ts";
-import {
-  makeCp,
-  makeDp,
-  publishApi,
-  serveCp,
-  startBackend,
-  type RecordedRequest,
-  type TestCp,
-} from "./helpers.ts";
+import { FIXTURE_ORIGIN } from "./fixtures.ts";
+import { makeCp, publishApi, type TestCp } from "./helpers.ts";
 
 /**
  * G1: a consumer calls a subscribed API from the portal, through the control plane, with history.
@@ -25,11 +16,13 @@ import {
  *  - **there is no field in which a caller can name a host.** The target is composed from
  *    `TARGETS_FILE`'s gateway URLs and the published route, so this endpoint cannot be turned into
  *    a request forger — and the composed URL is egress-checked anyway.
- *  - **the call is an ordinary gateway request.** It reaches a real listening gateway, spends the
- *    subscription's rate limit, and is refused by the same policies as any other caller's traffic.
+ *  - **the call is an ordinary gateway request.** It is sent to a listening gateway, with the
+ *    subscription's key where the route expects it, and what comes back is that gateway's answer.
  *
- * Every world here therefore runs a *listening* data plane: an in-process `fetchHttp` would prove
- * the composition and none of the sending.
+ * The gateway here is a recording stub (`startStub`): it records what the playground sends and answers
+ * with canned responses shaped like the gateway's own (401, 403, 429, SOAP, the agent card). What the
+ * gateway itself does with a request — stripping, validation, rate limits, the key check — is tested in
+ * `data-plane-rust/src/tests`; this file tests what the playground sends and how it renders the answer.
  */
 
 const SPEC = {
@@ -79,14 +72,39 @@ const SPEC_WITHOUT_ECHO = {
 const KEY_IN_HEADER = { "auth.subscriptionKey": { in: "header", name: "X-Api-Key" } };
 const STRIP = { rewrite: { stripBasePath: true } };
 
-// --------------------------------------------------------------------------- the world
+const SOAP_ANSWER =
+  '<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>' +
+  "<GetPetResponse><name>doggie</name></GetPetResponse></s:Body></s:Envelope>";
 
-interface World {
-  cp: TestCp;
-  api: Awaited<ReturnType<typeof publishApi>>;
-  backend: ReturnType<typeof startBackend>;
-  gatewayUrl: string;
+// --------------------------------------------------------------------------- the gateway stub
+
+/** One request as the gateway received it: what the playground sent. */
+interface Seen {
+  method: string;
+  path: string;
+  /** With its `?`, or empty. */
+  query: string;
+  headers: Record<string, string>;
+  body: string;
 }
+
+/** What the stub enforces, derived from the route's policy: the parts of the gateway the playground can see. */
+interface Rules {
+  key: string | null;
+  keyIn: "header" | "query" | null;
+  keyName: string;
+  ipAllow: boolean;
+  rateCalls: number | null;
+  rateSeen: number;
+}
+
+interface Stub {
+  url: string;
+  requests: Seen[];
+  rules: Rules;
+}
+
+const NO_RULES: Rules = { key: null, keyIn: null, keyName: "", ipAllow: false, rateCalls: null, rateSeen: 0 };
 
 let cleanup: Array<() => void> = [];
 let seq = 0;
@@ -96,21 +114,101 @@ afterEach(() => {
   cleanup = [];
 });
 
+/** The rules a route's policy gives the stub, once the route's key is known. */
+function rulesFor(policy: Record<string, unknown>, key: string | null): Rules {
+  const unit = policy["auth.subscriptionKey"] as { in: "header" | "query"; name: string } | undefined;
+  const rate = policy.rateLimit as { calls: number } | undefined;
+  return {
+    key,
+    keyIn: unit?.in ?? null,
+    keyName: unit?.name ?? "",
+    ipAllow: policy.ipAllow !== undefined,
+    rateCalls: rate?.calls ?? null,
+    rateSeen: 0,
+  };
+}
+
 /**
- * A backend that can be asked to misbehave, because the playground outcomes worth testing are the
- * ones that are not a tidy 200: a slow answer, an oversized one, and one that is not text at all.
+ * A listening gateway that records what it receives. Its answers are the gateway's own shapes, so the
+ * playground's rendering of 401, 403, 429, a SOAP answer, a card and a slow or oversized body is exercised
+ * against something that answers like the gateway does.
  */
-async function simBackend(req: Request, recorded: RecordedRequest): Promise<Response> {
-  const delay = Number(req.headers.get("x-sim-delay-ms") ?? "0");
+function startStub(): Stub {
+  const stub: Stub = { url: "", requests: [], rules: { ...NO_RULES } };
+  const server = Bun.serve({
+    port: 0,
+    idleTimeout: 30,
+    async fetch(req) {
+      const url = new URL(req.url);
+      const seen: Seen = {
+        method: req.method,
+        path: url.pathname,
+        query: url.search,
+        headers: Object.fromEntries(req.headers),
+        body: req.method === "GET" || req.method === "HEAD" ? "" : await req.text(),
+      };
+      stub.requests.push(seen);
+      return answer(stub.rules, seen);
+    },
+  });
+  stub.url = `http://127.0.0.1:${server.port}`;
+  cleanup.push(() => server.stop(true));
+  return stub;
+}
+
+async function answer(rules: Rules, seen: Seen): Promise<Response> {
+  const delay = Number(seen.headers["x-sim-delay-ms"] ?? "0");
   if (delay > 0) await Bun.sleep(delay);
-  const bytes = Number(req.headers.get("x-sim-bytes") ?? "0");
+  if (seen.method === "GET" && seen.path.endsWith("/.well-known/agent-card.json")) {
+    const base = seen.path.replace(/\/\.well-known\/agent-card\.json$/, "");
+    return Response.json({ name: "Greeter", url: `http://gateway.test${base}` });
+  }
+  if (rules.ipAllow) {
+    return Response.json(
+      { status: 403, detail: "the caller's address is not in this route's ipAllow" },
+      { status: 403 },
+    );
+  }
+  if (rules.keyIn) {
+    const presented =
+      rules.keyIn === "header"
+        ? seen.headers[rules.keyName.toLowerCase()]
+        : (new URLSearchParams(seen.query).get(rules.keyName) ?? undefined);
+    if (presented === undefined || presented !== rules.key) {
+      return Response.json({ status: 401, detail: "a subscription key is required" }, { status: 401 });
+    }
+  }
+  if (rules.rateCalls !== null) {
+    rules.rateSeen++;
+    if (rules.rateSeen > rules.rateCalls) {
+      return Response.json(
+        { status: 429, detail: "rate limit exceeded for this subscription" },
+        { status: 429, headers: { "retry-after": "3600" } },
+      );
+    }
+  }
+  const bytes = Number(seen.headers["x-sim-bytes"] ?? "0");
   if (bytes > 0) return new Response("a".repeat(bytes), { headers: { "content-type": "text/plain" } });
-  if (req.headers.get("x-sim-binary")) {
+  if (seen.headers["x-sim-binary"]) {
     return new Response(new Uint8Array([0xff, 0xfe, 0x00, 0x01]), {
       headers: { "content-type": "application/octet-stream" },
     });
   }
-  return Response.json({ ok: true, saw: recorded.path + recorded.query });
+  if (seen.body.includes("GetPetRequest")) {
+    return new Response(SOAP_ANSWER, { headers: { "content-type": "text/xml; charset=utf-8" } });
+  }
+  // The path only: the query is recorded on the stub, and echoing it would hand a key that travelled in
+  // the query back to the browser inside the answer.
+  return Response.json({ ok: true, saw: seen.path });
+}
+
+// --------------------------------------------------------------------------- the world
+
+interface World {
+  cp: TestCp;
+  api: Awaited<ReturnType<typeof publishApi>>;
+  gateway: Stub;
+  gatewayUrl: string;
 }
 
 async function world(
@@ -121,46 +219,36 @@ async function world(
     spec?: unknown;
   } = {},
 ): Promise<World> {
-  const backend = startBackend(simBackend);
-  cleanup.push(() => backend.stop());
   const cp = makeCp();
   cleanup.push(() => cp.close());
-  const served = serveCp(cp);
-  cleanup.push(() => served.stop());
+  const gateway = startStub();
 
+  const policy = options.policy ?? { ...STRIP, ...KEY_IN_HEADER };
   const api = await publishApi(cp, {
-    backendUrl: `${backend.url}/v2`,
+    backendUrl: `${FIXTURE_ORIGIN}/v2`,
     spec: options.spec ?? SPEC,
     ...(options.host ? { host: options.host } : {}),
-    policy: options.policy ?? { ...STRIP, ...KEY_IN_HEADER },
+    policy,
     ...(options.subscribe === false ? { subscribe: false } : {}),
   });
+  gateway.rules = rulesFor(policy, api.key ?? null);
 
-  const gatewayUrl = await startGateway(cp, served.url);
-  return { cp, api, backend, gatewayUrl };
+  attachGateway(cp, gateway.url);
+  return { cp, api, gateway, gatewayUrl: gateway.url };
 }
 
 /**
- * A listening gateway, and the target list that names it. The port is only known once the gateway
- * is up, so `config.gatewayUrls` is completed here — in the shape `TARGETS_FILE` has (plan §11).
+ * Names the gateway in the target list, the way `TARGETS_FILE` does. The port is only known once the stub
+ * is up, so `config.targets` is completed here — in the shape `TARGETS_FILE` has (plan §11).
  *
- * The gateway *row*'s published hostname is set to the same port, because that is what the console
- * now sends to by default: the address a consumer is given, not one replica's. Leaving it at the
- * value the seed wrote would give this world two different beliefs about where its one gateway is.
+ * The gateway *row*'s published hostname is set to the same address, because that is what the console
+ * sends to by default: the address a consumer is given, not one replica's.
  */
-async function startGateway(cp: TestCp, cpUrl: string): Promise<string> {
-  const dp = makeDp(cpUrl, cp.token, cp.dir, { name: `pg-${++seq}` });
-  await dp.start();
-  cleanup.push(() => dp.stop());
-  if (!dp.client.table) throw new Error(`config did not activate: ${dp.client.activationBlocked}`);
-  const gateway = startDataPlane(dp);
-  cleanup.push(() => gateway.stop(true));
-  const gatewayUrl = `http://127.0.0.1:${gateway.port}`;
+function attachGateway(cp: TestCp, gatewayUrl: string): void {
   cp.app.config.targets = targets(gatewayUrl);
   cp.app.db.run("UPDATE target SET public_url = ?, intranet_url = NULL WHERE environment <> 'prod'", [
     gatewayUrl,
   ]);
-  return gatewayUrl;
 }
 
 function targets(gatewayUrl: string): TargetDef[] {
@@ -289,7 +377,7 @@ function call(w: World, over: Record<string, unknown> = {}): Record<string, unkn
 // --------------------------------------------------------------------------- composition
 
 describe("the caller names an operation and the platform names the host", () => {
-  test("the composed request reaches the gateway, and the gateway reaches the backend", async () => {
+  test("the composed request reaches the gateway with the base path and the query", async () => {
     const w = await world();
     const sent = await send(
       w,
@@ -302,16 +390,16 @@ describe("the caller names an operation and the platform names the host", () => 
     expect(sent.request.path).toBe(`${w.api.basePath}/echo`);
     expect(sent.request.query).toBe("verbose=1");
     // The gateway's own published hostname, which is the address a consumer is given — not one of
-    // the replicas behind it, which is what this used to send to.
+    // the replicas behind it.
     expect(sent.request.gateway).toEqual({
       label: "local",
       url: w.gatewayUrl,
       gateway: "local",
       kind: "internet",
     });
-    // Through the whole pipeline rather than to the backend: base path stripped, query carried.
-    expect(w.backend.requests.at(-1)!.path).toBe("/v2/echo");
-    expect(w.backend.requests.at(-1)!.query).toBe("?verbose=1");
+    // What the gateway received: the base path and the query as the caller wrote them.
+    expect(w.gateway.requests.at(-1)!.path).toBe(`${w.api.basePath}/echo`);
+    expect(w.gateway.requests.at(-1)!.query).toBe("?verbose=1");
     // Said in the response, not only in the UI (§5.3).
     expect(sent.note).toContain("rate limit and quota");
   });
@@ -325,8 +413,8 @@ describe("the caller names an operation and the platform names the host", () => 
     );
     expect(sent.request.method).toBe("POST");
     expect(sent.response.status).toBe(200);
-    expect(w.backend.requests.at(-1)!.method).toBe("POST");
-    expect(w.backend.requests.at(-1)!.body).toContain("doggie");
+    expect(w.gateway.requests.at(-1)!.method).toBe("POST");
+    expect(w.gateway.requests.at(-1)!.body).toContain("doggie");
   });
 
   test("an operation the served revision does not have is refused, naming it", async () => {
@@ -334,7 +422,7 @@ describe("the caller names an operation and the platform names the host", () => 
     const problem = await refused(w, w.api.clara, call(w, { operationId: "deleteEverything" }));
     expect(problem.status).toBe(400);
     expect(problem.detail).toContain("deleteEverything");
-    expect(w.backend.requests).toHaveLength(0);
+    expect(w.gateway.requests).toHaveLength(0);
   });
 
   test("a path parameter is substituted and percent-encoded; a missing one is refused", async () => {
@@ -346,7 +434,7 @@ describe("the caller names an operation and the platform names the host", () => 
     );
     // Encoded, so a path parameter cannot introduce a path segment of its own.
     expect(sent.request.path).toBe(`${w.api.basePath}/pets/a%20b%2Fc`);
-    expect(w.backend.requests.at(-1)!.path).toBe("/v2/pets/a%20b%2Fc");
+    expect(w.gateway.requests.at(-1)!.path).toBe(`${w.api.basePath}/pets/a%20b%2Fc`);
 
     const problem = await refused(w, w.api.clara, call(w, { operationId: "getPetById" }));
     expect(problem.status).toBe(400);
@@ -356,8 +444,7 @@ describe("the caller names an operation and the platform names the host", () => 
   test("an omitted gateway label uses the gateway's own hostname, and the response says which", async () => {
     const w = await world();
     // The first choice is the gateway this API is published on, addressed the way a consumer
-    // addresses it. The replicas behind it are still offered — that is how a rate limit counted
-    // per instance is demonstrated by hand — but they are no longer what a bare send picks.
+    // addresses it. The replicas behind it are still offered, but they are not what a bare send picks.
     expect((await send(w, w.api.clara, call(w))).request.gateway.label).toBe("local");
     expect(
       (await send(w, w.api.clara, call(w, { gatewayLabel: "dev-2" }))).request.gateway.kind,
@@ -400,7 +487,7 @@ describe("the caller names an operation and the platform names the host", () => 
     expect(problem.detail).toContain("not currently being served");
     expect(problem.detail).toContain("rateLimit.periodSec");
     expect(problem.fix).toEqual({ screen: "policy", resourceId: w.api.resourceId, environment: "dev" });
-    expect(w.backend.requests).toHaveLength(0);
+    expect(w.gateway.requests).toHaveLength(0);
   });
 
   test("an environment with no gateway URL says so, and names TARGETS_FILE", async () => {
@@ -419,10 +506,10 @@ describe("the caller names an operation and the platform names the host", () => 
       call(w, { headers: [{ name: "Host", value: "evil.test", enabled: true }] }),
     );
     // `route.host` is how the gateway selects a host-bound route, so it is set from the route and a
-    // caller-supplied Host is dropped and named (review `[P1-05]`). The 200 is the proof: the
-    // gateway matched a route it only serves under that host.
+    // caller-supplied Host is dropped and named (review `[P1-05]`).
     expect(sent.request.headers.host).toBe("gw.test");
     expect(sent.request.droppedHeaders).toEqual(["Host"]);
+    expect(w.gateway.requests.at(-1)!.headers.host).toBe("gw.test");
     expect(sent.response.status).toBe(200);
   });
 });
@@ -434,13 +521,13 @@ describe("the key never touches the browser", () => {
     const w = await world();
     const sent = await send(w, w.api.clara, call(w));
 
-    // A 200 is the proof that it was injected: the route requires the key.
+    // A 200 is the proof that it was injected: the stub requires the key in the header.
     expect(sent.response.status).toBe(200);
     expect(JSON.stringify(sent)).not.toContain(w.api.key!);
     expect(Object.keys(sent.request.headers)).not.toContain("x-api-key");
     expect(sent.request.keyKind).toBe("primary");
-    // The gateway consumed it rather than forwarding it to the backend.
-    expect(w.backend.requests.at(-1)!.headers["x-api-key"]).toBeUndefined();
+    // The gateway was sent the key, in the header the route names.
+    expect(w.gateway.requests.at(-1)!.headers["x-api-key"]).toBe(w.api.key!);
   });
 
   test("another application's subscription is 403, and an unknown one is indistinguishable from it", async () => {
@@ -496,7 +583,7 @@ describe("the key never touches the browser", () => {
     const problem = await refused(w, w.api.clara, call(w));
     expect(problem.status).toBe(409);
     expect(problem.detail).toContain("revoked");
-    expect(w.backend.requests).toHaveLength(0);
+    expect(w.gateway.requests).toHaveLength(0);
   });
 
   test("a subscription for another environment says which one it is for", async () => {
@@ -510,12 +597,12 @@ describe("the key never touches the browser", () => {
 
   test("a subscription to a product that does not contain this API is refused with the reason", async () => {
     const w = await world();
-    const second = await publishApi(w.cp, { backendUrl: `${w.backend.url}/v2`, spec: SPEC });
+    const second = await publishApi(w.cp, { backendUrl: `${FIXTURE_ORIGIN}/v2`, spec: SPEC });
     const problem = await refused(w, w.api.clara, call(w, { subscriptionId: second.subscriptionId }));
     // Otherwise the gateway answers 403 and the reason looks like a platform fault.
     expect(problem.status).toBe(409);
     expect(problem.detail).toContain("does not include");
-    expect(w.backend.requests).toHaveLength(0);
+    expect(w.gateway.requests).toHaveLength(0);
   });
 
   test("the key can travel in the query string, and is still not reported or stored", async () => {
@@ -532,8 +619,9 @@ describe("the key never touches the browser", () => {
     expect(sent.request.query).toBe("verbose=1");
     expect(JSON.stringify(sent)).not.toContain(w.api.key!);
     expect(JSON.stringify(await history(w, w.api.clara))).not.toContain(w.api.key!);
-    // It did reach the gateway, or the call would not have been authorised.
-    expect(w.backend.requests.at(-1)!.query).toBe("?verbose=1");
+    // It did reach the gateway, in the query, or the call would not have been authorised.
+    expect(w.gateway.requests.at(-1)!.query).toContain("verbose=1");
+    expect(w.gateway.requests.at(-1)!.query).toContain(`apikey=${w.api.key}`);
   });
 
   test("hop-by-hop headers and the key header are dropped, and named", async () => {
@@ -556,7 +644,9 @@ describe("the key never touches the browser", () => {
     expect(sent.request.headers.accept).toBe("application/json");
     expect(sent.request.headers["x-disabled"]).toBeUndefined();
     expect(sent.response.status).toBe(200);
-    expect(w.backend.requests.at(-1)!.headers.accept).toBe("application/json");
+    expect(w.gateway.requests.at(-1)!.headers.accept).toBe("application/json");
+    // The caller's own X-Api-Key was not what the gateway checked: the subscription's was.
+    expect(w.gateway.requests.at(-1)!.headers["x-api-key"]).toBe(w.api.key!);
   });
 });
 
@@ -569,7 +659,7 @@ describe("limits and outcomes", () => {
     const problem = await refused(w, w.api.clara, call(w, { operationId: "addPet", body: "x".repeat(513) }));
     expect(problem.status).toBe(400);
     expect(problem.detail).toContain("PLAYGROUND_MAX_BODY_BYTES");
-    expect(w.backend.requests).toHaveLength(0);
+    expect(w.gateway.requests).toHaveLength(0);
   });
 
   test("the console's rate limit is the portal's own, and says so", async () => {
@@ -648,8 +738,9 @@ describe("limits and outcomes", () => {
       call(w, { query: [{ name: "verbose", value: "2", enabled: true }] }),
     );
     // Refused by the gateway rather than by the console: a playground call is a real call (D31),
-    // and what comes back is the gateway's own answer.
+    // and what comes back is the gateway's own answer, rendered as the gateway's answer.
     expect(second.response.status).toBe(429);
+    expect(second.response.headers["retry-after"]).toBe("3600");
   });
 });
 
@@ -696,7 +787,7 @@ describe("history is the caller's own", () => {
 
     const item = (await history(w, w.api.clara)).items[0]!;
     // The whole body was sent; only a bounded prefix is stored (review `[P3-03]`).
-    expect(w.backend.requests.at(-1)!.body).toBe(body);
+    expect(w.gateway.requests.at(-1)!.body).toBe(body);
     expect(Buffer.byteLength(item.body!, "utf8")).toBeLessThanOrEqual(64);
   });
 
@@ -819,26 +910,20 @@ describe("per variant", () => {
   });
 
   test("a soap call is one POST to the endpoint, with the envelope as the body", async () => {
-    const petstore = new PetstoreBackend({ port: 0, seed: 1 });
-    const server = startPetstore(petstore);
-    cleanup.push(() => server.stop(true));
-    const backend = startBackend(simBackend);
-    cleanup.push(() => backend.stop());
     const cp = makeCp();
     cleanup.push(() => cp.close());
-    const served = serveCp(cp);
-    cleanup.push(() => served.stop());
-
+    const gateway = startStub();
     const api = await publishApi(cp, {
       name: "petstore-soap",
       kind: "soap",
       spec: readFileSync("tools/backend/petstore.wsdl", "utf8"),
-      backendUrl: `http://127.0.0.1:${server.port}/soap/petstore`,
+      backendUrl: `${FIXTURE_ORIGIN}/soap/petstore`,
       basePath: "/petstore-soap",
       policy: { ...STRIP, ...KEY_IN_HEADER },
     });
-    const gatewayUrl = await startGateway(cp, served.url);
-    const w: World = { cp, api, backend, gatewayUrl };
+    gateway.rules = rulesFor({ ...STRIP, ...KEY_IN_HEADER }, api.key ?? null);
+    attachGateway(cp, gateway.url);
+    const w: World = { cp, api, gateway, gatewayUrl: gateway.url };
 
     const sent = await send(w, api.clara, {
       resourceId: api.resourceId,
@@ -857,6 +942,7 @@ describe("per variant", () => {
     // not the base path with the template's slash appended to it.
     expect(sent.request.method).toBe("POST");
     expect(sent.request.path).toBe(api.basePath);
+    expect(w.gateway.requests.at(-1)!.path).toBe(api.basePath);
     // The content type comes from the variant, so a caller cannot get it wrong by omission.
     expect(sent.request.headers["content-type"]).toBe("text/xml; charset=utf-8");
     expect(sent.response.status).toBe(200);
@@ -865,12 +951,10 @@ describe("per variant", () => {
   });
 
   test("an a2a agent card is fetched from the path the gateway serves it on", async () => {
-    const backend = startBackend(simBackend);
-    cleanup.push(() => backend.stop());
     const cp = makeCp();
     cleanup.push(() => cp.close());
-    const served = serveCp(cp);
-    cleanup.push(() => served.stop());
+    const gateway = startStub();
+    attachGateway(cp, gateway.url);
 
     const pavel = await cp.login("pavel");
     const created = (await (
@@ -893,7 +977,7 @@ describe("per variant", () => {
           protocolVersion: A2A_PROTOCOL_VERSION,
           name: "Greeter",
           version: "0.1.0",
-          url: backend.url,
+          url: FIXTURE_ORIGIN,
           capabilities: {},
           skills: [{ id: "greet", name: "Greet", tags: ["hello"] }],
         },
@@ -905,14 +989,13 @@ describe("per variant", () => {
     });
     await cp.call("PUT", `/api/resources/${created.id}/binding`, {
       cookie: pavel,
-      body: { environment: "dev", urls: [backend.url] },
+      body: { environment: "dev", urls: [FIXTURE_ORIGIN] },
     });
     const release = await cp.call("POST", `/api/resources/${created.id}/releases`, {
       cookie: pavel,
       body: { revision: 1, environment: "dev" },
     });
     expect(release.status).toBeLessThan(300);
-    await startGateway(cp, served.url);
 
     const response = await cp.call("POST", "/api/playground", {
       cookie: pavel,
@@ -923,6 +1006,7 @@ describe("per variant", () => {
     // The card path in the config document already contains the base path, so composing it must
     // not add a second one.
     expect(sent.request.path).toBe("/it/solution/greeter/.well-known/agent-card.json");
+    expect(gateway.requests.at(-1)!.path).toBe("/it/solution/greeter/.well-known/agent-card.json");
     expect(sent.request.method).toBe("GET");
     expect(sent.response.status).toBe(200);
     // The card the gateway serves is the gateway's own — the point of publishing an agent.
@@ -1095,22 +1179,19 @@ describe("the form the console draws", () => {
   });
 
   test("a soap operation is a POST with an envelope and the SOAPAction the WSDL declares", async () => {
-    const backend = startBackend(simBackend);
-    cleanup.push(() => backend.stop());
     const cp = makeCp();
     cleanup.push(() => cp.close());
-    const served = serveCp(cp);
-    cleanup.push(() => served.stop());
+    const gateway = startStub();
     const api = await publishApi(cp, {
       name: "petstore-soap",
       kind: "soap",
       spec: readFileSync("tools/backend/petstore.wsdl", "utf8"),
-      backendUrl: `${backend.url}/soap`,
+      backendUrl: `${FIXTURE_ORIGIN}/soap`,
       basePath: "/petstore-soap",
       policy: { ...STRIP, ...KEY_IN_HEADER },
     });
-    const gatewayUrl = await startGateway(cp, served.url);
-    const w: World = { cp, api, backend, gatewayUrl };
+    attachGateway(cp, gateway.url);
+    const w: World = { cp, api, gateway, gatewayUrl: gateway.url };
 
     const drawn = await form(w, api.clara);
     expect(drawn.kind).toBe("soap");

@@ -4,7 +4,8 @@ import { join } from "node:path";
 import type { FleetHealth, TelemetryInstanceRow } from "../src/api.ts";
 import { replicasByGateway, uptime } from "../src/views/TelemetryView.tsx";
 import { unitDraftError } from "../src/views/GlobalPolicyView.tsx";
-import { matchAudit, PAGE, subjectHref } from "../src/views/AuditView.tsx";
+import { auditQuery, PAGE, subjectHref } from "../src/views/AuditView.tsx";
+import { auditActionLabel } from "../src/lib/audit-actions.ts";
 import {
   auditOutcomeChip,
   tlsExceptionChip,
@@ -146,19 +147,26 @@ describe("Audit", () => {
     expect(subjectHref("retention")).toBeNull();
   });
 
-  test("search covers the names shown as well as the ids stored", () => {
-    const rows = [
-      { id: "1", at: "", actor: "u1", actorName: "Alice Novak", action: "resource.create", subject: "resource:r1", subjectName: "orders v1", outcome: "ok", detail: null },
-      { id: "2", at: "", actor: "u2", actorName: "Pavel", action: "user.disable", subject: "user:u3", subjectName: null, outcome: "denied", detail: null },
-    ];
-    expect(matchAudit(rows, "alice").map((row) => row.id)).toEqual(["1"]);
-    expect(matchAudit(rows, "ORDERS").map((row) => row.id)).toEqual(["1"]);
-    expect(matchAudit(rows, "user:u3").map((row) => row.id)).toEqual(["2"]);
-    expect(matchAudit(rows, "  ")).toHaveLength(2);
+  test("the filters are sent as the server reads them, and a blank one is not sent at all", () => {
+    const none = { action: "", actor: "", from: "", to: "", text: "" };
+    expect(auditQuery(none).toString()).toBe("");
+    const params = auditQuery({ action: " subscription. ", actor: "u1", from: "2026-12-01", to: "", text: "orders" });
+    expect(params.get("action")).toBe("subscription.");
+    expect(params.get("actor")).toBe("u1");
+    expect(params.get("from")).toBe("2026-12-01");
+    expect(params.has("to")).toBe(false);
+    expect(params.get("q")).toBe("orders");
   });
 
-  test("the loaded events are drawn a page at a time", () => {
-    expect(PAGE).toBeLessThan(200);
+  test("the events are drawn a page at a time, and a page asks for no more than the server allows", () => {
+    expect(PAGE).toBeLessThanOrEqual(500);
+    expect(PAGE).toBeGreaterThan(0);
+  });
+
+  test("an action is named in words, and an unknown code is still readable", () => {
+    expect(auditActionLabel("subscription.create")).toBe("Subscription created");
+    expect(auditActionLabel("kafka.produce")).toBe("Kafka message produced");
+    expect(auditActionLabel("billing.refund_issued")).toBe("Billing refund issued");
   });
 
   test("an outcome is said in words", () => {

@@ -12,13 +12,14 @@ test("application search recovers from an empty result", async ({ page }) => {
   await expect(page.locator("main table tbody tr").first()).toBeVisible();
 });
 
-test("audit search filters the loaded events and can be cleared", async ({ page }) => {
+test("audit search filters the whole log and can be cleared", async ({ page }) => {
   await openPortal(page, "/audit");
-  const search = page.getByRole("textbox", { name: "Search recent events" });
+  const search = page.getByRole("textbox", { name: "Search events" });
   await expect(page.locator("main table tbody tr").first()).toBeVisible();
   await search.fill("no-matching-event-qa");
   await expect(page.getByText("No matching events", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "Clear search", exact: true }).click();
+  // The toolbar and the empty state each offer it, so either one is the same control.
+  await page.getByRole("button", { name: "Clear filters", exact: true }).first().click();
   await expect(page.locator("main table tbody tr").first()).toBeVisible();
 });
 

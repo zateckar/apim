@@ -1,8 +1,19 @@
 import { UNIT_CATALOGUE } from "../../../shared/policy.ts";
 import { RESOURCE_KINDS } from "../../../shared/types.ts";
+import {
+  auditCsv,
+  auditRows,
+  AUDIT_EXPORT_MAX_ROWS,
+  decodeAuditPosition,
+  encodeAuditPosition,
+  type AuditFilter,
+  type AuditPosition,
+  type AuditRow,
+} from "../audit.ts";
 import { gatewayUrlsFor } from "../config.ts";
+import type { DB } from "../db.ts";
 import { displayNames } from "../principals.ts";
-import { admin, badRequest, json, notFound, READ, Router } from "../router.ts";
+import { admin, badRequest, json, notFound, READ, Router, type Ctx } from "../router.ts";
 import { gatewayAddresses, gatewaysIn, instancesFor, publicGatewayUrl } from "./fleet.ts";
 
 export function registerAdminRoutes(router: Router): void {
@@ -90,40 +101,137 @@ export function registerAdminRoutes(router: Router): void {
     return json(row);
   });
 
+  /**
+   * The audit trail, newest first, a page at a time: `?limit=&cursor=` and a `nextCursor`, the shape
+   * every list here has. The filters are on the server, because a search of the latest few hundred
+   * rows cannot find an event from last spring (platform-administration, *Make audit events easy to
+   * scan*). The export below takes the same filters.
+   */
   router.add("GET", "/api/audit", admin("the audit log is admin-only"), (ctx) => {
     const limitRaw = ctx.url.searchParams.get("limit");
     const limit = limitRaw ? Number(limitRaw) : 100;
     if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
       throw badRequest("limit: expected an integer between 1 and 500");
     }
-    // rowid, not id, breaks a tie: ids are random, so two actions in one millisecond — a user
-    // created and then granted an application — listed in either order. rowid is insertion order;
-    // nothing deletes from or vacuums this table, which is what would renumber it.
-    const items = ctx.app.db
-      .query<{ actor: string }, [number]>("SELECT * FROM audit ORDER BY at DESC, rowid DESC LIMIT ?")
-      .all(limit);
-    // An id stopped being readable the moment a principal was not called `alice` `[P2-03]`. One
-    // query for the page, and anything unresolved comes back as itself — an id whose principal is
-    // gone is still the truthful answer to "who did this".
-    const names = displayNames(
-      ctx.app.db,
-      items.map((row) => row.actor),
-    );
-    const subjects = subjectNames(
-      ctx.app.db,
-      items.map((row) => (row as { subject?: string }).subject ?? ""),
-    );
+    // One more than the page, so a next page is known to exist without a second query.
+    const rows = auditRows(ctx.app.db, auditFilterOf(ctx), { after: auditCursorOf(ctx), limit: limit + 1 });
+    const page = rows.slice(0, limit);
+    const last = page[page.length - 1];
     return json({
-      items: items.map((row) => {
-        const subject = (row as { subject?: string }).subject ?? "";
-        return {
-          ...row,
-          actorName: names.get(row.actor) ?? row.actor,
-          subjectName: subjects.get(subject) ?? null,
-        };
-      }),
+      items: namedAuditRows(ctx.app.db, page),
+      nextCursor: rows.length > limit && last ? encodeAuditPosition(last) : null,
     });
   });
+
+  /**
+   * The same filter as a CSV file for an auditor to keep. It is refused above `AUDIT_EXPORT_MAX_ROWS`
+   * rather than cut short: a partial export that looks complete is the failure this exists to avoid.
+   */
+  router.add("GET", "/api/audit/export", admin("the audit log is admin-only"), (ctx) => {
+    const rows = auditRows(ctx.app.db, auditFilterOf(ctx), { after: null, limit: AUDIT_EXPORT_MAX_ROWS + 1 });
+    if (rows.length > AUDIT_EXPORT_MAX_ROWS) {
+      throw badRequest(
+        `the filters match more than ${AUDIT_EXPORT_MAX_ROWS} events, and an export is never cut short; ` +
+          "narrow the date range or the filters",
+      );
+    }
+    return new Response(auditCsv(namedAuditRows(ctx.app.db, rows)), {
+      headers: {
+        "content-type": "text/csv; charset=utf-8",
+        "content-disposition": `attachment; filename="audit-${new Date().toISOString().slice(0, 10)}.csv"`,
+        // An audit extract is a copy of a record; no cache should keep one.
+        "cache-control": "no-store",
+      },
+    });
+  });
+}
+
+/**
+ * The filter a list and its export share, read off the query string. Each value is checked here and
+ * refused with a `400` that names the parameter, rather than reaching SQL as whatever was sent.
+ */
+function auditFilterOf(ctx: Ctx): AuditFilter {
+  const params = ctx.url.searchParams;
+  const filter: AuditFilter = {};
+  const action = textParam(params, "action", 80);
+  if (action !== undefined) {
+    if (!/^[a-z0-9_.-]+$/.test(action)) {
+      throw badRequest("action: expected a code such as subscription.create, or a prefix such as subscription.");
+    }
+    filter.action = action;
+  }
+  filter.actor = textParam(params, "actor", 200);
+  const subject = textParam(params, "subject", 200);
+  if (subject !== undefined) {
+    if (!subject.includes(":")) throw badRequest("subject: expected kind:id, for example resource:res_1a2b3c");
+    filter.subject = subject;
+  }
+  filter.text = textParam(params, "q", 200);
+  const from = textParam(params, "from", 40);
+  if (from !== undefined) filter.from = instantOf(from, "from");
+  const to = textParam(params, "to", 40);
+  if (to !== undefined) filter.to = instantOf(to, "to");
+  // ISO-8601 in one format (`toISOString`), so comparing the strings compares the instants.
+  if (filter.from && filter.to && filter.from > filter.to) throw badRequest("from must be on or before to");
+  return filter;
+}
+
+function textParam(params: URLSearchParams, name: string, max: number): string | undefined {
+  const value = params.get(name)?.trim();
+  if (!value) return undefined;
+  if (value.length > max) throw badRequest(`${name}: at most ${max} characters`);
+  return value;
+}
+
+/**
+ * A bound as an ISO-8601 instant. A bare date is that whole day in UTC, so the range a person types
+ * (1 to 31 December) takes in the last day, and `to` runs to the final millisecond of its day.
+ */
+function instantOf(raw: string, field: "from" | "to"): string {
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(raw);
+  const start = Date.parse(day ? `${raw}T00:00:00.000Z` : raw);
+  const bound = field === "to" && day ? start + 86_400_000 - 1 : start;
+  const date = new Date(bound);
+  if (Number.isNaN(date.getTime())) {
+    throw badRequest(`${field}: expected an ISO-8601 date or timestamp, for example 2026-12-01`);
+  }
+  return date.toISOString();
+}
+
+function auditCursorOf(ctx: Ctx): AuditPosition | null {
+  const raw = ctx.url.searchParams.get("cursor");
+  if (!raw) return null;
+  const position = decodeAuditPosition(raw);
+  if (!position) throw badRequest("cursor: not a valid cursor");
+  return position;
+}
+
+/**
+ * The rows with the two names the screen and the export show beside their ids. An id stopped being
+ * readable the moment a principal was not called `alice` `[P2-03]`, so names are resolved here, one
+ * query per kind for the page. Anything unresolved comes back as itself — an id whose principal is
+ * gone is still the truthful answer to "who did this".
+ */
+function namedAuditRows(db: DB, rows: AuditRow[]) {
+  const names = displayNames(
+    db,
+    rows.map((row) => row.actor),
+  );
+  const subjects = subjectNames(
+    db,
+    rows.map((row) => row.subject),
+  );
+  return rows.map((row) => ({
+    id: row.id,
+    at: row.at,
+    actor: row.actor,
+    actorName: names.get(row.actor) ?? row.actor,
+    action: row.action,
+    subject: row.subject,
+    subjectName: subjects.get(row.subject) ?? null,
+    outcome: row.outcome,
+    detail: row.detail,
+  }));
 }
 
 /**

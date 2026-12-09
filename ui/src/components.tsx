@@ -345,7 +345,7 @@ export function TextField({
   value: string | number;
   onChange: (next: string) => void;
   placeholder?: string;
-  type?: "text" | "number" | "email" | "url" | "password";
+  type?: "text" | "number" | "email" | "url" | "password" | "date";
   inputId?: string;
   hint?: string;
   error?: string | null;

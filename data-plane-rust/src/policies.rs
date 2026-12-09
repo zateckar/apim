@@ -85,6 +85,8 @@ struct WireBasic {
 
 pub(crate) struct Basic {
     expected: Option<String>,
+    /// The reference the policy names, for the 503 that says it is not configured (identity.ts `verifyBasic`).
+    credential_ref: String,
     challenge: HeaderValue,
     pub forward: bool,
 }
@@ -99,6 +101,7 @@ impl Basic {
             .replace(['"', '\\'], "");
         Ok(Self {
             expected: references.secret_hashes.get(&wire.credential_ref).cloned(),
+            credential_ref: wire.credential_ref.clone(),
             challenge: header_value(&format!("Basic realm=\"{realm}\""))?,
             forward: wire.forward_credentials,
         })
@@ -121,12 +124,15 @@ impl Basic {
             Some(denied)
         };
         let Some(token) = token else {
-            return deny("Basic authentication is required");
+            return deny("basic authentication is required");
         };
         let Some(expected) = &self.expected else {
             return Some(errors.detail(
                 Status::SERVICE_UNAVAILABLE,
-                "Basic credential is unavailable",
+                &format!(
+                    "the credential \"{}\" is not configured on this gateway",
+                    self.credential_ref
+                ),
             ));
         };
         let valid = STANDARD
@@ -136,7 +142,7 @@ impl Basic {
         if valid {
             None
         } else {
-            deny("Invalid credentials")
+            deny("invalid credentials")
         }
     }
 }

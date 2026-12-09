@@ -81,7 +81,7 @@ use tokio::{
     time::{Instant, Sleep, timeout},
 };
 use transform::SoapTransform;
-use validation::{Issues, SoapVersion, Validation, soap_element};
+use validation::{Issues, SoapVersion, Validation, envelope_started, soap_element};
 use warning::{Observation, Warnings};
 
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -310,6 +310,9 @@ async fn read_soap_operation(
     cap: usize,
 ) -> Result<(Bytes, String), SoapFault> {
     let mut saved = BytesMut::new();
+    // Whether the prefix read so far holds the envelope's root: Bun's scanner refuses a prefix without one in its
+    // own words, before it looks for a body child (shared/xml.ts, `scanEnvelope`).
+    let mut started = false;
     while let Some(frame) = body.frame().await {
         let data = frame
             .map_err(|_| SoapFault::Read(ReadError::Peer))?
@@ -335,6 +338,7 @@ async fn read_soap_operation(
             let prefix = if assembling { saved.freeze() } else { data };
             return Ok((prefix, element));
         }
+        started = envelope_started(inspect);
         if buffer.len() >= max_prefix {
             break;
         }
@@ -342,7 +346,13 @@ async fn read_soap_operation(
             saved.extend_from_slice(&data);
         }
     }
-    Err(SoapFault::NoElement)
+    if started {
+        Err(SoapFault::NoElement)
+    } else {
+        Err(SoapFault::Envelope(
+            "no SOAP Envelope found in the scanned prefix".to_owned(),
+        ))
+    }
 }
 
 /// Why a SOAP operation could not be read from the prefix of its envelope (`pipeline/operation.ts`): the
@@ -1499,7 +1509,7 @@ impl Gateway {
                     Ok(Err(ReadError::Size)) => {
                         return errors.problem(
                             Status::PAYLOAD_TOO_LARGE,
-                            &too_large_while_streaming(rules.cap),
+                            &too_large_while_streaming(rules.cap, rules.cap_owner),
                         );
                     }
                     Ok(Err(ReadError::Peer | ReadError::Budget)) => {
@@ -1624,7 +1634,7 @@ impl Gateway {
                 Ok(Err(SoapFault::Read(ReadError::Size))) => {
                     return errors.problem(
                         Status::PAYLOAD_TOO_LARGE,
-                        &too_large_while_streaming(rules.cap),
+                        &too_large_while_streaming(rules.cap, rules.cap_owner),
                     );
                 }
                 Ok(Err(SoapFault::Read(ReadError::Peer | ReadError::Budget))) => {
@@ -2069,7 +2079,7 @@ impl Gateway {
                 Ok(Err(ReadError::Size)) => {
                     return errors.problem(
                         Status::PAYLOAD_TOO_LARGE,
-                        &too_large_while_streaming(rules.cap),
+                        &too_large_while_streaming(rules.cap, rules.cap_owner),
                     );
                 }
                 Ok(Err(ReadError::Peer)) => {
@@ -2546,7 +2556,7 @@ impl Gateway {
                 if exceeded.is_some_and(|limit| limit.load(Relaxed)) {
                     return errors.problem(
                         Status::PAYLOAD_TOO_LARGE,
-                        &too_large_while_streaming(rules.cap),
+                        &too_large_while_streaming(rules.cap, rules.cap_owner),
                     );
                 }
                 // A blocking response the instance cannot reserve room for. The 503 is the Rust gateway's, recorded in
@@ -3521,8 +3531,11 @@ pub(crate) fn problem_with(
 }
 
 /// Bun's words for a body that overran its cap while it was being read (`tooLarge`). The chunked case is the one a declared length cannot catch.
-pub(crate) fn too_large_while_streaming(cap: usize) -> String {
-    format!("body larger than {cap} bytes (enforced while streaming)")
+/// A body that outgrew its cap while it was being read. Bun says only `(enforced while streaming)`
+/// (pipeline/exchange.ts); the gateway also names the owner of the cap, as the declared refusal does, so a
+/// caller learns which ceiling to raise. A deliberate difference, recorded in rust-gateway-qualification.
+pub(crate) fn too_large_while_streaming(cap: usize, owner: &str) -> String {
+    format!("body larger than {cap} bytes (enforced while streaming; {owner})")
 }
 
 /// A body whose declared length is over the cap, refused before it is read (step 3). The owner says which

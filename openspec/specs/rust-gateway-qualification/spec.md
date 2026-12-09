@@ -162,6 +162,8 @@ The Rust gateway SHALL report bounded per-resource telemetry through its normal 
 - **WHEN** the tunnel closes
 - **THEN** the gateway SHALL record one terminal access line with the route, handshake status and closure reason
 - **AND** the route telemetry SHALL count forwarded WebSocket payload bytes in each direction without recording those payloads
+- **AND** the terminal line SHALL carry the closure reason as `closeReason`, the key the Bun gateway's stream line uses (`data-plane/src/stream.ts`, `finish`, at 01bef54), and as `note`; the gateway writes one terminal exchange line with the handshake status where the Bun gateway writes a stream line with `kind` `websocket` and no status (recorded difference: one line per session)
+
 
 #### Scenario: An SSE response ends
 
@@ -304,12 +306,14 @@ The Rust gateway SHALL bound blocking request and response buffers and validate 
 - **THEN** the gateway SHALL close the connection and release every blocking-budget byte its responses held
 - **AND** an idle connection, or one whose peer keeps accepting bytes however slowly, SHALL NOT be closed by this limit
 - **AND** on an HTTP/2 connection a validated response SHALL be handed to the stream in chunks of at most 64 KiB, and a stream that takes no chunk for that long SHALL be reset and its buffer released while the connection's other streams continue
+- **AND** the Bun gateway has no write-stall limit; its idle socket limit is 120 seconds (`idleTimeout` in `data-plane/src/server.ts`, at 01bef54), so this limit is a deliberate hardening that releases a stalled client's budget sooner
 
 #### Scenario: A buffering proxy fronts the gateway
 
 - **WHEN** the gateway sends a response it did not buffer for blocking validation
 - **THEN** it SHALL mark it `X-Accel-Buffering: no`, so a buffering proxy relays it as it arrives
 - **AND** a complete, validated response SHALL carry no such mark, so the proxy may take all of it at once and the gateway release its budget bytes
+- **AND** the Bun gateway sets no such mark on any response, so the mark is hardening
 
 #### Scenario: A buffered body carries trailers
 
@@ -366,6 +370,7 @@ The gateway SHALL activate supported REST, SOAP 1.1 and 1.2 document/literal, MC
 - **WHEN** the client requests the A2A card or eligible MCP session operation
 - **THEN** the gateway SHALL rewrite the card to its own route with gateway credentials and enforce private access for unlisted cards
 - **AND** the card SHALL honor a single HTTP or HTTPS scheme header from a configured trusted ingress peer
+- **AND** the card SHALL be JSON with a charset, and SHALL carry `cache-control: public, max-age=60` only when the card is public; a card that needs a subscription key SHALL NOT be marked public, although the Bun gateway marks it (`inbound.ts`, `agentCardResponse`, at 01bef54), because a shared cache could otherwise serve a keyed card to a caller without the key (recorded hardening)
 - **AND** MCP session GET and DELETE and A2A streaming methods SHALL require explicit SSE passthrough before proxying
 
 #### Scenario: An operation requires a feature outside the qualification
@@ -373,6 +378,7 @@ The gateway SHALL activate supported REST, SOAP 1.1 and 1.2 document/literal, MC
 - **GIVEN** this candidate is deployed on its HTTP/1.1 qualification transport
 - **WHEN** a route requires an unsupported authentication mechanism, warning sampling configuration, schema feature, TLS verification exception, backend pool or upgrade protocol
 - **THEN** the gateway SHALL reject the route or operation before it reaches the origin
+- **AND** an operation whose compiled rules this gateway cannot serve SHALL be answered with HTTP 503 `Operation requires a different gateway`, before the origin; a route it cannot serve SHALL be answered with HTTP 503 `Route requires a different gateway` (the Bun gateway's sentence for a generated MCP route, `data-plane/src/pipeline/operation.ts`, at 01bef54). The Bun gateway serves every operation, so the operation sentence is this gateway's own
 
 #### Scenario: An operation template competes with a literal path
 
@@ -467,6 +473,7 @@ authentication, per-route concurrency and static header API keys for backends.
 - **THEN** the gateway SHALL return HTTP 503, shed rather than queued, with the detail "this gateway instance is at its concurrent-request ceiling" and `scope` `instance`
 - **AND** its `Retry-After` SHALL be the route's concurrency unit's, or one second when the route has no unit
 - **AND** a route whose own ceiling is also full SHALL be named as the route, because that is the statement about its backend, not about the gateway
+- **AND** the instance's ceiling SHALL be checked before the operation is resolved, the credential is read or the body is inspected, so a request at saturation is 503 even where the Bun gateway would answer 404 or 401 first (recorded hardening: the Bun gateway gates at the proxy, after its inbound checks, `data-plane/src/pipeline/proxy.ts`, at 01bef54)
 
 ### Requirement: Enforce subscription keys
 
@@ -602,6 +609,19 @@ The gateway SHALL refuse a request whose declared length exceeds its ceiling, or
 - **THEN** the gateway SHALL answer HTTP 413 `body larger than <cap> bytes (this route's validate.always ceiling)` when the route's value is the smaller, and `(this gateway's ceiling)` otherwise
 - **AND** the gateway SHALL NOT read `limits.validation.maxBodyBytes`, because the control plane has already clamped `always` to it when it built the document (`control-plane/src/config-build.ts`)
 
+#### Scenario: A streamed body over the ceiling names the ceiling that owns the cap
+
+- **WHEN** a request body without a declared length grows past the cap in force
+- **THEN** the gateway SHALL answer HTTP 413 `body larger than <cap> bytes (enforced while streaming; <owner>)`, where `<owner>` is the owner the declared refusal names
+- **AND** the Bun gateway answers `(enforced while streaming)` with no owner (`data-plane/src/pipeline/exchange.ts`, at 01bef54); the owner is named so a caller learns which ceiling to raise (recorded difference)
+
+#### Scenario: A SOAP body over limits.xml.maxBytes
+
+- **GIVEN** a SOAP route whose `limits.xml.maxBytes` is the smallest of the route's `validate.always.maxBodyBytes`, the gateway's `maxBodyBytes` and that limit
+- **WHEN** a request body, declared or streamed, is larger than `limits.xml.maxBytes`
+- **THEN** the gateway SHALL answer HTTP 413 `body larger than <N> bytes (this API's limits.xml.maxBytes)`, whether or not the route's schema is enabled
+- **AND** the Bun gateway applies `xml.maxBytes` to the prefix it scans (`data-plane/src/pipeline/operation.ts`, at 01bef54) and, when it validates, to the whole document (`pipeline/validation.ts`), but does not cap a body whose schema is disabled at it (recorded hardening: the gateway bounds every SOAP body by the XML limit)
+
 #### Scenario: A media type the route does not declare
 
 - **WHEN** a request with a body carries a Content-Type that the route's declared media types do not match
@@ -619,7 +639,18 @@ The gateway SHALL refuse a request whose declared length exceeds its ceiling, or
 - **THEN** the gateway SHALL answer HTTP 204 without contacting the backend
 - **AND** it SHALL NOT send a `Content-Length` header on the 204, which RFC 9110 section 8.6 forbids and which the runtime removes; Bun's `content-length: 0` on the same answer is therefore a hardening difference
 
-### Requirement: Select SOAP operations before streaming#### Scenario: A schema-disabled REST request has JSON media
+### Requirement: Select SOAP operations before streaming#### Scenario: A WebSocket tunnel ends
+
+- **GIVEN** an admitted WebSocket tunnel
+- **WHEN** the backend closes the tunnel
+- **THEN** the client SHALL receive close code 1000 with reason `backend`, and the backend's own code and reason SHALL NOT be relayed (`data-plane/src/stream.ts`, `upstream.onclose`, at 01bef54)
+- **WHEN** the client closes the tunnel
+- **THEN** the client SHALL receive no close frame, and the backend SHALL receive a close with no status (the Bun gateway calls `upstream.close()` without arguments, which a live Bun probe measured as code 1005 at the receiving side)
+- **WHEN** the gateway ends the tunnel for `shutdown`, `idle`, `max-connection` or `byte-budget`
+- **THEN** the client SHALL receive close code 1000 with that reason, and the backend SHALL receive a close with no status
+- **AND** a ping or pong frame from either side SHALL NOT count as activity for the idle limit, because the runtime answers those frames without calling the bridge
+
+#### Scenario: A schema-disabled REST request has JSON media
 
 - **WHEN** a client sends a JSON body with schema checks disabled
 - **THEN** the gateway SHALL still check JSON syntax, duplicate keys, depth and array size before
@@ -638,6 +669,12 @@ namespace SHALL agree with the published binding version.
 - **AND** a missing, mismatched or unsupported operation SHALL be rejected before proxying
 - **AND** a repeated SOAPAction header SHALL be read as its values joined with ", ", so a declared action that disagrees with the body is refused with a `400` whose detail is `the declared action "<declared>" disagrees with the body, which is <operation> (action "<bound>")`
 - **AND** a SOAP 1.2 declared action SHALL be the media type's `action` parameter, read as quoted up to the next quote, or unquoted up to the next `;`, trimmed)
+
+#### Scenario: A SOAP prefix holds no envelope root or no body child
+
+- **WHEN** the prefix ends before the envelope's root start tag
+- **THEN** the gateway SHALL answer HTTP 400 `the SOAP envelope was rejected: no SOAP Envelope found in the scanned prefix`
+- **AND** when the prefix has a root but no body child, it SHALL answer HTTP 400 `no operation element was found in the first <N> bytes of the envelope`, the two sentences Bun's scanner and operation step give (`shared/xml.ts`, `scanEnvelope`, and `pipeline/operation.ts`, at 01bef54)
 
 #### Scenario: A WebSocket backend authenticated with OAuth
 

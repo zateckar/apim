@@ -14,6 +14,7 @@ mod mcp;
 mod migration;
 mod parity_observability;
 mod parity_sweep;
+mod parity_upstream;
 mod policies;
 mod quota;
 mod routing;

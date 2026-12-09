@@ -143,6 +143,12 @@ struct FakeState {
     polls: Vec<Value>,
     /// Bundles served at `GET /api/gateway/artifacts/<digest>`, by digest. See `serve_artifact`.
     artifacts: HashMap<String, Bytes>,
+    /// The fleet quota aggregates every reply carries (`quotaAggregates`), set by
+    /// [`FakeControl::serve_aggregates`].
+    aggregates: Vec<Value>,
+    /// The delta answered to an instance that holds its `base` and asks for one (see
+    /// [`FakeControl::serve_delta`]).
+    delta: Option<Value>,
 }
 
 impl FakeControl {
@@ -244,17 +250,36 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
         return refused;
     }
     let document = state.phases[state.phase].clone();
+    // The gateway applies aggregates before it looks at the document, so an unchanged reply carries them too.
+    let aggregates = state.aggregates.clone();
+    // A delta, to an instance that holds the document it is a difference from and asks for one.
+    if let Some(delta) = state.delta.clone()
+        && poll["instance"]["acceptsDelta"] == true
+        && poll["instance"]["activeDigest"] == delta["base"]
+    {
+        return response(
+            Status::OK,
+            "application/json",
+            json!({"delta": delta, "quotaAggregates": aggregates})
+                .to_string()
+                .into(),
+        );
+    }
     if poll["instance"]["activeDigest"] == document["digest"] {
         return response(
             Status::OK,
             "application/json",
-            r#"{"unchanged":true}"#.into(),
+            json!({"unchanged": true, "quotaAggregates": aggregates})
+                .to_string()
+                .into(),
         );
     }
     response(
         Status::OK,
         "application/json",
-        json!({"config": document}).to_string().into(),
+        json!({"config": document, "quotaAggregates": aggregates})
+            .to_string()
+            .into(),
     )
 }
 
@@ -643,7 +668,11 @@ impl Plane {
         let fake = FakeControl::start(documents.clone()).await;
         let gateway = test_gateway("data-plane").build_arc();
         // One poll status shared by the poll and `/healthz`, as `main` wires them.
-        let control = fake.control("data-plane").with_status(gateway.poll.clone());
+        // The subscriber counters too, so the poll reports this gateway's deltas and applies its aggregates.
+        let control = fake
+            .control("data-plane")
+            .with_status(gateway.poll.clone())
+            .with_counters(gateway.counters.clone());
         let (address, listener) = listen(gateway.clone()).await;
         Self {
             gateway,
@@ -1085,8 +1114,10 @@ impl Backend {
 }
 
 impl Plane {
-    /// [`Plane::start`] with the gateway configured first, for what a test sets on the struct before
-    /// the first request: the trusted proxies a caller's address and certificate headers depend on.
+    /// [`Plane::start`] with the gateway configured first, before it is shared: what a production gateway
+    /// gets from its environment (an access log, say) and a test needs too, and what a test sets on the
+    /// struct before the first request: the trusted proxies a caller's address and certificate headers
+    /// depend on.
     pub(crate) async fn start_configured(
         texts: &[&str],
         backend: SocketAddr,
@@ -1097,12 +1128,81 @@ impl Plane {
         let mut gateway = test_gateway("data-plane").build();
         configure(&mut gateway);
         let gateway = Arc::new(gateway);
-        // As `main` does: the control client is told a trusted proxy verifies certificates.
-        // One poll status shared by the poll and `/healthz`, as `main` wires them.
+        // The control client is told a trusted proxy verifies certificates. One poll status is shared by
+        // the poll and `/healthz`. The subscriber counters too, so the poll reports this gateway's deltas
+        // and applies its aggregates.
         let control = fake
             .control("data-plane")
             .with_client_certificates(!gateway.trusted_proxies.is_empty())
-            .with_status(gateway.poll.clone());
+            .with_status(gateway.poll.clone())
+            .with_counters(gateway.counters.clone());
+        let (address, listener) = listen(gateway.clone()).await;
+        Self {
+            gateway,
+            control: Some(control),
+            fake,
+            address,
+            documents,
+            _listener: listener,
+        }
+    }
+}
+
+/// Attaches an access log writing to `path` (created with its directory), as `main` does at start.
+pub(crate) fn access_log_to(gateway: &mut Gateway, path: &std::path::Path) {
+    let (log, _drain) = crate::access_log::Log::spawn(Some(path.to_path_buf())).unwrap();
+    gateway.log = Some(log);
+}
+
+/// The access log lines written to `path` so far, parsed. A file that does not exist yet has none.
+pub(crate) fn log_lines(path: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_str(line).expect("an access log line is JSON"))
+        .collect()
+}
+
+/// A file under the system temp directory, unique to this test run, for a log or a cache.
+pub(crate) fn scratch_path(name: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("apim-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    path
+}
+
+/// The compiled artifacts a fixture set holds (`<name>_artifacts.json`, written by `test/fixtures.ts`
+/// `writeArtifacts`), by digest, in the form [`FakeControl::serve_artifacts`] takes.
+pub(crate) fn artifacts(text: &str) -> Value {
+    serde_json::from_str(text).expect("an artifact fixture is a JSON object")
+}
+
+// The quota family's fleet aggregates, which every reply carries until the test changes them.
+impl FakeControl {
+    /// The fleet quota aggregates every reply carries from now on: the control plane's sum of what the
+    /// instances reported, as `quotaAggregates` (`{subscriptionId, scopeKind, scopeId, periodSec,
+    /// windowStart, count}`). Served on the next poll, changed or not.
+    pub(crate) fn serve_aggregates(&self, aggregates: Vec<Value>) {
+        self.state.lock().unwrap().aggregates = aggregates;
+    }
+
+    /// The delta answered to an instance that holds its `base` and asks for one (`acceptsDelta`). `None`
+    /// answers in full from the phase again.
+    pub(crate) fn serve_delta(&self, delta: Option<Value>) {
+        self.state.lock().unwrap().delta = delta;
+    }
+}
+
+impl Plane {
+    /// [`Plane::start`] for documents that are already sealed: served exactly as they are, because a
+    /// delta names their digests and a re-seal with this test's origin would change them.
+    pub(crate) async fn start_sealed(documents: Vec<Value>) -> Self {
+        let fake = FakeControl::start(documents.clone()).await;
+        let gateway = test_gateway("data-plane").build_arc();
+        let control = fake
+            .control("data-plane")
+            .with_status(gateway.poll.clone())
+            .with_counters(gateway.counters.clone());
         let (address, listener) = listen(gateway.clone()).await;
         Self {
             gateway,

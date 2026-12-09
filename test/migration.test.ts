@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MIGRATIONS, openDb } from "../control-plane/src/db.ts";
 import { CONFIG_VERSION } from "../shared/config-doc.ts";
-import { makeCp, makeDp, poll, serveCp } from "./helpers.ts";
+import { makeCp, poll } from "./helpers.ts";
 import { writeFixture } from "./fixtures.ts";
 
 /**
@@ -433,24 +433,6 @@ describe("wire version 4", () => {
     }
   });
 
-  test("a gateway speaking the previous version keeps serving and says why", async () => {
-    const cp = makeCp();
-    const served = serveCp(cp);
-    const dp = makeDp(served.url, cp.token, cp.dir, { wireVersion: CONFIG_VERSION - 1 });
-    try {
-      expect(await dp.client.pollOnce()).toBe("blocked");
-      // Not "error": nothing this instance does will make the next poll succeed, and the fleet
-      // view has to be able to say that rather than showing a transient failure.
-      expect(dp.client.activationBlocked).toContain("wire version");
-      expect(dp.client.activationBlocked).toContain("keeps serving");
-      expect(dp.health().activationBlocked).toBe(dp.client.activationBlocked);
-      // It has nothing to serve here, and it did not throw trying: an old build stays up.
-      expect(dp.client.table).toBeNull();
-      expect(dp.client.decommissioned).toBe(false);
-    } finally {
-      dp.stop();
-      served.stop();
-      cp.close();
-    }
-  });
+  // A gateway speaking the previous version keeps serving and says why: the gateway's half is
+  // data-plane-rust/src/tests/migration.rs (a_gateway_speaking_another_wire_version_keeps_serving_and_says_why).
 });

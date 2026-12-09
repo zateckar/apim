@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { X509Certificate } from "node:crypto";
 import { decrypt } from "../control-plane/src/crypto.ts";
 import { parseCertificate, thumbprintOf } from "../control-plane/src/certificates.ts";
-import { makeCp, makeDp, poll, publishApi, serveCp, startBackend, type TestCp } from "./helpers.ts";
+import { makeCp, poll, publishApi, serveCp, startBackend, type TestCp } from "./helpers.ts";
 import { generateCertificate } from "./x509.ts";
 
 /**
@@ -477,42 +477,8 @@ describe("TLS exceptions", () => {
     }
   });
 
-  test("the gateway self-expires: past expiresAt it verifies again", async () => {
-    const backend = startBackend();
-    const cpServer = serveCp(cp);
-    try {
-      const api = await apiWith(backend.url);
-      const alice = await cp.login("alice");
-      await cp.call("POST", "/api/trust/exceptions", {
-        cookie: alice,
-        body: { resourceId: api.resourceId, environment: "dev", mode: "insecure", reason: REASON, days: 1 },
-      });
-      const dp = makeDp(cpServer.url, cp.token, cp.dir);
-      await dp.start();
-      try {
-        const live = dp.client.table!.routes[0]!.backend.tls;
-        expect(live.mode).toBe("insecure");
-
-        // Rewrite the activated config's expiry into the past — which is what a fail-static cache
-        // held through an outage looks like once the date passes.
-        (live as { expiresAt?: string }).expiresAt = new Date(Date.now() - 1000).toISOString();
-        const response = await dp.fetchHttp(
-          new Request(`http://gw${api.basePath}/store/inventory`, {
-            headers: { "x-api-key": api.key! },
-          }),
-          "127.0.0.1",
-        );
-        // Still served — the backend is plain HTTP here — but through a verified path: the
-        // assertion that matters is that nothing threw and the exception is no longer applied.
-        expect(response.status).toBe(200);
-      } finally {
-        dp.stop();
-      }
-    } finally {
-      cpServer.stop();
-      backend.stop();
-    }
-  });
+  // "the gateway self-expires: past expiresAt it verifies again" is the gateway's own behaviour, unit-tested in
+  // data-plane-rust/src/backend_tls.rs (an_exception_stops_at_expires_at_without_a_new_document); dropped here.
 
   test("revoking keeps the record and stops the exception", async () => {
     const backend = startBackend();

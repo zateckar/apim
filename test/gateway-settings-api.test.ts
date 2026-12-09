@@ -3,15 +3,8 @@ import { buildConfig } from "../control-plane/src/config-build.ts";
 import { fleetApplied } from "../control-plane/src/operations.ts";
 import { readSettingOverrides, settingsFor } from "../control-plane/src/settings.ts";
 import { GATEWAY_SETTING_DEFS } from "../shared/gateway-settings.ts";
-import {
-  makeCp,
-  makeDp,
-  publishApi,
-  serveCp,
-  setFleetSettings,
-  startBackend,
-  type TestCp,
-} from "./helpers.ts";
+import { makeCp, poll, publishApi, setFleetSettings, type TestCp } from "./helpers.ts";
+import { FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
 
 /**
  * Gateway settings, end to end: the three layers in the database, the resolved block in the
@@ -228,63 +221,23 @@ describe("the configuration document", () => {
 });
 
 describe("a running gateway", () => {
-  let served: ReturnType<typeof serveCp>;
-  let backend: ReturnType<typeof startBackend>;
-
-  beforeEach(() => {
-    served = serveCp(cp);
-    backend = startBackend();
-  });
-
-  afterEach(() => {
-    backend.stop();
-    served.stop();
-  });
-
-  test("applies a changed setting on its next poll, with no restart", async () => {
-    const published = await publishApi(cp, {
-      backendUrl: backend.url,
+  test("the document carries a changed setting on the next poll", async () => {
+    await publishApi(cp, {
+      backendUrl: FIXTURE_ORIGIN,
       basePath: "/petstore",
       policy: { rewrite: { stripBasePath: true } },
     });
-    const dp = makeDp(served.url, cp.token, cp.dir, { pollIntervalMs: 3_600_000 });
-    try {
-      await dp.client.pollOnce();
-      expect(dp.settings.maxBodyBytes).toBe(GATEWAY_SETTING_DEFS.maxBodyBytes.default);
+    expect((await poll(cp)).config!.settings.maxBodyBytes).toBe(GATEWAY_SETTING_DEFS.maxBodyBytes.default);
 
-      // Valid JSON, because the fixture's route validates the body — the cap under test is about
-      // size, and a malformed body would be refused for the wrong reason.
-      const post = (bytes: number) => {
-        const body = JSON.stringify({ pad: "x".repeat(bytes) });
-        return dp.fetchHttp(
-          new Request(`http://gateway.test${published.basePath}/pet`, {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "content-length": String(Buffer.byteLength(body)),
-            },
-            body,
-          }),
-          "203.0.113.7",
-        );
-      };
-      expect((await post(2048)).status).toBe(200);
-
-      setFleetSettings(cp, { maxBodyBytes: 1024 });
-      await dp.client.pollOnce();
-      expect(dp.settings.maxBodyBytes).toBe(1024);
-      expect((await post(2048)).status).toBe(413);
-      // The live components followed the same document, not just the record of it.
-      expect(dp.gate.maxTotal).toBe(GATEWAY_SETTING_DEFS.maxConcurrentRequests.default);
-      expect((dp.health().settings as { maxBodyBytes: number }).maxBodyBytes).toBe(1024);
-    } finally {
-      dp.stop();
-    }
+    setFleetSettings(cp, { maxBodyBytes: 1024 });
+    // The gateway's half (the 413 on the next poll, and the live components following the document) is
+    // data-plane-rust/src/tests/gateway_settings.rs, on the documents the producer below writes.
+    expect((await poll(cp)).config!.settings.maxBodyBytes).toBe(1024);
   });
 
   test("a setting of the only gateway's own still converges", async () => {
     await publishApi(cp, {
-      backendUrl: backend.url,
+      backendUrl: FIXTURE_ORIGIN,
       basePath: "/petstore",
       policy: { rewrite: { stripBasePath: true } },
     });
@@ -292,98 +245,61 @@ describe("a running gateway", () => {
       .query<{ id: string }, []>("SELECT id FROM target WHERE environment = 'dev'")
       .all();
     expect(gateways).toHaveLength(1);
-    const dp = makeDp(served.url, cp.token, cp.dir, { pollIntervalMs: 3_600_000 });
     // The fixture's second replica acknowledged once and will not poll again; only the running one
     // is under test.
     cp.app.db.run(
       "UPDATE gateway_instance SET revoked_at = ? WHERE target_id = ? AND name <> 'dev-1'",
       [new Date().toISOString(), gateways[0]!.id],
     );
-    try {
-      await patch({ scope: "gateway", scopeId: gateways[0]!.id, values: { maxConcurrentRequests: 512 } });
-      await dp.client.pollOnce();
-      expect(dp.gate.maxTotal).toBe(512);
-      // A replica reports the digest it has activated on the poll after it activated it.
-      await dp.client.pollOnce();
+    await patch({ scope: "gateway", scopeId: gateways[0]!.id, values: { maxConcurrentRequests: 512 } });
+    const applied = await poll(cp);
+    expect(applied.config!.settings.maxConcurrentRequests).toBe(512);
+    // A replica reports the digest it has activated on the poll after it activated it.
+    await poll(cp, { activeDigest: applied.config!.digest });
 
-      // The environment-wide document has no gateway layer, so it differs from what the replica
-      // runs. Both checks used to compare against it when there was one gateway, and read the
-      // replica as behind forever (real-world run, 2026-12-08).
-      const health = (await (
-        await cp.call("GET", "/api/targets/dev/health", { cookie: admin })
-      ).json()) as { inSync: boolean; gateways: Array<{ inSync: boolean }> };
-      expect(health.gateways[0]!.inSync).toBe(true);
-      expect(health.inSync).toBe(true);
-      expect(fleetApplied(cp.app, "dev")).toBe(true);
-    } finally {
-      dp.stop();
-    }
+    // The environment-wide document has no gateway layer, so it differs from what the replica
+    // runs. Both checks used to compare against it when there was one gateway, and read the
+    // replica as behind forever (real-world run, 2026-12-08).
+    const health = (await (
+      await cp.call("GET", "/api/targets/dev/health", { cookie: admin })
+    ).json()) as { inSync: boolean; gateways: Array<{ inSync: boolean }> };
+    expect(health.gateways[0]!.inSync).toBe(true);
+    expect(health.inSync).toBe(true);
+    expect(fleetApplied(cp.app, "dev")).toBe(true);
   });
 
-  test("refuses a document whose ceiling this container cannot honour, and keeps serving", async () => {
-    await publishApi(cp, {
-      backendUrl: backend.url,
-      basePath: "/petstore",
-      policy: { rewrite: { stripBasePath: true } },
-    });
-    const dp = makeDp(served.url, cp.token, cp.dir, { pollIntervalMs: 3_600_000 });
-    const original = process.env.BUN_CONFIG_MAX_HTTP_REQUESTS;
-    try {
-      await dp.client.pollOnce();
-      const good = dp.client.table!.digest;
-
-      // What an administrator can do from a browser that no boot check can catch: name a ceiling
-      // above what this particular container's runtime will honour.
-      process.env.BUN_CONFIG_MAX_HTTP_REQUESTS = "1024";
-      setFleetSettings(cp, { maxConcurrentRequests: 8192 });
-      expect(await dp.client.pollOnce()).toBe("blocked");
-      expect(dp.client.activationBlocked).toContain("BUN_CONFIG_MAX_HTTP_REQUESTS (1024)");
-      // Still serving the last configuration it accepted, on the settings that came with it.
-      expect(dp.client.table!.digest).toBe(good);
-      expect(dp.settings.maxConcurrentRequests).toBe(
-        GATEWAY_SETTING_DEFS.maxConcurrentRequests.default,
-      );
-      expect(dp.gate.maxTotal).toBe(GATEWAY_SETTING_DEFS.maxConcurrentRequests.default);
-
-      // Correcting it centrally is enough; the instance needs nothing done to it.
-      setFleetSettings(cp, { maxConcurrentRequests: 1024 });
-      expect(await dp.client.pollOnce()).toBe("updated");
-      expect(dp.client.activationBlocked).toBeNull();
-      expect(dp.gate.maxTotal).toBe(1024);
-    } finally {
-      if (original === undefined) delete process.env.BUN_CONFIG_MAX_HTTP_REQUESTS;
-      else process.env.BUN_CONFIG_MAX_HTTP_REQUESTS = original;
-      dp.stop();
-    }
-  });
+  // A document whose ceiling this container's Bun runtime cannot honour (BUN_CONFIG_MAX_HTTP_REQUESTS) is
+  // refused and the last one kept: a Bun-runtime limit with no Rust counterpart, so it is dropped.
 
   test("comes back on the fleet's settings after a restart during an outage", async () => {
+    // The gateway's half (a restarted instance with the control plane down serves on the settings it saved)
+    // is data-plane-rust/src/tests/gateway_settings.rs. Here: the fleet's settings are what it is handed.
     await publishApi(cp, {
-      backendUrl: backend.url,
+      backendUrl: FIXTURE_ORIGIN,
       basePath: "/petstore",
       policy: { rewrite: { stripBasePath: true } },
     });
     setFleetSettings(cp, { responseCacheMaxEntries: 7, telemetry: false });
-    const first = makeDp(served.url, cp.token, cp.dir, { name: "restarts", pollIntervalMs: 3_600_000 });
-    await first.client.pollOnce();
-    expect(first.settings.responseCacheMaxEntries).toBe(7);
-    first.stop();
+    const { config } = await poll(cp);
+    expect(config!.settings.responseCacheMaxEntries).toBe(7);
+    expect(config!.settings.telemetry).toBe(false);
+  });
 
-    // The control plane is gone; everything this instance knows comes off its own disk.
-    served.stop();
-    const second = makeDp("http://127.0.0.1:1", cp.token, cp.dir, {
-      name: "restarts",
-      pollIntervalMs: 3_600_000,
+  test("the documents the Rust gateway loads: the defaults, a changed body cap, and the fleet settings", async () => {
+    const published = await publishApi(cp, {
+      backendUrl: FIXTURE_ORIGIN,
+      name: "settings",
+      basePath: "/petstore",
+      policy: { rewrite: { stripBasePath: true } },
     });
-    try {
-      expect(second.client.loadFromCache()).toBe(true);
-      // Not the build's defaults: an estate that had turned counting off does not turn it back on
-      // because a container was restarted while the portal was down.
-      expect(second.settings.responseCacheMaxEntries).toBe(7);
-      expect(second.settings.telemetry).toBe(false);
-    } finally {
-      second.stop();
-      served = serveCp(cp);
-    }
+    const norm = new Normaliser();
+    norm.key(published.key!, "sk_dev_fixture_settings");
+    const document = async () => norm.document((await poll(cp)).config as unknown as Record<string, unknown>);
+
+    await writeFixture("gateway_settings", await document(), "test/gateway-settings-api.test.ts");
+    setFleetSettings(cp, { maxBodyBytes: 1024 });
+    await writeFixture("gateway_settings_phase1", await document(), "test/gateway-settings-api.test.ts");
+    setFleetSettings(cp, { responseCacheMaxEntries: 7, telemetry: false });
+    await writeFixture("gateway_settings_phase2", await document(), "test/gateway-settings-api.test.ts");
   });
 });

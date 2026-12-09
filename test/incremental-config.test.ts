@@ -5,7 +5,8 @@ import { GatewayConfigCache } from "../control-plane/src/gateway-config-cache.ts
 import { canonicalJson, digestOf } from "../shared/canonical.ts";
 import { applyConfigDelta, type ConfigDelta } from "../shared/config-delta.ts";
 import type { GatewayConfig } from "../shared/config-doc.ts";
-import { denyRule, makeCp, makeDp, poll, publishApi, serveCp, type TestCp } from "./helpers.ts";
+import { denyRule, makeCp, poll, publishApi, type TestCp } from "./helpers.ts";
+import { Normaliser, writeFixture } from "./fixtures.ts";
 
 /**
  * incremental-config: the route cache, the delta, and the one property both rest on — what an
@@ -332,6 +333,43 @@ describe("the delta", () => {
 });
 
 /**
+ * A delta from `base` to `next`, written out member by member the way the control plane's delta is:
+ * changed top-level members are `set`, vanished ones `unset`, and each keyed list gives its order and
+ * the elements that differ. Built here only for the Rust poll loop's pair, where the control plane's own
+ * cache is not in play; {@link applyConfigDelta} is what checks it.
+ */
+function deltaBetween(base: GatewayConfig, next: GatewayConfig): ConfigDelta {
+  const before = base as unknown as Record<string, unknown>;
+  const after = next as unknown as Record<string, unknown>;
+  const skipped = new Set(["digest", "generatedAt", "routes", "subscriptions"]);
+  const set: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(after)) {
+    if (!skipped.has(key) && canonicalJson(value) !== canonicalJson(before[key])) set[key] = value;
+  }
+  const unset = Object.keys(before).filter((key) => !skipped.has(key) && after[key] === undefined);
+  const keyed = (member: "routes" | "subscriptions", field: string) => {
+    const was = (before[member] as Array<Record<string, unknown>>) ?? [];
+    const now = (after[member] as Array<Record<string, unknown>>) ?? [];
+    return {
+      order: now.map((element) => String(element[field])),
+      upsert: now.filter((element) => {
+        const known = was.find((item) => item[field] === element[field]);
+        return canonicalJson(element) !== canonicalJson(known ?? null);
+      }),
+    };
+  };
+  return {
+    base: base.digest,
+    digest: next.digest,
+    generatedAt: next.generatedAt,
+    set,
+    unset,
+    routes: keyed("routes", "resourceId"),
+    subscriptions: keyed("subscriptions", "id"),
+  } as unknown as ConfigDelta;
+}
+
+/**
  * The Rust gateway's fixture (`data-plane-rust/src/config_delta.rs`), made here by the control
  * plane's own serialisation. The values are chosen to be where two JSON implementations disagree —
  * non-ASCII and control characters, U+2028, a key that sorts differently by code unit than by code
@@ -442,45 +480,38 @@ describe("the poll", () => {
     expect(answer.payload!.delta).toBeUndefined();
   });
 
-  test("a gateway applies the delta it is sent, and after a refused one asks for the whole document", async () => {
-    const served = serveCp(cp);
-    const dp = makeDp(served.url, cp.token, cp.dir, { pollIntervalMs: 3_600_000 });
-    try {
-      const [, second] = await publishSome(2);
-      const sent: Array<ConfigDelta | null> = [];
-      const cache = cp.app.gatewayConfig;
-      const original = cache.deltaFor.bind(cache);
-      let tamper = false;
-      cache.deltaFor = (...args) => {
-        const delta = original(...args);
-        if (delta && tamper) (delta as { digest: string }).digest = "sha256:tampered";
-        sent.push(delta);
-        return delta;
-      };
+  test("after a gateway refuses a delta, the control plane answers its next poll in full", async () => {
+    // The gateway's half (applying the delta, and asking for the whole document after a refused one) is
+    // data-plane-rust/src/tests/incremental.rs, on the documents the producer below writes.
+    const [, second] = await publishSome(2);
+    const base = (await poll(cp, { acceptsDelta: true })).config!;
+    await cp.call("PUT", `/api/resources/${second!.resourceId}/policy/units/timeoutMs`, { cookie: second!.pavel, body: { value: 13_000 } });
 
-      expect(await dp.client.pollOnce()).toBe("updated");
-      expect(sent).toHaveLength(0);
+    const asked = await poll(cp, { activeDigest: base.digest, acceptsDelta: true });
+    expect(asked.payload!.delta).toBeDefined();
 
-      await cp.call("PUT", `/api/resources/${second!.resourceId}/policy/units/timeoutMs`, { cookie: second!.pavel, body: { value: 13_000 } });
-      expect(await dp.client.pollOnce()).toBe("updated");
-      expect(sent.at(-1)).not.toBeNull();
-      expect(dp.client.table!.digest).toBe(full(devTarget()).digest);
+    // Refused, so the gateway no longer says it accepts a delta: the answer is the whole document.
+    const whole = await poll(cp, { activeDigest: base.digest });
+    expect(whole.config).not.toBeNull();
+    expect(whole.payload!.delta).toBeUndefined();
+    expect(whole.config!.digest).toBe(full(devTarget()).digest);
+  });
 
-      tamper = true;
-      await cp.call("PUT", `/api/resources/${second!.resourceId}/policy/units/timeoutMs`, { cookie: second!.pavel, body: { value: 14_000 } });
-      const servingBefore = dp.client.table!.digest;
-      expect(await dp.client.pollOnce()).toBe("error");
-      expect(dp.client.lastError).toContain("config delta refused");
-      expect(dp.client.table!.digest).toBe(servingBefore);
+  test("the documents the Rust poll loop loads: a base, the document after a change, and the delta between them", async () => {
+    const [, second] = await publishSome(2);
+    const norm = new Normaliser();
+    const base = norm.document((await poll(cp)).config as unknown as Record<string, unknown>) as unknown as GatewayConfig;
+    await cp.call("PUT", `/api/resources/${second!.resourceId}/policy/units/timeoutMs`, { cookie: second!.pavel, body: { value: 11_000 } });
+    const expected = norm.document((await poll(cp)).config as unknown as Record<string, unknown>) as unknown as GatewayConfig;
 
-      const asked = sent.length;
-      expect(await dp.client.pollOnce()).toBe("updated");
-      expect(sent).toHaveLength(asked);
-      expect(dp.client.table!.digest).toBe(full(devTarget()).digest);
-    } finally {
-      dp.stop();
-      served.stop();
-    }
+    // Built from the normalised pair, so the digests the delta names are the ones the gateway holds.
+    const delta = deltaBetween(base, expected);
+    // The shared oracle agrees: applying the delta to the base is the next document, byte for byte.
+    expect(canonicalJson((applyConfigDelta(base, delta) as { config: GatewayConfig }).config)).toBe(canonicalJson(expected));
+
+    await writeFixture("incremental_base", base, "test/incremental-config.test.ts");
+    await writeFixture("incremental_expected", expected, "test/incremental-config.test.ts");
+    await writeFixture("incremental_delta", delta, "test/incremental-config.test.ts");
   });
 
   test("/readyz reports the comparisons, without the detail", async () => {

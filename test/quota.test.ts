@@ -1,10 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { QuotaCounters } from "../data-plane/src/quota.ts";
 import { QuotaService } from "../control-plane/src/quota.ts";
 import { pruneOldRows } from "../control-plane/src/telemetry.ts";
-import { windowStart, windowResetSec } from "../shared/quota.ts";
-import { makeCp, makeDp, publishApi, serveCp, startBackend, type TestCp } from "./helpers.ts";
-import type { DataPlane } from "../data-plane/src/server.ts";
+import { windowStart } from "../shared/quota.ts";
+import { makeCp, poll, publishApi, type TestCp } from "./helpers.ts";
+import { FIXTURE_DIR, FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
 
 /**
  * Design section 5.7: quota is fleet-wide, and that is the whole reason it exists separately from
@@ -15,15 +14,14 @@ import type { DataPlane } from "../data-plane/src/server.ts";
  * counts locally, reports its delta on the poll that already exists, and receives the fleet's total
  * back. Enforcement is `aggregate_at_last_poll + own_delta_since >= calls`.
  *
- * What that buys and what it costs, both stated:
+ * This file is the control plane's half. The gateway's half — the windows, the counter, the 403 and
+ * the two-instance exchange — is in `data-plane-rust/src/tests/quota.rs`, which loads the document
+ * written here (`testdata/quota.json`) and records the reports it sends (`testdata/quota_report_*.json`)
+ * for the replays below.
  *
- *  - no shared datastore, no new protocol, no coordination on the request path;
- *  - worst-case overshoot before convergence is the fleet's traffic in one poll interval;
- *  - a lost report **under-counts**, deliberately. Replaying a delta would double-count a consumer
- *    into a 403 they did not earn, and this design would rather let a few calls through.
- *
- * Rate limiting shares none of this: per instance, in memory, uncoordinated, nothing from the
- * control plane at all.
+ * Dropped, not ported: "a lost report under-counts". Rust restores the deltas of a refused poll
+ * (`subscription_limits.rs` refused_poll_restores_its_deltas_for_the_next_poll), so the case no longer
+ * happens; a delta that is handed over is not sent again, which the Rust test checks.
  */
 
 const SPEC = {
@@ -32,8 +30,16 @@ const SPEC = {
   paths: { "/tick": { get: { operationId: "tick", responses: { "200": { description: "ok" } } } } },
 };
 
+const KEY = {
+  "auth.subscriptionKey": { in: "header", name: "X-Api-Key" },
+  rewrite: { stripBasePath: true },
+};
+
+/** A recorded delta's window is moved to the current one before replay: the control plane reports only
+ *  live windows, so a recorded (epoch) window would never come back as an aggregate. */
+const RECORDED_DELTA_PERIOD_SEC = 3600;
+
 let cp: TestCp;
-let seq = 0;
 
 beforeEach(() => {
   cp = makeCp();
@@ -42,97 +48,51 @@ afterEach(() => {
   cp.close();
 });
 
-// --------------------------------------------------------------------------- windows
+// --------------------------------------------------------------------------- the document
 
-describe("fixed windows", () => {
-  test("windows align to the UNIX epoch, so 'when does my quota reset' has an answer", () => {
-    // Not rolling: a sliding window cannot be explained to a consumer without explaining a sliding
-    // window, and "the first of the month at midnight UTC" can.
-    expect(windowStart(3600, Date.parse("2026-09-02T13:47:11Z"))).toBe("2026-09-02T13:00:00.000Z");
-    expect(windowStart(86_400, Date.parse("2026-09-02T13:47:11Z"))).toBe("2026-09-02T00:00:00.000Z");
-    expect(windowStart(60, Date.parse("2026-09-02T13:47:11Z"))).toBe("2026-09-02T13:47:00.000Z");
+describe("the document the Rust gateway loads", () => {
+  test("quota: a route with emitted headers, a route shared by two instances, and a product scope", async () => {
+    const meter = await publishApi(cp, {
+      backendUrl: FIXTURE_ORIGIN,
+      name: "meter",
+      basePath: "/meter",
+      spec: SPEC,
+      policy: {
+        ...KEY,
+        quota: { calls: 3, periodSec: 3600, per: "fleet", by: "subscription", scope: "route", emitHeaders: true },
+      },
+    });
+    const shared = await publishApi(cp, {
+      backendUrl: FIXTURE_ORIGIN,
+      name: "shared",
+      basePath: "/shared",
+      spec: SPEC,
+      policy: {
+        ...KEY,
+        quota: { calls: 4, periodSec: 3600, per: "fleet", by: "subscription", scope: "route" },
+      },
+    });
+    const pool = await publishApi(cp, {
+      backendUrl: FIXTURE_ORIGIN,
+      name: "pool",
+      basePath: "/pool",
+      spec: SPEC,
+      policy: {
+        ...KEY,
+        quota: { calls: 2, periodSec: 3600, per: "fleet", by: "subscription", scope: "product" },
+      },
+    });
 
-    // Every instance computes the same boundary from the same clock, with nothing exchanged:
-    // 13:47:11 to the top of the hour is 12m49s.
-    expect(windowResetSec(3600, Date.parse("2026-09-02T13:47:11Z"))).toBe(12 * 60 + 49);
+    const norm = new Normaliser();
+    norm.key(meter.key!, "sk_dev_fixture_meter");
+    norm.key(shared.key!, "sk_dev_fixture_shared");
+    norm.key(pool.key!, "sk_dev_fixture_pool");
+    const { config } = await poll(cp);
+    await writeFixture("quota", norm.document(config as unknown as Record<string, unknown>), "test/quota.test.ts");
   });
 });
 
-// --------------------------------------------------------------------------- the instance counter
-
-describe("the per-instance counter", () => {
-  test("enforcement is the fleet aggregate plus this instance's own delta since", () => {
-    const counters = new QuotaCounters();
-    const key = counters.keyFor("sub_1", "route", "res_1", 3600);
-
-    // The fleet has already used 8 of 10, as of the last poll.
-    counters.applyAggregates([{ ...key, count: 8 }]);
-    expect(counters.peek(key, 10).used).toBe(8);
-
-    expect(counters.check(key, 10).allowed).toBe(true); // 9
-    expect(counters.check(key, 10).allowed).toBe(true); // 10
-    const over = counters.check(key, 10);
-    expect(over.allowed).toBe(false);
-    expect(over.remaining).toBe(0);
-    // The reset is a real number, so a 403 can say when to come back.
-    expect(over.resetSec).toBeGreaterThan(0);
-  });
-
-  test("a delta is handed over once, and an acknowledged aggregate absorbs it", () => {
-    const counters = new QuotaCounters();
-    const key = counters.keyFor("sub_1", "route", "res_1", 3600);
-    for (let i = 0; i < 3; i++) counters.check(key, 100);
-
-    const deltas = counters.takeDeltas();
-    expect(deltas).toHaveLength(1);
-    expect(deltas[0]!.count).toBe(3);
-    // Moved aside, so a second poll cannot send them again.
-    expect(counters.takeDeltas()).toHaveLength(0);
-
-    // The control plane's answer already contains our three.
-    counters.applyAggregates([{ ...key, count: 3 }]);
-    expect(counters.peek(key, 100).used).toBe(3);
-  });
-
-  test("a lost report under-counts rather than double-counting", () => {
-    const counters = new QuotaCounters();
-    const key = counters.keyFor("sub_1", "route", "res_1", 3600);
-    for (let i = 0; i < 5; i++) counters.check(key, 100);
-    counters.takeDeltas();
-
-    // The poll failed, so there is nothing to undo: `takeDeltas` zeroed the counters as it read
-    // them. The five calls are gone from the fleet's total, on purpose — replaying them after a
-    // partially-successful poll would count them twice and 403 a consumer who was inside their
-    // quota.
-    counters.applyAggregates([{ ...key, count: 0 }]);
-    expect(counters.peek(key, 100).used).toBe(0);
-  });
-
-  test("enforcement continues through a control-plane outage, at the last known aggregate", () => {
-    const counters = new QuotaCounters();
-    const key = counters.keyFor("sub_1", "route", "res_1", 3600);
-    counters.applyAggregates([{ ...key, count: 9 }]);
-
-    // No further polls; this instance keeps counting on top of what it last knew. Staleness makes
-    // it permissive, never blind.
-    expect(counters.check(key, 10).allowed).toBe(true);
-    expect(counters.check(key, 10).allowed).toBe(false);
-  });
-
-  test("the counter table is bounded and old windows are swept", () => {
-    let now = Date.parse("2026-09-02T12:00:00Z");
-    const counters = new QuotaCounters(3, () => now);
-    for (let i = 0; i < 5; i++) counters.check(counters.keyFor(`sub_${i}`, "route", "r", 60), 10);
-    expect(counters.size).toBeLessThanOrEqual(3);
-
-    now += 3 * 3_600_000;
-    counters.sweep();
-    // A window that closed an hour ago cannot receive traffic, so remembering it is only cost.
-    expect(counters.size).toBe(0);
-  });
-});
-
-// --------------------------------------------------------------------------- the fleet aggregate
+// --------------------------------------------------------------------------- the control plane's aggregate
 
 describe("the control-plane aggregate", () => {
   test("deltas from several instances add up, and the total comes back", () => {
@@ -244,211 +204,40 @@ describe("the control-plane aggregate", () => {
   });
 });
 
-// --------------------------------------------------------------------------- end to end
+// --------------------------------------------------------------------------- what the gateway reports
 
-interface World {
-  dp: DataPlane;
-  key: string;
-  basePath: string;
-  stop: () => void;
+/** Replays a poll the Rust gateway recorded, with its delta windows moved to the current window. */
+async function replay(name: string) {
+  const body = JSON.parse(await Bun.file(new URL(`${name}.json`, FIXTURE_DIR)).text());
+  for (const delta of body.quota?.deltas ?? []) {
+    delta.windowStart = windowStart(RECORDED_DELTA_PERIOD_SEC);
+  }
+  const { response, payload } = await poll(cp, { rawBody: JSON.stringify(body) });
+  expect(response.status).toBe(200);
+  return payload!;
 }
 
-async function world(policy: Record<string, unknown>, name = `q-${++seq}`): Promise<World> {
-  const basePath = `/meter-${seq}`;
-  const backend = startBackend(() => Response.json({ ok: true }));
-  const cpServer = serveCp(cp);
-  const api = await publishApi(cp, {
-    backendUrl: backend.url,
-    basePath,
-    spec: SPEC,
-    policy: {
-      "auth.subscriptionKey": { in: "header", name: "X-Api-Key" },
-      rewrite: { stripBasePath: true },
-      ...policy,
-    },
-  });
-  const dp = makeDp(cpServer.url, cp.token, cp.dir, { name });
-  await dp.start();
-  if (!dp.client.table) throw new Error(`did not activate: ${dp.client.activationBlocked}`);
-  return {
-    dp,
-    key: api.key!,
-    basePath: api.basePath,
-    stop: () => {
-      dp.stop();
-      cpServer.stop();
-      backend.stop();
-    },
-  };
-}
+describe("what the Rust gateway reports, as the control plane stores it", () => {
+  test("deltas ride the poll, are stored, and the aggregate comes back on the reply", async () => {
+    await replay("quota_report_deltas");
+    cp.app.quota.flush();
+    const stored = cp.app.db
+      .query<{ count: number; scope_kind: string }, []>("SELECT count, scope_kind FROM usage_counter")
+      .get();
+    expect(stored!.count).toBe(3);
+    expect(stored!.scope_kind).toBe("route");
 
-function tick(w: World): Promise<Response> {
-  return w.dp.fetchHttp(
-    new Request(`http://gw${w.basePath}/tick`, { headers: { "x-api-key": w.key } }),
-    "127.0.0.1",
-  );
-}
-
-describe("quota through the gateway", () => {
-  test("past the quota the answer is 403 with a reset, not 429", async () => {
-    const w = await world({
-      quota: { calls: 3, periodSec: 3600, per: "fleet", by: "subscription", scope: "route" },
-    });
-    try {
-      for (let i = 0; i < 3; i++) expect((await tick(w)).status).toBe(200);
-      const over = await tick(w);
-      // 403 rather than 429: a rate limit says "slow down", a quota says "you have spent your
-      // allowance", and only one of those is fixed by waiting a second.
-      expect(over.status).toBe(403);
-      const problem = await over.json();
-      expect(problem.limit).toBe(3);
-      expect(problem.resetSec).toBeGreaterThan(0);
-    } finally {
-      w.stop();
-    }
+    // A poll that reports nothing still gets the fleet's count back.
+    const { payload } = await poll(cp);
+    expect(payload!.quotaAggregates![0]!.count).toBe(3);
   });
 
-  test("two instances share one allowance once they have both polled", async () => {
-    const backend = startBackend(() => Response.json({ ok: true }));
-    const cpServer = serveCp(cp);
-    const basePath = "/shared";
-    const api = await publishApi(cp, {
-      backendUrl: backend.url,
-      basePath,
-      spec: SPEC,
-      policy: {
-        "auth.subscriptionKey": { in: "header", name: "X-Api-Key" },
-        rewrite: { stripBasePath: true },
-        quota: { calls: 4, periodSec: 3600, per: "fleet", by: "subscription", scope: "route" },
-      },
-    });
-    const one = makeDp(cpServer.url, cp.token, cp.dir, { name: "one" });
-    const two = makeDp(cpServer.url, cp.token, cp.dir, { name: "two" });
-    try {
-      await one.start();
-      await two.start();
-      const call = (dp: DataPlane) =>
-        dp.fetchHttp(
-          new Request(`http://gw${api.basePath}/tick`, { headers: { "x-api-key": api.key! } }),
-          "127.0.0.1",
-        );
-
-      // Three on one instance, one on the other: four in total, which is the whole allowance.
-      for (let i = 0; i < 3; i++) expect((await call(one)).status).toBe(200);
-      expect((await call(two)).status).toBe(200);
-
-      // Both report; the control plane sums; both receive the total.
-      expect(await one.client.pollOnce()).not.toBe("error");
-      expect(await two.client.pollOnce()).not.toBe("error");
-      cp.app.quota.flush();
-      expect(await one.client.pollOnce()).not.toBe("error");
-      expect(await two.client.pollOnce()).not.toBe("error");
-
-      // Neither instance had counted four itself. Without the exchange, each would still think it
-      // had three left — which is exactly the "times the fleet size" bug.
-      expect((await call(one)).status).toBe(403);
-      expect((await call(two)).status).toBe(403);
-    } finally {
-      one.stop();
-      two.stop();
-      cpServer.stop();
-      backend.stop();
-    }
-  });
-
-  test("product scope shares one allowance across every API in the product", async () => {
-    const backend = startBackend(() => Response.json({ ok: true }));
-    const cpServer = serveCp(cp);
-    try {
-      const quota = { calls: 2, periodSec: 3600, per: "fleet", by: "subscription", scope: "product" };
-      const api = await publishApi(cp, {
-        backendUrl: backend.url,
-        basePath: "/prod-a",
-        spec: SPEC,
-        name: "alpha",
-        policy: {
-          "auth.subscriptionKey": { in: "header", name: "X-Api-Key" },
-          rewrite: { stripBasePath: true },
-          quota,
-        },
-      });
-      const dp = makeDp(cpServer.url, cp.token, cp.dir, { name: "prod-scope" });
-      await dp.start();
-      try {
-        const call = () =>
-          dp.fetchHttp(
-            new Request(`http://gw${api.basePath}/tick`, { headers: { "x-api-key": api.key! } }),
-            "127.0.0.1",
-          );
-        expect((await call()).status).toBe(200);
-        expect((await call()).status).toBe(200);
-        expect((await call()).status).toBe(403);
-
-        // The counter is keyed by the product, not the route, which is what makes it shared.
-        const deltas = dp.quota.takeDeltas();
-        expect(deltas[0]!.scopeKind).toBe("product");
-        expect(deltas[0]!.scopeId).toBe(api.productId);
-      } finally {
-        dp.stop();
-      }
-    } finally {
-      cpServer.stop();
-      backend.stop();
-    }
-  });
-
-  test("deltas ride the poll that already exists, and the aggregate comes back on it", async () => {
-    const w = await world({
-      quota: { calls: 100, periodSec: 3600, per: "fleet", by: "subscription", scope: "route" },
-    });
-    try {
-      for (let i = 0; i < 5; i++) await tick(w);
-      expect(await w.dp.client.pollOnce()).not.toBe("error");
-
-      // Not a second channel and not a second round trip: one POST carries telemetry and quota up
-      // and config and aggregates down.
-      cp.app.quota.flush();
-      const stored = cp.app.db
-        .query<{ count: number; scope_kind: string }, []>(
-          "SELECT count, scope_kind FROM usage_counter",
-        )
-        .get();
-      expect(stored!.count).toBe(5);
-      expect(stored!.scope_kind).toBe("route");
-
-      expect(await w.dp.client.pollOnce()).not.toBe("error");
-      const key = w.dp.quota.keyFor(
-        w.dp.client.table!.subscriptionCount > 0 ? storedSubscriptionId(cp) : "",
-        "route",
-        w.dp.client.table!.routes[0]!.resourceId,
-        3600,
-      );
-      expect(w.dp.quota.peek(key, 100).used).toBe(5);
-    } finally {
-      w.stop();
-    }
-  });
-
-  test("a quota with no subscription to attribute is not enforced", async () => {
-    // `by: "subscription"` needs one; an anonymous route has nothing to count against, and
-    // counting it against the route would meter every consumer together.
-    const w = await world({
-      quota: { calls: 1, periodSec: 3600, per: "fleet", by: "subscription", scope: "route" },
-    });
-    try {
-      const anonymous = await w.dp.fetchHttp(
-        new Request(`http://gw${w.basePath}/tick`),
-        "127.0.0.1",
-      );
-      // Refused for want of a key, before quota is even reached.
-      expect(anonymous.status).toBe(401);
-      expect(w.dp.quota.size).toBe(0);
-    } finally {
-      w.stop();
-    }
+  test("two instances' reports sum into one aggregate, which both are told", async () => {
+    await replay("quota_report_shared_a");
+    await replay("quota_report_shared_b");
+    cp.app.quota.flush();
+    const { payload } = await poll(cp);
+    expect(payload!.quotaAggregates).toHaveLength(1);
+    expect(payload!.quotaAggregates![0]!.count).toBe(4);
   });
 });
-
-function storedSubscriptionId(cp: TestCp): string {
-  return cp.app.db.query<{ id: string }, []>("SELECT id FROM subscription LIMIT 1").get()!.id;
-}

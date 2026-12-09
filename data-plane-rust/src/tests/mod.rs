@@ -1,18 +1,24 @@
 mod a2a;
+mod access_log;
 mod artifacts;
 mod backends;
 mod concurrency;
 mod credentials;
 mod data_plane;
+mod fleet;
+mod gateway_settings;
 mod harness;
+mod incremental;
 mod kafka;
 mod mcp;
 mod migration;
 mod policies;
+mod quota;
 mod routing;
 mod shutdown;
 mod soap;
 mod streaming;
+mod telemetry;
 mod validation;
 mod versioning;
 

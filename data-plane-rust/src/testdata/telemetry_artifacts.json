@@ -1,0 +1,1 @@
+{"sha256:25023564705002c2d56a700fdf39c4769df9efbc72c9235786a5987273ea5cc8":"{\"defs\":{\"s1\":{\"type\":[\"string\"]}},\"kind\":\"json-schema\",\"operations\":{\"bySegment\":{\"parameters\":[{\"in\":\"path\",\"name\":\"segment\",\"ref\":\"s1\",\"required\":true}],\"state\":\"ok\"}}}"}

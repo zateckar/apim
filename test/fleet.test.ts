@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { makeCp, makeDp, poll, publishApi, serveCp, startBackend, type TestCp } from "./helpers.ts";
+import { makeCp, poll, publishApi, type TestCp } from "./helpers.ts";
+import { FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
 
 /**
  * G3. Design section 8.5 keys the poll on `gateway_instance`, so "more gateways" is more rows in
@@ -93,51 +94,42 @@ describe("instance tokens", () => {
     expect((await poll(cp, { token: cp.token })).response.status).toBe(200);
   });
 
-  test("a revoked gateway fails closed while the rest of the fleet is untouched", async () => {
-    const backend = startBackend();
-    const cpServer = serveCp(cp);
-    try {
-      const api = await publishApi(cp, {
-        backendUrl: backend.url,
-        basePath: "/fleet",
-        policy: { rewrite: { stripBasePath: true } },
-      });
-      const alice = await cp.login("alice");
-      const second = await (
-        await cp.call("POST", "/api/targets/dev/instances", {
-          cookie: alice,
-          body: { name: "dev-9" },
-        })
-      ).json();
+  test("a revoked gateway's token is refused by the control plane, and the rest of the fleet still polls", async () => {
+    // The gateway half (503 for the revoked instance, the other still serving) is
+    // data-plane-rust/src/tests/fleet.rs; here the control plane refuses the revoked token and answers the live one.
+    const api = await publishApi(cp, {
+      backendUrl: FIXTURE_ORIGIN,
+      basePath: "/fleet",
+      policy: { rewrite: { stripBasePath: true } },
+    });
+    const alice = await cp.login("alice");
+    const second = await (
+      await cp.call("POST", "/api/targets/dev/instances", {
+        cookie: alice,
+        body: { name: "dev-9" },
+      })
+    ).json();
+    expect((await poll(cp, { name: "two", token: second.token })).response.status).toBe(200);
 
-      const one = makeDp(cpServer.url, cp.token, cp.dir, { name: "one" });
-      const two = makeDp(cpServer.url, second.token, cp.dir, { name: "two" });
-      try {
-        await one.start();
-        await two.start();
-        expect((await one.fetchHttp(new Request("http://gw/it/solution/fleet/pet"), "127.0.0.1")).status).toBe(200);
-        expect((await two.fetchHttp(new Request("http://gw/it/solution/fleet/pet"), "127.0.0.1")).status).toBe(200);
+    await cp.call("DELETE", `/api/instances/${second.id}`, { cookie: alice });
+    // Design section 8.5: revocation always fails closed; the revoked token is refused from its next poll.
+    expect((await poll(cp, { name: "two", token: second.token })).response.status).toBe(401);
+    expect((await poll(cp, { name: "one" })).response.status).toBe(200);
+    expect(api.resourceId).toBeTruthy();
+  });
 
-        await cp.call("DELETE", `/api/instances/${second.id}`, { cookie: alice });
-        await two.client.pollOnce();
-        await one.client.pollOnce();
-
-        // Design section 8.5: revocation always fails closed; staleness never does.
-        const stopped = await two.fetchHttp(new Request("http://gw/it/solution/fleet/pet"), "127.0.0.1");
-        expect(stopped.status).toBe(503);
-        expect((await stopped.json()).detail).toContain("revoked");
-        expect(two.health().decommissioned).toBe(true);
-
-        expect((await one.fetchHttp(new Request("http://gw/it/solution/fleet/pet"), "127.0.0.1")).status).toBe(200);
-      } finally {
-        one.stop();
-        two.stop();
-      }
-      expect(api.resourceId).toBeTruthy();
-    } finally {
-      cpServer.stop();
-      backend.stop();
-    }
+  test("the document the Rust gateway loads: the fleet route", async () => {
+    // A fixed name: the default is generated, and the fixture must be the same from run to run.
+    const fleet = await publishApi(cp, {
+      backendUrl: FIXTURE_ORIGIN,
+      name: "fleet",
+      basePath: "/fleet",
+      policy: { rewrite: { stripBasePath: true } },
+    });
+    const norm = new Normaliser();
+    norm.key(fleet.key!, "sk_dev_fixture_fleet");
+    const { config } = await poll(cp);
+    await writeFixture("fleet", norm.document(config as unknown as Record<string, unknown>), "test/fleet.test.ts");
   });
 });
 

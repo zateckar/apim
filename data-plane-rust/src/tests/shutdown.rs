@@ -28,10 +28,10 @@ fn written(path: &Path) -> Vec<Value> {
 async fn closing_the_access_log_writes_the_lines_still_queued() {
     let dir = scratch_dir("close");
     let path = dir.join("close.log");
-    let (log, task) = access_log::Log::spawn(Some(path.clone())).unwrap();
+    let (log, task) = crate::access_log::Log::spawn(Some(path.clone())).unwrap();
     let sender = log.sender();
     sender
-        .send(access_log::Line {
+        .send(crate::access_log::Line {
             value: json!({"requestId": "r1", "status": 200}),
             max_bytes: 134_217_728,
             keep: 5,
@@ -54,7 +54,7 @@ async fn closing_the_access_log_writes_the_lines_still_queued() {
 async fn the_gateways_stop_flushes_the_lines_it_logged() {
     let dir = scratch_dir("stop");
     let path = dir.join("stop.log");
-    let (log, task) = access_log::Log::spawn(Some(path.clone())).unwrap();
+    let (log, task) = crate::access_log::Log::spawn(Some(path.clone())).unwrap();
     // No snapshot: the request is refused, and a refused request is still a line, which is the
     // compliance question more often than "a call succeeded".
     let mut gateway = test_gateway("shutdown-1").build();

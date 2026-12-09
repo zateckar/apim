@@ -16,7 +16,7 @@
 use crate::*;
 use hyper::{header::AUTHORIZATION, server::conn::http1};
 use sha2::{Digest, Sha256};
-use std::{convert::Infallible, net::SocketAddr, sync::Mutex, time::Instant};
+use std::{collections::HashMap, convert::Infallible, net::SocketAddr, sync::Mutex, time::Instant};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -141,6 +141,8 @@ struct FakeState {
     phase: usize,
     refusal: Option<(u16, String, String)>,
     polls: Vec<Value>,
+    /// Bundles served at `GET /api/gateway/artifacts/<digest>`, by digest. See `serve_artifact`.
+    artifacts: HashMap<String, Bytes>,
 }
 
 impl FakeControl {
@@ -214,6 +216,13 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
         != Some(CONTROL_AUTH.as_bytes())
     {
         return response(Status::UNAUTHORIZED, "application/json", "{}".into());
+    }
+    if let Some(digest) = request.uri().path().strip_prefix("/api/gateway/artifacts/") {
+        let state = state.lock().unwrap();
+        return match state.artifacts.get(digest) {
+            Some(bytes) => response(Status::OK, "application/json", bytes.clone()),
+            None => response(Status::NOT_FOUND, "application/json", "{}".into()),
+        };
     }
     if request.uri().path() != "/api/gateway/poll" {
         return response(Status::NOT_FOUND, "application/json", "{}".into());
@@ -1003,4 +1012,32 @@ pub(crate) fn series_with(gateway: &Gateway, outcome: &str) -> Vec<Value> {
         .flat_map(|window| window["series"].as_array().cloned().unwrap_or_default())
         .filter(|series| series["outcome"] == outcome)
         .collect()
+}
+
+impl FakeControl {
+    /// Serves `bytes` at `GET /api/gateway/artifacts/<digest>`, under the digest they hash to, as the
+    /// control plane serves a stored bundle. Returns that digest, which is the one a document names.
+    pub(crate) fn serve_artifact(&self, bytes: &'static [u8]) -> String {
+        let digest = format!("sha256:{:x}", Sha256::digest(bytes));
+        self.state
+            .lock()
+            .unwrap()
+            .artifacts
+            .insert(digest.clone(), Bytes::from_static(bytes));
+        digest
+    }
+}
+
+/// A [`Plane`] whose control plane also serves `artifacts` (each a bundle the bun producer wrote,
+/// included with `include_bytes!`), so the gateway can fetch and verify what its documents name.
+pub(crate) async fn plane_with_artifacts(
+    texts: &[&str],
+    artifacts: &[&'static [u8]],
+    backend: SocketAddr,
+) -> Plane {
+    let plane = Plane::start(texts, backend).await;
+    for bytes in artifacts {
+        plane.fake.serve_artifact(bytes);
+    }
+    plane
 }

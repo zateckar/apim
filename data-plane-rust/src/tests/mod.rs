@@ -1,10 +1,13 @@
+mod artifacts;
 mod backends;
 mod concurrency;
 mod data_plane;
 mod harness;
 mod migration;
 mod shutdown;
+mod soap;
 mod streaming;
+mod validation;
 
 pub(crate) use harness::*;
 

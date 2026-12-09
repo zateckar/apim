@@ -1,0 +1,1 @@
+{"defs":{"s1":{"additionalProperties":{"not":{}},"properties":{"age":{"type":["integer"]},"name":{"type":["string"]}},"required":["name"],"type":["object"]}},"kind":"json-schema","operations":{"addPet":{"request":{"content":{"application/json":"s1"},"required":true},"state":"ok"}}}

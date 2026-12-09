@@ -1052,3 +1052,311 @@ mod tests {
         assert!(schema.check(&Value::Object(long)).is_ok());
     }
 }
+
+#[cfg(test)]
+mod subset_tests {
+    //! The JSON Schema runtime: what a compiled definition asserts about a value, the pointers it reports and
+    //! the formats it checks. These are the runtime halves of `test/jsonschema.test.ts`. The control plane's
+    //! compilation (SchemaCompiler, OAS normalisation, $ref resolution, refusals) stays in bun.
+    use super::*;
+    use serde_json::json;
+
+    fn schema(definition: Value) -> Schema {
+        Schema::compile(&json!({"s": definition}), "s").unwrap()
+    }
+
+    fn reported(issues: &Issues) -> Vec<(&str, &str)> {
+        issues
+            .items
+            .iter()
+            .map(|issue| (issue.path.as_str(), issue.rule))
+            .collect()
+    }
+
+    #[test]
+    fn nested_pointers_escape_each_segment_and_name_the_failing_branch() {
+        let defined = schema(json!({
+            "type": ["object"],
+            "properties": {
+                "items/~": {"type": ["array"], "items": {"anyOf": [
+                    {"type": ["object"], "properties": {"a/": {"type": ["integer"]}}},
+                    {"type": ["object"], "required": ["~b"]}
+                ]}},
+                "next/~": {"type": ["integer"]}
+            }
+        }));
+        let value = json!({"items/~": [{"a/": "bad"}], "next/~": false});
+        assert_eq!(
+            reported(&defined.issues(&value, Issues::LIMIT)),
+            vec![("/items~1~0/0", "anyOf"), ("/next~1~0", "type")]
+        );
+    }
+
+    #[test]
+    fn string_limits_count_code_points_not_bytes_or_utf16_units() {
+        let defined = schema(json!({"type": ["string"], "minLength": 4, "maxLength": 4}));
+        assert!(defined.check(&json!("a🙂x🙂")).is_ok());
+        assert_eq!(
+            reported(&defined.issues(&json!("a🙂🙂"), Issues::LIMIT)),
+            vec![("/", "minLength")]
+        );
+        assert_eq!(
+            reported(&defined.issues(&json!("aaaa🙂"), Issues::LIMIT)),
+            vec![("/", "maxLength")]
+        );
+    }
+
+    #[test]
+    fn a_property_named_proto_is_an_ordinary_property() {
+        let defined = schema(json!({
+            "type": ["object"],
+            "properties": {"__proto__": {"type": ["integer"]}},
+            "additionalProperties": {"not": {}}
+        }));
+        assert!(defined.check(&json!({"__proto__": 1})).is_ok());
+        assert_eq!(
+            reported(&defined.issues(&json!({"__proto__": "one"}), Issues::LIMIT)),
+            vec![("/__proto__", "type")]
+        );
+        assert!(
+            defined
+                .issues(&json!({"__proto__": 1, "other": 2}), Issues::LIMIT)
+                .items
+                .iter()
+                .any(|issue| issue.path == "/other")
+        );
+        assert_eq!(
+            reported(
+                &schema(json!({"type": ["object"], "const": {}}))
+                    .issues(&json!({"__proto__": 1}), Issues::LIMIT)
+            ),
+            vec![("/", "const")]
+        );
+        assert!(
+            schema(json!({"type": ["array"], "uniqueItems": true}))
+                .check(&json!([{}, {"__proto__": 1}]))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn type_distinguishes_integer_from_number() {
+        assert!(
+            schema(json!({"type": ["integer"]}))
+                .check(&json!(3))
+                .is_ok()
+        );
+        assert!(
+            schema(json!({"type": ["integer"]}))
+                .check(&json!(3.5))
+                .is_err()
+        );
+        assert!(
+            schema(json!({"type": ["number"]}))
+                .check(&json!(3.5))
+                .is_ok()
+        );
+        assert!(
+            schema(json!({"type": ["string", "null"]}))
+                .check(&json!(null))
+                .is_ok()
+        );
+        assert_eq!(
+            reported(&schema(json!({"type": ["string"]})).issues(&json!(7), Issues::LIMIT)),
+            vec![("/", "type")]
+        );
+    }
+
+    #[test]
+    fn object_keywords_report_pointers_into_the_failure() {
+        let object = schema(json!({
+            "type": ["object"],
+            "required": ["name", "id"],
+            "properties": {
+                "name": {"type": ["string"], "minLength": 2},
+                "id": {"type": ["integer"], "minimum": 1}
+            },
+            "additionalProperties": {"not": {}}
+        }));
+        assert!(object.check(&json!({"name": "rex", "id": 1})).is_ok());
+        assert_eq!(
+            reported(&object.issues(&json!({"name": "r", "id": 1}), Issues::LIMIT)),
+            vec![("/name", "minLength")]
+        );
+        assert_eq!(
+            reported(&object.issues(&json!({"name": "rex"}), Issues::LIMIT)),
+            vec![("/id", "required")]
+        );
+        assert!(
+            object
+                .issues(&json!({"name": "rex", "id": 1, "extra": 1}), Issues::LIMIT)
+                .items
+                .iter()
+                .any(|issue| issue.path == "/extra")
+        );
+    }
+
+    #[test]
+    fn a_pointer_segment_escapes_slash_and_tilde() {
+        let defined = schema(json!({
+            "type": ["object"],
+            "properties": {"a/b": {"type": ["integer"]}}
+        }));
+        assert_eq!(
+            reported(&defined.issues(&json!({"a/b": "no"}), Issues::LIMIT)),
+            vec![("/a~1b", "type")]
+        );
+    }
+
+    #[test]
+    fn array_keywords_check_count_uniqueness_position_and_containment() {
+        assert_eq!(
+            reported(
+                &schema(json!({"type": ["array"], "items": {"type": ["integer"]}, "minItems": 2}))
+                    .issues(&json!([1]), Issues::LIMIT)
+            ),
+            vec![("/", "minItems")]
+        );
+        assert!(
+            schema(json!({"type": ["array"], "uniqueItems": true}))
+                .check(&json!([{"a": 1}, {"a": 1}]))
+                .is_err()
+        );
+        assert_eq!(
+            reported(
+                &schema(json!({"type": ["array"], "items": {"type": ["integer"]}}))
+                    .issues(&json!([1, "x"]), Issues::LIMIT)
+            ),
+            vec![("/1", "type")]
+        );
+        assert!(
+            schema(json!({
+                "type": ["array"],
+                "prefixItems": [{"type": ["string"]}],
+                "items": {"type": ["integer"]}
+            }))
+            .check(&json!(["a", 1]))
+            .is_ok()
+        );
+        assert!(
+            schema(json!({"type": ["array"], "contains": {"const": 3}, "minContains": 2}))
+                .check(&json!([3, 1]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn exclusive_and_multiple_of_bounds() {
+        assert_eq!(
+            reported(
+                &schema(json!({"type": ["integer"], "exclusiveMinimum": 0}))
+                    .issues(&json!(0), Issues::LIMIT)
+            ),
+            vec![("/", "exclusiveMinimum")]
+        );
+        let decimal = schema(json!({"type": ["number"], "multipleOf": 0.1}));
+        assert!(decimal.check(&json!(0.3)).is_ok());
+        assert!(decimal.check(&json!(0.35)).is_err());
+    }
+
+    #[test]
+    fn applicators_compose_and_report_their_branch_counts() {
+        assert!(
+            schema(json!({"allOf": [{"type": ["integer"]}, {"minimum": 5}]}))
+                .check(&json!(4))
+                .is_err()
+        );
+        assert_eq!(
+            reported(
+                &schema(json!({"anyOf": [{"type": ["string"]}, {"type": ["integer"]}]}))
+                    .issues(&json!(true), Issues::LIMIT)
+            ),
+            vec![("/", "anyOf")]
+        );
+        let exactly_one = schema(json!({"oneOf": [{"type": ["integer"]}, {"minimum": 0}]}));
+        assert!(
+            exactly_one.issues(&json!(5), Issues::LIMIT).items[0]
+                .message
+                .contains("matched 2")
+        );
+        assert!(
+            schema(json!({"not": {"type": ["string"]}}))
+                .check(&json!("x"))
+                .is_err()
+        );
+        let conditional = schema(json!({
+            "if": {"type": ["integer"]},
+            "then": {"minimum": 10},
+            "else": {"type": ["string"]}
+        }));
+        assert!(conditional.check(&json!(5)).is_err());
+        assert!(conditional.check(&json!(11)).is_ok());
+        assert!(conditional.check(&json!("hello")).is_ok());
+    }
+
+    #[test]
+    fn a_nullable_type_is_the_union_with_null_and_nothing_more() {
+        assert!(
+            schema(json!({"type": ["string", "null"]}))
+                .check(&json!(null))
+                .is_ok()
+        );
+        assert!(
+            schema(json!({"type": ["string"]}))
+                .check(&json!(null))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_recursive_reference_resolves_inside_the_document_and_terminates() {
+        let defs = json!({"Node": {
+            "type": ["object"],
+            "properties": {"value": {"type": ["integer"]}, "next": {"$ref": "Node"}}
+        }});
+        let node = Schema::compile(&defs, "Node").unwrap();
+        assert!(
+            node.check(&json!({"value": 1, "next": {"value": 2}}))
+                .is_ok()
+        );
+        assert_eq!(
+            reported(&node.issues(&json!({"value": 1, "next": {"value": "x"}}), Issues::LIMIT)),
+            vec![("/next/value", "type")]
+        );
+    }
+
+    #[test]
+    fn a_pattern_matches_and_a_long_value_is_not_matched_at_all() {
+        let defined = schema(json!({"type": ["string"], "pattern": "^[a-z]+$"}));
+        assert!(defined.check(&json!("abc")).is_ok());
+        assert!(defined.check(&json!("ABC")).is_err());
+        let long = "a".repeat(MAX_PATTERN_BYTES + 1);
+        assert!(
+            defined.issues(&json!(long), Issues::LIMIT).items[0]
+                .message
+                .contains("was not matched")
+        );
+    }
+
+    #[test]
+    fn errors_are_bounded_and_say_so() {
+        let defined = schema(json!({"type": ["array"], "items": {"type": ["integer"]}}));
+        let value = Value::Array(vec![json!("x"); 100]);
+        let issues = defined.issues(&value, Issues::LIMIT);
+        assert_eq!(issues.items.len(), Issues::LIMIT);
+        assert!(issues.truncated);
+    }
+
+    #[test]
+    fn formats_assert_their_syntax_and_an_unknown_format_asserts_nothing() {
+        assert!(!string_format("date", "2026-02-30"));
+        assert!(string_format("date", "2026-02-28"));
+        assert!(string_format("date-time", "2026-09-01T10:00:00Z"));
+        assert!(!string_format("uuid", "not-a-uuid"));
+        assert!(string_format("ipv4", "10.0.0.1"));
+        assert!(!string_format("ipv4", "10.0.0.256"));
+        assert!(string_format("ipv6", "::1"));
+        assert!(!number_format(Some("int32"), 2f64.powi(40)));
+        assert!(string_format("iban", "anything"));
+    }
+}

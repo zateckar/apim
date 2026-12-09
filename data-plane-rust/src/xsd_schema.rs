@@ -1381,3 +1381,27 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod builtin_lexical_tests {
+    //! The built-in lexical forms the gateway checks an element's text against. These are the runtime half of
+    //! `builtinError` in `test/xsd.test.ts`.
+    use super::*;
+
+    #[test]
+    fn built_in_lexical_forms_accept_their_spellings_and_refuse_the_rest() {
+        assert!(builtin_accepts("int", "42"));
+        assert!(!builtin_accepts("int", "2147483648"));
+        assert!(builtin_accepts("boolean", "1"));
+        assert!(!builtin_accepts("boolean", "yes"));
+        assert!(builtin_accepts("decimal", "1.5"));
+        assert!(!builtin_accepts("decimal", "1e5"));
+        assert!(builtin_accepts("double", "1e5"));
+        assert!(builtin_accepts("dateTime", "2026-09-01T10:00:00Z"));
+        assert!(builtin_accepts("date", "2026-09-01"));
+        assert!(builtin_accepts("duration", "P1Y2M"));
+        assert!(builtin_accepts("hexBinary", "abcd"));
+        assert!(!builtin_accepts("hexBinary", "abc"));
+        assert!(!builtin_accepts("unsignedByte", "-1"));
+    }
+}

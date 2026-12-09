@@ -88,13 +88,13 @@ impl CertificateHeaders {
         let subject = self
             .get(request, 0)
             .filter(|subject| !subject.is_empty())
-            .ok_or("A verified client certificate is required")?;
+            .ok_or("a verified client certificate is required")?;
         if !self.get(request, 2).is_some_and(|result| {
             ["SUCCESS", "OK", "TRUE"]
                 .iter()
                 .any(|success| result.eq_ignore_ascii_case(success))
         }) {
-            return Err("The proxy did not verify the client certificate");
+            return Err("the client certificate was not verified by the proxy");
         }
         Ok(subject)
     }
@@ -125,13 +125,13 @@ impl CertificateHeaders {
                 .get(request, 1)
                 .is_some_and(|issuer| issuers.iter().any(|allowed| allowed == issuer))
         {
-            return Err("The client certificate issuer is not allowed");
+            return Err("the client certificate's issuer is not allowed here");
         }
         if !subject_cns.is_empty()
             && !common_name(subject)
                 .is_some_and(|cn| subject_cns.iter().any(|allowed| allowed == cn.trim()))
         {
-            return Err("The client certificate subject is not allowed");
+            return Err("the client certificate's subject is not allowed here");
         }
         if !sans.is_empty()
             && !self.get(request, 4).is_some_and(|names| {
@@ -140,7 +140,7 @@ impl CertificateHeaders {
                     .any(|name| sans.iter().any(|allowed| allowed == name.trim()))
             })
         {
-            return Err("The client certificate SANs are not allowed");
+            return Err("the client certificate's SANs are not allowed here");
         }
         Ok(())
     }
@@ -190,7 +190,7 @@ impl ClientMtls {
         if !trusted_peer {
             return Err((
                 Status::UNAUTHORIZED,
-                "A verified client certificate is required",
+                "a verified client certificate is required",
             ));
         }
         let subject = names

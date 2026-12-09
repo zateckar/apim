@@ -1569,3 +1569,165 @@ async fn an_operation_with_no_topic_is_refused_by_the_gateway_and_never_reaches_
     assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(to(&backend, "kafka").is_empty());
 }
+// ------------------------------------------------ parity: refusal wording (identity.ts, inbound.ts)
+
+/// The `detail` of a problem answer. The sentences are the operator-facing contract, so the tests read
+/// the field rather than match a JSON-escaped substring.
+fn detail_of(answer: &Answer) -> String {
+    serde_json::from_str::<Value>(&text(answer))
+        .ok()
+        .and_then(|body| body["detail"].as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// `identity.ts` `verifyBasic`: a missing Basic header and a wrong secret are two sentences, and both carry
+/// the challenge.
+#[tokio::test]
+async fn basic_refusals_are_worded_as_bun_words_them() {
+    let (plane, _backend, _) = estate(&[POLICIES]).await;
+    let anonymous = plane.get("/basic/orders", &[]).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(detail_of(&anonymous), "basic authentication is required");
+    let wrong = format!("Basic {}", STANDARD.encode("alice:wrong"));
+    let refused = plane
+        .get("/basic/orders", &[("authorization", wrong.as_str())])
+        .await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(detail_of(&refused), "invalid credentials");
+}
+
+/// `inbound.ts` (`!token`) and `identity.ts` `GENERIC`: no bearer token is a different refusal from a token the
+/// verifier does not accept, and neither names the check that failed.
+#[tokio::test]
+async fn a_missing_bearer_token_is_required_and_a_malformed_one_is_not_accepted() {
+    let (plane, backend, _) = estate(&[POLICIES]).await;
+    let missing = plane.get("/jwt-scope/orders", &[]).await;
+    assert_eq!(missing.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(detail_of(&missing), "a bearer token is required");
+    let malformed = plane
+        .get(
+            "/jwt-scope/orders",
+            &[("authorization", "Bearer not-a-jwt")],
+        )
+        .await;
+    assert_eq!(malformed.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(detail_of(&malformed), "the token was not accepted");
+    assert!(to(&backend, "jwt-scope").is_empty());
+}
+
+/// `identity.ts` `verifyJwt` names the first required scope the token lacks; `operation.ts` names the
+/// operation's own scope in its own sentence.
+#[tokio::test]
+async fn a_missing_scope_is_named_and_an_operation_scope_names_its_scope() {
+    let (plane, _backend, hooks) = estate(&[POLICIES]).await;
+    let signer = Signer::new();
+    *hooks.jwks.lock().unwrap() = signer.jwks("k1");
+    let now = now();
+    let token = |scope: &str| {
+        bearer(&signer.token(
+            "k1",
+            "ES256",
+            json!({"iss": ISSUER, "sub": "u1", "exp": now + 600, "scope": scope}),
+        ))
+    };
+    let profile = token("profile");
+    let read = token("orders.read");
+    let refused = plane
+        .get("/jwt-scope/orders", &[("authorization", profile.as_str())])
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        detail_of(&refused),
+        r#"the token is missing the scope "orders.read""#
+    );
+    let per_operation = scoped_post(&plane, &read).await;
+    assert_eq!(per_operation.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        detail_of(&per_operation),
+        r#"this operation requires the scope "orders.write""#
+    );
+}
+
+/// `identity.ts` `IntrospectionCache.check`: an inactive token and a provider that could not be asked are
+/// different refusals, and both are 401.
+#[tokio::test]
+async fn an_inactive_token_is_not_active_and_an_unreachable_provider_is_not_introspected() {
+    let (plane, backend, _) = estate(&[POLICIES]).await;
+    let inactive = plane
+        .get("/introspect/orders", &[("authorization", "Bearer bad")])
+        .await;
+    assert_eq!(inactive.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(detail_of(&inactive), "the token is not active");
+    let dead = plane
+        .get(
+            "/introspect-dead/orders",
+            &[("authorization", "Bearer anything")],
+        )
+        .await;
+    assert_eq!(dead.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(detail_of(&dead), "the token could not be introspected");
+    assert!(to(&backend, "introspect-dead").is_empty());
+}
+
+/// `identity.ts` `verifyMtls`: each refusal names what it refused, in Bun's words, and an untrusted peer's
+/// certificate headers are not evidence at all.
+#[tokio::test]
+async fn client_certificate_refusals_are_worded_as_bun_words_them() {
+    let hooks = Arc::new(Hooks::default());
+    let backend = origin(&hooks).await;
+    let mut plane = plane_configured(&[POLICIES], backend.addr, |gateway| {
+        gateway.trusted_proxies = vec!["10.0.0.0/8".parse().unwrap()];
+    })
+    .await;
+    assert!(plane.poll().await.unwrap());
+    let proxy = listen_as(plane.gateway.clone(), "10.1.2.3".parse().unwrap()).await;
+    let elsewhere = listen_as(plane.gateway.clone(), "203.0.113.9".parse().unwrap()).await;
+    let proxied = |dn: &'static str, issuer: &'static str, verify: &'static str| {
+        [
+            ("x-client-cert-subject-dn", dn),
+            ("x-client-cert-issuer-dn", issuer),
+            ("x-client-cert-verify", verify),
+        ]
+    };
+
+    let untrusted = from_peer(
+        elsewhere,
+        "/mtls/orders",
+        &proxied("CN=SAFMEC9, O=Skoda", "CN=VW Internal CA", "SUCCESS"),
+    )
+    .await;
+    assert_eq!(
+        detail_of(&untrusted),
+        "a verified client certificate is required"
+    );
+    let unverified = from_peer(
+        proxy,
+        "/mtls/orders",
+        &proxied("CN=SAFMEC9, O=Skoda", "CN=VW Internal CA", "FAILED"),
+    )
+    .await;
+    assert_eq!(
+        detail_of(&unverified),
+        "the client certificate was not verified by the proxy"
+    );
+    let stranger = from_peer(
+        proxy,
+        "/mtls/orders",
+        &proxied("CN=SOMEONE", "CN=VW Internal CA", "SUCCESS"),
+    )
+    .await;
+    assert_eq!(
+        detail_of(&stranger),
+        "the client certificate's subject is not allowed here"
+    );
+    let other_ca = from_peer(
+        proxy,
+        "/mtls/orders",
+        &proxied("CN=SAFMEC9, O=Skoda", "CN=Other CA", "SUCCESS"),
+    )
+    .await;
+    assert_eq!(
+        detail_of(&other_ca),
+        "the client certificate's issuer is not allowed here"
+    );
+}

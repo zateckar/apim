@@ -1251,7 +1251,7 @@ impl Gateway {
                 .await
             {
                 Ok(identity) => Some(identity),
-                Err((status, detail)) => return errors.detail(status, detail),
+                Err((status, detail)) => return errors.detail(status, &detail),
             }
         } else {
             None
@@ -1262,7 +1262,7 @@ impl Gateway {
                 .await
             {
                 Ok(claims) => Some(claims),
-                Err((status, detail)) => return errors.detail(status, detail),
+                Err((status, detail)) => return errors.detail(status, &detail),
             }
         } else {
             None
@@ -1600,7 +1600,7 @@ impl Gateway {
             && let Err((status, detail)) =
                 jwt.authorize_operation(&identity.scopes, &op.id, &op.method_template)
         {
-            return errors.detail(status, detail);
+            return errors.detail(status, &detail);
         }
         template_context.operation = (!op.id.is_empty()).then_some((op, suffix));
         let Ok(operation) = &op.rules else {

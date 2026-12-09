@@ -1,5 +1,6 @@
 mod access_log;
 mod data_plane;
+mod fleet;
 mod harness;
 mod migration;
 mod quota;

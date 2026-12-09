@@ -462,6 +462,9 @@ the backend reads is the gateway's.
 - THEN the backend SHALL read this gateway's values for all four
 - AND `traceparent` SHALL name this hop as the backend's parent while continuing the caller's trace,
   so the caller's trace id survives and its span id does not
+- AND behind a trusted proxy, `X-Forwarded-For` SHALL carry the chain the proxy sent, as received,
+  with the socket peer appended, so the backend reads `client, …, proxy`; from an untrusted peer it
+  SHALL carry the socket address alone
 - AND `X-Request-Id` SHALL be the caller's when it sent one, because that is the identifier it will
   quote back, and a minted one otherwise
 - AND a caller's `X-Request-Id` SHALL be kept only when it is at most 128 bytes of visible ASCII;

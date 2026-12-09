@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     net::IpAddr,
     sync::{Arc, atomic::AtomicUsize},
@@ -26,9 +27,39 @@ use tokio::{
 const MAX_TOKEN: usize = 16 * 1024;
 const MAX_REPLY: usize = 256 * 1024;
 const MAX_CACHED_INTROSPECTION_CLAIMS: usize = 16 << 20;
-type Reject = (Status, &'static str);
-const INVALID: Reject = (Status::UNAUTHORIZED, "The token was not accepted");
-const SCOPE: Reject = (Status::FORBIDDEN, "The token lacks a required scope");
+/// A refusal and the detail it carries, worded as the Bun identity module words it. The detail is owned
+/// where a scope or an operation's name is in it.
+type Reject = (Status, Cow<'static, str>);
+/// `GENERIC`: every verification failure answers this one sentence, so a caller learns nothing
+/// about which check refused.
+const INVALID: Reject = (
+    Status::UNAUTHORIZED,
+    Cow::Borrowed("the token was not accepted"),
+);
+/// JWT and introspection: no bearer token presented, or not under the configured scheme.
+const REQUIRED: Reject = (
+    Status::UNAUTHORIZED,
+    Cow::Borrowed("a bearer token is required"),
+);
+/// `introspect`: the identity provider could not be asked, or did not answer usefully.
+const UNINTROSPECTED: Reject = (
+    Status::UNAUTHORIZED,
+    Cow::Borrowed("the token could not be introspected"),
+);
+/// `IntrospectionCache.check`: the provider answered that the token is not active, or its own
+/// `exp`/`nbf` no longer hold.
+const INACTIVE: Reject = (
+    Status::UNAUTHORIZED,
+    Cow::Borrowed("the token is not active"),
+);
+
+/// `verifyJwt` and `check`: the first required scope the token lacks, named in the detail.
+fn missing_scope(scope: &str) -> Reject {
+    (
+        Status::FORBIDDEN,
+        Cow::Owned(format!("the token is missing the scope \"{scope}\"")),
+    )
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -128,24 +159,32 @@ pub(crate) fn endpoint(raw: Option<&str>) -> Result<Uri, &'static str> {
     Ok(uri)
 }
 
+/// `bearerToken` and the `!token` checks in the inbound path: a missing header, a scheme that is not
+/// the configured one, and an empty token all answer "a bearer token is required". A token that is present
+/// but malformed is the verifier's to refuse, so it answers the generic sentence.
 fn token<'a>(headers: &'a HeaderMap, name: &HeaderName, scheme: &str) -> Result<&'a str, Reject> {
     let mut values = headers.get_all(name).iter();
-    let raw = values
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .filter(|_| values.next().is_none())
-        .ok_or(INVALID)?;
+    let Some(first) = values.next() else {
+        return Err(REQUIRED);
+    };
+    // Bun reads a repeated header joined with ", ", which is never one token.
+    if values.next().is_some() {
+        return Err(INVALID);
+    }
+    let raw = first.to_str().map_err(|_| INVALID)?;
     let raw = if scheme.is_empty() {
         raw
     } else {
-        let (prefix, token) = raw.split_once(' ').ok_or(INVALID)?;
-        if !prefix.eq_ignore_ascii_case(scheme) {
-            return Err(INVALID);
+        match raw.split_once(' ') {
+            Some((prefix, token)) if prefix.eq_ignore_ascii_case(scheme) => token,
+            _ => return Err(REQUIRED),
         }
-        token
     }
     .trim();
-    if raw.is_empty() || raw.len() > MAX_TOKEN || raw.bytes().any(|b| b.is_ascii_whitespace()) {
+    if raw.is_empty() {
+        return Err(REQUIRED);
+    }
+    if raw.len() > MAX_TOKEN || raw.bytes().any(|b| b.is_ascii_whitespace()) {
         return Err(INVALID);
     }
     Ok(raw)
@@ -564,12 +603,17 @@ impl Jwt {
         id: &str,
         method_template: &str,
     ) -> Result<(), Reject> {
+        // `operationLimits`: the per-operation scope names the operation, not the token.
         match self
             .scope_map
             .get(id)
             .or_else(|| self.scope_map.get(method_template))
+            .and_then(|needed| needed.iter().find(|scope| !scopes.contains(scope)))
         {
-            Some(needed) => required(scopes, needed),
+            Some(missing) => Err((
+                Status::FORBIDDEN,
+                Cow::Owned(format!("this operation requires the scope \"{missing}\"")),
+            )),
             None => Ok(()),
         }
     }
@@ -580,7 +624,8 @@ struct TokenAnswer {
     active: bool,
     expires: Instant,
     validity: Option<(Option<f64>, Option<f64>)>,
-    scope_allowed: bool,
+    /// The first required scope the token lacks, which is what the 403 names.
+    missing: Option<String>,
     claims: Option<Arc<IntrospectionClaims>>,
 }
 
@@ -682,19 +727,27 @@ impl Introspection {
             let claims = transport
                 .request(
                     http,
-                    request.body(full(encoded.into())).map_err(|_| INVALID)?,
+                    request
+                        .body(full(encoded.into()))
+                        .map_err(|_| UNINTROSPECTED)?,
                 )
-                .await?;
+                .await
+                .map_err(|_| UNINTROSPECTED)?;
             let active = claims["active"] == true;
             let validity = validity(&claims);
-            let scope_allowed = required(&scopes(&claims), &self.required).is_ok();
+            let presented = scopes(&claims);
+            let missing = self
+                .required
+                .iter()
+                .find(|scope| !presented.contains(scope))
+                .cloned();
+            let usable = active && missing.is_none() && validity.is_some();
             let entry = TokenAnswer {
                 active,
                 validity,
-                scope_allowed,
+                missing,
                 expires: Instant::now() + self.ttl,
-                claims: (active && scope_allowed && validity.is_some())
-                    .then(|| Arc::new(IntrospectionClaims::new(claims, transport))),
+                claims: usable.then(|| Arc::new(IntrospectionClaims::new(claims, transport))),
             };
             if cache.len() >= 156
                 && let Some(oldest) = cache
@@ -714,12 +767,11 @@ impl Introspection {
             entry
         };
         if !entry.active || !entry.validity.is_some_and(|dates| in_window(dates, 0.0)) {
-            return Err(INVALID);
+            return Err(INACTIVE);
         }
-        if entry.scope_allowed {
-            entry.claims.ok_or(INVALID)
-        } else {
-            Err(SCOPE)
+        match entry.missing {
+            Some(scope) => Err(missing_scope(&scope)),
+            None => entry.claims.ok_or(INVALID),
         }
     }
 }
@@ -768,11 +820,12 @@ fn scopes(claims: &Value) -> Vec<String> {
     .collect()
 }
 
+/// The first required scope the token lacks, in the order the policy lists them (the identity checks in that
+/// order and names the first it misses).
 fn required(presented: &[String], required: &[String]) -> Result<(), Reject> {
-    if required.iter().all(|scope| presented.contains(scope)) {
-        Ok(())
-    } else {
-        Err(SCOPE)
+    match required.iter().find(|scope| !presented.contains(scope)) {
+        Some(scope) => Err(missing_scope(scope)),
+        None => Ok(()),
     }
 }
 

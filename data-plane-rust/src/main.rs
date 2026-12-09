@@ -2052,6 +2052,14 @@ impl Gateway {
         let (mut parts, body) = checked.into_parts();
         strip_hops(&mut parts.headers);
         self.cert_headers.strip(&mut parts.headers);
+        // Read before the forwarding headers are cleared below: behind a trusted proxy the chain the proxy was
+        // given is kept, as Bun's outbound step keeps it (upstream.ts, `x-forwarded-for`).
+        let inbound_chain = parts
+            .headers
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
         for key in [
             "forwarded",
             "x-forwarded-for",
@@ -2063,9 +2071,24 @@ impl Gateway {
         if let Some(host) = parts.headers.remove(header::HOST) {
             parts.headers.insert("x-forwarded-host", host);
         }
+        // Bun (upstream.ts): a trusted peer's chain gets the socket peer appended, so the backend reads
+        // `client, …, proxy`; otherwise the header is the socket address alone. A Unix-socket ingress has
+        // no peer address, so the loopback fallback `IngressPeer::client_ip` uses stands in for it.
+        let chain = if trusted_peer {
+            let hop = match peer {
+                IngressPeer::Tcp(ip) => ip.to_canonical(),
+                IngressPeer::Unix => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            };
+            match inbound_chain {
+                Some(inbound) => format!("{inbound}, {hop}"),
+                None => hop.to_string(),
+            }
+        } else {
+            client_ip.to_string()
+        };
         parts.headers.insert(
             "x-forwarded-for",
-            HeaderValue::from_str(&client_ip.to_string()).expect("client IP is valid"),
+            HeaderValue::from_str(&chain).expect("forwarded chain is a header value"),
         );
         parts
             .headers
@@ -2098,8 +2121,12 @@ impl Gateway {
         // only when the caller negotiated one and nothing here has to read the body; otherwise the
         // backend is asked for identity, which is how a proxy that must read the body asks for one it
         // can read (upstream.ts `outboundRequest`). A body the backend compresses anyway is decoded.
+        // Bun gates on the cache unit and the method (`!(cacheUnit && isCacheable(req.method))`), not on whether
+        // this exchange can use the cache: a POST on a cached route is still read, so it is asked for identity.
+        let cacheable_here = (operation.cache.is_some() || rules.cache.is_some())
+            && matches!(parts.method, hyper::Method::GET | hyper::Method::HEAD);
         let carry = negotiated_encoding(&parts.headers)
-            && !(cache.is_some()
+            && !(cacheable_here
                 || operation.response.is_some()
                 || rules.transform.is_some()
                 || rules.rpc.is_some()
@@ -2138,7 +2165,11 @@ impl Gateway {
                     credential_query = updated;
                     credential_query.as_deref()
                 }
-                Err(reason) => return errors.detail(Status::SERVICE_UNAVAILABLE, reason),
+                // proxy.ts: a refused credential is `backend-unreachable`, not the default for a 503.
+                Err(reason) => {
+                    observed.outcome("backend-unreachable");
+                    return errors.detail(Status::SERVICE_UNAVAILABLE, &reason);
+                }
             }
         } else {
             query
@@ -2171,8 +2202,9 @@ impl Gateway {
                         Some(grant)
                     }
                     Err(reason) => {
+                        observed.outcome("backend-unreachable");
                         return Ok((
-                            errors.detail(Status::SERVICE_UNAVAILABLE, reason),
+                            errors.detail(Status::SERVICE_UNAVAILABLE, &reason),
                             Delivery::Http,
                         ));
                     }
@@ -2614,13 +2646,8 @@ impl Gateway {
             if !issues.items.is_empty() {
                 return Err(Failure::Validation);
             }
-            if parts.status == Status::NO_CONTENT {
-                parts.headers.remove(header::CONTENT_LENGTH);
-            } else if parts.status == Status::RESET_CONTENT {
-                parts
-                    .headers
-                    .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
-            }
+            // The headers stay as the backend wrote them, as Bun's (response.ts) leave them: only the body is
+            // dropped. A 205 with no declared length is not given a `Content-Length: 0` of the gateway's own.
             return Ok(Response::from_parts(parts, full(Bytes::new())));
         }
         let budget = settings.blocking_buffer_budget_bytes;
@@ -2726,9 +2753,6 @@ impl Gateway {
             parts
                 .headers
                 .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
-            for name in ["etag", "content-md5", "content-digest"] {
-                parts.headers.remove(name);
-            }
             let bytes = Bytes::from_owner(ChargedBytes {
                 bytes,
                 _charge: charge,
@@ -3240,15 +3264,14 @@ fn strip_hops(headers: &mut HeaderMap) {
     }
 }
 
+/// A gateway-written body. Bun's `gatewayError` (respond.ts) writes no `Cache-Control`, so neither does this:
+/// an answer the gateway wrote is cacheable exactly as the reference gateway's is.
 fn response(code: Status, media: &'static str, bytes: Bytes) -> Response<Body> {
     let mut response = Response::new(full(bytes));
     *response.status_mut() = code;
     response
         .headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(media));
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 

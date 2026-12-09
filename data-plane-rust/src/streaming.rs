@@ -168,6 +168,8 @@ async fn closed(mut access: watch::Receiver<Access>, subscription: Option<String
     }
 }
 
+/// Why a WebSocket tunnel ended, in Bun's words (`data-plane/src/stream.ts`, `finish`). The reason is
+/// the access line's and the counter's; `frame` is the close the client is sent for it.
 #[derive(Clone, Copy)]
 enum Close {
     Idle,
@@ -176,7 +178,12 @@ enum Close {
     Shutdown,
     Budget,
     Backpressure,
-    Peer,
+    /// The client closed or its connection dropped: nothing is sent back to it.
+    Client,
+    /// The backend closed, dropped or refused: the client is closed `1000` with this reason.
+    Backend,
+    /// The backend did not open within the route's deadline: the client is closed `1011`.
+    BackendTimeout,
 }
 
 impl Close {
@@ -188,8 +195,36 @@ impl Close {
             Self::Shutdown => "shutdown",
             Self::Budget => "byte-budget",
             Self::Backpressure => "backpressure",
-            Self::Peer => "peer",
+            Self::Client => "client",
+            Self::Backend => "backend",
+            Self::BackendTimeout => "backend-timeout",
         }
+    }
+
+    /// The close Bun sends the client for each reason (`stream.ts`, `finish`): `1008` for a revoked
+    /// subscription, `1013` for backpressure, `1011` for a stalled backend, and `1000` for the rest.
+    /// Nothing is sent for a client that has already gone.
+    fn frame(self) -> Option<(CloseCode, &'static str)> {
+        let code = match self {
+            Self::Client => return None,
+            Self::Revoked => CloseCode::Policy,
+            Self::Backpressure => CloseCode::Again,
+            Self::BackendTimeout => CloseCode::Error,
+            Self::Idle | Self::Lifetime | Self::Shutdown | Self::Budget | Self::Backend => {
+                CloseCode::Normal
+            }
+        };
+        Some((code, self.reason()))
+    }
+}
+
+/// A `Close` that outlives the statement that armed it: the timers Bun arms when the bridge starts
+/// (`armTimers`), which run through the handshake and are not reset by the client's pending messages.
+/// `None` is a deadline that never comes.
+fn deadline(seconds: Option<u64>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    match seconds {
+        Some(seconds) => Box::pin(sleep(Duration::from_secs(seconds))),
+        None => Box::pin(pending()),
     }
 }
 
@@ -491,9 +526,14 @@ impl Tunnel {
         let bytes_in = AtomicUsize::new(0);
         let bytes_out = AtomicUsize::new(0);
 
-        // Until the backend has answered, the client's messages wait here in order, and a backend that
-        // refuses or stalls closes the client. Bun opens the backend after its 101 and closes the client
-        // with `backend-timeout` (1011) on a stall, or `backend` (1000) on a refusal.
+        // Bun arms the idle and lifetime timers when the bridge starts (`armTimers`), before the backend is
+        // opened, so both run through the handshake. Only traffic resets the idle one; the client's messages
+        // held for the handshake do not, because Bun's `fromClient` touches nothing until the upstream opens.
+        let (activity, idle) = watch::channel(Instant::now());
+        let mut lifetime = deadline(rule.max_connection_sec);
+
+        // Until the backend has answered, the client's messages wait here in order. A backend that refuses or
+        // stalls closes the client; so does a revocation, a shutdown or an idle or lifetime limit that fires first.
         let mut backend = self.backend;
         let handshake = sleep(self.handshake);
         tokio::pin!(handshake);
@@ -501,17 +541,24 @@ impl Tunnel {
         let mut held_bytes = 0usize;
         let socket = loop {
             tokio::select! {
-                outcome = &mut backend => break outcome,
-                _ = &mut handshake => break Err("backend-timeout"),
+                outcome = &mut backend => match outcome {
+                    Ok(socket) => break Ok(socket),
+                    // A refused upgrade and an unreachable backend are the same answer (`finish("backend")`).
+                    Err(_) => break Err(Close::Backend),
+                },
+                _ = &mut handshake => break Err(Close::BackendTimeout),
+                reason = closed(access.clone(), subscription.clone()) => break Err(reason),
+                _ = &mut lifetime => break Err(Close::Lifetime),
+                _ = idle_since(idle.clone(), rule.stream_idle_timeout_sec) => break Err(Close::Idle),
                 message = client_rx.next() => {
                     let Some(Ok(message)) = message else {
-                        return TunnelSummary { reason: "peer", bytes_in: bytes_in.load(Relaxed), bytes_out: 0 };
+                        return TunnelSummary { reason: Close::Client.reason(), bytes_in: bytes_in.load(Relaxed), bytes_out: 0 };
                     };
                     if matches!(message, Message::Ping(_) | Message::Pong(_)) {
                         continue;
                     }
                     if matches!(message, Message::Close(_)) {
-                        return TunnelSummary { reason: "peer", bytes_in: bytes_in.load(Relaxed), bytes_out: 0 };
+                        return TunnelSummary { reason: Close::Client.reason(), bytes_in: bytes_in.load(Relaxed), bytes_out: 0 };
                     }
                     let length = message.len();
                     bytes_in.fetch_add(length, Relaxed);
@@ -533,21 +580,19 @@ impl Tunnel {
         };
         let backend = match socket {
             Ok(socket) => socket,
-            Err(reason) => {
-                // Bun: a stalled handshake is 1011 `backend-timeout`; a refused one closes 1000 `backend`.
-                let code = if reason == "backend-timeout" {
-                    CloseCode::Error
-                } else {
-                    CloseCode::Normal
-                };
-                close_client(&mut client_tx, code, reason).await;
+            Err(close) => {
+                if let Some((code, text)) = close.frame() {
+                    close_client(&mut client_tx, code, text).await;
+                }
                 return TunnelSummary {
-                    reason,
+                    reason: close.reason(),
                     bytes_in: bytes_in.load(Relaxed),
                     bytes_out: 0,
                 };
             }
         };
+        // The backend is open: Bun's `onopen` touches the idle timer, then sends what the client held, in order.
+        activity.send_replace(Instant::now());
         let (mut backend_tx, backend_rx) = backend.split();
         for message in held {
             if !matches!(
@@ -556,51 +601,50 @@ impl Tunnel {
             ) {
                 close_client(&mut client_tx, CloseCode::Normal, "backend").await;
                 return TunnelSummary {
-                    reason: "backend",
+                    reason: Close::Backend.reason(),
                     bytes_in: bytes_in.load(Relaxed),
                     bytes_out: 0,
                 };
             }
         }
-        let (activity, idle) = watch::channel(Instant::now());
         let reason = tokio::select! {
             reason = closed(access, subscription) => reason,
-            _ = wait_for(rule.max_connection_sec) => Close::Lifetime,
+            _ = &mut lifetime => Close::Lifetime,
             _ = idle_since(idle, rule.stream_idle_timeout_sec) => Close::Idle,
-            reason = forward(client_rx, &mut backend_tx, &remaining, &activity, &bytes_in) => reason,
-            reason = forward(backend_rx, &mut client_tx, &remaining, &activity, &bytes_out) => reason,
+            reason = forward(client_rx, &mut backend_tx, &remaining, &activity, &bytes_in, Close::Client) => reason,
+            reason = forward(backend_rx, &mut client_tx, &remaining, &activity, &bytes_out, Close::Backend) => reason,
         };
         let summary = TunnelSummary {
             reason: reason.reason(),
             bytes_in: bytes_in.load(Relaxed),
             bytes_out: bytes_out.load(Relaxed),
         };
-        if matches!(reason, Close::Peer) {
-            // A peer Close was forwarded. Flush the protocol's locally queued reply as well.
-            let _ = timeout(Duration::from_secs(1), async {
-                let _ = tokio::join!(client_tx.flush(), backend_tx.flush());
-            })
-            .await;
-            return summary;
-        }
-        let (code, text) = match reason {
-            Close::Revoked => (CloseCode::Policy, "revoked"),
-            Close::Backpressure => (CloseCode::Again, "backpressure"),
-            Close::Idle => (CloseCode::Normal, "idle"),
-            Close::Lifetime => (CloseCode::Normal, "max-connection"),
-            Close::Budget => (CloseCode::Normal, "byte-budget"),
-            Close::Shutdown => (CloseCode::Away, "shutdown"),
-            Close::Peer => unreachable!(),
+        // Bun's `finish`, on both sides of the tunnel and bounded in time. The client receives the close for the
+        // reason (nothing when the client itself went, and only a flush of the reply the protocol queued).
+        // The backend receives a close with no status, because Bun's `upstream.close()` takes no arguments; a
+        // backend that closed first is not sent one.
+        let client_side = async {
+            match reason.frame() {
+                Some((code, text)) => {
+                    let _ = client_tx
+                        .send(Message::Close(Some(CloseFrame {
+                            code,
+                            reason: text.into(),
+                        })))
+                        .await;
+                }
+                None => {
+                    let _ = client_tx.flush().await;
+                }
+            }
         };
-        let frame = CloseFrame {
-            code,
-            reason: text.into(),
+        let backend_side = async {
+            if !matches!(reason, Close::Backend) {
+                let _ = backend_tx.send(Message::Close(None)).await;
+            }
         };
         let _ = timeout(Duration::from_secs(1), async {
-            let _ = tokio::join!(
-                client_tx.send(Message::Close(Some(frame.clone()))),
-                backend_tx.send(Message::Close(Some(frame)))
-            );
+            tokio::join!(client_side, backend_side)
         })
         .await;
         summary
@@ -624,25 +668,33 @@ async fn close_client(
     .await;
 }
 
+/// Copies one direction of the tunnel. It returns `source` when that side closes or drops, which is the
+/// reason Bun records (`client` or `backend`); a budget or a stalled write returns its own reason.
+///
+/// Ping and pong are the protocol's own traffic, not messages: they do not reset the idle timer, as Bun's
+/// runtime answers them without calling the bridge. A close frame is not copied: the other side is closed
+/// with the reason, as Bun does, rather than with whatever code this peer chose.
 async fn forward(
     mut rx: SplitStream<Socket>,
     tx: &mut SplitSink<Socket, Message>,
     remaining: &AtomicU64,
     activity: &watch::Sender<Instant>,
     bytes: &AtomicUsize,
+    source: Close,
 ) -> Close {
     while let Some(Ok(message)) = rx.next().await {
-        activity.send_replace(Instant::now());
+        // The frame codec queues its own pong for the source leg.
         if matches!(message, Message::Ping(_) | Message::Pong(_)) {
-            // The frame codec queues its own pong for the source leg.
             continue;
         }
-        let closing = matches!(message, Message::Close(_));
+        activity.send_replace(Instant::now());
+        if matches!(message, Message::Close(_)) {
+            return source;
+        }
         let length = message.len();
-        if !closing
-            && remaining
-                .try_update(Relaxed, Relaxed, |left| left.checked_sub(length as u64))
-                .is_err()
+        if remaining
+            .try_update(Relaxed, Relaxed, |left| left.checked_sub(length as u64))
+            .is_err()
         {
             return Close::Budget;
         }
@@ -652,12 +704,9 @@ async fn forward(
         ) {
             return Close::Backpressure;
         }
-        if closing {
-            return Close::Peer;
-        }
         bytes.fetch_add(length, Relaxed);
     }
-    Close::Peer
+    source
 }
 
 async fn idle_since(mut activity: watch::Receiver<Instant>, seconds: Option<u64>) {
@@ -675,13 +724,5 @@ async fn idle_since(mut activity: watch::Receiver<Instant>, seconds: Option<u64>
                 if changed.is_err() { return; }
             }
         }
-    }
-}
-
-async fn wait_for(seconds: Option<u64>) {
-    if let Some(seconds) = seconds {
-        sleep(Duration::from_secs(seconds)).await;
-    } else {
-        pending::<()>().await;
     }
 }

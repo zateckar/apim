@@ -558,7 +558,7 @@ The gateway SHALL stream REST operations with explicitly disabled request and re
 
 - **WHEN** a supported REST operation forwards a request or response body
 - **THEN** the gateway SHALL forward data incrementally while enforcing the configured request byte cap and exchange deadline
-- **AND** reject upgrades outside a configured WebSocket route
+- **AND** reject upgrades outside a configured WebSocket route, and a WebSocket upgrade that carries a body, with HTTP 400 `Unsupported protocol upgrade` (hardening: the Bun gateway forwards such a request as an ordinary one, `data-plane/src/pipeline/upstream.ts`, `upgradeFor`)
 
 ### Requirement: Supervise event streams and WebSockets
 
@@ -584,7 +584,42 @@ admitting stream limits through a snapshot change and enforce subscription revoc
 - **WHEN** an activated snapshot omits the subscription that admitted the stream
 - **THEN** SSE SHALL end and the gateway SHALL send WebSocket close code 1008
 
-#### Scenario: A schema-disabled REST request has JSON media
+#### Scenario: A WebSocket session closes with the code and reason the Bun gateway writes
+
+- **WHEN** a WebSocket tunnel ends (`data-plane/src/stream.ts`, `finish`)
+- **THEN** the client SHALL be closed with `1000 idle` at the idle limit, `1000 max-connection` at the lifetime, `1000 shutdown` on gateway shutdown, `1000 byte-budget` at the byte budget, `1000 backend` when the backend closes after the upgrade, `1011 backend-timeout` when the backend handshake outlives its deadline, `1013 backpressure` when the client's pending messages overflow, and `1008` on revocation
+- **AND** the gateway SHALL close the backend without a status code, and SHALL send nothing to a client that has already closed
+- **AND** the terminal access line SHALL record the side that ended the stream in its `note`, `backend` or `client` as the Bun gateway does
+- **AND** the idle and lifetime timers SHALL run from the `101`, through the backend handshake, and client ping and pong frames SHALL NOT count as activity
+
+### Requirement: Refuse declared bodies, media types and envelopes before authentication
+
+The gateway SHALL refuse a request whose declared length exceeds its ceiling, or whose media type the route does not declare, before it authenticates the caller, and SHALL word each refusal as the Bun gateway does (`data-plane/src/pipeline/inbound.ts`, step 3).
+
+#### Scenario: A declared body over the ceiling names the ceiling that owns the cap
+
+- **WHEN** a request declares a body larger than the smaller of the route's `validate.always.maxBodyBytes` and the gateway's `maxBodyBytes`
+- **THEN** the gateway SHALL answer HTTP 413 `body larger than <cap> bytes (this route's validate.always ceiling)` when the route's value is the smaller, and `(this gateway's ceiling)` otherwise
+- **AND** the gateway SHALL NOT read `limits.validation.maxBodyBytes`, because the control plane has already clamped `always` to it when it built the document (`control-plane/src/config-build.ts`)
+
+#### Scenario: A media type the route does not declare
+
+- **WHEN** a request with a body carries a Content-Type that the route's declared media types do not match
+- **THEN** the gateway SHALL answer HTTP 415 `this route accepts only <types joined by " or "> (got "<media type>")`, with `got "nothing"` when the request has no Content-Type
+- **AND** media matching SHALL follow Bun's `mediaTypeOf` and `matchesMedia`: the type and subtype lowercased with parameters ignored, matched exactly, by `*/*`, by `type/*`, or by `type/*+suffix`
+
+#### Scenario: A panic while answering is the generic 500
+
+- **WHEN** handling a request panics
+- **THEN** the gateway SHALL answer HTTP 500 with the problem detail `the gateway failed while handling this request`, carrying a generated problem id, and SHALL NOT disclose the panic message (`data-plane/src/server.ts`, `error`)
+
+#### Scenario: A CORS preflight is answered without the origin
+
+- **WHEN** a CORS preflight is answered
+- **THEN** the gateway SHALL answer HTTP 204 without contacting the backend
+- **AND** it SHALL NOT send a `Content-Length` header on the 204, which RFC 9110 section 8.6 forbids and which the runtime removes; Bun's `content-length: 0` on the same answer is therefore a hardening difference
+
+### Requirement: Select SOAP operations before streaming#### Scenario: A schema-disabled REST request has JSON media
 
 - **WHEN** a client sends a JSON body with schema checks disabled
 - **THEN** the gateway SHALL still check JSON syntax, duplicate keys, depth and array size before

@@ -182,7 +182,6 @@ fn default_jwks_refetch() -> u64 {
 #[derive(Deserialize)]
 struct Limits {
     xml: XmlLimits,
-    validation: BodyLimit,
 }
 
 #[derive(Deserialize)]
@@ -197,12 +196,6 @@ struct XmlLimits {
 
 fn default_xml_prefix() -> usize {
     8192
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BodyLimit {
-    max_body_bytes: usize,
 }
 
 #[derive(Deserialize)]
@@ -271,7 +264,7 @@ pub struct SubscriptionKey {
     source: KeySource,
     /// The parameter's name as the control plane wrote it. The header form is lowercased inside
     /// `HeaderName`, but the refusal names it the way the operator did, as Bun's does
-    /// (`data-plane/src/pipeline/inbound.ts`, "a subscription key is required in the X-Api-Key header").
+    /// (rust-gateway-qualification, "a subscription key is required in the X-Api-Key header").
     name: String,
     pub forward: bool,
     products: Vec<String>,
@@ -866,6 +859,10 @@ pub struct Route {
     pub log: Arc<RouteLog>,
 }
 
+/// The two ceilings a body is refused under, worded as Bun words them (`pipeline/inbound.ts`, step 3).
+pub const CAP_OWNER_GATEWAY: &str = "this gateway's ceiling";
+pub const CAP_OWNER_ROUTE: &str = "this route's validate.always ceiling";
+
 pub struct RouteRules {
     pub resource_id: String,
     pub subscriber_limits: SubscriberLimits,
@@ -878,6 +875,8 @@ pub struct RouteRules {
     pub request: Headers,
     pub response: Headers,
     pub cap: usize,
+    /// Which ceiling `cap` is, named as Bun names it when it refuses a declared body over it (inbound.ts).
+    pub cap_owner: &'static str,
     pub media: Vec<String>,
     pub strip_base: bool,
     pub rewrite_path: Option<String>,
@@ -1449,11 +1448,13 @@ impl WireRoute {
         ) {
             return Err("unsupported duplicate JSON key policy");
         }
+        // Bun's ceiling (inbound.ts, step 3): the route's `always` value under the gateway's. The control plane
+        // already clamped `always` to `limits.validation` when it built the document (config-build.ts), and Bun
+        // reads that limit nowhere at request time, so it is not read here either.
         let mut cap = policy
             .always
             .max_body_bytes
-            .min(doc.settings.max_body_bytes)
-            .min(doc.limits.validation.max_body_bytes);
+            .min(doc.settings.max_body_bytes);
         if self.kind == "soap" {
             if self.soap_version().is_none() {
                 return Err("unsupported SOAP version");
@@ -1691,6 +1692,11 @@ impl WireRoute {
             request: pre.request,
             response: pre.response,
             cap: pre.cap,
+            cap_owner: if pre.policy.always.max_body_bytes < doc.settings.max_body_bytes {
+                CAP_OWNER_ROUTE
+            } else {
+                CAP_OWNER_GATEWAY
+            },
             json_scan: (self.kind == "rest" || rpc.is_some())
                 .then(|| {
                     Validation::json_structure(
@@ -1710,7 +1716,7 @@ impl WireRoute {
             transform: pre.transform,
             kafka_cluster: pre.kafka_cluster,
             soap_prefix: (self.kind == "soap").then_some((
-                doc.limits.xml.max_prefix_bytes.min(pre.cap),
+                doc.limits.xml.max_prefix_bytes,
                 doc.limits.xml.max_depth,
                 pre.policy
                     .always
@@ -2088,7 +2094,7 @@ pub struct PollView {
 
 impl PollStatus {
     /// The poll interval, from which "stale" is judged: three intervals, and at least ten seconds,
-    /// as the Bun gateway judges it (`data-plane/src/server.ts`, `health`).
+    /// as the gateway judges it (rust-gateway-qualification, the `/healthz` requirements).
     pub fn set_interval(&self, interval: Duration) {
         if let Ok(mut stale_after) = self.stale_after.lock() {
             *stale_after = Some((interval * 3).max(Duration::from_secs(10)));
@@ -2563,7 +2569,7 @@ impl Control {
         // The control plane answered with a body: from here on a failure is a document refused.
         self.answered = true;
         let envelope: Envelope<'_> = serde_json::from_slice(&bytes).map_err(ControlError::retry)?;
-        // Accepted: what this report carried is taken back, and no more (Bun config-client.ts,
+        // Accepted: what this report carried is taken back, and no more (Bun,
         // `acknowledge(sentValidation)`).
         if let (Some((telemetry, _)), Some(counted)) = (&self.telemetry, validation_sent) {
             telemetry.acknowledge_validation(counted);

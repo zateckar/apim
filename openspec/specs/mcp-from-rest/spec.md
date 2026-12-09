@@ -192,9 +192,9 @@ derived rather than uploaded, and it follows its source only when someone asks f
   rather than passed through, because its bytes would be read as a result they are not
 - AND a transport failure or timeout SHALL be the same JSON-RPC error the gateway gives any RPC route
 
-#### Scenario: The Bun gateway meets a generated route
+#### Scenario: An instance meets a generated route it does not answer
 
-- GIVEN a generated route on the Bun data plane, which is not the production gateway
+- GIVEN a generated route on an instance that does not answer generated servers itself
 - WHEN a request arrives for it
 - THEN it SHALL be refused `503` with the same wording as the Rust gateway's refusal of an unsupported
   route, rather than forwarded as a passthrough

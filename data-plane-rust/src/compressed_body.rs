@@ -284,7 +284,7 @@ fn decode_failure(pool: &Budget, error: io::Error) -> Failure {
 
 /// A compressed answer to a caller that negotiated no encoding, decoded as it streams. The Bun
 /// runtime decodes such an answer without being asked (`decompress` is left at its default when
-/// `mayCarryEncoding` is false, data-plane/src/pipeline/proxy.ts), so the caller gets the bytes the
+/// `mayCarryEncoding` is false), so the caller gets the bytes the
 /// origin meant. Decoded output is held to the route's body cap, as every forwarded body is
 /// (rust-gateway-qualification, "forward data incrementally while enforcing the configured request
 /// byte cap"): a body that inflates past it ends with an error, not with a quietly shortened answer.

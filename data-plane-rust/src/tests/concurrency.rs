@@ -114,7 +114,7 @@ async fn the_instance_ceiling_answer_names_the_instance() {
     assert_eq!(shed.json()["scope"], "instance");
     assert_eq!(shed.json()["maxInFlight"], 1);
     // A route with no unit attached has no Retry-After of its own, so the instance answers one second
-    // (proxy.ts): the same sentence and header a route's ceiling gives, not a bare refusal.
+    //: the same sentence and header a route's ceiling gives, not a bare refusal.
     assert_eq!(shed.header("retry-after"), Some("1"));
     release.send(true).unwrap();
     held.await.unwrap();

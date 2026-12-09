@@ -1,13 +1,13 @@
 /-!
 # Counters reported on the poll
 
-`data-plane/src/config-client.ts` `pollOnce` reads the instance's counters into the report
-(`body()`), awaits the control plane (the fetch, then the body), and on a 200 takes back what it
+`data-plane-rust/src/config.rs` `poll_document` reads the instance's counters into the report,
+awaits the control plane (the request, then the answer), and on an accepted answer takes back what it
 reported. Increments made during those awaits land in the structure it is about to take back from.
 
-* **Validation counters** (`validate.ts` `ValidationCounterSet`). The control plane keeps the last
+* **Validation counters** (`data-plane-rust/src/telemetry.rs` `ValidationTotals`). The control plane keeps the last
   report on the instance row (`api/gateway.ts`), so a count that reaches no report is gone.
-* **Telemetry windows** (`telemetry.ts` `InstanceTelemetry`). The control plane accepts a window once
+* **Telemetry windows** (`data-plane-rust/src/telemetry.rs`, the report of sealed minutes). The control plane accepts a window once
   *its* clock has left it (`control-plane/src/telemetry.ts` `accept`), while the instance files a
   request by *its* clock. And the control plane replaces rather than adds (`accept`'s
   `buffer.set`, and `ON CONFLICT … DO UPDATE SET count = excluded.count` on flush), so a window's
@@ -22,12 +22,10 @@ own poll. The clear rule below applies to each such series independently.
 
 At most one poll is in flight (`ConfigClient.lean`, `in_order`), so the model has one.
 
-`guarded = true` is the code: `acknowledge(sent)` subtracts the snapshot the report carried
-(`data-plane/src/validate.ts` and `config-client.ts`), and the Rust gateway does the same by keeping
-the totals the last accepted poll reported (`data-plane-rust/src/telemetry.rs` `validation_acked`, taken
-back in `config.rs` `poll_document` only after the answer is read, so a report that is not accepted is not
+`guarded = true` is the code: the gateway keeps the totals the last accepted poll reported (`data-plane-rust/src/telemetry.rs` `validation_acked`, set by `config.rs` `poll_document`, taken
+back in `poll_document` only after the answer is read, so a report that is not accepted is not
 taken back). `clearAccepted(windows, readAtMs)` clears an accepted window only if it had already
-closed on the instance's own clock when the report was read. `guarded = false` is the code before
+closed on the instance's own clock when the report was read. `guarded = false` is the gateway before
 the fix — `clear()` replaced the counter object, and every accepted window was deleted — kept in
 each section's regression theorems.
 
@@ -38,7 +36,7 @@ and once the instance has forgotten a window, the control plane holds all of it
 re-created window replaced three counted requests with one (`skew_replaces_window`).
 
 Not modelled: the bytes of a response still streaming when its window is cleared, which
-`addBytesOut` adds to a cell that is no longer in the map.
+the gateway adds to a cell that is no longer in the map.
 -/
 
 namespace Counters

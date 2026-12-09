@@ -547,8 +547,7 @@ is `header`), `backendAuth` (`name` of an `api-key` in a header, and `dateHeader
 
 - GIVEN a rule naming `Content-Type`, `X-Request-Id` or any other end-to-end header
 - WHEN the document is validated
-- THEN it SHALL be accepted, because the backend reads those headers and the gateway forwards them as
-  the Bun gateway does
+- THEN it SHALL be accepted, because the backend reads those headers and the gateway forwards them
 
 ### Requirement: Refuse a passthrough combination the gateway cannot serve
 

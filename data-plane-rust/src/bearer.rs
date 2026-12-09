@@ -27,33 +27,33 @@ use tokio::{
 const MAX_TOKEN: usize = 16 * 1024;
 const MAX_REPLY: usize = 256 * 1024;
 const MAX_CACHED_INTROSPECTION_CLAIMS: usize = 16 << 20;
-/// A refusal and the detail it carries, worded as `data-plane/src/identity.ts` words it. The detail is owned
+/// A refusal and the detail it carries, worded as the Bun identity module words it. The detail is owned
 /// where a scope or an operation's name is in it.
 type Reject = (Status, Cow<'static, str>);
-/// `identity.ts` `GENERIC`: every verification failure answers this one sentence, so a caller learns nothing
+/// `GENERIC`: every verification failure answers this one sentence, so a caller learns nothing
 /// about which check refused.
 const INVALID: Reject = (
     Status::UNAUTHORIZED,
     Cow::Borrowed("the token was not accepted"),
 );
-/// `inbound.ts` (JWT and introspection): no bearer token presented, or not under the configured scheme.
+/// JWT and introspection: no bearer token presented, or not under the configured scheme.
 const REQUIRED: Reject = (
     Status::UNAUTHORIZED,
     Cow::Borrowed("a bearer token is required"),
 );
-/// `identity.ts` `introspect`: the identity provider could not be asked, or did not answer usefully.
+/// `introspect`: the identity provider could not be asked, or did not answer usefully.
 const UNINTROSPECTED: Reject = (
     Status::UNAUTHORIZED,
     Cow::Borrowed("the token could not be introspected"),
 );
-/// `identity.ts` `IntrospectionCache.check`: the provider answered that the token is not active, or its own
+/// `IntrospectionCache.check`: the provider answered that the token is not active, or its own
 /// `exp`/`nbf` no longer hold.
 const INACTIVE: Reject = (
     Status::UNAUTHORIZED,
     Cow::Borrowed("the token is not active"),
 );
 
-/// `identity.ts` `verifyJwt` and `check`: the first required scope the token lacks, named in the detail.
+/// `verifyJwt` and `check`: the first required scope the token lacks, named in the detail.
 fn missing_scope(scope: &str) -> Reject {
     (
         Status::FORBIDDEN,
@@ -159,7 +159,7 @@ pub(crate) fn endpoint(raw: Option<&str>) -> Result<Uri, &'static str> {
     Ok(uri)
 }
 
-/// `identity.ts` `bearerToken` and the `!token` checks in `inbound.ts`: a missing header, a scheme that is not
+/// `bearerToken` and the `!token` checks in the inbound path: a missing header, a scheme that is not
 /// the configured one, and an empty token all answer "a bearer token is required". A token that is present
 /// but malformed is the verifier's to refuse, so it answers the generic sentence.
 fn token<'a>(headers: &'a HeaderMap, name: &HeaderName, scheme: &str) -> Result<&'a str, Reject> {
@@ -603,7 +603,7 @@ impl Jwt {
         id: &str,
         method_template: &str,
     ) -> Result<(), Reject> {
-        // `operation.ts` `operationLimits`: the per-operation scope names the operation, not the token.
+        // `operationLimits`: the per-operation scope names the operation, not the token.
         match self
             .scope_map
             .get(id)
@@ -820,7 +820,7 @@ fn scopes(claims: &Value) -> Vec<String> {
     .collect()
 }
 
-/// The first required scope the token lacks, in the order the policy lists them (`identity.ts` checks in that
+/// The first required scope the token lacks, in the order the policy lists them (the identity checks in that
 /// order and names the first it misses).
 fn required(presented: &[String], required: &[String]) -> Result<(), Reject> {
     match required.iter().find(|scope| !presented.contains(scope)) {

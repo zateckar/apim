@@ -1,4 +1,4 @@
-# Primary gateway. Use docker-compose.data-plane-bun.yml for a Bun target.
+# The gateway: the Rust gateway image, the only gateway this repository ships.
 name: apim
 
 services:

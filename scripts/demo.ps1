@@ -41,6 +41,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
+. (Join-Path $PSScriptRoot "gateway.ps1")
 
 $Gateways = @{ dev = "http://localhost:8081"; dev2 = "http://localhost:8082";
                test = "http://localhost:8083"; prod = "http://localhost:8084" }
@@ -784,17 +785,10 @@ $victimEnv = ".data/env/$victimName"
   "GATEWAY_TOKEN=$($victim.token)"
   "GATEWAY_CONFIG_CACHE=.data/dp-$victimName-config.json"
   "POLL_INTERVAL_SEC=2"
-  # A gateway refuses to start unless the runtime's outbound queue is at least as wide as its own
-  # ceiling (reports/capacity-report.md). Since v6 the ceiling itself is the fleet's setting, which
-  # the seed puts at 8192 — so this throwaway gateway needs a queue at least that wide, and there
-  # is nothing to set beside it here.
-  "BUN_CONFIG_MAX_HTTP_REQUESTS=16384"
   ""
 ) | Set-Content -Path $victimEnv -Encoding utf8
 
-$victimProcess = Start-Process -FilePath "bun" -NoNewWindow -PassThru `
-  -ArgumentList @("--env-file=$victimEnv", "run", "data-plane/src/server.ts") `
-  -RedirectStandardOutput ".data/$victimName.out.log" -RedirectStandardError ".data/$victimName.err.log"
+$victimProcess = Start-GatewayProcess -Name $victimName -EnvFile $victimEnv -Binary (Get-GatewayBinary)
 try {
   $deadline = (Get-Date).AddSeconds(20)
   while ((Get-Date) -lt $deadline) {

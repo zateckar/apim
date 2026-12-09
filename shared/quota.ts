@@ -20,12 +20,6 @@ export function windowStart(periodSec: number, atMs: number = Date.now()): strin
   return new Date(Math.floor(atMs / period) * period).toISOString();
 }
 
-export function windowResetSec(periodSec: number, atMs: number = Date.now()): number {
-  const period = Math.max(1, Math.floor(periodSec)) * 1000;
-  const start = Math.floor(atMs / period) * period;
-  return Math.ceil((start + period - atMs) / 1000);
-}
-
 export type QuotaScope = "route" | "product" | "operation";
 
 export interface QuotaKey {

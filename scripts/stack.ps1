@@ -10,9 +10,9 @@
   answers `initialize` and lists tools, and an A2A agent that serves its own card — which is the
   point: publishing them must not require changing them.
 
-  Each gateway is started with `bun --env-file=.data/env/<name>`, so its token never appears in
-  the process table (review V1-12). Process ids are recorded in .data/stack.json so -Down stops
-  exactly what -Up started and nothing else.
+  Each gateway is the Rust gateway (data-plane-rust/), started from its .data/env/<name> file through
+  scripts/gateway.ps1, so its token never appears in the process table (review V1-12). Process ids are
+  recorded in .data/stack.json so -Down stops exactly what -Up started and nothing else.
 
 .EXAMPLE
   pwsh -File scripts/stack.ps1 -Up
@@ -30,6 +30,7 @@ param(
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
 
+. (Join-Path $PSScriptRoot "gateway.ps1")
 $StateFile = ".data/stack.json"
 $Gateways = @(
   @{ name = "dev-1";  environment = "dev";  port = 8081 }
@@ -136,7 +137,7 @@ New-Item -ItemType Directory -Force -Path .data | Out-Null
 # naming the variable. So the check is now in both directions — a file missing what seed.ts writes
 # today, or still carrying what it no longer does.
 $stale = (Test-Path ".data/env/dev-1") -and (
-  -not (Select-String -Path ".data/env/dev-1" -Pattern "BUN_CONFIG_MAX_HTTP_REQUESTS" -Quiet) -or
+  -not (Select-String -Path ".data/env/dev-1" -Pattern "GATEWAY_ARTIFACT_CACHE" -Quiet) -or
   (Select-String -Path ".data/env/dev-1" -Pattern "MAX_CONCURRENT_UPGRADES" -Quiet)
 )
 if ($stale) { Write-Host ".data/env/* predates the v6 gateway settings; reseeding" }
@@ -164,12 +165,13 @@ $pieces += Start-Piece -Name "cp" -ArgumentList @("run", "control-plane/src/serv
 Wait-Endpoint -Url "http://localhost:8080/healthz" -What "the control plane" | Out-Null
 Write-Host "control      http://localhost:8080     up"
 
+if ($Rebuild) { $gatewayBinary = Get-GatewayBinary -Rebuild } else { $gatewayBinary = Get-GatewayBinary }
+
 foreach ($gw in $Gateways) {
   $envFile = ".data/env/$($gw.name)"
   if (-not (Test-Path $envFile)) { throw "$envFile is missing - run with -Rebuild" }
-  $pieces += Start-Piece -Name $gw.name -ArgumentList @(
-    "--env-file=$envFile", "run", "data-plane/src/server.ts"
-  )
+  $proc = Start-GatewayProcess -Name $gw.name -EnvFile $envFile -Binary $gatewayBinary
+  $pieces += @{ name = $gw.name; processId = $proc.Id }
   $health = Wait-Endpoint -Url "http://localhost:$($gw.port)/healthz" -What "gateway $($gw.name)"
   Write-Host ("{0,-12} http://localhost:{1}     up ({2})" -f $gw.name, $gw.port, $health.environment)
 }

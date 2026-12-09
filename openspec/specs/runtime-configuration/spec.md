@@ -11,10 +11,9 @@ It also defines the other end of a process's life: how each plane stops when som
 
 ## Requirements
 
-### Requirement: Rust is the primary gateway deployment
+### Requirement: The gateway deployment runs the Rust image
 
-The default gateway Compose file SHALL run the Rust image. The Bun image SHALL remain available
-through its own Compose file for targets that require Bun features.
+The gateway Compose file SHALL run the Rust image, which is the only gateway image this repository builds.
 
 #### Scenario: A Rust deployment polls a remote control plane
 

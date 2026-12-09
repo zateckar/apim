@@ -389,7 +389,7 @@ async fn a_budget_shed_tells_the_caller_when_to_retry() {
         "x".repeat(1_500_000)
     );
     let answer = order(&plane, "budget-shed", &big).await;
-    // exchange.ts: the request-side shed tells the caller to come back in a second.
+    // The request-side shed tells the caller to come back in a second.
     assert_eq!(answer.header("retry-after"), Some("1"));
     assert!(String::from_utf8_lossy(&answer.body).contains("body-buffer ceiling"));
 }

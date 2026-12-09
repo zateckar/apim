@@ -581,7 +581,7 @@ async fn a_backend_that_cannot_be_reached_closes_the_client_1000_backend_after_t
 
 #[tokio::test]
 async fn messages_sent_before_the_backend_opens_arrive_in_order_once_it_does() {
-    // Bun holds the client's messages until the backend is open (stream.ts, `fromClient`), then sends
+    // Bun holds the client's messages until the backend is open (`fromClient`), then sends
     // them on in the order they came.
     let (release, gate) = watch::channel(false);
     let origin = ws_origin(Some(gate)).await;
@@ -614,7 +614,7 @@ async fn messages_sent_before_the_backend_opens_arrive_in_order_once_it_does() {
 
 #[tokio::test]
 async fn a_client_that_floods_a_stalled_backend_is_closed_1013_before_it_opens() {
-    // The hold is bounded at 32 messages (stream.ts, MAX_PENDING_MESSAGES): one more is a backpressure
+    // The hold is bounded at 32 messages (MAX_PENDING_MESSAGES): one more is a backpressure
     // close, and the backend is never opened for them.
     let (_release, gate) = watch::channel(false);
     let origin = ws_origin(Some(gate)).await;
@@ -911,7 +911,7 @@ async fn the_instance_upgrade_ceiling_is_separate_from_the_routes() {
 }
 
 #[tokio::test]
-async fn shutdown_closes_every_open_stream_with_1001() {
+async fn shutdown_closes_every_open_stream_with_1000() {
     let origin = ws_origin(None).await;
     let mut plane = Plane::start(&[STREAMING], origin.addr).await;
     assert!(plane.poll().await.unwrap());
@@ -931,7 +931,7 @@ async fn shutdown_closes_every_open_stream_with_1001() {
         .send_modify(|access| access.stopping = true);
     match socket.next().await {
         Some(Ok(Message::Close(Some(frame)))) => {
-            assert_eq!(u16::from(frame.code), 1001);
+            assert_eq!(u16::from(frame.code), 1000);
             assert_eq!(frame.reason.as_str(), "shutdown");
         }
         other => panic!("expected a shutdown close, got {other:?}"),

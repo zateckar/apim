@@ -6,7 +6,7 @@ control plane owns every decision; a gateway polls, applies one complete configu
 and never decides anything — so a control-plane outage is not a traffic outage, and two gateways
 showing the same digest are provably running the same rules.
 
-TypeScript on [Bun](https://bun.sh), **no runtime dependencies**, one embedded database file.
+The control plane is TypeScript on [Bun](https://bun.sh) with **no runtime dependencies**; the gateway is Rust (Tokio, hyper, rustls). One embedded database file.
 
 | | |
 |---|---|
@@ -60,6 +60,10 @@ That seeds the database, mints a token per gateway, and starts nine processes: f
 know nothing about this platform, the control plane on `:8080`, and four gateways on `:8081`–`:8084`
 across three environments. The portal is at <http://localhost:8080>.
 
+The gateways are the Rust gateway in `data-plane-rust/`. `-Up` builds it with `cargo build --release` when no
+binary is there yet, and `-Rebuild` builds it again, so a first run needs a Rust toolchain. They run from
+the binary rather than the image because the stack's upstreams listen on 127.0.0.1, which a container cannot reach.
+
 `-Up` **does not return** — background it and confirm with `-Status`. Configuration changes need a
 `-Down` / `-Up` cycle; a change to the web interface alone needs only `bun run build:ui`.
 
@@ -84,25 +88,22 @@ gets it without naming it. `pwsh -File scripts/demo.ps1` walks the journeys as a
 | | |
 |---|---|
 | `docker/control-plane.Dockerfile` | The portal: the API, the database, the job runner, the compilers, and the built web interface |
-| `docker/data-plane-rust.Dockerfile` | Primary Rust gateway |
-| `docker/data-plane.Dockerfile` | Bun gateway for targets that require Bun features |
+| `docker/data-plane-rust.Dockerfile` | The gateway (Rust) |
 
 ```
 ghcr.io/<owner>/<repo>/control-plane
 ghcr.io/<owner>/<repo>/data-plane-rust
-ghcr.io/<owner>/<repo>/data-plane
 ```
 
 The images share no runtime state, are versioned independently, and run as a non-root user, read
 every setting from the environment and from mounted files, carry a `HEALTHCHECK`, and start with
 **no repository checkout**.
 
-The control plane and Bun gateway pin `oven/bun:1.4.5-alpine`. The same version is
-pinned in **four** places and they must move together:
+The control plane pins `oven/bun:1.4.5-alpine`. The same version is
+pinned in **three** places and they must move together:
 
 ```
 docker/control-plane.Dockerfile      two FROM lines
-docker/data-plane.Dockerfile         one FROM line
 .github/workflows/ci.yml             BUN_VERSION
 .github/workflows/images.yml         BUN_VERSION
 ```
@@ -117,18 +118,10 @@ no default, and an image that guessed would make that guess for every deployment
 `GATEWAY_TOKEN_FILE` with a read-only mount readable by UID 1000. Remote control planes should
 use an HTTPS origin trusted by the image. [Rust gateway operator notes](data-plane-rust/README.md)
 
-**The Bun gateway image takes these values from the control plane:** the body cap, the concurrency and buffer ceilings, the
+**The gateway image takes these values from the control plane:** the body cap, the concurrency and buffer ceilings, the
 cache sizes, the JWKS floor, the telemetry bounds and the access-log switches. Those are gateway
 settings, held by the control plane and delivered in the configuration document, and a container
 that still sets one of their old variables refuses to start naming it.
-
-**The Bun gateway image sets** `BUN_CONFIG_MAX_HTTP_REQUESTS=16384`. This is the runtime's own
-outbound queue, so it can only be a per-container value; the gateway refuses to start, and refuses
-to activate a document, unless it is at least the `maxConcurrentRequests` setting. That check exists
-precisely to catch the pairing an image setting neither would inherit — the runtime's small default
-queue behind the gateway's own ceiling, where one slow backend delays every other route. 16384 is
-headroom, not a match, so raising the setting from the portal is an ordinary thing to do; past it,
-raise this and restart the container.
 
 **The image ships no configuration as a default.** The repository's own `config/` is copied to
 `/app/config.sample/` instead, because it permits egress to loopback so the local stack works —
@@ -141,8 +134,7 @@ Run the control plane and the selected gateway as separate services.
 | | |
 |---|---|
 | [`docker-compose.control-plane.yml`](docker-compose.control-plane.yml) | The portal. Holds state, one writer, one volume worth backing up, does not scale |
-| [`docker-compose.data-plane.yml`](docker-compose.data-plane.yml) | Primary Rust gateway |
-| [`docker-compose.data-plane-bun.yml`](docker-compose.data-plane-bun.yml) | Bun gateway for targets that require Bun features |
+| [`docker-compose.data-plane.yml`](docker-compose.data-plane.yml) | The gateway (Rust) |
 
 A single file would imply the two move and scale together, and they do not. In any real deployment
 they are on different hosts — the portal beside its backup schedule, the gateways beside the
@@ -150,15 +142,16 @@ traffic. Both declare the project name `apim` and a network called `apim`, so pa
 `docker compose` merges them into one project on one network.
 
 Each file pulls a published image. Pin `APIM_VERSION` to a matching published tag for production.
-The Rust Compose file defaults to `main`. The control-plane and Bun files default to `1.2`.
+The gateway Compose file defaults to `main`. The control-plane file defaults to `1.2`.
 Use `APIM_VERSION=main` for both services when deploying the current development images.
 To test the Rust image from this checkout, build it with
 `docker build -f docker/data-plane-rust.Dockerfile -t ghcr.io/zateckar/apim/data-plane-rust:main .`.
 
-Assign supported routes to a dedicated Rust gateway target and direct its ingress to Rust replicas
-that pass `/readyz`. Keep other routes on a Bun target. Use separate Compose project names,
-published ports, and minted instance tokens to run both pools on one host. The Bun Compose file
-retains the Bun token mount, cache volume and environment settings for rollback.
+Point the ingress at Rust replicas that pass `/readyz`, and watch the unsupported route and operation counts
+on `/healthz`: a snapshot that names a route or operation the gateway does not support withdraws readiness, and
+the affected endpoints refuse requests rather than proxy them. [The Rust gateway notes](data-plane-rust/README.md)
+say how to read and clear that state. Use separate Compose project names, published ports, and minted instance
+tokens to run more than one pool on one host.
 
 Each file lists **every** variable its plane reads, in two groups — the ones with no default, which
 compose refuses to start without and names, and the ones with one. Nothing is missing and nothing
@@ -214,7 +207,7 @@ setting.
 If the host user differs from UID 1000, grant the container user read access before starting it.
 
 **Give each gateway its own service or Compose project.** Each instance needs its own
-`DP_NAME`, minted token and published port. Give each Bun instance its own cache volume.
+`DP_NAME`, minted token and published port. Give each instance its own cache volume.
 
 **There is deliberately no sample backend service.** `tools/` is excluded from the images, because a
 published image should not carry a toy HTTP server — so a service pointing at one could not start.
@@ -341,21 +334,13 @@ longer a matter of knowing which container to edit.
 | `validate.always.maxBodyBytes` (per route, in policy) | That route's largest body, at or below the above | `413` on one API while the others are fine |
 | `blockingBufferBudgetBytes` (setting) | At least the route's `maxBodyBytes` × the number of concurrent blocking requests you mean to absorb | `503` on a route that was validating fine yesterday |
 | `maxConcurrentRequests` (setting) | At least peak requests-per-second × the worst backend latency you mean to absorb | `503` shed too early when a backend degrades |
-| `BUN_CONFIG_MAX_HTTP_REQUESTS` (env, per container) | At least `maxConcurrentRequests` | One slow backend delays every other route |
 | `concurrency.maxInFlight` (per route, in policy) | That route's requests-per-second × its p99, plus headroom | One sick backend fills the whole instance |
 
-Four things that are easy to get wrong about these:
+Three things that are easy to get wrong about these:
 
 **`maxBodyBytes` is per instance, not per route.** Raising it for one large-upload API raises the
 ceiling for every API on the gateways the layer you set it on reaches. The per-route number that
 should actually differ is the policy's own `validate.always.maxBodyBytes`.
-
-**The one env/setting pair is the one that can bite on a heterogeneous fleet.**
-`BUN_CONFIG_MAX_HTTP_REQUESTS` is the runtime's, set per container, and the gateway will not run
-with `maxConcurrentRequests` above it. Raise it from the portal past what a particular container
-allows and that replica **refuses the whole document**, keeps serving what it already had, and says
-why on Health Status — so the mistake is visible and one central edit undoes it, but the replica is
-a revision behind until you make it. The image ships 16384 as headroom for exactly this reason.
 
 **`nofile` must be at least four times `maxConcurrentRequests`.** Each held request keeps a client
 socket and an upstream socket, and a container's default limit of 1024 is reached long before any
@@ -369,7 +354,7 @@ up.** So a large upload from a slow client needs a timeout that covers the trans
 backend's thinking time. It does *not* bound a passthrough stream — those are bounded by their own
 maximum connection seconds, idle timeout and byte ceiling instead.
 
-The measured behaviour behind all six is in `reports/capacity-report.md`.
+The measured behaviour behind all six is in `reports/gateway-capacity.md`.
 
 ### The two mounted files
 
@@ -570,10 +555,6 @@ So, in this order:
 A gateway rolled before step 1 comes up on the code defaults, which for most estates is a *lower*
 body cap and a lower concurrency ceiling than it had — so do step 1 first, not afterwards.
 
-`BUN_CONFIG_MAX_HTTP_REQUESTS` stays where it is: it is the runtime's, per container. Check it is at
-least the `maxConcurrentRequests` you just set, or that gateway will refuse the document and say so
-on Health Status.
-
 **Upgrading to 1.4: the egress allowlist is retired, and a file that still has one is a startup
 failure.** The control plane no longer requires a backend host to be registered before it may be
 used. `egressAllowlist` in `INTEGRATIONS_FILE` is refused by name at boot — not ignored, because a
@@ -627,8 +608,8 @@ one.
 
 Blocking body validation runs in the request-serving gateway process. The validation pool schedules
 optional samples. On a shared Linux host, start with scheduler-managed CPU placement and scale the
-number of gateway processes. Bun uses additional threads for network and runtime work. Compare
-throughput and p99 with representative body sizes before constraining affinity. In the WSL lab,
+number of gateway processes. Compare throughput and p99 with representative body sizes before constraining
+affinity. In the WSL lab,
 one-logical-CPU affinity reduced large-JSON throughput and raised p99.
 
 **3. Each gateway needs its own artifact cache directory and its own instance token.** The cache
@@ -637,12 +618,7 @@ permissions. So gateways want a `StatefulSet` with per-pod volumes and per-pod t
 `Deployment` with one shared secret — or an `emptyDir` and the acceptance that every restart
 re-downloads its artifacts.
 
-**4. `nofile` and the two concurrency ceilings must move together.** At least four times the
-`maxConcurrentRequests` setting, and `BUN_CONFIG_MAX_HTTP_REQUESTS` at least that setting or the
-gateway refuses to start — and refuses to activate a document that raises it past what the pod
-allows. A container runtime's default limit is reached long before any of these numbers. The
-awkward part for a chart is that the ceiling is now changed from a browser while `nofile` and the
-runtime queue are in the manifest, so leave headroom in both rather than matching them exactly.
+**4. `nofile` must move with the concurrency ceiling.** At least four times the `maxConcurrentRequests` setting. A container runtime's default limit is reached long before any of these numbers. The awkward part for a chart is that the ceiling is now changed from a browser while `nofile` is in the manifest, so leave headroom rather than matching it exactly.
 
 **5. Use `/readyz` to route traffic and `/healthz` for diagnostics.** A gateway serving its last-good
 document during a control-plane outage remains ready. Give the HTTP readiness response its own
@@ -662,15 +638,15 @@ database, and the two mounted configuration files belong in a `ConfigMap` — ex
 bun test
 ```
 
-About 1,220 tests across 59 files: the shared vocabulary, the JSON Schema and XSD validators, the control
-plane, the gateway pipeline, promotion, versioning, telemetry, the fleet, gateway settings and the
+About 980 tests across 60 files: the shared vocabulary, the JSON Schema and XSD validators, the control
+plane, promotion, versioning, telemetry, the fleet, gateway settings and the
 three layers they resolve from, SOAP, artifacts,
 validation in all three states, backend pools and the breaker, trust anchors, quota, streaming, the
 global tier, MCP, A2A, the catalog, the playground, the dashboard, revisions and the structural
 diff, the concurrency bulkheads, local and OIDC authentication against a real in-process identity
 provider, users, applications and sessions, and a migration test that upgrades a real v1 database.
-They run against the Bun gateway in `data-plane/`; the Rust gateway has its own `cargo test`
-suite in `data-plane-rust/`.
+The gateway's tests are its own `cargo test` suite in `data-plane-rust/`, which CI runs with the pinned
+toolchain.
 
 ```bash
 bun run test:ui
@@ -739,8 +715,7 @@ before a fix as the proof that the fix was needed. Each one's comment says what 
 zero-loss limits of the Rust gateway on four vCPUs, alone and behind NGINX, against a 1,000-route
 estate with blocking validation. The settings to deploy with are in
 [`data-plane-rust/README.md`](data-plane-rust/README.md). The harness that produced it, and the
-earlier Bun load and capacity harnesses, were removed when testing moved to the API lifecycle; they
-are in git history.
+was removed when testing moved to the API lifecycle; it is in git history.
 
 ### Continuous integration
 
@@ -773,10 +748,9 @@ shared/         policy vocabulary · config contract · telemetry · JSON Schema
 control-plane/  API, SQLite, migrations, promotion, jobs, telemetry and quota aggregation,
                 config build, artifact compiler, discovery, catalog search, certificates,
                 trust anchors, the playground, the dashboard, authentication and the directory
-data-plane/     config poll, route table, the request pipeline, validation, rate limit, quota,
-                backend pool and breaker, response cache, stream registry, counters, trust store
-data-plane-rust/ the production gateway: the same config contract in Rust (Tokio, hyper, rustls);
-                its own `cargo test`; data-plane/ remains only until the tests move to it
+data-plane-rust/ the gateway: the config contract, poll, route table, the request pipeline, validation, rate limit,
+                quota, backend pool and breaker, response cache, stream registry, counters and trust store, in
+                Rust (Tokio, hyper, rustls); its own `cargo test`
 ui/             React + Vite SPA, served by the control plane
                 ui/src/App.tsx      signing in, and the session every screen is handed
                 ui/src/lib/routes.ts  every address, its title, purpose and sidebar entry
@@ -786,7 +760,7 @@ ui/             React + Vite SPA, served by the control plane
 docker/         one Dockerfile per plane; one docker-compose.<plane>.yml each, at the root
 tools/          the local upstreams (REST/SOAP/SSE/WebSocket, MCP, A2A, Kafka REST)
 scripts/        seed · stack · demo · mint-instance
-test/           bun test — control plane, data plane, shared
+test/           bun test — control plane and shared
 ui/test/        bun test — the parts of the interface that are decisions rather than markup
 lifecycle/       bun test in a container — every lifecycle step through the management API, on the
                 Rust gateway behind NGINX (`bash scripts/lifecycle.sh`)

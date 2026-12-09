@@ -22,9 +22,10 @@ means the section of that name here.
   - The **data plane** decides nothing. A fleet of gateways polls the control plane, applies one
     complete configuration document, serves traffic from it, and reports back what it did. A
     gateway that cannot reach the control plane keeps serving the last document it activated.
-- Runtime: TypeScript on [Bun](https://bun.sh). **No runtime dependencies** in `control-plane/`
-  or `data-plane/` — Bun's standard library and `shared/` only. The portal is React 18 + Vite and
-  may take browser dependencies.
+- Runtime: the control plane is TypeScript on [Bun](https://bun.sh). **No runtime dependencies** in
+  `control-plane/` — Bun's standard library and `shared/` only. The gateway is Rust (Tokio, hyper,
+  rustls) in `data-plane-rust/`, and the only gateway this repository ships. The portal is React 18
+  + Vite and may take browser dependencies.
 - Storage: one embedded SQLite file, migrated forward by numbered SQL files.
 - The portal is a single-page React application served by the control plane itself.
 - Six external systems (Kafka, SkoNET, email, LdapWS, FixMe, LeanIX) and ELK log search are
@@ -51,8 +52,7 @@ means the section of that name here.
 
 ### Data Plane
 
-- One Rust process per replica in the default deployment. A dedicated Bun deployment serves targets
-  that require Bun features. `DP_PORT` defaults to `8081`. Several replicas may sit behind one
+- One Rust process per replica. `DP_PORT` defaults to `8081`. Several replicas may sit behind one
   reverse proxy; that proxy is the **gateway**, and the replicas are its **instances**.
 - The instance polls `POST /api/gateway/poll` every `POLL_INTERVAL_SEC` (default 5 s in Compose) with a
   bearer token minted by the control plane. See *The Gateway Poll Contract*.
@@ -85,10 +85,10 @@ control-plane/  API, SQLite, migrations, promotion, jobs, telemetry and quota ag
                 config build, gateway settings, artifact compiler, discovery, catalog search,
                 certificates, trust anchors, the playground, the dashboard, authentication and
                 the directory
-data-plane/     config poll, route table, the request pipeline, validation, rate limit, quota,
-                backend pool and breaker, response cache, stream registry, counters, trust store
-data-plane-rust/ the production gateway: the same config contract in Rust (Tokio, hyper, rustls);
-                its own `cargo test`; data-plane/ remains only until the tests move to it
+data-plane-rust/ the gateway, the only one: the config contract, poll, route table, the request
+                pipeline, validation, rate limit, quota, backend pool and breaker, response cache,
+                stream registry, counters and trust store, in Rust (Tokio, hyper, rustls); its
+                own `cargo test`
 ui/             React + Vite SPA, served by the control plane
                 ui/src/App.tsx        signing in, and the session every screen is handed
                 ui/src/screens.tsx    which component answers which route id
@@ -543,7 +543,7 @@ served as `application/problem+json`, with `x-request-id` on every response. `de
 sentence a human reads; nothing asserts on `title` alone.
 
 The gateway's own refusals carry the same five fields, and so does every problem the data plane
-writes: `title` is the status's word from one table (Bun's `STATUS_TITLES`), and `requestId` is the
+writes: `title` is the status's word from one table (the status-title table the gateway's contract names), and `requestId` is the
 `x-request-id` on the response. A JSON-RPC or SOAP error keeps its own shape and carries the same
 sentence as its message or fault string (`data-plane-gateway`, *Answer every gateway-written error in
 one shape*).
@@ -915,7 +915,7 @@ it.
 
 One JSON object per line, one line per request, written by the gateway to stdout or to
 `DP_ACCESS_LOG_PATH`, tailed by Logstash and shipped to the central ELK. Built in **one** place,
-`Exchange.writeLog` in `data-plane/src/pipeline/exchange.ts`, so no field can be present on the
+the exchange in `data-plane-rust/src/exchange.rs`, so no field can be present on the
 served path and missing on the refused one. Every field is always a key: `null` when the stage that
 would have filled it was never reached — a `404` has no operation, a rejection at the key check has
 no backend — because a field that sometimes disappears is a field the index maps inconsistently.
@@ -1074,15 +1074,15 @@ names it and the setting that replaced it.
 | `GATEWAY_CP_URL` | `http://localhost:8080` | |
 | `GATEWAY_TOKEN` / `GATEWAY_TOKEN_FILE` | *(none)* | the minted instance token |
 | `GATEWAY_CONFIG_CACHE` | `.data/dp-<name>-config.json` | what fail-static serves from |
-| `GATEWAY_ARTIFACT_CACHE` | `.data/dp-<name>-artifacts` | Bun only. The Rust gateway accepts it, says at startup that it is ignored, and keeps each document's artifacts in the configuration cache |
-| `POLL_INTERVAL_SEC` | `2` (Bun); `5` (Rust, and the Rust Compose file) | the one cadence that is not a central setting: it is the channel the settings arrive on, so a mistake in it slows down its own correction |
+| `GATEWAY_ARTIFACT_CACHE` | `.data/dp-<name>-artifacts` | accepted and ignored: the gateway says at startup that it is ignored, and keeps each document's artifacts in the configuration cache |
+| `POLL_INTERVAL_SEC` | `5` (the Compose file and the gateway's default) | the one cadence that is not a central setting: it is the channel the settings arrive on, so a mistake in it slows down its own correction |
 | `BUN_CONFIG_MAX_HTTP_REQUESTS` | *(the runtime's)* | the outbound queue, read by the runtime. Startup refuses unless it is at least the `maxConcurrentRequests` setting, and a document that raises the setting past it is refused at activation rather than applied |
 | `BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS` | `30` | how long a backend's resolved address is reused. Read by the runtime, not by the gateway: it bounds how long traffic follows an address a backend has moved off. Each activation warms the new document's backend hostnames, so the lookup is normally off the request path |
 | `TRUSTED_PROXY_CIDRS` | *(none)* | who may set forwarding headers. Deliberately not a central setting: whether a header counts as an identity is a fact about the network in front of one container, and getting it wrong fleet-wide is an authorization bypass |
 | `TRUSTED_PROXY_CLIENT_CERT_HEADERS` | *(none)* | the headers a terminating proxy presents a client certificate in |
 | `TRUST_SYSTEM_ROOTS` | `1` | `0` trusts only the environment's live anchors; with none, the platform roots apply. Read by both gateways |
 | `DP_ACCESS_LOG_PATH` | *(none)* | empty writes to stdout, for the container's log driver. A path makes this process append to it and rotate it itself, for a shipper — Logstash, Filebeat — that tails the file. **One path per instance**, which is why it is not a fleet setting |
-| `DP_REUSE_PORT` | `0` | `1` sets `SO_REUSEPORT` on the listener, so several instances can share one port (Rust; Bun reads the same variable) |
+| `DP_REUSE_PORT` | `0` | `1` sets `SO_REUSEPORT` on the listener, so several instances can share one port |
 
 ### Gateway Settings
 

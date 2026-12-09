@@ -937,7 +937,7 @@ async fn the_first_poll_the_gateway_sends_is_the_one_the_control_plane_replays()
     check_poll_report("poll_report", &polls[0]);
 }
 
-/// Bun's problem body (`data-plane/src/respond.ts`): every problem the gateway writes carries the same
+/// The problem body (rust-gateway-qualification, the error-format requirement): every problem the gateway writes carries the same
 /// five fields, the title is the status's word from Bun's table, and the `requestId` in the body is the
 /// one on the response.
 #[tokio::test]
@@ -972,7 +972,7 @@ async fn every_gateway_problem_carries_type_title_status_detail_and_the_request_
     );
 }
 
-/// Bun's trace rules (`data-plane/src/trace.ts`): a continued trace keeps its id and gets a fresh span
+/// The trace rules (rust-gateway-qualification, the trace requirements): a continued trace keeps its id and gets a fresh span
 /// for this hop; `tracestate` travels only with a trace that was continued; and a `traceparent` this
 /// gateway cannot use starts a new trace rather than being repaired into one.
 #[tokio::test]

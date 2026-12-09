@@ -1,7 +1,7 @@
 //! Backend TLS: the transports the gateway opens to HTTPS origins, and the trust set and client
 //! identity each one is built from.
 //!
-//! Bun's reading, which this follows (data-plane/src/trust.ts and data-plane/src/pipeline/backend-tls.ts):
+//! The reading the gateway holds to (rust-gateway-qualification, backend TLS requirements):
 //! a route's backend `tls` is `verify` unless a dated, administrator-created exception says otherwise,
 //! and an exception stops applying on this instance's own clock at `expiresAt`. The trust set is the
 //! environment's anchors, each dropped on its own `notAfter`, plus the platform roots unless
@@ -57,7 +57,7 @@ pub(crate) fn control_client() -> Result<SecureClient, &'static str> {
 }
 
 /// `TRUST_SYSTEM_ROOTS`: the platform's roots join the environment's anchors unless the variable is
-/// `0`. Read the way Bun reads it (data-plane/src/server.ts), so one setting means one thing on both
+/// `0`. Read as the qualification contract states it, so one setting means one thing on every gateway
 /// gateways. `/healthz` reports it through this accessor.
 pub(crate) fn system_roots_enabled() -> bool {
     system_roots_from(env::var_os("TRUST_SYSTEM_ROOTS").as_deref())

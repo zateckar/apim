@@ -265,6 +265,101 @@ function applications(ctx: Ctx, scope: Scope) {
     }));
 }
 
+// --------------------------------------------------------------------------- per-API health
+
+/**
+ * The points in a row's sparkline, which is the window cut into equal slices. Twenty-four is one
+ * point an hour over the default day: enough to show a spike's shape, few enough that a row of
+ * sparklines is still a row rather than a chart.
+ */
+export const HEALTH_SPARK_POINTS = 24;
+
+/** The window a list row describes when the reader has not asked for another (workspace-api-catalog). */
+export const HEALTH_DEFAULT_SINCE_MIN = 24 * 60;
+
+export interface ResourceHealthQuery {
+  applicationId: string;
+  environment: string;
+  sinceMin: number;
+}
+
+/**
+ * Health for every API one application publishes, in one answer, for the APIs list (workspace-api-
+ * catalog, "Show each API's health beside its name").
+ *
+ * One request rather than one per row, because a list of forty APIs asking forty questions is the
+ * slow screen the dashboard's single endpoint was written to avoid. It is `rowsFor` underneath, as
+ * the dashboard's `topApis` is, so a row and the dashboard cannot disagree about one API's traffic.
+ *
+ * Every API the application publishes is in `items`, including the ones with no traffic, so the
+ * list can say "no traffic" beside each of them rather than leaving a row blank. The refused share
+ * and the failed share are separate figures for the reason the dashboard gives: a 429 and a 500 are
+ * different news, and a combined "errors" share hides which one the owner has to act on.
+ *
+ * `visible` is false when the caller may not read this application's traffic. The telemetry scope
+ * (`rowsFor`) then returns nothing for it, so every figure is zero — and `visible` says that is the
+ * scope speaking, not the API being quiet.
+ */
+export function buildResourceHealth(ctx: Ctx, query: ResourceHealthQuery) {
+  const user = requireUser(ctx);
+  const now = Date.now();
+  const sinceMs = now - query.sinceMin * 60_000;
+  const sliceMs = (query.sinceMin * 60_000) / HEALTH_SPARK_POINTS;
+
+  const apis = ctx.app.db
+    .query<{ id: string; name: string; api_version: string; kind: string }, [string]>(
+      "SELECT id, name, api_version, kind FROM resource WHERE application_id = ? ORDER BY name, api_version",
+    )
+    .all(query.applicationId);
+
+  const rows = rowsFor(ctx, query.environment, new Date(sinceMs).toISOString());
+  const totals = groupBy(rows, (row) => row.resource_id);
+
+  // The request series per API, one slot per slice. A rollup that starts before the window is
+  // dropped by `rowsFor`'s lower bound, so every slot index is in range; the guard is for a window
+  // that closes exactly at `now`.
+  const series = new Map<string, number[]>();
+  for (const row of rows) {
+    const slice = Math.floor((Date.parse(row.window_start) - sinceMs) / sliceMs);
+    if (slice < 0 || slice >= HEALTH_SPARK_POINTS) continue;
+    const points = series.get(row.resource_id) ?? zeroSeries();
+    points[slice]! += row.count;
+    series.set(row.resource_id, points);
+  }
+
+  return {
+    applicationId: query.applicationId,
+    environment: query.environment,
+    sinceMin: query.sinceMin,
+    sparkPoints: HEALTH_SPARK_POINTS,
+    visible: user.isAdmin || user.applications.includes(query.applicationId),
+    truncated: rows.length >= MAX_SCANNED_ROWS,
+    items: apis.map((api) => {
+      const group = totals.get(api.id);
+      const requests = group?.requests ?? 0;
+      const refused = group?.gatewayRejections ?? 0;
+      const failed = group?.upstreamErrors ?? 0;
+      return {
+        resourceId: api.id,
+        name: api.name,
+        apiVersion: api.api_version,
+        kind: api.kind,
+        requests,
+        gatewayRejections: refused,
+        upstreamErrors: failed,
+        // Null rather than 0%: with no traffic there is no share, and 0% would read as healthy.
+        gatewayRejectedShare: requests === 0 ? null : refused / requests,
+        upstreamFailedShare: requests === 0 ? null : failed / requests,
+        series: series.get(api.id) ?? zeroSeries(),
+      };
+    }),
+  };
+}
+
+function zeroSeries(): number[] {
+  return new Array<number>(HEALTH_SPARK_POINTS).fill(0);
+}
+
 // --------------------------------------------------------------------------- platform
 
 function platformBlock(ctx: Ctx, scope: Scope) {

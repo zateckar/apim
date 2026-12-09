@@ -921,6 +921,30 @@ export interface DashboardQuota {
   periodSec: number | null;
 }
 
+/** `GET /api/dashboard/resources` — one row per API the application publishes (workspace-api-catalog). */
+export interface ResourceHealth {
+  applicationId: string;
+  environment: string;
+  sinceMin: number;
+  sparkPoints: number;
+  /** False when the caller may not read this application's traffic; the zeros are the scope's, not the APIs'. */
+  visible: boolean;
+  truncated: boolean;
+  items: Array<{
+    resourceId: string;
+    name: string;
+    apiVersion: string;
+    kind: string;
+    requests: number;
+    gatewayRejections: number;
+    upstreamErrors: number;
+    /** Null when there is no traffic: a share of nothing is not 0%. */
+    gatewayRejectedShare: number | null;
+    upstreamFailedShare: number | null;
+    series: number[];
+  }>;
+}
+
 export interface Dashboard {
   generatedAt: string;
   environment: string;

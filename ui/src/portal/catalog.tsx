@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import type { Session } from "../App";
-import { api } from "../api";
+import { api, type ResourceHealth } from "../api";
 import {
   DangerZone,
   EmptyState,
@@ -24,6 +24,10 @@ import { command, listAll } from "./client";
 import * as I from "./icons";
 import { KindBadge, legendOf, toneClassOf, type Kind } from "./components/KindBadge";
 import { VersionEnvPicker } from "./components/VersionEnvPicker";
+import { Sparkline, trafficDrillHref, windowLabel } from "./dashboard";
+
+/** One API's health as the list draws it: the server's row for it, in the shell's environment. */
+type HealthFigures = ResourceHealth["items"][number];
 
 /**
  * What one application publishes, and what it may call: its APIs, its MCP servers, its A2A agents.
@@ -236,6 +240,20 @@ export function Catalog({
     [tick],
   );
   const products = useAsync(() => api.get<{ items: ProductRow[] }>("/api/products"), [tick]);
+  // One request for the health beside every owned row, in the shell's environment: the row's
+  // figures are for the environment the page is showing, and the chevrons already say which.
+  const health = useAsync(
+    () =>
+      api.get<ResourceHealth>(
+        `/api/dashboard/resources?applicationId=${encodeURIComponent(s.application)}&environment=${encodeURIComponent(s.environment)}`,
+      ),
+    [tick, s.application, s.environment],
+    `${s.application}:${s.environment}`,
+  );
+  const healthById = useMemo(
+    () => new Map((health.data?.items ?? []).map((item) => [item.resourceId, item])),
+    [health.data],
+  );
 
   /** Resource id → how this application reaches it, for every resource it does not publish. */
   const reach = useMemo(() => {
@@ -367,7 +385,9 @@ export function Catalog({
           </>
         }
       >
-        <Notice kind="error">{data.error ?? subscriptions.error ?? products.error}</Notice>
+        {/* One notice for the list, whichever read failed: a failed health read is said once here,
+            not repeated on every row (workspace-api-catalog, "The health read fails"). */}
+        <Notice kind="error">{data.error ?? subscriptions.error ?? products.error ?? health.error}</Notice>
 
         {data.loading && !data.data ? (
           <Skeleton rows={4} />
@@ -430,6 +450,8 @@ export function Catalog({
                 session={s}
                 reach={reach}
                 soldBy={soldBy}
+                health={healthById}
+                healthSinceMin={health.data?.sinceMin ?? null}
                 onChanged={data.reload}
               />
             ))}
@@ -445,12 +467,17 @@ function CatalogRow({
   session: s,
   reach,
   soldBy,
+  health,
+  healthSinceMin,
   onChanged,
 }: {
   family: Family;
   session: Session;
   reach: ReadonlyMap<string, Reach>;
   soldBy: ReadonlyMap<string, string[]>;
+  health: ReadonlyMap<string, HealthFigures>;
+  /** The window the server answered, or null while the read is loading or has failed. */
+  healthSinceMin: number | null;
   onChanged: () => void;
 }) {
   const [selected, setSelected] = useState(family.versions[0]!.apiVersion);
@@ -466,6 +493,9 @@ function CatalogRow({
   const editorSection = family.kind === "mcp" ? "mcp" : family.kind === "a2a" ? "a2a" : "apis";
   const ours = family.applicationId === s.application;
   const via = ours ? undefined : reach.get(version.id);
+  // Health is for the APIs this application publishes: a subscribed API's traffic is its publisher's
+  // to see, and the telemetry scope would answer it with zeros that read as quiet.
+  const figures = ours ? health.get(version.id) : undefined;
 
   /**
    * Where the name and the chevrons lead.
@@ -524,6 +554,13 @@ function CatalogRow({
           {description ? clampSentences(description, 1) : "No description written."}
         </div>
       </div>
+      {figures && healthSinceMin !== null && (
+        <RowHealth
+          figures={figures}
+          sinceMin={healthSinceMin}
+          href={trafficDrillHref(family.applicationId, version.id, healthSinceMin)}
+        />
+      )}
       <VersionEnvPicker
         selectedVersion={selected}
         versions={family.versions.map((row) => row.apiVersion)}
@@ -589,6 +626,53 @@ function CatalogRow({
       )}
     </div>
   );
+}
+
+/**
+ * One API's last window on its row: its request count, the share refused by the gateway and the
+ * share failed upstream as two figures, and the shape of the traffic. The whole cell is one link to
+ * that API's Logs for the same window — the address the dashboard's traffic table uses.
+ *
+ * The two shares keep the dashboard's own explanations as their tooltips, because a 429 the gateway
+ * answered and a 500 the backend returned are different things to act on. An API with no traffic
+ * gets one quiet line rather than dashes: there is no share of nothing to read.
+ */
+function RowHealth({ figures, sinceMin, href }: { figures: HealthFigures; sinceMin: number; href: string }) {
+  const since = `last ${windowLabel(sinceMin)}`;
+  return (
+    <Link className="di-health" to={href}>
+      {figures.requests === 0 ? (
+        <span>No traffic {since}</span>
+      ) : (
+        <>
+          <span>
+            {figures.requests.toLocaleString()} requests {since}
+          </span>
+          <span
+            className={figures.gatewayRejections > 0 ? "di-health-refused" : undefined}
+            title="Refused by the gateway: rate limits, quotas, missing or invalid keys"
+          >
+            refused {percent(figures.gatewayRejectedShare)}
+          </span>
+          <span
+            className={figures.upstreamErrors > 0 ? "di-health-failed" : undefined}
+            title="Failed upstream: your backend answered 5xx, or did not answer"
+          >
+            failed {percent(figures.upstreamFailedShare)}
+          </span>
+          <Sparkline series={figures.series.map((requests) => ({ requests }))} />
+        </>
+      )}
+    </Link>
+  );
+}
+
+/** A share as the row writes it: "<0.1%" for a trace rather than a rounded and misleading 0%. */
+function percent(share: number | null): string {
+  if (share === null) return "—";
+  if (share === 0) return "0%";
+  if (share < 0.001) return "<0.1%";
+  return `${(share * 100).toFixed(1)}%`;
 }
 
 /**

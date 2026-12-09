@@ -379,6 +379,7 @@ defines — see *Policy Vocabulary* and `api-policy-controls`.
 | GET | `/api/telemetry/consumers` | ses |
 | GET | `/api/telemetry/instances` | ses |
 | GET | `/api/dashboard` | ses |
+| GET | `/api/dashboard/resources` | ses |
 | GET | `/api/operations` · `/api/operations/:id` | ses |
 | GET | `/api/jobs/:id` | ses |
 | GET | `/api/audit` · `/api/audit/export` | ses (admin) |

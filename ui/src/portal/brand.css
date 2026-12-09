@@ -2270,6 +2270,17 @@ a { color: inherit; text-decoration: none; }
 .discover-item .di-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .discover-item .di-meta .n { font-size: 12.5px; font-weight: 500; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .discover-item .di-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+/* An API's last window on its row (workspace-api-catalog): three figures and a sparkline, one link to
+   its Logs. A refused share is warn-coloured and a failed share err-coloured, as the KPI cards colour
+   the same two numbers; the modifiers are their own names, not `tone-*`, which is the status chip's. */
+.discover-item .di-health {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 14px;
+  font-size: 12px; color: var(--fg-muted); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.discover-item .di-health:hover { color: var(--fg); }
+.discover-item .di-health .di-health-refused { color: var(--warn); }
+.discover-item .di-health .di-health-failed { color: var(--err); }
+.discover-item .di-health svg { flex: 0 0 auto; }
 /* The API/topic name leads the title row and absorbs the free space so
    the kind badge can pin to the opposite (right) edge. It's the card's
    dominant element — bolder + larger than the supporting metadata. */

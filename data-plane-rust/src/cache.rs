@@ -91,8 +91,7 @@ impl CacheRule {
         query: Option<&str>,
     ) -> Option<CacheKey> {
         let headers = request.headers();
-        if self.ttl.is_zero()
-            || !matches!(*request.method(), Method::GET | Method::HEAD)
+        if !matches!(*request.method(), Method::GET | Method::HEAD)
             || [
                 "authorization",
                 "cookie",
@@ -260,6 +259,15 @@ impl Cache {
         headers: &mut HeaderMap,
         body: &Bytes,
     ) {
+        // A zero TTL writes an entry that is expired from the moment it is written and still
+        // answers `x-cache: miss` (data-plane-gateway spec). Nothing is kept, so nothing can be hit.
+        if rule.ttl.is_zero() {
+            if let Some(value) = &rule.control {
+                headers.insert(header::CACHE_CONTROL, value.clone());
+            }
+            headers.insert("x-cache", HeaderValue::from_static("miss"));
+            return;
+        }
         let header_size = headers
             .iter()
             .map(|(key, value)| key.as_str().len() + value.len())
@@ -316,5 +324,27 @@ impl Cache {
             },
         );
         headers.insert("x-cache", HeaderValue::from_static("miss"));
+    }
+}
+
+#[cfg(test)]
+mod event_stream_tests {
+    use super::*;
+    use hyper::{
+        HeaderMap, StatusCode,
+        header::{CONTENT_TYPE, HeaderValue},
+    };
+    use serde_json::json;
+
+    /// Hardening (qualification spec, "Cache bounded REST responses within one snapshot"): an event stream is never
+    /// stored, whatever its status; the same answer with a JSON body is.
+    #[test]
+    fn an_event_stream_is_never_stored() {
+        let rule = CacheRule::compile(&json!({"ttlSec": 60})).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        assert!(!rule.accepts(StatusCode::OK, &headers));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        assert!(rule.accepts(StatusCode::OK, &headers));
     }
 }

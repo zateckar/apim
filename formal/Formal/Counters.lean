@@ -22,7 +22,7 @@ own poll. The clear rule below applies to each such series independently.
 
 At most one poll is in flight (`ConfigClient.lean`, `in_order`), so the model has one.
 
-`guarded = true` is the code: the gateway keeps the totals the last accepted poll reported (`data-plane-rust/src/config.rs` `validation_acked`, taken
+`guarded = true` is the code: the gateway keeps the totals the last accepted poll reported (`data-plane-rust/src/telemetry.rs` `validation_acked`, set by `config.rs` `poll_document`, taken
 back in `poll_document` only after the answer is read, so a report that is not accepted is not
 taken back). `clearAccepted(windows, readAtMs)` clears an accepted window only if it had already
 closed on the instance's own clock when the report was read. `guarded = false` is the gateway before

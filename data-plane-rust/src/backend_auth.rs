@@ -28,8 +28,9 @@ use time::{
 };
 use tokio::time::Instant;
 
-/// Bun's sentences for a backend credential that did not produce a credential (`applyBackendAuth`). The endpoint's own status is not carried out of the shared identity transport, so every
-/// failed fetch is worded alike and the status is not named; the token path is open in parity-sweep-3.
+/// The sentences for a backend credential that did not produce a credential (`applyBackendAuth`). A reply that is not
+/// a success names its status (`the token endpoint returned HTTP <status>`); a fetch that never got a reply is worded
+/// as below, since the runtime's own transport text is not the gateway's to repeat.
 const UNAVAILABLE: &str =
     "could not obtain a backend token: the token endpoint could not be reached";
 const NO_ACCESS_TOKEN: &str =
@@ -193,9 +194,13 @@ impl OAuth {
             return Ok(grant);
         }
         let grant = match client.request() {
-            Ok(request) => match transport.request(http, request).await {
+            Ok(request) => match transport.exchange(http, request).await {
                 Ok(response) => client.grant(&response).map_err(str::to_owned),
-                Err(_) => Err(UNAVAILABLE.to_owned()),
+                Err(Some(status)) => Err(format!(
+                    "could not obtain a backend token: the token endpoint returned HTTP {}",
+                    status.as_u16()
+                )),
+                Err(None) => Err(UNAVAILABLE.to_owned()),
             },
             Err(reason) => Err(reason.to_owned()),
         };
@@ -546,5 +551,46 @@ mod tests {
         let decoded = STANDARD.decode(signed).unwrap();
         let key = hmac::Key::new(hmac::HMAC_SHA256, b"test");
         hmac::verify(&key, expected.as_bytes(), &decoded).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod grant_shape_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Hardening (qualification spec, "Apply registered credentials to backend attempts"): a token lives at most a
+    /// day however long the provider says, and a token that cannot be one header value is refused in Bun's
+    /// `no access_token` sentence (Bun accepts it; the gateway's shape check is the recorded difference).
+    #[test]
+    fn a_token_lives_at_most_a_day_and_must_be_one_header_value() {
+        let provider: Provider = serde_json::from_value(json!({
+            "tokenUrl": "http://127.0.0.1:1/token",
+            "grant": "client_credentials",
+            "credential": "id:secret"
+        }))
+        .unwrap();
+        let client = TokenClient::new(&provider, "").unwrap();
+        let grant = client
+            .grant(&json!({"access_token": "t", "expires_in": 10_000_000}))
+            .unwrap();
+        let lifetime = grant.expires.duration_since(Instant::now());
+        assert!(lifetime <= Duration::from_secs(86_400));
+        assert!(lifetime > Duration::from_secs(86_300));
+        assert_eq!(
+            client.grant(&json!({"access_token": "two words"})).err(),
+            Some(NO_ACCESS_TOKEN)
+        );
+        assert_eq!(
+            client
+                .grant(&json!({"access_token": "a".repeat(16_385)}))
+                .err(),
+            Some(NO_ACCESS_TOKEN)
+        );
+        assert!(
+            client
+                .grant(&json!({"access_token": "a".repeat(16_384)}))
+                .is_ok()
+        );
     }
 }

@@ -248,8 +248,12 @@ A configuration SHALL NOT be activated unless everything it needs is already hel
 - AND `served` SHALL count every request the gateway answered, whatever telemetry is set to, while
   `requestsTotal` SHALL count only the requests telemetry records, so it is zero with telemetry
   switched off
-- AND a field with no counterpart in this runtime (the runtime's heap and DNS cache, the concurrency gauge,
-  the artifact cache) SHALL be absent rather than reported as zero
+- AND the body SHALL carry `trustAnchors` (the anchors the document carries whose `notAfter` is still ahead)
+  and `validation` with `rejected`, `observed`, `sampleDropped`, `unavailable` and `budgetShed` (the counts
+  the next poll would carry, not yet accepted), `blockingBytesInUse` and `blockingBudgetBytes`
+- AND a field with no counterpart in this runtime (the Bun heap and DNS cache, the concurrency gauge,
+  the artifact cache, and the validation `queueDepth` and `poolDropped`, which the Rust gateway has no
+  sampling pool to report) SHALL be absent rather than reported as zero
 
 #### Scenario: An HTTP/1.0 probe omits Host
 
@@ -470,6 +474,43 @@ the backend reads is the gateway's.
 - AND a caller's `X-Request-Id` SHALL be kept only when it is at most 128 bytes of visible ASCII;
   a longer or unprintable one SHALL be replaced by a minted one, so an identifier that is written
   into the access log and echoed on every response is bounded
+
+#### Scenario: A caller sends no Host header
+
+- GIVEN an inbound HTTP/1.0 request that carries no `Host` header
+- WHEN it is forwarded
+- THEN the backend SHALL read `X-Forwarded-Host` as present and empty, as the reference gateway writes it
+
+#### Scenario: The inbound Authorization is removed only when no owning unit forwards it
+
+- GIVEN a route whose credential units include one that forwards `Authorization` and one that does not
+- WHEN a request carries `Authorization`
+- THEN the backend SHALL read it, because one owning unit forwards it
+- AND WHEN every owning unit refuses to forward it, the backend SHALL NOT read it
+
+#### Scenario: A route's response rule sets over the gateway's own policy header
+
+- GIVEN a route whose lifecycle makes the gateway announce `Deprecation`, and a `headers.response` unit that sets `Deprecation`
+- WHEN the answer is written
+- THEN the caller SHALL read the rule's value, because the gateway writes its policy headers first and the rules after them
+
+#### Scenario: A backend token endpoint that refuses names its status
+
+- GIVEN an `oauth2-client-credentials` unit whose token endpoint answers a status that is not a success
+- WHEN a request needs a token
+- THEN the gateway SHALL answer `503` with the detail `could not obtain a backend token: the token endpoint returned HTTP <status>`
+
+#### Scenario: A bodyless answer keeps the origin's headers
+
+- GIVEN an origin that answers `204`, `205` or `304`
+- WHEN the answer is passed through
+- THEN the caller SHALL read the origin's headers and an empty body, and a `205` with no `Content-Length` SHALL NOT be given a length of `0`
+
+#### Scenario: A zero cache TTL answers a miss and keeps nothing
+
+- GIVEN a cache unit whose `ttlSec` is `0`
+- WHEN a cacheable request is answered
+- THEN the answer SHALL carry `x-cache: miss` and the next identical request SHALL reach the origin
 
 #### Scenario: A header rule names the request identifier
 
@@ -1229,7 +1270,7 @@ with the same five fields, and the sentence a human reads SHALL say what was ref
 - THEN the file SHALL be **renamed** and a new one opened, keeping `accessLogKeep` generations
 - AND it SHALL NOT be truncated in place, because a tailing shipper loses whatever it had not read
 - AND with `accessLogKeep` at `0` the live file SHALL still be renamed to a single generation, as the
-  Bun gateway does, and not truncated
+  Bun gateway does, and not truncated; the log's disk is then `(max(accessLogKeep, 1) + 1) × accessLogMaxBytes`
 - AND a failed rotation SHALL reopen the file anyway, and the line that triggered it SHALL still be
   written, so a rotation problem never becomes a logging outage
 - AND one path SHALL serve one instance: two gateways sharing a path would interleave their buffers

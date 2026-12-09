@@ -790,6 +790,13 @@ when the body fits the inspection budget.
 - **THEN** the gateway SHALL return the first Body child as JSON, preserving XML text as strings
 - **AND** malformed or ineligible responses SHALL keep their original representation when no blocking check rejects them
 
+#### Scenario: A body the transform cannot read is passed through unconverted
+
+- **WHEN** the origin's response is not a SOAP envelope the transform can read
+- **THEN** the gateway SHALL send the body as the origin wrote it, under the origin's content type, and SHALL NOT answer a failure
+- **AND** a coded body that was decoded for the transform SHALL go out decoded, with its `Content-Encoding` and `Content-Length` corrected, as `data-plane-gateway` describes for a decoded body (`reference: transform.ts, converted.ok`)
+- **AND** the pinning test is `policies::a_response_the_transform_cannot_read_is_passed_through_unconverted`
+
 ### Requirement: Produce validated Kafka REST Proxy records
 
 The gateway SHALL support the JSON produce policy on POST operations with a declared topic path
@@ -1048,6 +1055,60 @@ than served, so the two planes never disagree about what is allowed.
 - **THEN** the gateway SHALL refuse it as an invalid JSON number, naming the path, before any schema rule is applied
 - **AND** the reason SHALL be that a value that overflows to infinity would pass a `number` rule and reach the backend as something the caller never sent
 
+
+### Requirement: Keep the Rust gateway's stricter forwarding, token and cache rules
+
+The Rust gateway holds to the reference gateway's answers except where this requirement records a stricter rule
+it keeps on purpose. Each rule below is a contract: a change to it is a change to this requirement and to its
+pinning test, not a parity fix.
+
+#### Scenario: A caller's Forwarded and client-certificate headers are removed
+
+- **WHEN** a caller on plain HTTP sends `Forwarded` or `X-Client-Cert-*`, from any peer
+- **THEN** the gateway SHALL remove them before the origin is called, so the origin never reads an address or
+  certificate the gateway did not establish itself
+- **AND** a trusted proxy's certificate assertion SHALL be read for `auth.mtls` and SHALL NOT be passed to the
+  origin
+- **AND** the pinning test is `parity_upstream::a_callers_forwarded_and_client_certificate_headers_never_reach_the_backend`
+
+#### Scenario: A trusted proxy's forwarded scheme is honoured
+
+- **GIVEN** a peer inside `TRUSTED_PROXY_CIDRS`
+- **WHEN** it sends a single `X-Forwarded-Proto` of `http` or `https`
+- **THEN** the origin SHALL read that scheme, and from any other peer the origin SHALL read the gateway's own
+- **AND** the pinning test is `parity_upstream::a_trusted_proxys_forwarded_proto_is_honoured_and_an_untrusted_callers_is_not`
+
+#### Scenario: A failed backend-token fetch is held for one second
+
+- **WHEN** a backend token fetch fails
+- **THEN** the gateway SHALL NOT ask the token endpoint again for one second, and each request in that second SHALL
+  read the same sentence as the failed fetch
+- **AND** the pinning test is `parity_upstream::a_token_endpoint_refusal_names_its_status_and_is_not_refetched_within_a_second`
+
+#### Scenario: A backend token is capped and must be one header value
+
+- **WHEN** a token endpoint's `expires_in` is larger than 86400 seconds
+- **THEN** the gateway SHALL cap the token's life at 86400 seconds
+- **AND** a token that is empty, contains whitespace, or is longer than 16 KiB SHALL be refused with the
+  `no access_token` sentence, because it cannot be carried as one header value
+- **AND** the pinning test is `backend_auth::grant_shape_tests::a_token_lives_at_most_a_day_and_must_be_one_header_value`
+
+#### Scenario: An event stream is never stored, and a body-carrying request is never answered from the cache
+
+- **WHEN** an answer has `Content-Type: text/event-stream`
+- **THEN** the gateway SHALL NOT store it in the response cache
+- **AND** a request that carries a body SHALL NOT be looked up in the cache, so the origin sees it
+- **AND** the pinning tests are `cache::event_stream_tests::an_event_stream_is_never_stored` and
+  `policies::a_get_that_carries_a_body_is_never_answered_from_the_cache`
+
+#### Scenario: A route's own JWT header is stripped when the unit does not forward it
+
+- **GIVEN** an `auth.jwt` unit that reads its token from a custom header and does not forward credentials
+- **WHEN** the request is forwarded
+- **THEN** the gateway SHALL remove that header, because it is the route's own credential
+- **AND** the reference gateway leaves a custom header in place; this difference is recorded here as the Rust rule
+  (`Authorization` itself follows the reference rule in `data-plane-gateway`)
+
 ### Requirement: Match the Bun gateway's observable contract for the access line, the poll report and the asset channel
 
 The Rust gateway SHALL write the same access line, poll report and asset requests as the Bun gateway,
@@ -1083,7 +1144,7 @@ stated here, so the parity sweep can tell a recorded difference from a defect.
 
 #### Scenario: Startup refuses what the Bun gateway accepted and misread
 
-- **GIVEN** `GATEWAY_CP_URL` unset, `DP_PORT` not a port number, `POLL_INTERVAL_SEC` not a positive integer, or a `TRUSTED_PROXY_CIDRS` entry that is not an IP prefix
+- **GIVEN** `GATEWAY_CP_URL` unset, `DP_PORT` not a port number, `POLL_INTERVAL_SEC` not a positive integer, a `TRUSTED_PROXY_CIDRS` entry that is not an IP prefix, or a `TRUSTED_PROXY_CLIENT_CERT_HEADERS` pair with no `=`, no value, or a header name another pair already uses (the Bun gateway skips the first two without a word and accepts the third)
 - **WHEN** the Rust gateway starts
 - **THEN** it SHALL exit with a message naming the variable, rather than polling a default such as `http://localhost:8080`, listening on a value it could not parse, or trusting a proxy network it cannot read
 - **AND** the Bun gateway's defaults for `DP_PORT` and `POLL_INTERVAL_SEC` (`8081`, `2`) SHALL NOT be applied by the Rust gateway; its Compose file sets `POLL_INTERVAL_SEC` to `5`, as `openspec/project.md` records
@@ -1099,6 +1160,27 @@ stated here, so the parity sweep can tell a recorded difference from a defect.
 - **GIVEN** the live access-log file has reached `accessLogMaxBytes` and a rename in the rotation fails
 - **WHEN** the next line is written
 - **THEN** the file SHALL be reopened and the line SHALL be written, as the Bun gateway does; the failure SHALL be reported as a sink error and SHALL NOT stop the lines being written
+
+#### Scenario: A sink failure is reported on powers of two only
+
+- **GIVEN** the access-log sink fails on every line, as a full disk does
+- **WHEN** its errors are reported on stderr
+- **THEN** the first, second, fourth, eighth ... error SHALL be printed, and the others SHALL only be counted into `accessLog.errors` on `/healthz`
+- **AND** this is hardening against a log flood; the Bun gateway prints every failed write, and the difference is deliberate
+
+#### Scenario: A 413 on the poll report sends less, and an accepted report restores the size
+
+- **GIVEN** the control plane answers a poll report with `413`
+- **WHEN** the next report is built
+- **THEN** the Rust gateway SHALL halve its report byte budget, never below 2 KiB, where the Bun gateway halves its window count; both send less, and the byte budget is the mechanism this runtime has
+- **AND** an accepted report SHALL restore the full budget, as the Bun gateway's `clearAccepted` resets its window batch
+
+#### Scenario: A retried success carries no error
+
+- **GIVEN** a backend attempt that fails and a retry that succeeds
+- **WHEN** the access line is written for the `2xx` answer
+- **THEN** `error` SHALL be absent or `null`, because the request did not fail
+- **AND** the Bun gateway keeps the first attempt's transport message in `error` on that line (`proxy.ts`, `logged.failure`, set in each failed attempt and never cleared); this is a deliberate difference
 
 #### Scenario: Gateway-only fields are additive
 

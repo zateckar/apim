@@ -704,6 +704,11 @@ impl Exchange {
             if let Value::Object(extra) = extra {
                 values.extend(extra);
             }
+            // A WebSocket session's closure reason under the key Bun's stream line uses (data-plane/src/stream.ts,
+            // `closeReason`, at 01bef54). `note` carries the same reason; this adds the key a reader of Bun's line expects.
+            if let Some(reason) = self.stream_note {
+                values.insert("closeReason".into(), json!(reason));
+            }
             if let Some(excerpt) = self.input.as_ref().and_then(|body| body.excerpt.get()) {
                 let (body, truncated) = excerpt.lock().unwrap().logged();
                 values.insert("requestBody".into(), json!(body));

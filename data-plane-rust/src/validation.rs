@@ -121,6 +121,20 @@ pub fn soap_element(
     }
 }
 
+/// Whether the prefix holds any start tag at all. Bun's `scanEnvelope` throws `no SOAP Envelope found in the
+/// scanned prefix` when the prefix ends before the root (shared/xml.ts), which is not the same refusal as a
+/// prefix that has an envelope but no body child (`no operation element was found`, pipeline/operation.ts).
+pub fn envelope_started(bytes: &[u8]) -> bool {
+    let mut reader = NsReader::from_reader(bytes);
+    loop {
+        match reader.read_resolved_event() {
+            Ok((_, Event::Start(_) | Event::Empty(_))) => return true,
+            Ok((_, Event::Eof)) | Err(_) => return false,
+            Ok(_) => (),
+        }
+    }
+}
+
 pub enum Validation {
     Json {
         rule: Json,

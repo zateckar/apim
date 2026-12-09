@@ -853,6 +853,9 @@ pub struct Route {
 /// The two ceilings a body is refused under, worded as Bun words them (`pipeline/inbound.ts`, step 3).
 pub const CAP_OWNER_GATEWAY: &str = "this gateway's ceiling";
 pub const CAP_OWNER_ROUTE: &str = "this route's validate.always ceiling";
+/// A SOAP route's cap is `limits.xml.maxBytes` when that is the smallest of the three ceilings (see the SOAP clamp
+/// where the cap is built). Named, so a caller is not told that the gateway's own ceiling refused it.
+pub const CAP_OWNER_XML: &str = "this API's limits.xml.maxBytes";
 
 pub struct RouteRules {
     pub resource_id: String,
@@ -1683,7 +1686,16 @@ impl WireRoute {
             request: pre.request,
             response: pre.response,
             cap: pre.cap,
-            cap_owner: if pre.policy.always.max_body_bytes < doc.settings.max_body_bytes {
+            cap_owner: if self.kind == "soap"
+                && doc.limits.xml.max_bytes
+                    < pre
+                        .policy
+                        .always
+                        .max_body_bytes
+                        .min(doc.settings.max_body_bytes)
+            {
+                CAP_OWNER_XML
+            } else if pre.policy.always.max_body_bytes < doc.settings.max_body_bytes {
                 CAP_OWNER_ROUTE
             } else {
                 CAP_OWNER_GATEWAY

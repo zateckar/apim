@@ -433,20 +433,27 @@ async fn a_backend_that_cannot_be_reached_writes_the_reason_and_the_gateway_sent
     let line = lines_once(&path, 1).await.remove(0);
     assert_eq!(line["outcome"], "backend-unreachable");
     let error = line["error"].as_str().unwrap();
-    // The name and the message of the failure, which end the investigation and are not the caller's data.
+    // The message of the failure, which ends the investigation and is not the caller's data.
     assert!(error.len() > 10, "{error}");
-    // A 5xx the gateway wrote carries its own sentence in the body field, which is the same reason without the
-    // backend origin that `error` appends (Bun: the origin is in the line's `error`, not the response body).
+    // A 5xx the gateway wrote carries its own sentence in the body field (proxy.ts: `could not reach the
+    // backend: <message>`), and the line's `error` is the message alone, then the backend origin (proxy.ts,
+    // `logged.failure`). Bun's body and `error` therefore differ by the sentence's prefix and by the origin.
     let body = line["responseBody"].as_str().unwrap();
-    assert!(error.starts_with(body), "{body} / {error}");
+    let message = body
+        .strip_prefix("could not reach the backend: ")
+        .unwrap_or_else(|| panic!("{body}"));
+    assert!(error.starts_with(message), "{body} / {error}");
     assert!(!body.contains("(backend "), "{body}");
+    assert!(
+        error.ends_with(&format!("(backend {FIXTURE_DEAD})")),
+        "{error}"
+    );
     assert_eq!(line["responseBodyTruncated"], false);
 }
 
-/// The Bun gateway appends the backend origin to the reason, so the line says which backend failed.
-/// Rust's line does not: `error` is the error chain alone (the `transport_reason(exchange::error_text(
-/// &error))` call in `main.rs`), though `exchange::error_text` documents the origin as appended by its
-/// caller. Bun: `test/accesslog.test.ts` ("a failure below HTTP") asserts the origin is in `error`.
+/// The Bun gateway appends the backend origin to the reason, so the line says which backend failed, and
+/// Rust's does too (`exchange::Transport`, `transport_failed`). Bun: `data-plane/src/pipeline/proxy.ts`,
+/// `logged.failure`, where the origin is the last thing written.
 #[tokio::test]
 async fn the_unreachable_line_names_the_backend_origin_that_failed() {
     let (plane, _backend, path) = logged("unreachable-origin", &[ACCESSLOG]).await;

@@ -1551,12 +1551,12 @@ impl Gateway {
                 }
             };
             let op = rules.soap_operation(&element);
-            let declared = match declared_soap_action(version, request.headers()) {
-                Ok(action) => action,
-                Err(()) => return errors.problem(Status::BAD_REQUEST, "Invalid SOAP action"),
-            };
+            // Bun reads the declaration with `headers.get`, which joins repeated values, and compares it as
+            // text (shared/soap.ts, `actionAgrees`). A repeated header is therefore a disagreement, not a
+            // separate refusal of its own.
+            let declared = declared_soap_action(version, request.headers());
             // An element the contract does not declare is named as Bun names it (operation.ts); an action
-            // that disagrees with a declared element is the SOAP mismatch.
+            // that disagrees with a declared element is the SOAP mismatch, worded as Bun words it.
             let Some(op) = op else {
                 observed.outcome("soap-mismatch");
                 return errors.problem(
@@ -1564,10 +1564,18 @@ impl Gateway {
                     &format!("the envelope body element {element} is not an operation of this API"),
                 );
             };
-            if declared != op.action.as_deref().unwrap_or_default() {
+            // Set before the refusal, as Bun sets `ex.operation` before it denies (operation.ts), so the line
+            // names the operation whose declaration disagreed.
+            observed.operation(&op.id);
+            let bound = op.action.as_deref().unwrap_or_default();
+            if declared != bound {
+                observed.outcome("soap-mismatch");
                 return errors.problem(
                     Status::BAD_REQUEST,
-                    "SOAPAction and Body do not match an operation",
+                    &format!(
+                        "the declared action \"{declared}\" disagrees with the body, which is {} (action \"{bound}\")",
+                        op.id
+                    ),
                 );
             }
             Some(op)
@@ -2346,7 +2354,7 @@ impl Gateway {
                 observed.failure(cause.label());
                 self.failures[cause as usize].fetch_add(1, Relaxed);
                 if matches!(cause, Failure::Timeout) {
-                    return timed_out(&errors, observed, op.timeout);
+                    return timed_out_or_body(&errors, observed, op.timeout);
                 }
                 if matches!(cause, Failure::Pool) {
                     observed.outcome("pool-open");
@@ -2380,28 +2388,53 @@ impl Gateway {
                         &too_large_while_streaming(rules.cap),
                     );
                 }
+                // A blocking response the instance cannot reserve room for. The 503 is the Rust gateway's, recorded in
+                // rust-gateway-qualification ("Blocking validation runs out of its shared buffering budget"), where Bun
+                // answers 502 (response.ts). The sentence is Bun's: the status is the recorded difference, the words are not.
                 if matches!(cause, Failure::Budget) {
                     observed.outcome("validate-budget");
                     return errors.problem(
                         Status::SERVICE_UNAVAILABLE,
-                        "Gateway validation buffer limit",
+                        "this gateway is at its blocking-validation buffer ceiling, so the response could not be \
+                         validated and is refused rather than passed through unchecked",
+                    );
+                }
+                if matches!(cause, Failure::Buffer) {
+                    observed.outcome("validate-budget");
+                    return errors.problem(
+                        Status::BAD_GATEWAY,
+                        &format!(
+                            "the backend's response is larger than {} bytes, so it could not be validated",
+                            rules.cap
+                        ),
                     );
                 }
                 if matches!(cause, Failure::Validation) {
                     observed.outcome("validation-rejected");
                     return errors.validation(Status::BAD_GATEWAY, response_issues);
                 }
-                // Bun's words for a transport failure: the reason the transport gave, when there is one.
-                let detail = observed.transport_text().map_or_else(
-                    || "could not reach the backend".to_owned(),
-                    |reason| format!("could not reach the backend: {reason}"),
-                );
+                // A body that failed after the backend answered is the response's failure, which Bun words
+                // as `failedBody` does (response.ts): the body ended before it was complete.
+                if observed.backend_answered() && matches!(cause, Failure::Body | Failure::Encoding)
+                {
+                    observed.outcome("upstream-error");
+                    return errors.problem(
+                        Status::BAD_GATEWAY,
+                        "the backend's response body ended before it was complete",
+                    );
+                }
+                // Bun's words for a transport failure (proxy.ts): the sentence the exchange holds, which names the
+                // transport's own message and nothing beneath it.
+                let detail = observed
+                    .transport_text()
+                    .unwrap_or("could not reach the backend")
+                    .to_owned();
                 errors.detail_with(Status::BAD_GATEWAY, &detail, observed.backend_extra())
             }
             Err(_) => {
                 observed.failure(Failure::Timeout.label());
                 self.failures[Failure::Timeout as usize].fetch_add(1, Relaxed);
-                timed_out(&errors, observed, op.timeout)
+                timed_out_or_body(&errors, observed, op.timeout)
             }
         }
     }
@@ -2516,8 +2549,8 @@ impl Gateway {
         last
     }
 
-    /// One attempt at one origin. The transport error, in words, goes to the exchange so the
-    /// access line can say why the backend failed (`error` on the line, `exchange::error_text`).
+    /// One attempt at one origin. The transport error goes to the exchange in Bun's two words, so the 502
+    /// says it could not reach the backend and the access line can say why (`exchange::Transport`).
     async fn send_upstream(
         &self,
         rules: &RouteRules,
@@ -2533,13 +2566,13 @@ impl Gateway {
                 .ok_or(Failure::Transport)?
                 .request(request, &mut detail)
                 .await;
-            if let Some(text) = detail {
-                observed.transport_failed(text, &uri);
+            if let Some(transport) = detail {
+                observed.transport_failed(transport, &uri);
             }
             return result;
         }
         self.client.request(request).await.map_err(|error| {
-            observed.transport_failed(exchange::error_text(&error), &uri);
+            observed.transport_failed(exchange::Transport::of(&error), &uri);
             Failure::Transport
         })
     }
@@ -3301,54 +3334,80 @@ fn timed_out(errors: &rpc::Errors<'_>, observed: &Exchange, after: Duration) -> 
     )
 }
 
-fn declared_soap_action(version: SoapVersion, headers: &HeaderMap) -> Result<&str, ()> {
+/// The answer to a deadline that passed. Before the backend answered, it is the attempt's: the 504 names
+/// its budget (proxy.ts). After it, the time ran out on the response body, which Bun answers as its
+/// `failedBody` does (response.ts): a 504 with no backend field, and a sentence about the body.
+fn timed_out_or_body(
+    errors: &rpc::Errors<'_>,
+    observed: &mut Exchange,
+    after: Duration,
+) -> Response<Body> {
+    if observed.backend_answered() {
+        observed.outcome("backend-timeout");
+        return errors.problem(
+            Status::GATEWAY_TIMEOUT,
+            "the backend response body exceeded the deadline",
+        );
+    }
+    timed_out(errors, observed, after)
+}
+
+/// The action a request declares, as Bun reads it (`shared/soap.ts`, `declaredAction`): SOAP 1.1 takes the
+/// SOAPAction header with its quotes taken off, SOAP 1.2 the `action` parameter of the media type. A
+/// repeated header is read joined by ", " as `Headers.get` reads it, and a value that is not text is read
+/// lossily, so it can only disagree with a binding. An absent declaration is the empty string, which is
+/// what `actionAgrees` compares it as.
+fn declared_soap_action(version: SoapVersion, headers: &HeaderMap) -> String {
     let name = match version {
         SoapVersion::V11 => HeaderName::from_static("soapaction"),
         SoapVersion::V12 => header::CONTENT_TYPE,
     };
-    let mut values = headers.get_all(name).iter();
-    let raw = values
-        .next()
-        .map(HeaderValue::to_str)
-        .transpose()
-        .map_err(|_| ())?
-        .unwrap_or_default();
-    if values.next().is_some() {
-        return Err(());
-    }
+    let raw = headers
+        .get_all(name)
+        .iter()
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+        .collect::<Vec<_>>()
+        .join(", ");
     if version == SoapVersion::V11 {
         let value = raw.trim();
-        return Ok(value
+        let unquoted = value
             .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .unwrap_or(value));
+            .and_then(|inner| inner.strip_suffix('"'))
+            .filter(|_| value.len() >= 2);
+        return unquoted.unwrap_or(value).to_owned();
     }
-    let Some((_, mut parameters)) = raw.split_once(';') else {
-        return Ok("");
-    };
-    let mut action = None;
-    while let Some((key, value)) = parameters.split_once('=') {
-        let value = value.trim_start();
-        let (value, rest) = if let Some(quoted) = value.strip_prefix('"') {
-            let (value, rest) = quoted.split_once('"').ok_or(())?;
-            let rest = rest.trim_start();
-            (
-                value,
-                if rest.is_empty() {
-                    ""
-                } else {
-                    rest.strip_prefix(';').ok_or(())?
-                },
-            )
-        } else {
-            value.split_once(';').unwrap_or((value, ""))
+    media_type_action(&raw).unwrap_or_default()
+}
+
+/// The `action` parameter of a media type, found as Bun's expression finds it
+/// (`/;\s*action\s*=\s*("([^"]*)"|([^;]*))/i`, `shared/soap.ts`): the first `;` after which the parameter
+/// name, `=` and their whitespace stand, then a quoted value closed by the next quote, or else everything
+/// up to the next `;`. The value is trimmed, as Bun trims it. A quote that never closes is therefore part of
+/// an unquoted value, which is what Bun does with it.
+fn media_type_action(media: &str) -> Option<String> {
+    let is_space = |c: char| c.is_whitespace();
+    for (index, _) in media.match_indices(';') {
+        let rest = media[index + 1..].trim_start_matches(is_space);
+        let Some(rest) = rest
+            .get(..6)
+            .filter(|name| name.eq_ignore_ascii_case("action"))
+            .map(|_| &rest[6..])
+        else {
+            continue;
         };
-        if key.trim().eq_ignore_ascii_case("action") && action.replace(value.trim()).is_some() {
-            return Err(());
+        let Some(rest) = rest.trim_start_matches(is_space).strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start_matches(is_space);
+        if let Some(quoted) = rest.strip_prefix('"')
+            && let Some(close) = quoted.find('"')
+        {
+            return Some(quoted[..close].trim().to_owned());
         }
-        parameters = rest;
+        let end = rest.find(';').unwrap_or(rest.len());
+        return Some(rest[..end].trim().to_owned());
     }
-    Ok(action.unwrap_or_default())
+    None
 }
 
 fn soap_fault(

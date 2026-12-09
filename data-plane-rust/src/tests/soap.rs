@@ -150,29 +150,29 @@ fn soapaction_is_read_from_the_header_quoted_or_not_in_1_1_and_from_the_media_ty
             SoapVersion::V11,
             &header_map(&[("soapaction", r#""urn:a""#)])
         ),
-        Ok("urn:a")
+        "urn:a"
     );
     assert_eq!(
         declared_soap_action(SoapVersion::V11, &header_map(&[("soapaction", "urn:a")])),
-        Ok("urn:a")
+        "urn:a"
     );
     assert_eq!(
         declared_soap_action(SoapVersion::V11, &HeaderMap::new()),
-        Ok("")
+        ""
     );
     assert_eq!(
         declared_soap_action(
             SoapVersion::V12,
             &header_map(&[("content-type", r#"application/soap+xml; action="urn:a""#)])
         ),
-        Ok("urn:a")
+        "urn:a"
     );
     assert_eq!(
         declared_soap_action(
             SoapVersion::V12,
             &header_map(&[("content-type", "application/soap+xml")])
         ),
-        Ok("")
+        ""
     );
 }
 
@@ -259,9 +259,13 @@ async fn an_action_that_disagrees_with_the_body_is_400_before_the_backend_is_rea
     )
     .await;
     assert_eq!(answer.status, Status::BAD_REQUEST);
-    let text = String::from_utf8_lossy(&answer.body);
+    // The fault escapes its reason as XML, so the quotes in Bun's sentence arrive as entities.
+    let text = String::from_utf8_lossy(&answer.body).replace("&quot;", "\"");
     assert!(
-        text.contains("Fault") && text.contains("do not match an operation"),
+        text.contains("Fault")
+            && text.contains(
+                r#"the declared action "urn:apim:petstore:AddPet" disagrees with the body, which is GetPet (action "urn:apim:petstore:GetPet")"#
+            ),
         "{text}"
     );
     assert!(backend.requests().is_empty());

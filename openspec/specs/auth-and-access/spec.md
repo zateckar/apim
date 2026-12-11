@@ -30,6 +30,9 @@ default.
   one focused
 - AND when `oidc` is configured, its button SHALL be labelled `OIDC_DISPLAY_NAME`, so a deployment
   can say "Škoda ID" rather than "Single sign-on"
+- AND the screen SHALL be the predecessor's sign-in card: the Škoda wordmark on the brand band, then
+  *Integration Portal* and "Log in with Škoda Auto supported authentication methods" above the
+  methods — or *Sign in again* when a session ended
 
 #### Scenario: The development bypass is configured beside a real directory
 

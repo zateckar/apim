@@ -166,9 +166,9 @@ export function Portal({ session: s, path }: { session: Session; path: string })
       {navOpen && <button className="nav-backdrop" aria-label="Close navigation" onClick={() => { setNavOpen(false); menuButton.current?.focus(); }} />}
       <aside className="sidebar" id="portal-navigation" ref={sidebar}>
         <div className="brand">
-          <div className="logo">
-            <I.Api size={22} />
-          </div>
+          {/* The predecessor's mark, from `ui/public`, which `.sidebar .brand .logo` is drawn for:
+              the round 32px PNG on the brand band (brand.css). */}
+          <img className="logo" src="/SkodaLogo.png" alt="" aria-hidden="true" />
           <div className="name">Integration Portal</div>
         </div>
         <ApplicationPicker
@@ -196,12 +196,18 @@ export function Portal({ session: s, path }: { session: Session; path: string })
           {/* The name is the way to your account, as it is in every other product; the sidebar
               entry that used to sit above it was the same link twice. "Member", not "Developer":
               membership of an application is what the authorization rule actually turns on. */}
+          {/* The predecessor's three lines — name, the directory's username with the ADMIN marker,
+              and the email — so a person on a shared screen can see which account is signed in. */}
           <Link to="/account" className="info" ariaLabel={`Your account — ${s.user.name}`}>
-            <strong>{s.user.name}</strong>
-            <small>{s.user.isAdmin ? "Administrator" : "Member"}</small>
+            <span className="n" title={s.user.name}>{s.user.name}</span>
+            <span className="u" title={s.user.username ?? s.user.id}>
+              {s.user.username ?? s.user.id}
+              {s.user.isAdmin ? <span className="user-admin">ADMIN</span> : <span className="sr-only"> · Member</span>}
+            </span>
+            {s.user.email && <span className="e" title={s.user.email}>{s.user.email}</span>}
           </Link>
           <button
-            className="btn sm"
+            className="btn logout"
             disabled={signout.busy}
             onClick={() =>
               void signout.run(async () => {
@@ -211,7 +217,7 @@ export function Portal({ session: s, path }: { session: Session; path: string })
               })
             }
           >
-            Sign out
+            <I.Logout size={14} /> <span>Log out</span>
           </button>
         </div>
         <Notice kind="error">{signout.error}</Notice>

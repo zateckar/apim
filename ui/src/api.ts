@@ -1261,6 +1261,8 @@ export interface LogPage {
   /** The index caps how deep it will count; past the cap `total` is a floor rather than a count. */
   totalIsLowerBound: boolean;
   simulated: boolean;
+  /** Some shards of the index failed inside a 200; the rows are what the healthy ones held. */
+  partial: string | null;
   provider: "elk" | "mock";
   window: LogWindow;
   nextCursor: string | null;
@@ -1273,6 +1275,7 @@ export interface LogHistogram {
   buckets: HistogramBucket[];
   intervalSec: number;
   simulated: boolean;
+  partial: string | null;
   provider: "elk" | "mock";
   window: LogWindow;
 }

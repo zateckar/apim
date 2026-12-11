@@ -8,6 +8,7 @@ import {
   assertAuthConfig,
   assertGatewayUrlsAllowed,
   assertIssuerAllowed,
+  assertLeanIxUrlAllowed,
   assertLogsUrlAllowed,
   loadConfig,
   type CpConfig,
@@ -268,6 +269,7 @@ if (import.meta.main) {
   await assertGatewayUrlsAllowed(config);
   await assertIssuerAllowed(config);
   await assertLogsUrlAllowed(config);
+  await assertLeanIxUrlAllowed(config);
   const app = createApp(config);
   await ensureBootstrapAdmin(app);
   const server = startServer(app);

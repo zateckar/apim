@@ -186,6 +186,6 @@ describe("the sidebar, as the table describes it", () => {
   });
 
   test("a member is offered no Administration group at all", () => {
-    expect(navigation(false).map((group) => group.title)).not.toContain("Administration");
+    expect(navigation(false).map((group) => group.title)).not.toContain("Admin");
   });
 });

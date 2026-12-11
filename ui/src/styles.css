@@ -127,7 +127,7 @@ tbody tr:last-child td { border-bottom: none; }
 .login { max-width: 420px; margin: 12vh auto; }
 .login .card-head { padding: 20px 26px; }
 .login .card-body { padding: 26px; }
-.login button { width: 100%; margin-top: 8px; text-align: left; }
+.login button, .signin-body button { width: 100%; margin-top: 8px; text-align: left; }
 
 .unit { border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; margin-bottom: 12px; }
 .unit.attached { border-color: #b9e0ab; background: #fcfefb; }
@@ -542,8 +542,8 @@ abbr.term {
 
 /* A full-width control. `.block` is already a dashboard section, so this is not that. */
 .wide { width: 100%; display: block; text-align: center; }
-.login form .wide { margin-top: 12px; }
-.login .field { min-width: 0; }
+.login form .wide, .signin-body form .wide { margin-top: 12px; }
+.login .field, .signin-body .field { min-width: 0; }
 
 /* `/auth/login` is a real link, because it navigates to another origin. It should not look like
    one control on the sign-in screen and a different one everywhere else. */

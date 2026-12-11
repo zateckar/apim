@@ -31,7 +31,8 @@ export const NAV_GROUPS: ReadonlyArray<{ group: NavGroup; title: string | null }
   { group: "API", title: "API" },
   { group: "Kafka", title: "Kafka" },
   { group: "Global", title: "Global" },
-  { group: "Administration", title: "Administration" },
+  // "Admin", the predecessor's heading for the same group; the id stays the descriptive word.
+  { group: "Administration", title: "Admin" },
 ];
 
 export interface RouteDef {

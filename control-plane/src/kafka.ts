@@ -1008,6 +1008,16 @@ export function registerKafkaRoutes(router: Router) {
       throw conflict(
         `${repeated.map((op) => op.toUpperCase()).join(", ")} for this principal is already requested or granted`,
       );
+    // The companions come with what needs them, whoever is asking (kafka-workspace, "Read and Write
+    // bring their companions"): DESCRIBE with READ or WRITE, DELETE with WRITE — as the predecessor's
+    // `planConsumeGrants` added them on the server. Only the wizard added them here, so a client of
+    // the API got a READ without the DESCRIBE a consumer's metadata request needs. One this
+    // principal already holds is not asked for twice.
+    const companions = [
+      ...(operations.includes("read") || operations.includes("write") ? ["describe"] : []),
+      ...(operations.includes("write") ? ["delete"] : []),
+    ].filter((op) => !operations.includes(op) && !held.includes(op));
+    operations.push(...companions);
     const application = ctx.app.db
       .query<{ name: string }, [string]>("SELECT name FROM application WHERE id = ?")
       .get(body.applicationId!);

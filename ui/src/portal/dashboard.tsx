@@ -16,6 +16,7 @@ import {
 } from "../components";
 import * as I from "./icons";
 import { formatDuration } from "../lib/datetime";
+import { addressOf, ROUTES } from "../lib/routes";
 
 /**
  * The application dashboard: what my application publishes, how it is being called, and what
@@ -108,6 +109,19 @@ export function Dashboard({
     (s.user.isAdmin ? (d?.platform.attentionTruncated ?? 0) : 0);
   return (
     <>
+      {/* The predecessor's greeting and Refresh. The `<h1>` is the shell's, so the greeting is the
+          line under it rather than a second heading. */}
+      <div className="page-toolbar dash-greeting">
+        <p>
+          <strong>{greetingFor(new Date(), s.user)}</strong>{" "}
+          <span className="muted">
+            — here's what's happening across {s.applicationName(s.application)} in {env}.
+          </span>
+        </p>
+        <button className="btn sm" onClick={data.reload} disabled={data.loading}>
+          <I.Refresh /> Refresh
+        </button>
+      </div>
       <Notice kind="error">
         {data.error && (
           <>
@@ -212,6 +226,8 @@ export function Dashboard({
         />
       </div>
 
+      <QuickActions applicationId={s.application} />
+
       <Panel title="Traffic by API">
         {!d ? (
           !data.error && <Skeleton rows={4} />
@@ -292,6 +308,80 @@ export function Dashboard({
         {operationsLoading ? <Skeleton rows={3} /> : <OperationList items={operations.slice(0, 8)} />}
       </Panel>
     </>
+  );
+}
+
+/** Words that mark an account rather than name a person: `ext.jan.novak@…`, `svc-…`. */
+const NON_NAME = new Set(["ext", "extern", "external", "admin", "svc", "service"]);
+
+/**
+ * "Good afternoon, Jana", as the predecessor greeted: the first real word of the email's local part
+ * (`firstname.lastname@`, skipping markers like `ext.` and numbers), else of the display name, else
+ * the username — and "there" when none of them yields one.
+ */
+export function greetingFor(now: Date, user: { name?: string; email?: string | null; username?: string }): string {
+  const hour = now.getHours();
+  const part = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
+  const first = (tokens: string[]) =>
+    tokens.map((t) => t.trim()).find((t) => t.length > 1 && !NON_NAME.has(t.toLowerCase()) && !/^\d+$/.test(t));
+  const raw =
+    (user.email ? first((user.email.split("@")[0] ?? "").split(/[._-]/)) : undefined) ??
+    first((user.name ?? "").split(/[\s.,]+/)) ??
+    user.username ??
+    "there";
+  const name = raw === "there" ? raw : raw.charAt(0).toUpperCase() + raw.slice(1).toLowerCase();
+  return `${part}, ${name}`;
+}
+
+/** Where to start, grouped as the predecessor grouped it: the whole estate, APIs, Kafka. */
+function QuickActions({ applicationId }: { applicationId: string }) {
+  // Through the route table, so an address moved there moves here (ui/test/screens.test.ts).
+  const href = (id: string) => addressOf(ROUTES.find((route) => route.id === id)!, applicationId);
+  const groups = [
+    {
+      label: "Global",
+      actions: [
+        { icon: I.Search, title: "Browse the Catalog", sub: "Every API and topic across the platform", to: href("catalog") },
+        { icon: I.Activity, title: "Check health", sub: "Gateway uptime and incidents", to: href("fleet") },
+      ],
+    },
+    {
+      label: "APIs",
+      actions: [
+        { icon: I.Upload, title: "Publish API", sub: "OpenAPI, SOAP, MCP or A2A", to: href("publish") },
+        // A subscription is to a product, chosen in the Catalog (api-subscription-management).
+        { icon: I.Key, title: "Subscribe to API", sub: "Find a product and request access", to: href("catalog") },
+      ],
+    },
+    {
+      label: "Kafka",
+      actions: [
+        { icon: I.Upload, title: "Publish topic", sub: "Create a new Kafka topic", to: href("kafka-create") },
+        { icon: I.Kafka, title: "Subscribe to topic", sub: "Request access to a published topic", to: href("kafka") },
+      ],
+    },
+  ];
+  return (
+    <Panel title="Quick actions">
+      <div className="qa-groups">
+        {groups.map((group) => (
+          <div key={group.label} className="qa-group">
+            <div className="qa-group-label">{group.label}</div>
+            <div className="qa-group-actions">
+              {group.actions.map((action) => (
+                <Link key={action.title} className="quick-action" to={action.to}>
+                  <span className="qa-ic" aria-hidden="true"><action.icon size={16} /></span>
+                  <span className="qa-text">
+                    <span className="qa-title">{action.title}</span>
+                    <span className="qa-sub">{action.sub}</span>
+                  </span>
+                </Link>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </Panel>
   );
 }
 

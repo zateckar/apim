@@ -236,13 +236,15 @@ describe("a stage with a real broker", () => {
         { resource_type: "GROUP", resource_name: read!.groupId!, principal, operation: "READ" },
         { resource_type: "TOPIC", resource_name: name, principal, operation: "WRITE" },
         { resource_type: "TOPIC", resource_name: name, principal, operation: "DESCRIBE" },
+        // DELETE comes with WRITE on the server, though the request did not name it.
+        { resource_type: "TOPIC", resource_name: name, principal, operation: "DELETE" },
         { resource_type: "CLUSTER", resource_name: "kafka-cluster", principal, operation: "DESCRIBE" },
       ]),
     );
-    expect(broker.acls).toHaveLength(5);
+    expect(broker.acls).toHaveLength(6);
     expect(read!.groupId).toMatch(new RegExp(`^${name}-cg-[0-9a-f]{8}$`));
 
-    // Dropping WRITE keeps READ, on the broker as in the rows.
+    // Dropping WRITE keeps READ, on the broker as in the rows; its DELETE goes with it.
     expect((await cp.call("DELETE", `/api/kafka/access/${write!.id}`, { cookie: pavel })).status).toBe(200);
     expect(stateOf("kafka_access", write!.id)).toBe("revoking");
     await runKafkaBroker(cp.app);

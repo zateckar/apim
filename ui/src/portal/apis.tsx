@@ -712,16 +712,19 @@ function editPermission(d: any): Permission {
     : { enabled: false, reason: d.resource.editReason ?? "Only the owning application may change this." };
 }
 
-/** The workspace's panels, in reading order. Also the allowlist an asked-for tab is checked against. */
+/**
+ * The workspace's panels, in reading order. Also the allowlist an asked-for tab is checked against.
+ * The predecessor's order (api-edit-properties), with revisions beside history.
+ */
 const EDITOR_TABS = [
   "definition",
   "properties",
-  "policies",
-  "subscriptions",
-  "playground",
   "logs",
+  "subscriptions",
+  "policies",
   "revisions",
   "history",
+  "playground",
 ];
 
 /**

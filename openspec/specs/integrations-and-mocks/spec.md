@@ -137,6 +137,16 @@ durable outbox. Plus the rule that a simulated result is always labelled as one.
 - AND the reason SHALL be that one estate can have a real TEST cluster while PROD is still to come,
   and the local stack keeps the simulated one
 
+#### Scenario: LeanIX is real when the pathfinder API is configured
+
+- GIVEN `LEANIX_PROVIDER=leanix`
+- WHEN `leanix` events are swept
+- THEN the simulated runner SHALL leave them to the LeanIX runner (`leanix-integration`, "Read the
+  real pathfinder API when it is configured"), which delivers them through the same outbox with
+  `simulated: false` on each result
+- AND `GET /api/integrations` SHALL report LeanIX with the mode `pathfinder`, not simulated, naming
+  the base it reads
+
 #### Scenario: A record reaches the simulated Kafka REST Proxy
 
 - GIVEN the local stack's `kafka-rest` upstream (`tools/kafka-rest/server.ts`, port 9087, cluster

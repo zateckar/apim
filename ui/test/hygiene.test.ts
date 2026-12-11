@@ -139,12 +139,13 @@ describe("interaction hygiene", () => {
    *
    * `card` is matched as a whole class token rather than a word, so `kpi-card`, `policy-card`,
    * `discover-card` and `health-env-card` — which are their own components, not sections — do not
-   * trip it.
+   * trip it. `banner` likewise, so the sign-in card's `signin-banner` — the brand band carrying the
+   * wordmark, shared with the predecessor — is not taken for the notice banner.
    */
   const ONE_VOCABULARY = [
     { pattern: /className="[^"]*\bempty\b/g, use: "<EmptyState title detail action>" },
     { pattern: /className="[^"]*\bnotice\b/g, use: "<Notice kind>" },
-    { pattern: /className="[^"]*\bbanner\b/g, use: "<Notice kind>" },
+    { pattern: /className="(?:[^"]*\s)?banner(?:\s[^"]*)?"/g, use: "<Notice kind>" },
     { pattern: /className="(?:[^"]*\s)?card(?:-head|-body)?(?:\s[^"]*)?"/g, use: "<Panel title>" },
   ];
 

@@ -246,12 +246,13 @@ The rule SHALL be enforced structurally rather than by review.
 
 - GIVEN a signed-in user
 - WHEN the sidebar renders
-- THEN it SHALL show the brand, the application picker, then an untitled group of the application's
+- THEN it SHALL show the brand — the predecessor's round Škoda logo (`/SkodaLogo.png`) and the
+  words *Integration Portal* — the application picker, then an untitled group of the application's
   own record (Dashboard · Mail · Activity), then these groups in order:
   **API** (APIs · MCP Servers · A2A Agents · Products · Subscriptions · Approvals · Credentials),
   **Kafka** (Kafka Topics · Kafka REST Proxy),
   **Global** (Catalog · Health Status · How this works)
-- AND **Administration** (External systems · Gateways · Gateway settings · Applications · People ·
+- AND **Admin** — the predecessor's heading — (External systems · Gateways · Gateway settings · Applications · People ·
   Telemetry · Global policy · Trust · Audit) SHALL be shown only to an administrator
 - AND there SHALL be no catch-all group: an "Other" group was where a screen went when nobody had
   decided where it belonged, and every screen in it has a home
@@ -275,8 +276,9 @@ The rule SHALL be enforced structurally rather than by review.
 
 - GIVEN a signed-in user
 - WHEN the sidebar footer renders
-- THEN it SHALL show their display name, the word *Administrator* or *Member*, and a sign-out
-  button
+- THEN it SHALL show, as the predecessor did, their display name; their directory username with an
+  *ADMIN* marker for an administrator (a member's line carries *Member* for a screen reader); their
+  email when the directory has one; and a *Log out* button with its icon
 - AND the name SHALL be the link to *Your account*, which SHALL have no sidebar entry of its own —
   an entry beside the name was the same link twice
 - AND the word SHALL be *Member* rather than *Developer*, because membership of an application is

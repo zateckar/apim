@@ -107,8 +107,12 @@ export function Subscriptions({
     ),
     w = useAction();
   const [keyId, setKeyId] = useState<string | null>(null),
-    [withdraw, setWithdraw] = useState<any>(null);
-  const rows = (data.data?.items ?? []).filter(
+    [withdraw, setWithdraw] = useState<any>(null),
+    // The predecessor's search ("API or subscription id…") and state filter. The environment is the
+    // shell's own switcher here, so it is not asked a second time.
+    [search, setSearch] = useState(""),
+    [stateFilter, setStateFilter] = useState("");
+  const all = (data.data?.items ?? []).filter(
     (r) =>
       r.environment === s.environment &&
       (resourceId
@@ -119,6 +123,13 @@ export function Subscriptions({
           )
         : r.applicationId === s.application),
   );
+  const term = search.trim().toLowerCase();
+  const rows = all.filter(
+    (r) =>
+      (!stateFilter || r.state === stateFilter) &&
+      (!term || [productName(products, r), r.id, r.purpose ?? ""].join(" ").toLowerCase().includes(term)),
+  );
+  const states = [...new Set(all.map((r) => r.state as Parameters<typeof subscriptionChip>[0]))].sort();
   const keyRow = rows.find((r) => r.id === keyId);
   if (data.error || products.error) return <Notice kind="error">{data.error ?? products.error}</Notice>;
   if (!data.data || !products.data) return <Skeleton rows={4} />;
@@ -129,12 +140,16 @@ export function Subscriptions({
     // was the empty state's own warning going unheeded by the populated case.
     <Panel
       className="subscription-list"
-      title={`${rows.length} in ${envLabel(s.environment)}`}
+      title={
+        rows.length === all.length
+          ? `${rows.length} in ${envLabel(s.environment)}`
+          : `${rows.length} of ${all.length} in ${envLabel(s.environment)}`
+      }
       // Only when there is a list to head. An empty list is an `EmptyState`, and an empty state
       // carries the action by the house rule — so offering it here as well put two controls doing
       // one thing on the same screen, one of them three centimetres above the other.
       actions={
-        rows.length === 0 ? undefined : resourceId ? (
+        all.length === 0 ? undefined : resourceId ? (
           // On an API's own workspace the question is never "which API" — it is already open — so
           // the answer to "how do I get a key for this" should not be a trip to the catalogue and
           // a search for the thing you are looking at. Owning an API is not the same as being one
@@ -151,7 +166,52 @@ export function Subscriptions({
         )
       }
     >
-      {rows.length ? (
+      {!resourceId && all.length > 0 && (
+        <>
+          {/* The predecessor's "How to use your subscription key", for the consumer this screen is
+              for. The header is the API's own subscription-key unit, `X-Api-Key` unless its owner
+              chose another, so the exact call is the catalog listing's to show. */}
+          <details className="subscription-key-help">
+            <summary>How to use your subscription key</summary>
+            <p className="muted small">
+              Send the subscription's primary key with every call, in the header the API asks for —{" "}
+              <code>X-Api-Key</code> unless its owner chose another. The API's page in the Catalog shows
+              its exact call. Keys work only in {envLabel(s.environment)}; rotate the secondary first,
+              move your callers to it, then rotate the primary.
+            </p>
+            <pre className="pre">{`curl https://<gateway-host>/<api-base-path>/... \\\n  -H 'X-Api-Key: $SUBSCRIPTION_KEY'`}</pre>
+          </details>
+          <div className="page-toolbar subscription-filters">
+            <div className="catalog-search">
+              <span aria-hidden="true"><I.Search /></span>
+              <input
+                type="search"
+                aria-label="Search subscriptions"
+                placeholder="Product, subscription id or purpose…"
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+              />
+            </div>
+            <select aria-label="Subscription state" value={stateFilter} onChange={(event) => setStateFilter(event.target.value)}>
+              <option value="">Any state</option>
+              {states.map((state) => (
+                <option key={state} value={state}>{subscriptionChip(state).label}</option>
+              ))}
+            </select>
+          </div>
+        </>
+      )}
+      {rows.length === 0 && all.length > 0 ? (
+        <EmptyState
+          title="No subscription matches"
+          detail="Nothing in this list matches the search and state chosen."
+          action={
+            <button className="btn sm" onClick={() => { setSearch(""); setStateFilter(""); }}>
+              Clear filters
+            </button>
+          }
+        />
+      ) : rows.length ? (
         /* One line per subscription, not a card each. A subscription is four short facts — which
            product, whose, what state, what for — and the list was giving each of them a line of
            its own at sixteen pixels, so three subscriptions filled a screen and the API workspace's

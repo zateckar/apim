@@ -1036,7 +1036,15 @@ variable, never a silent downgrade.
 | `CONFIG_VERIFY_INTERVAL_SEC` | `600` | at least 1; the `periodic` interval |
 | `LOGS_PROVIDER` | `mock` | `elk` or `mock`; **no fallback** from `elk` to `mock` |
 | `ELK_URL` | *(none)* | required with `elk`, and must not resolve into a denied range |
-| `ELK_API_KEY` *or* `ELK_USERNAME`/`ELK_PASSWORD` | *(none)* | one is required with `elk` |
+| `ELK_AUTH_HEADER` *or* `ELK_API_KEY` *or* `ELK_USERNAME`/`ELK_PASSWORD` | *(none)* | one is required with `elk`; `ELK_AUTH_HEADER` is sent verbatim as `Authorization` and wins |
+| `LEANIX_PROVIDER` | `mock` | `leanix` reads the real pathfinder API (`leanix-integration`) |
+| `LEANIX_URL` | *(none)* | required with `leanix`: the pathfinder base, e.g. `<gateway>/portfolio/leanix-pathfinder/v5/`; must not resolve into a denied range |
+| `LEANIX_SUBSCRIPTION_KEY` | *(none)* | required with `leanix`; sent under `LEANIX_SUBSCRIPTION_KEY_HEADER` (`Ocp-Apim-Subscription-Key`) |
+| `LEANIX_CLIENT_CERT_FILE` / `LEANIX_CLIENT_KEY_FILE` / `LEANIX_CA_FILE` | *(none)* | PEM files; the certificate and key are set together |
+| `LEANIX_TIMEOUT_MS` | `15_000` | |
+| `ELK_SUBSCRIPTION_KEY` | *(none)* | for a cluster behind the estate's log transporter; sent under `ELK_SUBSCRIPTION_KEY_HEADER` |
+| `ELK_SUBSCRIPTION_KEY_HEADER` | `Ocp-Apim-Subscription-Key` | |
+| `ELK_FIELD_PREFIX` | *(empty)* | where the shipper nests the gateway's access line, e.g. `json.` or `vwg.structured_data.`; never applied to `@timestamp` |
 | `ELK_INDEX` | `apim-access-*` | |
 | `ELK_UPTIME_INDEX` | `heartbeat-*` | a separate index: Heartbeat writes one document per check |
 | `ELK_TIMEOUT_MS` | `10_000` | |

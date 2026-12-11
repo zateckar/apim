@@ -14,6 +14,7 @@ import { assertCan, assertEnvironment } from "./api/common.ts";
 import { newId, nowIso, retryAt } from "./db.ts";
 import { writeAudit } from "./audit.ts";
 import { brokerTarget, kafkaAnySimulated, kafkaEventEnvironment } from "./kafka-broker.ts";
+import { leanixReal } from "./leanix.ts";
 
 export const MOCK_INTEGRATIONS = [
   "kafka",
@@ -84,6 +85,8 @@ export function runIntegrationEvents(app: App): void {
     // A Kafka event of a stage with a real broker is `runKafkaBroker`'s: it needs the network, and
     // marking it delivered here would say the topic exists when no broker was asked.
     if (event.integration === "kafka" && brokerTarget(app, kafkaEventEnvironment(app, event))) continue;
+    // Likewise a LeanIX event when the real pathfinder API is configured: `runLeanIx`'s.
+    if (event.integration === "leanix" && leanixReal(app)) continue;
     app.db.transaction(() => {
       const payload = JSON.parse(event.payload_json);
       const attempts = event.attempts + 1;
@@ -293,6 +296,14 @@ export function registerIntegrationRoutes(router: Router): void {
                 detail: `real broker in ${real.map((e) => e.toUpperCase()).join(" and ")} through its Kafka REST Proxy`,
               };
           }
+          if (name === "leanix" && leanixReal(ctx.app))
+            return {
+              name,
+              mode: "pathfinder" as const,
+              simulated: false,
+              direction: "outbound" as const,
+              detail: `application metadata read from LeanIX at ${ctx.app.config.leanix.url}`,
+            };
           return { name, mode: "mock" as const, simulated: true, direction: "outbound" as const };
         }),
         {

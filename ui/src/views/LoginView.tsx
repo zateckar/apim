@@ -69,29 +69,34 @@ export function LoginView({
     );
   }
 
+  // The predecessor's sign-in card: the Škoda wordmark on the brand band, then the methods. Its
+  // classes are brand.css's own (`.signin-mask`, `.signin-card`), shared with that portal.
   return (
-    <div className="login">
-      <div className="signin-brand"><Api size={24} /><strong>Integration Portal</strong></div>
-      <Panel
-        title={expired ? "Sign in again" : "Sign in"}
-        hint={expired ? undefined : "The Integration Portal publishes, governs and serves APIs."}
-      >
-        {expired && <SessionEnded name={expired.name} />}
-        {config.providers.map((provider, index) => (
-          <div key={provider} className="signin-method">
-            {index > 0 && <div className="signin-or">or</div>}
-            {provider === "oidc" && <OidcButton label={config.oidc?.label ?? "Single sign-on"} />}
-            {provider === "local" && (
-              <LocalForm
-                minLength={config.passwordMinLength}
-                initialUsername={expired?.username ?? ""}
-                onSignedIn={onSignedIn}
-              />
-            )}
-            {provider === "dev" && <DevUsers users={config.devUsers} onSignedIn={onSignedIn} />}
-          </div>
-        ))}
-      </Panel>
+    <div className="signin-mask">
+      <main className="signin-card" aria-labelledby="signin-title">
+        <div className="signin-banner">
+          <img src="/Skoda-2023-New.svg" alt="ŠKODA" />
+        </div>
+        <div className="signin-body">
+          <h1 id="signin-title">{expired ? "Sign in again" : "Integration Portal"}</h1>
+          {!expired && <p>Log in with Škoda Auto supported authentication methods</p>}
+          {expired && <SessionEnded name={expired.name} />}
+          {config.providers.map((provider, index) => (
+            <div key={provider} className="signin-method">
+              {index > 0 && <div className="signin-or">or</div>}
+              {provider === "oidc" && <OidcButton label={config.oidc?.label ?? "Single sign-on"} />}
+              {provider === "local" && (
+                <LocalForm
+                  minLength={config.passwordMinLength}
+                  initialUsername={expired?.username ?? ""}
+                  onSignedIn={onSignedIn}
+                />
+              )}
+              {provider === "dev" && <DevUsers users={config.devUsers} onSignedIn={onSignedIn} />}
+            </div>
+          ))}
+        </div>
+      </main>
     </div>
   );
 }

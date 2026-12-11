@@ -127,6 +127,39 @@ every request, and never sample.
 - AND it SHALL be bounded by `ELK_MAX_RESULT_WINDOW` and `ELK_TIMEOUT_MS`
 - AND it SHALL never write
 
+#### Scenario: The field map is the gateway's access line
+
+- GIVEN the index the gateway's access lines are shipped into
+- WHEN a query is built or a document is read
+- THEN the fields SHALL be the keys the line writes — `environment`, `gateway`, `instance`,
+  `resourceId`, `resourceName`, `operationId`, `method`, `path`, `status`, `durationMs`,
+  `backendMs`, `subscriptionId`, `applicationId`, `clientIp`, `requestId`, `error` — with the
+  shipper's `@timestamp` as the time, falling back to the line's own `ts`
+- AND `ELK_FIELD_PREFIX` SHALL be prepended to every field but `@timestamp`, for a shipper that
+  nests the line (`json.`, or the estate's on-prem `vwg.structured_data.`), and a document SHALL be
+  read alike whether the shipper nested the keys or wrote them dotted
+- AND the reason SHALL be that the gateway is the only producer of the index: a vocabulary nothing
+  writes answers every query with nothing, and no error says why
+
+#### Scenario: The cluster sits behind the estate's log transporter
+
+- GIVEN `ELK_AUTH_HEADER`, `ELK_SUBSCRIPTION_KEY` or both
+- WHEN a request is sent to the cluster
+- THEN `ELK_AUTH_HEADER` SHALL be sent as the `Authorization` value exactly as given, in place of
+  `ELK_API_KEY` or `ELK_USERNAME`/`ELK_PASSWORD`
+- AND `ELK_SUBSCRIPTION_KEY` SHALL be sent under `ELK_SUBSCRIPTION_KEY_HEADER`
+  (`Ocp-Apim-Subscription-Key` by default), beside the `Authorization` rather than in it
+- AND an index expression's `*`, `,` and `cluster:` characters SHALL reach the path unencoded
+
+#### Scenario: Some shards fail inside a successful answer
+
+- GIVEN a `_search` answering `200` with `_shards.failed` above zero
+- WHEN the page or histogram is returned
+- THEN it SHALL carry `partial`, naming how many shards failed, and `null` when none did
+- AND the Logs panel SHALL show it once, above the lines, as a warning
+- AND the reason SHALL be that Elasticsearch then answers with what the healthy shards held, and a
+  half-empty page must not read as a quiet API
+
 #### Scenario: The cluster is unreachable
 
 - GIVEN `LOGS_PROVIDER=elk` and a failing cluster

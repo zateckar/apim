@@ -131,7 +131,8 @@ interface Reach {
  */
 const SHOWING = {
   all: "All",
-  ours: "Published here",
+  // The predecessor's two words for the two sides ("Published N · Subscribed N").
+  ours: "Published",
   theirs: "Subscribed",
 } as const;
 type Showing = keyof typeof SHOWING;
@@ -381,7 +382,8 @@ export function Catalog({
               <input
                 aria-label={`Search this application's ${noun.many}`}
                 type="search"
-                placeholder={`Search ${noun.many}…`}
+                // What the box actually matches: the name, the domain and the owner (above).
+                placeholder="Search by name, domain or owner…"
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
               />

@@ -204,7 +204,10 @@ services:
       # that shows it says so. `elk` reads a real index. There is deliberately **no fallback** from
       # `elk` to `mock`: a portal that quietly invented traffic while the log cluster was down would
       # present fiction as observation. With `elk`, ELK_URL is required, it must resolve outside
-      # the denied ranges, and either ELK_API_KEY or ELK_USERNAME/ELK_PASSWORD must be set.
+      # the denied ranges, and one of ELK_AUTH_HEADER, ELK_API_KEY or ELK_USERNAME/ELK_PASSWORD
+      # must be set. Behind the estate's log transporter, ELK_AUTH_HEADER is its ready-made
+      # Authorization value and ELK_SUBSCRIPTION_KEY its gateway key; ELK_FIELD_PREFIX is where the
+      # shipper nests the gateway's access line (request-logs).
       #
       # The three that repeat their default do so for the `??` reason above: an empty LOGS_PROVIDER
       # is a startup failure, and an empty index name searches nothing.
@@ -217,9 +220,22 @@ services:
       ELK_API_KEY: ${ELK_API_KEY:-}
       ELK_USERNAME: ${ELK_USERNAME:-}
       ELK_PASSWORD: ${ELK_PASSWORD:-}
+      ELK_AUTH_HEADER: ${ELK_AUTH_HEADER:-}
+      ELK_SUBSCRIPTION_KEY: ${ELK_SUBSCRIPTION_KEY:-}
+      ELK_SUBSCRIPTION_KEY_HEADER: ${ELK_SUBSCRIPTION_KEY_HEADER:-}
+      ELK_FIELD_PREFIX: ${ELK_FIELD_PREFIX:-}
       ELK_TIMEOUT_MS: ${ELK_TIMEOUT_MS:-}
       ELK_MAX_RESULT_WINDOW: ${ELK_MAX_RESULT_WINDOW:-}
       LOGS_MAX_RANGE_HOURS: ${LOGS_MAX_RANGE_HOURS:-}
+      # LeanIX (leanix-integration): `mock` by default; `leanix` reads the real pathfinder API.
+      LEANIX_PROVIDER: ${LEANIX_PROVIDER:-mock}
+      LEANIX_URL: ${LEANIX_URL:-}
+      LEANIX_SUBSCRIPTION_KEY: ${LEANIX_SUBSCRIPTION_KEY:-}
+      LEANIX_SUBSCRIPTION_KEY_HEADER: ${LEANIX_SUBSCRIPTION_KEY_HEADER:-}
+      LEANIX_CLIENT_CERT_FILE: ${LEANIX_CLIENT_CERT_FILE:-}
+      LEANIX_CLIENT_KEY_FILE: ${LEANIX_CLIENT_KEY_FILE:-}
+      LEANIX_CA_FILE: ${LEANIX_CA_FILE:-}
+      LEANIX_TIMEOUT_MS: ${LEANIX_TIMEOUT_MS:-}
 
       # The stages with a Kafka cluster, in PROMOTION_CHAIN's order. Empty is TEST and PROD: there
       # is no DEV cluster, so a topic is created in TEST and staged to PROD while an API still starts

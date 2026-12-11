@@ -12,6 +12,7 @@ import {
   validateIntegrations,
   type Integrations,
 } from "./egress.ts";
+import type { LeanIxConfig } from "./leanix.ts";
 
 /**
  * Design section 11: explicit values, no fallback chains. A wrong or missing value is a startup
@@ -90,9 +91,70 @@ export interface LogsConfig {
   apiKey: string | null;
   username: string | null;
   password: string | null;
+  /**
+   * An `Authorization` value sent verbatim (`ELK_AUTH_HEADER`), for a cluster reached through the
+   * estate's log transporter, which hands out a ready-made header rather than a key or a user.
+   * Wins over `apiKey` and `username` when set.
+   */
+  authHeader: string | null;
+  /**
+   * The gateway subscription key the transporter in front of the cluster asks for
+   * (`ELK_SUBSCRIPTION_KEY`), sent under `subscriptionKeyHeader`. It authenticates this portal to
+   * the transporter, not to Elasticsearch, so it travels beside `authorization` rather than in it.
+   */
+  subscriptionKey: string | null;
+  subscriptionKeyHeader: string;
+  /**
+   * Prepended to every field name but `@timestamp` (`ELK_FIELD_PREFIX`) — where the shipper nests
+   * the gateway's JSON line: empty when it decodes at the root, `json.` for a Filebeat default,
+   * `vwg.structured_data.` for the estate's on-prem pipeline. One knob for the shipper, not a field
+   * map per cluster; see `ELK_FIELDS` in `logs.ts`.
+   */
+  fieldPrefix: string;
   timeoutMs: number;
+  /** ES refuses `from + size` past `index.max_result_window`; we refuse first, with a reason. */
   maxResultWindow: number;
+  /** How far back the screens may ask. A wider window is a cluster-wide cost, so it is bounded. */
   maxRangeHours: number;
+}
+
+/**
+ * Where LeanIX metadata comes from (`LEANIX_PROVIDER`): `mock`, the default, answers from the
+ * outbox's simulation; `leanix` reads the real pathfinder API (`leanix.ts`).
+ */
+function readLeanIx(): LeanIxConfig {
+  const raw = (process.env.LEANIX_PROVIDER ?? "mock").trim().toLowerCase();
+  if (raw !== "leanix" && raw !== "mock") {
+    throw new Error(`LEANIX_PROVIDER: expected "leanix" or "mock", got "${raw}"`);
+  }
+  const base = (process.env.LEANIX_URL ?? "").trim();
+  // One trailing slash, so `graphql` and `suggestions` append the way the pathfinder base expects.
+  const url = base ? `${base.replace(/\/+$/, "")}/` : null;
+  if (raw === "leanix" && !url) {
+    throw new Error(
+      "LEANIX_URL is required when LEANIX_PROVIDER=leanix — the pathfinder base, e.g. " +
+        "https://gateway.example.com/portfolio/leanix-pathfinder/v5/. It must also be in the egress allowlist.",
+    );
+  }
+  const subscriptionKey = (process.env.LEANIX_SUBSCRIPTION_KEY ?? "").trim() || null;
+  if (raw === "leanix" && !subscriptionKey) {
+    throw new Error("LEANIX_PROVIDER=leanix needs LEANIX_SUBSCRIPTION_KEY, the gateway key LeanIX is published under.");
+  }
+  const clientCertFile = (process.env.LEANIX_CLIENT_CERT_FILE ?? "").trim() || null;
+  const clientKeyFile = (process.env.LEANIX_CLIENT_KEY_FILE ?? "").trim() || null;
+  if (Boolean(clientCertFile) !== Boolean(clientKeyFile)) {
+    throw new Error("LEANIX_CLIENT_CERT_FILE and LEANIX_CLIENT_KEY_FILE are set together or not at all");
+  }
+  return {
+    provider: raw,
+    url,
+    subscriptionKey,
+    subscriptionKeyHeader: (process.env.LEANIX_SUBSCRIPTION_KEY_HEADER ?? "").trim() || "Ocp-Apim-Subscription-Key",
+    clientCertFile,
+    clientKeyFile,
+    caFile: (process.env.LEANIX_CA_FILE ?? "").trim() || null,
+    timeoutMs: intFromEnv("LEANIX_TIMEOUT_MS", 15_000),
+  };
 }
 
 function readLogs(): LogsConfig {
@@ -109,10 +171,13 @@ function readLogs(): LogsConfig {
   }
   const apiKey = (process.env.ELK_API_KEY ?? "").trim() || null;
   const username = (process.env.ELK_USERNAME ?? "").trim() || null;
-  if (raw === "elk" && !apiKey && !username) {
+  const authHeader = (process.env.ELK_AUTH_HEADER ?? "").trim() || null;
+  const subscriptionKey = (process.env.ELK_SUBSCRIPTION_KEY ?? "").trim() || null;
+  if (raw === "elk" && !apiKey && !username && !authHeader) {
     throw new Error(
-      "LOGS_PROVIDER=elk needs a credential: either ELK_API_KEY, or ELK_USERNAME with " +
-        "ELK_PASSWORD. An unauthenticated log cluster is not assumed.",
+      "LOGS_PROVIDER=elk needs a credential: ELK_AUTH_HEADER (an Authorization value sent as " +
+        "given), ELK_API_KEY, or ELK_USERNAME with ELK_PASSWORD. An unauthenticated log cluster " +
+        "is not assumed.",
     );
   }
   return {
@@ -123,6 +188,11 @@ function readLogs(): LogsConfig {
     apiKey,
     username,
     password: process.env.ELK_PASSWORD ?? null,
+    authHeader,
+    subscriptionKey,
+    subscriptionKeyHeader:
+      (process.env.ELK_SUBSCRIPTION_KEY_HEADER ?? "").trim() || "Ocp-Apim-Subscription-Key",
+    fieldPrefix: (process.env.ELK_FIELD_PREFIX ?? "").trim(),
     timeoutMs: intFromEnv("ELK_TIMEOUT_MS", 10_000),
     maxResultWindow: intFromEnv("ELK_MAX_RESULT_WINDOW", 10_000),
     maxRangeHours: intFromEnv("LOGS_MAX_RANGE_HOURS", 24 * 30),
@@ -267,6 +337,8 @@ export interface CpConfig {
   dashboardDefaultSinceMin: number;
   /** Where per-request access logs are read from. The control plane never stores them. */
   logs: LogsConfig;
+  /** Where an application's LeanIX metadata is read from (`leanix.ts`). */
+  leanix: LeanIxConfig;
   /**
    * How often the incremental gateway document is compared with a build from scratch
    * (incremental-config, `gateway-config-cache.ts`). `periodic` compares the first build of every
@@ -663,6 +735,7 @@ export function loadConfig(overrides: Partial<CpConfig> = {}): CpConfig {
     maxEgressDenyRules: intFromEnv("MAX_EGRESS_DENY_RULES", DEFAULT_MAX_DENY_RULES),
     dashboardDefaultSinceMin: intFromEnv("DASHBOARD_DEFAULT_SINCE_MIN", 1440),
     logs: readLogs(),
+    leanix: readLeanIx(),
     configVerify: verifyModeFromEnv(),
     configVerifyIntervalSec: intFromEnv("CONFIG_VERIFY_INTERVAL_SEC", 600),
     ...overrides,
@@ -803,6 +876,19 @@ export async function assertLogsUrlAllowed(config: CpConfig): Promise<void> {
       `ELK_URL is not reachable:\n  ${errors.join("\n  ")}\n` +
         `Adjust denyCidrs in ${process.env.INTEGRATIONS_FILE ?? "config/integrations.json"}, or ` +
         "give the log cluster an address outside the denied ranges.",
+    );
+  }
+}
+
+/** LeanIX's pathfinder base, checked at boot for the same reason as `ELK_URL`. */
+export async function assertLeanIxUrlAllowed(config: CpConfig): Promise<void> {
+  if (config.leanix.provider !== "leanix" || !config.leanix.url) return;
+  const errors = await checkEgress(config.leanix.url, "LEANIX_URL", { integrations: config.integrations });
+  if (errors.length > 0) {
+    throw new Error(
+      `LEANIX_URL is not reachable:\n  ${errors.join("\n  ")}\n` +
+        `Adjust denyCidrs in ${process.env.INTEGRATIONS_FILE ?? "config/integrations.json"}, or ` +
+        "give LeanIX an address outside the denied ranges.",
     );
   }
 }

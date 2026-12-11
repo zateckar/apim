@@ -365,6 +365,16 @@ infra group; a bigger topic is an exception the infra group makes on the cluster
 - AND in the portal it SHALL sit behind the typed confirmation, and a request pending on the owner's
   topic SHALL link to Approvals instead
 
+#### Scenario: Read and Write bring their companions
+
+- GIVEN `POST` of a Kafka access request naming READ or WRITE, from the wizard or any other client
+- WHEN its operations are read
+- THEN the server SHALL add DESCRIBE with READ or WRITE, and DELETE with WRITE, unless the request
+  already names them or the principal already holds them live
+- AND the reason SHALL be that a consumer's metadata request needs DESCRIBE on the topic, and a
+  client of the API that sent READ alone used to get a grant the broker could not serve — the
+  predecessor added them on the server for the same reason
+
 #### Scenario: Companions follow their parent
 
 - GIVEN a principal's DESCRIBE and DELETE grants on a topic — the companions that come with READ and

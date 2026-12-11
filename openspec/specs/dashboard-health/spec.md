@@ -273,6 +273,19 @@ them read from.
 - THEN both SHALL use the portal's one attention list, grouped by severity with each row's call to
   action, rather than a second rendering of the same rows
 
+#### Scenario: The dashboard greets and offers where to start
+
+- GIVEN the application dashboard
+- WHEN it renders
+- THEN under the shell's heading it SHALL greet the reader as the predecessor did — *Good morning*,
+  *afternoon* or *evening* and a first name taken from the email's local part (skipping markers such
+  as `ext.` and numbers), else the display name, else the username — and say which application and
+  environment it describes, with a **Refresh** that re-reads the dashboard
+- AND below the figures it SHALL offer the predecessor's *Quick actions*, grouped Global (Browse the
+  Catalog, Check health), APIs (Publish API, Subscribe to API) and Kafka (Publish topic, Subscribe to
+  topic), each a link resolved through the route table; *Subscribe to API* SHALL lead to the
+  Catalog, because a subscription is to a product chosen there
+
 ### Requirement: Serve per-API health for one application's list
 
 #### Scenario: The APIs list asks for its health

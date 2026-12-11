@@ -52,6 +52,12 @@ export interface LogPage {
   total: number;
   totalIsLowerBound: boolean;
   simulated: boolean;
+  /**
+   * Set when the cluster answered 200 but some shards failed — Elasticsearch then returns what the
+   * healthy shards had, and a half-empty page must not read as a complete one. The predecessor
+   * portal learned this from a query that failed silently on every shard of one index.
+   */
+  partial: string | null;
 }
 
 export interface Histogram {
@@ -59,6 +65,7 @@ export interface Histogram {
   /** The bucket width actually used, in seconds — chosen from the window, not from the caller. */
   intervalSec: number;
   simulated: boolean;
+  partial: string | null;
 }
 
 export interface LogSearchProvider {
@@ -71,49 +78,71 @@ export interface LogSearchProvider {
 
 // ---------------------------------------------------------------------------- configuration
 
-export interface LogsConfig {
-  provider: "elk" | "mock";
-  /** Absolute base URL of the Elasticsearch/OpenSearch HTTP API. */
-  url: string | null;
-  /** Index or alias pattern the access lines land in. */
-  index: string;
-  apiKey: string | null;
-  username: string | null;
-  password: string | null;
-  timeoutMs: number;
-  /** ES refuses `from + size` past `index.max_result_window`; we refuse first, with a reason. */
-  maxResultWindow: number;
-  /** How far back the screens may ask. A wider window is a cluster-wide cost, so it is bounded. */
-  maxRangeHours: number;
-}
+// Declared once, beside the environment it is read from; this module used to keep a second copy
+// that had already drifted (no `uptimeIndex`).
+import type { LogsConfig } from "./config.ts";
+export type { LogsConfig };
 
 /**
  * The field map, in one place.
  *
- * ECS-ish rather than ECS: these are the names the data plane's access line writes, and an estate
- * that ships them under other names changes this constant rather than every query. It is a
- * constant and not configuration on purpose — a field name that varies per deployment turns every
- * log bug into "which mapping is this cluster on".
+ * These are the keys the gateway's access line writes (`data-plane-rust/src/exchange.rs`,
+ * `enable_log` and the line's completion) — the gateway is the only producer of this index, so the
+ * map is its line and nothing else. It used to be an ECS-ish `apim.*` vocabulary that nothing in
+ * the estate wrote, which made every real query come back empty with no error to say why.
+ *
+ * It is a constant and not configuration on purpose — a field name that varies per deployment
+ * turns every log bug into "which mapping is this cluster on". What does vary is where the shipper
+ * nests the line, and that is the one `ELK_FIELD_PREFIX` knob (`fieldsFor`). `@timestamp` is the
+ * shipper's own field, set at ingest from the line's `ts`, and is never prefixed.
  */
 export const ELK_FIELDS = {
   timestamp: "@timestamp",
-  environment: "apim.environment",
-  gateway: "apim.gateway",
-  instance: "apim.instance",
-  resourceId: "apim.resource_id",
-  resourceName: "apim.resource_name",
-  operationId: "apim.operation_id",
-  method: "http.request.method",
-  path: "url.path",
-  status: "http.response.status_code",
-  durationMs: "event.duration_ms",
-  backendMs: "apim.backend_duration_ms",
-  subscriptionId: "apim.subscription_id",
-  consumerApplicationId: "apim.consumer_application_id",
-  clientIp: "client.ip",
-  requestId: "http.request.id",
-  error: "error.message",
+  environment: "environment",
+  gateway: "gateway",
+  instance: "instance",
+  resourceId: "resourceId",
+  resourceName: "resourceName",
+  operationId: "operationId",
+  method: "method",
+  path: "path",
+  status: "status",
+  durationMs: "durationMs",
+  backendMs: "backendMs",
+  subscriptionId: "subscriptionId",
+  consumerApplicationId: "applicationId",
+  clientIp: "clientIp",
+  requestId: "requestId",
+  error: "error",
 } as const;
+
+export type ElkFields = { readonly [K in keyof typeof ELK_FIELDS]: string };
+
+/** The field map under the shipper's prefix. */
+export function fieldsFor(prefix: string): ElkFields {
+  const out = {} as Record<keyof typeof ELK_FIELDS, string>;
+  for (const [key, field] of Object.entries(ELK_FIELDS) as Array<[keyof typeof ELK_FIELDS, string]>) {
+    out[key] = key === "timestamp" ? field : `${prefix}${field}`;
+  }
+  return out;
+}
+
+/**
+ * An index expression as a path segment. Encoded, except for the characters an index expression
+ * is made of — `*` patterns, `,` lists and the `cluster:index` of a cross-cluster search, which is
+ * how the estate's transporter names its indices (`sysapp:logs-…`).
+ */
+export function indexPath(index: string): string {
+  return encodeURIComponent(index).replace(/%2A/gi, "*").replace(/%2C/gi, ",").replace(/%3A/gi, ":");
+}
+
+/** `_shards.failed` in words, or `null` when every shard answered. */
+export function shardFailure(what: string, body: unknown): string | null {
+  const failed = (body as { _shards?: { failed?: unknown } } | undefined)?._shards?.failed;
+  return typeof failed === "number" && failed > 0
+    ? `${failed} shard(s) of ${what} failed — the results may be incomplete`
+    : null;
+}
 
 // ---------------------------------------------------------------------------- authorization
 
@@ -148,10 +177,15 @@ export function readableResourceIds(
 
 // ---------------------------------------------------------------------------- the ELK provider
 
-/** The cluster's credentials: an API key if there is one, else HTTP Basic, else nothing. */
+/**
+ * The cluster's credentials: a verbatim `Authorization` if there is one, else an API key, else HTTP
+ * Basic, else nothing — plus the transporter's subscription key when the cluster sits behind one.
+ */
 export function elkHeaders(config: LogsConfig): Record<string, string> {
   const headers: Record<string, string> = { "content-type": "application/json" };
-  if (config.apiKey) headers.authorization = `ApiKey ${config.apiKey}`;
+  if (config.subscriptionKey) headers[config.subscriptionKeyHeader.toLowerCase()] = config.subscriptionKey;
+  if (config.authHeader) headers.authorization = config.authHeader;
+  else if (config.apiKey) headers.authorization = `ApiKey ${config.apiKey}`;
   else if (config.username !== null) {
     const basic = Buffer.from(`${config.username}:${config.password ?? ""}`).toString("base64");
     headers.authorization = `Basic ${basic}`;
@@ -193,18 +227,20 @@ export async function elkPost(config: LogsConfig, path: string, body: unknown, w
 
 export class ElkLogSearch implements LogSearchProvider {
   readonly kind = "elk" as const;
+  private readonly F: ElkFields;
 
   constructor(private readonly config: LogsConfig) {
     if (!config.url) throw new Error("ELK_URL is required when LOGS_PROVIDER=elk");
+    this.F = fieldsFor(config.fieldPrefix);
   }
 
-  private post(path: string, body: unknown): Promise<any> {
-    return elkPost(this.config, path, body, "the log index");
+  private post(body: unknown): Promise<any> {
+    return elkPost(this.config, `/${indexPath(this.config.index)}/_search`, body, "the log index");
   }
 
   /** The filter clauses every query shares. Values are always passed as terms, never interpolated. */
   private filters(query: LogQuery): unknown[] {
-    const F = ELK_FIELDS;
+    const F = this.F;
     const filter: unknown[] = [
       { range: { [F.timestamp]: { gte: query.from.toISOString(), lte: query.to.toISOString() } } },
       { term: { [F.environment]: query.environment } },
@@ -230,7 +266,7 @@ export class ElkLogSearch implements LogSearchProvider {
 
   async search(query: LogQuery): Promise<LogPage> {
     if (query.resourceIds.length === 0) {
-      return { items: [], total: 0, totalIsLowerBound: false, simulated: false };
+      return { items: [], total: 0, totalIsLowerBound: false, simulated: false, partial: null };
     }
     const window = this.config.maxResultWindow;
     if (query.offset + query.limit > window) {
@@ -239,30 +275,36 @@ export class ElkLogSearch implements LogSearchProvider {
           "narrow the time range or add a filter rather than paging further",
       );
     }
-    const body = await this.post(`/${encodeURIComponent(this.config.index)}/_search`, {
+    const body = await this.post({
       from: query.offset,
       size: query.limit,
       track_total_hits: window,
-      sort: [{ [ELK_FIELDS.timestamp]: "desc" }],
+      sort: [{ [this.F.timestamp]: "desc" }],
       query: { bool: { filter: this.filters(query) } },
     });
     const hits = body?.hits?.hits ?? [];
     const total = body?.hits?.total;
     return {
-      items: hits.map((hit: any) => fromElkHit(hit)),
+      items: hits.map((hit: any) => fromElkHit(hit, this.F, this.config.fieldPrefix)),
       total: typeof total?.value === "number" ? total.value : hits.length,
       totalIsLowerBound: total?.relation === "gte",
       simulated: false,
+      partial: shardFailure("the log index", body),
     };
   }
 
   async histogram(query: LogQuery, buckets: number): Promise<Histogram> {
     const intervalSec = intervalFor(query.from, query.to, buckets);
     if (query.resourceIds.length === 0) {
-      return { buckets: emptyBuckets(query.from, query.to, intervalSec), intervalSec, simulated: false };
+      return {
+        buckets: emptyBuckets(query.from, query.to, intervalSec),
+        intervalSec,
+        simulated: false,
+        partial: null,
+      };
     }
-    const F = ELK_FIELDS;
-    const body = await this.post(`/${encodeURIComponent(this.config.index)}/_search`, {
+    const F = this.F;
+    const body = await this.post({
       size: 0,
       query: { bool: { filter: this.filters(query) } },
       aggs: {
@@ -285,6 +327,7 @@ export class ElkLogSearch implements LogSearchProvider {
     return {
       intervalSec,
       simulated: false,
+      partial: shardFailure("the log index", body),
       buckets: raw.map((bucket: any): HistogramBucket => {
         const total = bucket.doc_count ?? 0;
         const clientError = bucket.client_error?.doc_count ?? 0;
@@ -308,7 +351,7 @@ export class ElkLogSearch implements LogSearchProvider {
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), this.config.timeoutMs);
-      const response = await fetch(`${this.config.url}/${encodeURIComponent(this.config.index)}/_count`, {
+      const response = await fetch(`${this.config.url}/${indexPath(this.config.index)}/_count`, {
         headers: elkHeaders(this.config),
         signal: controller.signal,
         redirect: "manual",
@@ -333,37 +376,58 @@ function finiteOrNull(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? Math.round(value) : null;
 }
 
-function fromElkHit(hit: any): LogEntry {
+/**
+ * Reads `path` out of a document whether the shipper nested it (`json: { status }`) or wrote the
+ * dotted name as one key (`"json.status"`) — both are what a `json.` prefix looks like on the wire,
+ * depending on the shipper's settings, and Elasticsearch queries the two identically.
+ */
+export function readPath(source: unknown, path: string): unknown {
+  if (source === null || typeof source !== "object") return undefined;
+  const node = source as Record<string, unknown>;
+  if (path in node) return node[path];
+  const parts = path.split(".");
+  for (let i = parts.length - 1; i > 0; i--) {
+    const head = parts.slice(0, i).join(".");
+    if (head in node) return readPath(node[head], parts.slice(i).join("."));
+  }
+  return undefined;
+}
+
+function fromElkHit(hit: any, F: ElkFields, prefix: string): LogEntry {
   const source = hit?._source ?? {};
-  const read = (path: string): unknown =>
-    path.split(".").reduce<any>((node, key) => (node == null ? undefined : node[key]), source);
+  const read = (path: string): unknown => readPath(source, path);
   const str = (path: string): string | null => {
     const value = read(path);
     return value === undefined || value === null ? null : String(value);
   };
   const num = (path: string): number | null => {
-    const value = Number(read(path));
+    const raw = read(path);
+    // `Number(null)` is 0, and the gateway writes `backendMs: null` for a request no backend saw.
+    if (raw === null || raw === undefined || raw === "") return null;
+    const value = Number(raw);
     return Number.isFinite(value) ? value : null;
   };
   return {
     id: String(hit?._id ?? crypto.randomUUID()),
-    at: str(ELK_FIELDS.timestamp) ?? new Date(0).toISOString(),
-    environment: str(ELK_FIELDS.environment) ?? "",
-    gateway: str(ELK_FIELDS.gateway) ?? "",
-    instance: str(ELK_FIELDS.instance),
-    resourceId: str(ELK_FIELDS.resourceId) ?? "",
-    resourceName: str(ELK_FIELDS.resourceName) ?? "",
-    operationId: str(ELK_FIELDS.operationId),
-    method: (str(ELK_FIELDS.method) ?? "GET").toUpperCase(),
-    path: str(ELK_FIELDS.path) ?? "/",
-    status: num(ELK_FIELDS.status) ?? 0,
-    durationMs: num(ELK_FIELDS.durationMs) ?? 0,
-    backendMs: num(ELK_FIELDS.backendMs),
-    subscriptionId: str(ELK_FIELDS.subscriptionId),
-    consumerApplicationId: str(ELK_FIELDS.consumerApplicationId),
-    clientIp: str(ELK_FIELDS.clientIp),
-    requestId: str(ELK_FIELDS.requestId) ?? "",
-    error: str(ELK_FIELDS.error),
+    // `@timestamp` is the shipper's; the line's own `ts` is the same instant when ingest did not
+    // copy it across.
+    at: str(F.timestamp) ?? str(`${prefix}ts`) ?? new Date(0).toISOString(),
+    environment: str(F.environment) ?? "",
+    gateway: str(F.gateway) ?? "",
+    instance: str(F.instance),
+    resourceId: str(F.resourceId) ?? "",
+    resourceName: str(F.resourceName) ?? "",
+    operationId: str(F.operationId),
+    method: (str(F.method) ?? "GET").toUpperCase(),
+    path: str(F.path) ?? "/",
+    status: num(F.status) ?? 0,
+    durationMs: num(F.durationMs) ?? 0,
+    backendMs: num(F.backendMs),
+    subscriptionId: str(F.subscriptionId),
+    consumerApplicationId: str(F.consumerApplicationId),
+    clientIp: str(F.clientIp),
+    requestId: str(F.requestId) ?? "",
+    error: str(F.error),
   };
 }
 
@@ -390,6 +454,7 @@ export class MockLogSearch implements LogSearchProvider {
       total: all.length,
       totalIsLowerBound: false,
       simulated: true,
+      partial: null,
     };
   }
 
@@ -415,7 +480,7 @@ export class MockLogSearch implements LogSearchProvider {
       bucket.p50Ms = percentile(list, 0.5);
       bucket.p95Ms = percentile(list, 0.95);
     }
-    return { buckets: shells, intervalSec, simulated: true };
+    return { buckets: shells, intervalSec, simulated: true, partial: null };
   }
 
   async probe(): Promise<{ reachable: boolean; detail: string; latencyMs: number | null }> {

@@ -318,7 +318,12 @@ export class KafkaRestBroker {
         partitions_count: topic.partitions,
         replication_factor: replication,
         configs: [
-          ...this.configs(topic).filter((c) => "value" in c),
+          // min.insync.replicas no higher than the replicas actually made: above them, every
+          // `acks=all` producer is refused with NotEnoughReplicas on a cluster the cap shrank.
+          ...this.configs({
+            ...topic,
+            minInsyncReplicas: topic.minInsyncReplicas === null ? null : Math.min(topic.minInsyncReplicas, replication),
+          }).filter((c) => "value" in c),
           // The cap and its segment, together, from the start (kafka-workspace).
           ...(topic.retentionBytes === null
             ? []
@@ -330,7 +335,13 @@ export class KafkaRestBroker {
       });
       return { replication, existed: false };
     } catch (error) {
-      if (error instanceof BrokerError && /already exists/i.test(error.message)) {
+      // Confluent's REST Proxy answers an existing topic with `400` and error code 40002; a gateway
+      // in front of it, as the predecessor portal's admin API was, may answer `409` with its own
+      // words. All three mean the same thing, and only the words were checked before.
+      if (
+        error instanceof BrokerError &&
+        (error.status === 409 || error.code === 40002 || /already exists/i.test(error.message))
+      ) {
         await this.configureTopic(topic);
         return { replication, existed: true };
       }
@@ -341,8 +352,12 @@ export class KafkaRestBroker {
   /** Partitions only grow (kafka-workspace); retention and min.insync.replicas are set or returned to the broker's default. */
   async configureTopic(topic: BrokerTopic): Promise<{ partitions: number }> {
     const path = `${await this.base()}/topics/${encodeURIComponent(topic.name)}`;
-    const current = (await this.call("GET", path)) as { partitions_count?: number };
+    const current = (await this.call("GET", path)) as { partitions_count?: number; replication_factor?: number };
     let partitions = current?.partitions_count ?? topic.partitions;
+    // Capped at the replicas the topic really has, as on create.
+    const made = current?.replication_factor;
+    if (typeof made === "number" && made > 0 && topic.minInsyncReplicas !== null)
+      topic = { ...topic, minInsyncReplicas: Math.min(topic.minInsyncReplicas, made) };
     // The cap is written before partitions are added, so a topic is never larger than its budget
     // even for a moment (kafka-workspace, "Raising partitions lowers the retention size first").
     if (topic.retentionBytes !== null) {

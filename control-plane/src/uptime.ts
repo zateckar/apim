@@ -1,6 +1,7 @@
 import type { EnvironmentRollup, EnvironmentVerdict, HealthItem, HealthSnapshot } from "../../shared/health.ts";
 import { gatewayAddresses, gatewaysIn, instancesOf } from "./api/fleet.ts";
 import { MOCK_INTEGRATIONS } from "./integrations.ts";
+import { LeanIxClient, leanixReal } from "./leanix.ts";
 import { createLogSearch } from "./logs.ts";
 import type { App } from "./router.ts";
 
@@ -120,7 +121,8 @@ export class UptimeMonitor {
       defs.push({
         id: `integration:${name}`,
         intervalMs: PROBE_INTEGRATION_MS,
-        run: async () => this.checkIntegration(name),
+        run: async () =>
+          name === "leanix" && leanixReal(this.app) ? this.checkLeanIx() : this.checkIntegration(name),
       });
     }
     return defs;
@@ -359,6 +361,23 @@ export class UptimeMonitor {
           : "simulated — nothing was contacted",
       tag: "Simulated",
       simulated: true,
+    };
+  }
+
+  /** LeanIX when the real pathfinder API is configured: one Application suggestions read. */
+  private async checkLeanIx(): Promise<HealthItem> {
+    const result = await new LeanIxClient(this.app.config.leanix).probe();
+    return {
+      id: "integration:leanix",
+      label: INTEGRATION_LABEL.leanix ?? "LeanIX",
+      kind: "integration",
+      environment: null,
+      status: result.reachable ? "up" : "down",
+      latencyMs: result.latencyMs,
+      checkedAt: nowIso(),
+      message: result.detail,
+      tag: "HTTPS",
+      simulated: false,
     };
   }
 

@@ -262,7 +262,8 @@ describe("access", () => {
     expect(response.status).toBe(201);
     const request = await response.json();
     expect(request.state).toBe("pending");
-    expect(request.items.map((i: { operation: string }) => i.operation)).toEqual(["read", "write"]);
+    // DESCRIBE and DELETE come with them on the server (kafka-workspace, "Read and Write bring their companions").
+    expect(request.items.map((i: { operation: string }) => i.operation)).toEqual(["read", "write", "describe", "delete"]);
     expect(request.items[0].groupId).toMatch(new RegExp(`^${name}-cg-[0-9a-f]{8}$`));
     expect(request.items[1].groupId).toBeNull();
 
@@ -286,7 +287,7 @@ describe("access", () => {
       name,
       principal: "CN=orders-consumer,O=apim-test",
       authType: "mtls",
-      operations: ["read", "write"],
+      operations: ["read", "write", "describe", "delete"],
       state: "pending",
     });
     const decided = await cp.call("POST", `/api/integration-events/${approval.id}/decision`, {
@@ -299,6 +300,8 @@ describe("access", () => {
       .query<{ operation: string; state: string }, [string]>("SELECT operation, state FROM kafka_access WHERE request_id=? ORDER BY operation")
       .all(request.requestId);
     expect(states).toEqual([
+      { operation: "delete", state: "active" },
+      { operation: "describe", state: "active" },
       { operation: "read", state: "active" },
       { operation: "write", state: "active" },
     ]);
@@ -339,7 +342,10 @@ describe("access", () => {
     const after = cp.app.db
       .query<{ operation: string; state: string }, [string]>("SELECT operation, state FROM kafka_access WHERE request_id=? ORDER BY operation")
       .all(own.requestId);
+    // DELETE goes with the last WRITE; DESCRIBE stays with the READ.
     expect(after).toEqual([
+      { operation: "delete", state: "revoked" },
+      { operation: "describe", state: "active" },
       { operation: "read", state: "active" },
       { operation: "write", state: "revoked" },
     ]);

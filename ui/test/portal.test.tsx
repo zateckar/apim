@@ -115,7 +115,7 @@ describe("the portal shell", () => {
 
   test("every group the sidebar draws carries its label", () => {
     for (const route of navigable(true)) expect(asAdmin.html, route.id).toContain(route.nav!.label);
-    for (const title of ["API", "Kafka", "Global", "Administration"]) {
+    for (const title of ["API", "Kafka", "Global", "Admin"]) {
       expect(asAdmin.html, title).toContain(`nav-group-title">${title}`);
     }
     // "Other" was where a screen went when nobody had decided where it belonged.
@@ -160,7 +160,7 @@ describe("the portal shell", () => {
 
   test("a member is offered no administration group and no admin-only screen", () => {
     const asMember = shellFor(member);
-    expect(asMember.html).not.toContain("Administration");
+    expect(asMember.html).not.toContain(`nav-group-title">Admin`);
     for (const route of ROUTES) {
       if (route.adminOnly) expect(asMember.hrefs, route.id).not.toContain(addressOf(route, null));
     }

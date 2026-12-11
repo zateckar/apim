@@ -483,6 +483,18 @@ who may see a key, and what each side of the relationship is allowed to do to th
 - AND the reason SHALL be that the resource is what the reader has not yet chosen, so the Catalog is
   where that choice is made
 
+#### Scenario: The Subscriptions screen is searched and explained
+
+- GIVEN the Subscriptions screen with at least one subscription in the environment
+- WHEN it renders
+- THEN it SHALL offer, as the predecessor did, a search over the product, the subscription id and
+  the purpose, and a state filter of the states present; the environment is the shell's switcher
+- AND the heading SHALL say how many of how many while a filter narrows the list, and a list the
+  filters empty SHALL be an empty state whose action clears them
+- AND a collapsed *How to use your subscription key* SHALL say to send the primary key in the header
+  the API's subscription-key unit names (`X-Api-Key` unless its owner chose another), that keys
+  work only in this environment, and the order to rotate them in, with an example call
+
 #### Scenario: The wizard opens where the address asks
 
 - GIVEN an address carrying `environment` and `product`

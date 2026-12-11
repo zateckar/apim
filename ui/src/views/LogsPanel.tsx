@@ -304,6 +304,9 @@ export function LogsPanel({
       />
 
       <Notice kind="error">{list.error}</Notice>
+      {/* Once, above the lines, like their error: a half-answered index must not pass for a quiet
+          API (request-logs § Query the real index safely). */}
+      <Notice kind="warn">{page?.partial ?? chart.data?.partial ?? null}</Notice>
 
       {list.loading && !page ? (
         <Skeleton rows={6} />

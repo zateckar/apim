@@ -238,7 +238,7 @@ what this capability owns is that the check happens before the first request rat
 
 #### Scenario: The provider is `elk` with no credential
 
-- GIVEN `LOGS_PROVIDER=elk` with neither `ELK_API_KEY` nor `ELK_USERNAME` set
+- GIVEN `LOGS_PROVIDER=elk` with none of `ELK_AUTH_HEADER`, `ELK_API_KEY` or `ELK_USERNAME` set
 - WHEN the control plane starts
 - THEN startup SHALL fail, saying an unauthenticated log cluster is not assumed
 

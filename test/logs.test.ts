@@ -1,11 +1,14 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import {
   ElkLogSearch,
+  elkHeaders,
   emptyBuckets,
+  indexPath,
   intervalFor,
   MockLogSearch,
   readableResourceIds,
   type LogQuery,
+  type LogsConfig,
 } from "../control-plane/src/logs.ts";
 import { MAX_BODY_CAPTURE_MINUTES, resetLogSearchCache } from "../control-plane/src/api/logs.ts";
 import { buildConfig } from "../control-plane/src/config-build.ts";
@@ -361,62 +364,121 @@ describe("body capture", () => {
 });
 
 describe("the ELK client", () => {
-  test("passes the caller's substring as a literal, never as a pattern", async () => {
-    let captured: any = null;
-    const server = Bun.serve({
-      port: 0,
-      async fetch(req) {
-        captured = await req.json();
-        return Response.json({ hits: { total: { value: 0, relation: "eq" }, hits: [] } });
-      },
-    });
-    const provider = new ElkLogSearch({
+  function elk(overrides: Partial<LogsConfig> = {}): LogsConfig {
+    return {
       provider: "elk",
-      url: `http://localhost:${server.port}`,
-      index: "apim-access-*",
+      url: "http://127.0.0.1:1",
+      index: "i",
+      uptimeIndex: "heartbeat-*",
       apiKey: "k",
       username: null,
       password: null,
+      authHeader: null,
+      subscriptionKey: null,
+      subscriptionKeyHeader: "Ocp-Apim-Subscription-Key",
+      fieldPrefix: "",
       timeoutMs: 5000,
       maxResultWindow: 10_000,
       maxRangeHours: 720,
+      ...overrides,
+    };
+  }
+
+  /** A one-shot cluster that records what it was asked and answers `answer`. */
+  function cluster(answer: unknown) {
+    const seen: { path: string; headers: Headers; body: any }[] = [];
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        seen.push({ path: new URL(req.url).pathname, headers: req.headers, body: await req.json() });
+        return Response.json(answer);
+      },
     });
-    await provider.search(query({ pathContains: "a*b" }));
-    const clauses = captured.query.bool.filter;
+    return { url: `http://127.0.0.1:${server.port}`, seen, stop: () => server.stop(true) };
+  }
+  const EMPTY = { hits: { total: { value: 0, relation: "eq" }, hits: [] } };
+
+  test("passes the caller's substring as a literal, never as a pattern", async () => {
+    const es = cluster(EMPTY);
+    await new ElkLogSearch(elk({ url: es.url, index: "apim-access-*" })).search(query({ pathContains: "a*b" }));
+    const clauses = es.seen[0]!.body.query.bool.filter;
     const wildcard = clauses.find((c: any) => c.wildcard);
-    expect(wildcard.wildcard["url.path"].value).toBe("*a\\*b*");
+    expect(wildcard.wildcard["path"].value).toBe("*a\\*b*");
     // The resource scope is a terms clause built from the authorized list, not from the request.
-    expect(clauses.find((c: any) => c.terms).terms["apim.resource_id"]).toEqual([published.resourceId]);
-    server.stop(true);
+    expect(clauses.find((c: any) => c.terms).terms["resourceId"]).toEqual([published.resourceId]);
+    es.stop();
+  });
+
+  test("queries the keys the gateway's access line writes, under the shipper's prefix", async () => {
+    const es = cluster({
+      _shards: { total: 3, failed: 0 },
+      hits: {
+        total: { value: 1, relation: "eq" },
+        hits: [
+          {
+            _id: "doc-1",
+            _source: {
+              "@timestamp": "2026-12-11T10:00:00.000Z",
+              // One nested and one dotted, as a shipper may write either.
+              json: { resourceId: published.resourceId, status: 502, durationMs: 12, backendMs: null },
+              "json.method": "post",
+              "json.requestId": "req-1",
+              "json.applicationId": "app-consumer",
+            },
+          },
+        ],
+      },
+    });
+    const page = await new ElkLogSearch(elk({ url: es.url, fieldPrefix: "json." })).search(
+      query({ statusClass: "5xx", method: "post" }),
+    );
+    const clauses = es.seen[0]!.body.query.bool.filter;
+    expect(clauses.find((c: any) => c.terms).terms["json.resourceId"]).toEqual([published.resourceId]);
+    expect(clauses.find((c: any) => c.term?.["json.method"]).term["json.method"]).toBe("POST");
+    expect(clauses.find((c: any) => c.range?.["json.status"])).toBeTruthy();
+    // `@timestamp` is the shipper's and is never prefixed.
+    expect(clauses.find((c: any) => c.range?.["@timestamp"])).toBeTruthy();
+    expect(es.seen[0]!.body.sort).toEqual([{ "@timestamp": "desc" }]);
+    const line = page.items[0]!;
+    expect(line.status).toBe(502);
+    expect(line.method).toBe("POST");
+    expect(line.requestId).toBe("req-1");
+    expect(line.consumerApplicationId).toBe("app-consumer");
+    // `null` is "no backend was reached", not zero milliseconds of backend.
+    expect(line.backendMs).toBeNull();
+    expect(page.partial).toBeNull();
+    es.stop();
+  });
+
+  test("says a page is partial when shards failed inside a 200", async () => {
+    const es = cluster({ ...EMPTY, _shards: { total: 5, failed: 2 } });
+    const page = await new ElkLogSearch(elk({ url: es.url })).search(query({}));
+    expect(page.partial).toContain("2 shard(s)");
+    es.stop();
+  });
+
+  test("sends the transporter's subscription key beside a verbatim Authorization", () => {
+    const headers = elkHeaders(
+      elk({ authHeader: "Basic abc", apiKey: "ignored", subscriptionKey: "sub-key" }),
+    );
+    expect(headers.authorization).toBe("Basic abc");
+    expect(headers["ocp-apim-subscription-key"]).toBe("sub-key");
+    expect(elkHeaders(elk()).authorization).toBe("ApiKey k");
+    expect(elkHeaders(elk())["ocp-apim-subscription-key"]).toBeUndefined();
+  });
+
+  test("keeps a cross-cluster index expression readable in the path", () => {
+    expect(indexPath("sysapp:logs-apim-*,other")).toBe("sysapp:logs-apim-*,other");
+    expect(indexPath("a/b")).toBe("a%2Fb");
   });
 
   test("refuses a page past the result window instead of letting the cluster refuse it", async () => {
-    const provider = new ElkLogSearch({
-      provider: "elk",
-      url: "http://localhost:1",
-      index: "i",
-      apiKey: "k",
-      username: null,
-      password: null,
-      timeoutMs: 100,
-      maxResultWindow: 100,
-      maxRangeHours: 720,
-    });
+    const provider = new ElkLogSearch(elk({ url: "http://localhost:1", timeoutMs: 100, maxResultWindow: 100 }));
     await expect(provider.search(query({ offset: 200 }))).rejects.toThrow("result window");
   });
 
   test("reports an unreachable cluster rather than throwing", async () => {
-    const provider = new ElkLogSearch({
-      provider: "elk",
-      url: "http://127.0.0.1:1",
-      index: "i",
-      apiKey: "k",
-      username: null,
-      password: null,
-      timeoutMs: 250,
-      maxResultWindow: 100,
-      maxRangeHours: 720,
-    });
+    const provider = new ElkLogSearch(elk({ timeoutMs: 250, maxResultWindow: 100 }));
     const probe = await provider.probe();
     expect(probe.reachable).toBe(false);
     expect(probe.detail.length).toBeGreaterThan(0);

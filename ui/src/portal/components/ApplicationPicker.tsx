@@ -105,8 +105,9 @@ export function ApplicationPicker({
       >
         <span className="swatch">{initialsOf(current?.name ?? "")}</span>
         <span className="meta">
+          {/* The LeanIX id only in the open menu, where it tells two similar names apart. In the
+              trigger it sat under the name on every screen (ui-review D8). */}
           <span className="t">{current?.name ?? "No application"}</span>
-          {current?.leanixId && <span className="app-leanix">LeanIX: {current.leanixId}</span>}
         </span>
         <I.ChevDown size={14} className="chev" />
       </button>
@@ -128,7 +129,8 @@ export function ApplicationPicker({
           {matching.length === 0 && (
             <EmptyState
               title={`Nothing matches “${search}”`}
-              detail="The search covers the applications you are a member of."
+              // Not "you are a member of": an administrator's list is every application.
+              detail="The search covers the applications you can act as."
               action={
                 <button className="btn sm" onClick={() => setSearch("")}>
                   Clear the search
@@ -149,8 +151,7 @@ export function ApplicationPicker({
               }}
             >
               <span className="swatch">{initialsOf(application.name)}</span>
-              {/* The same two-line `meta` the closed button uses, so a name and its LeanIX id stack
-                  the same way in both places rather than depending on which one you are looking at. */}
+              {/* A name and, under it, its LeanIX id — the one place the id is shown. */}
               <span className="meta">
                 <span className="n">{application.name}</span>
                 {application.leanixId && <span className="app-leanix">LeanIX: {application.leanixId}</span>}

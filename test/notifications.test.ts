@@ -156,6 +156,12 @@ describe("the notification feed", () => {
     expect(item.title).toContain("deployed-api");
     expect(item.title).toContain("DEV");
     expect(item.href).toBe(`/application_platform/apis/${operation.resource_id}`);
+
+    // The same item about an A2A agent opens it under A2A Agents, not under APIs: the link was
+    // written `/apis/…` for every kind (ui-review, "hand-built addresses").
+    cp.app.db.run("UPDATE resource SET kind='a2a' WHERE id=?", [operation.resource_id]);
+    const agent = feed("application_platform").find((i) => i.kind === "operation.complete")!;
+    expect(agent.href).toBe(`/application_platform/a2a/${operation.resource_id}`);
   });
 
   test("newest first, and the limit is the number of items not the number of queries", async () => {

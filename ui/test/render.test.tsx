@@ -19,7 +19,8 @@ import { ALLOWED, permit } from "../src/lib/capabilities.ts";
 import { GLOSSARY, REQUIRED_TERMS } from "../src/lib/glossary.ts";
 import { releaseChip } from "../src/lib/status.ts";
 import type { AttentionRow } from "../../shared/attention.ts";
-import type { MarketListingDetail, Meta } from "../src/api.ts";
+import type { MarketListingDetail, Meta, Resource } from "../src/api.ts";
+import { ProductCard } from "../src/views/ProductsView.tsx";
 
 /**
  * What the components promise, rendered.
@@ -314,11 +315,13 @@ describe("how this works", () => {
   });
 
   test("describes the actual publishing and access sequence", () => {
-    expect(html).toContain("saved API configuration");
+    expect(html).toContain("deploys the saved configuration");
+    expect(html).toContain("a DEV key never works in PROD");
+    // Every screen's purpose, now listed here rather than under every title (ui-review D1).
+    expect(html).toContain("Where things are");
     expect(html).toContain("Choose the backend and gateways in Route");
     expect(html).toContain("reveal its key after access becomes active");
     expect(html).not.toContain("The key, shown once");
-    expect(html).toContain("a key that works in DEV will not work in PROD");
   });
 
   test("renders the whole glossary from the same table the tooltips read", () => {
@@ -338,6 +341,36 @@ describe("how this works", () => {
  * something is converging. It was a flat three seconds in every tab, and every screen's query
  * hangs off it — five requests every three seconds per open portal, changed or not.
  */
+describe("links into the workspace", () => {
+  test("a product's members open under their own kind's listing", () => {
+    // An A2A agent in a product linked to `/apis/:id`, so the sidebar lit APIs and the trail went
+    // back to APIs. One member of every kind, so a new kind without a section fails here too.
+    const kinds = ["rest", "soap", "mcp", "a2a"] as const;
+    const resources = kinds.map(
+      (kind) => ({ id: `res_${kind}`, kind, name: kind, apiVersion: "v1", applicationId: "application_platform" }) as Resource,
+    );
+    const html = renderToStaticMarkup(
+      <ProductCard
+        product={{
+          id: "prd_1",
+          name: "mixed-product",
+          applicationId: "application_platform",
+          members: resources.map((resource) => ({ id: resource.id, name: resource.name })),
+          capabilities: [],
+        }}
+        resources={resources}
+        subscriptions={[]}
+        subscriptionsKnown
+        onChanged={() => {}}
+      />,
+    );
+    expect(html).toContain('href="/application_platform/apis/res_rest"');
+    expect(html).toContain('href="/application_platform/apis/res_soap"');
+    expect(html).toContain('href="/application_platform/mcp/res_mcp"');
+    expect(html).toContain('href="/application_platform/a2a/res_a2a"');
+  });
+});
+
 describe("the shell's ticker", () => {
   test("does not run at all in a hidden tab", () => {
     expect(tickIntervalMs(false, true)).toBeNull();

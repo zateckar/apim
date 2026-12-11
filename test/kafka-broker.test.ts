@@ -28,6 +28,10 @@ class FakeRestProxy {
   topics = new Map<string, { partitions: number; replication: number; configs: Record<string, string> }>();
   acls: Acl[] = [];
   failAcls = false;
+  /** The next create makes its topic and then answers 500: the answer is lost, the create is not. */
+  loseNextCreate = false;
+  /** Brokers whose log directories cannot be read: every config lookup is a 404. */
+  logDirsMissing = false;
   calls: string[] = [];
   /** The brokers the cluster lists, each keeping its logs in one directory. */
   brokers: Array<{ broker_id: number; host: string }> = [{ broker_id: 1, host: "kafka-1" }];
@@ -47,12 +51,18 @@ class FakeRestProxy {
     const base = `/v3/clusters/${this.cluster}`;
     if (path === "/v3/clusters") return Response.json({ data: [{ cluster_id: this.cluster }] });
     if (path === `${base}/brokers`) return Response.json({ data: this.brokers });
+    if (this.logDirsMissing && /\/brokers\/\d+\/configs\//.test(path))
+      return Response.json({ error_code: 40403, message: "no such config" }, { status: 404 });
     if (/^.*\/brokers\/\d+\/configs\/log\.dirs$/.test(path)) return Response.json({ name: "log.dirs", value: "/var/lib/kafka/data" });
     if (path === `${base}/topics` && req.method === "POST") {
       if (this.topics.has(body.topic_name))
         return Response.json({ error_code: 40002, message: `Topic '${body.topic_name}' already exists.` }, { status: 400 });
       const configs = Object.fromEntries((body.configs ?? []).map((c: { name: string; value: string }) => [c.name, c.value]));
       this.topics.set(body.topic_name, { partitions: body.partitions_count, replication: body.replication_factor, configs });
+      if (this.loseNextCreate) {
+        this.loseNextCreate = false;
+        return Response.json({ error_code: 500, message: "connection reset after the topic was made" }, { status: 500 });
+      }
       return Response.json({ topic_name: body.topic_name }, { status: 201 });
     }
     const topic = new RegExp(`^${base}/topics/([^/]+)(/configs:alter)?$`).exec(path);
@@ -113,6 +123,10 @@ class FakeElk {
   /** `kafka.broker.address` → `host.name`, as the `kafka.partition` documents carry them. */
   addresses: Record<string, string> = {};
   asked: string[] = [];
+  /** Runs before each answer: a test changes the world here, while the control plane waits. */
+  beforeAnswer: (() => unknown) | null = null;
+  /** Each answer is held this long first, the way a slow ELK answers. */
+  delayMs = 0;
   private server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (req) => this.fetch(req) });
   get url() {
     return `http://127.0.0.1:${this.server.port}`;
@@ -122,6 +136,8 @@ class FakeElk {
   }
   private async fetch(req: Request): Promise<Response> {
     this.asked.push(new URL(req.url).pathname);
+    if (this.beforeAnswer) await this.beforeAnswer();
+    if (this.delayMs) await Bun.sleep(this.delayMs);
     if (!this.readings) return new Response("unavailable", { status: 503 });
     const body = (await req.json()) as {
       aggs?: { brokers?: unknown };
@@ -691,5 +707,256 @@ describe("the bindings a grant stands for", () => {
       { resourceType: "TOPIC", resourceName: "t", principal: "User:client-1", operation: "DELETE" },
     ]);
     expect(aclBindingsFor({ operation: "read", principal: null, group_id: null, topic: "t" })).toEqual([]);
+  });
+});
+
+// Review 2026-12-11 §K1: a broker topic is the portal's only when this portal's create made it.
+describe("a broker topic is adopted only when this portal created it", () => {
+  const FOREIGN = "sales_orders_platform_foreign_v1";
+  const explicit = (cookie: string, name: string) =>
+    cp.call("POST", "/api/kafka/topics", {
+      cookie,
+      body: {
+        applicationId: "application_platform",
+        name,
+        displayName: "Foreign",
+        domain: "Sales",
+        subdomain: "Orders",
+        schemaType: "json",
+        schemaDefinition: JSON.stringify(JSON_SCHEMA),
+        retentionDays: 2,
+      },
+    });
+  const eventOf = (id: string) =>
+    cp.app.db
+      .query<{ state: string; result_json: string }, [string]>("SELECT state, result_json FROM integration_event WHERE subject=?")
+      .get(id)!;
+
+  beforeEach(() => {
+    cp.app.config.kafka.rest = { test: { url: broker.url, clusterId: null } };
+  });
+
+  test("a name the broker already holds is refused, not adopted, and the broker is left as it is", async () => {
+    const pavel = await cp.login("pavel");
+    broker.topics.set(FOREIGN, { partitions: 3, replication: 1, configs: { "retention.ms": "123" } });
+    broker.acls.push({ resource_type: "TOPIC", resource_name: FOREIGN, principal: "User:CN=other", operation: "READ" });
+    const created = await explicit(pavel, FOREIGN);
+    expect(created.status).toBe(202);
+    const { id } = (await created.json()) as { id: string };
+
+    await runKafkaBroker(cp.app);
+    expect(stateOf("kafka_topic", id)).toBe("provisioning");
+    expect(eventOf(id)).toMatchObject({ state: "retrying" });
+    expect(JSON.parse(eventOf(id).result_json).error).toContain("was not created by this topic's provisioning");
+    expect(broker.topics.get(FOREIGN)).toEqual({ partitions: 3, replication: 1, configs: { "retention.ms": "123" } });
+    expect(broker.acls).toHaveLength(1);
+
+    // A retry does not reach the broker's topic again, and does not adopt it on the second look.
+    broker.calls.length = 0;
+    cp.app.db.run("UPDATE integration_event SET next_attempt_at=NULL");
+    await runKafkaBroker(cp.app);
+    expect(stateOf("kafka_topic", id)).toBe("provisioning");
+    expect(broker.calls.some((c) => /configs:alter|PATCH|DELETE/.test(c))).toBe(false);
+
+    // The owner deletes the refused row: the broker's topic and its ACLs are not touched.
+    expect((await cp.call("DELETE", `/api/kafka/topics/${id}`, { cookie: pavel })).status).toBe(200);
+    cp.app.db.run("UPDATE integration_event SET next_attempt_at=NULL");
+    await runKafkaBroker(cp.app);
+    expect(eventOf(id).state).toBe("delivered");
+    expect(broker.topics.has(FOREIGN)).toBe(true);
+    expect(broker.acls).toHaveLength(1);
+  });
+
+  test("a create whose answer was lost is finished by its retry, which adopts the topic it made", async () => {
+    const pavel = await cp.login("pavel");
+    const { id, name } = await createTopic(pavel);
+    broker.loseNextCreate = true;
+    await runKafkaBroker(cp.app);
+    expect(broker.topics.has(name)).toBe(true);
+    expect(stateOf("kafka_topic", id)).toBe("provisioning");
+    expect(eventOf(id).state).toBe("retrying");
+
+    cp.app.db.run("UPDATE integration_event SET next_attempt_at=NULL");
+    await runKafkaBroker(cp.app);
+    expect(stateOf("kafka_topic", id)).toBe("ready");
+    expect(eventOf(id)).toMatchObject({ state: "delivered" });
+    expect(JSON.parse(eventOf(id).result_json)).toMatchObject({ existed: true });
+    expect(
+      cp.app.db.query<{ broker_claim: number }, [string]>("SELECT broker_claim FROM kafka_topic WHERE id=?").get(id)!.broker_claim,
+    ).toBe(2);
+  });
+});
+
+// Review 2026-12-11 §K2: a DESCRIBE or DELETE asked for on its own is a grant of its own.
+describe("a standalone grant is revoked on its own", () => {
+  test("a DELETE asked for alone is listed as its own grant, is revoked alone, and then the topic can go", async () => {
+    const pavel = await cp.login("pavel");
+    const { id, name } = await createTopic(pavel);
+    await runKafkaBroker(cp.app);
+    const principal = "CN=ABC123X,O=SKODA AUTO a.s.";
+    const request = await (
+      await cp.call("POST", `/api/kafka/topics/${id}/subscribe`, {
+        cookie: pavel,
+        body: { applicationId: "application_platform", purpose: "Cleanup", authType: "mtls", principal, operations: ["delete"] },
+      })
+    ).json();
+    await runKafkaBroker(cp.app);
+    const grant = request.items[0].id as string;
+    expect(broker.acls).toEqual(
+      expect.arrayContaining([{ resource_type: "TOPIC", resource_name: name, principal: `User:${principal}`, operation: "DELETE" }]),
+    );
+    const listed = (await (await cp.call("GET", `/api/kafka/access?topicId=${id}`, { cookie: pavel })).json()).items as Array<{
+      id: string;
+      companion: boolean;
+    }>;
+    expect(listed.find((g) => g.id === grant)!.companion).toBe(false);
+
+    expect((await cp.call("DELETE", `/api/kafka/access/${grant}`, { cookie: pavel })).status).toBe(200);
+    await runKafkaBroker(cp.app);
+    expect(stateOf("kafka_access", grant)).toBe("revoked");
+    expect(broker.acls.some((a) => a.operation === "DELETE" && a.resource_name === name)).toBe(false);
+    expect((await cp.call("DELETE", `/api/kafka/topics/${id}`, { cookie: pavel })).status).toBe(200);
+  });
+});
+
+// Review 2026-12-11 §K3: authority is judged again after the wait on the capacity gate.
+describe("authority after a wait", () => {
+  const JSON_BODY = { schemaType: "json", schemaDefinition: JSON.stringify(JSON_SCHEMA), domain: "Sales" };
+  const platformTopics = () =>
+    cp.app.db
+      .query<{ n: number }, []>("SELECT COUNT(*) AS n FROM kafka_topic WHERE application_id='application_platform'")
+      .get()!.n;
+
+  beforeEach(() => {
+    cp.app.config.kafka.rest = { test: { url: broker.url, clusterId: null } };
+  });
+
+  test("a membership lost while the capacity gate waits refuses a create and an edit", async () => {
+    const pavel = await cp.login("pavel");
+    const alice = await cp.login("alice");
+    const { id } = await createTopic(pavel);
+    await runKafkaBroker(cp.app);
+    disks(50_000);
+    const revoke = async () => {
+      elk.beforeAnswer = null;
+      expect((await cp.call("DELETE", "/api/users/pavel/applications/application_platform", { cookie: alice })).status).toBe(200);
+    };
+
+    // A create past size S waits on the gate; the membership goes in that wait.
+    const before = platformTopics();
+    elk.beforeAnswer = revoke;
+    const created = await cp.call("POST", "/api/kafka/topics", {
+      cookie: pavel,
+      body: { ...JSON_BODY, applicationId: "application_platform", displayName: "Waited", subdomain: "Orders", size: "M" },
+    });
+    expect(created.status).toBe(403);
+    expect(platformTopics()).toBe(before);
+
+    // Restored, an edit that needs the gate is refused the same way, and the topic is as it was.
+    expect((await cp.call("PUT", "/api/users/pavel/applications/application_platform", { cookie: alice })).status).toBe(200);
+    // The gate's reading is kept for five minutes; the edit must ask ELK again to reach the wait.
+    forgetKafkaCapacity();
+    elk.beforeAnswer = revoke;
+    const patched = await cp.call("PATCH", `/api/kafka/topics/${id}`, { cookie: pavel, body: { partitions: 12 } });
+    expect(patched.status).toBe(403);
+    expect(
+      cp.app.db.query<{ partitions: number }, [string]>("SELECT partitions FROM kafka_topic WHERE id=?").get(id)!.partitions,
+    ).toBe(8);
+  });
+});
+
+// Review 2026-12-11 §K9: unknown log directories are unavailable, and the check has one deadline.
+describe("the capacity gate's log directories and deadline", () => {
+  const MIB = 1024 * 1024;
+  const capacity = async () => {
+    const pavel = await cp.login("pavel");
+    return ((await (await cp.call("GET", "/api/kafka/limits?environment=test", { cookie: pavel })).json()) as {
+      capacity: { available: number } | null;
+    }).capacity;
+  };
+  const at = () => new Date(Date.now() - 60_000).toISOString();
+
+  test("a broker whose log directories cannot be read is no reading, not the root filesystem", async () => {
+    cp.app.config.logs = { ...cp.app.config.logs, provider: "elk", url: elk.url };
+    elk.addresses = { "kafka-1:9092": "node-a" };
+    elk.readings = [
+      { host: "node-a", mount: "/", available: 1, total: 1, at: at() },
+      { host: "node-a", mount: "/var/lib/kafka", available: 50_000 * MIB, total: 100_000 * MIB, at: at() },
+    ];
+    cp.app.config.kafka.rest = { test: { url: broker.url, clusterId: null } };
+    broker.logDirsMissing = true;
+    expect(await capacity()).toBeNull();
+    const pavel = await cp.login("pavel");
+    const medium = await cp.call("POST", "/api/kafka/topics", {
+      cookie: pavel,
+      body: {
+        applicationId: "application_platform",
+        displayName: "Unknown disk",
+        domain: "Sales",
+        schemaType: "json",
+        schemaDefinition: JSON.stringify(JSON_SCHEMA),
+        size: "M",
+      },
+    });
+    expect(medium.status).toBe(400);
+    expect(await medium.json()).toMatchObject({ code: "kafka-capacity" });
+  });
+
+  test("the whole check gives up at one five-second deadline, however many calls it makes", async () => {
+    cp.app.config.logs = { ...cp.app.config.logs, provider: "elk", url: elk.url };
+    cp.app.config.kafka.rest = { test: { url: broker.url, clusterId: null } };
+    elk.addresses = { "kafka-1:9092": "node-a" };
+    elk.readings = [{ host: "node-a", mount: "/", available: 1, total: 1, at: at() }];
+    elk.delayMs = 8_000;
+    const started = Date.now();
+    expect(await capacity()).toBeNull();
+    expect(Date.now() - started).toBeLessThan(7_000);
+  }, 20_000);
+});
+
+// Review 2026-12-11 §K12: the topic page reads its topic, its grants and a light navigation list.
+describe("the topic page reads its own topic and grants", () => {
+  test("a reader outside the owner sees every grant on the topic, and the navigation carries no schema", async () => {
+    const pavel = await cp.login("pavel");
+    const clara = await cp.login("clara");
+    const { id, name } = await createTopic(pavel);
+    await runKafkaBroker(cp.app);
+    expect(
+      (
+        await cp.call("POST", `/api/kafka/topics/${id}/subscribe`, {
+          cookie: pavel,
+          body: { applicationId: "application_platform", purpose: "Own", authType: "mtls", principal: "CN=own,O=x", operations: ["read"] },
+        })
+      ).status,
+    ).toBe(201);
+    expect(
+      (
+        await cp.call("POST", `/api/kafka/topics/${id}/subscribe`, {
+          cookie: clara,
+          body: { applicationId: "application_orders", purpose: "Reads", authType: "oauth", principal: "orders-a", operations: ["read"] },
+        })
+      ).status,
+    ).toBe(201);
+
+    // The estate-wide list is the reader's own grants; the topic's list is all of them.
+    const estate = (await (await cp.call("GET", "/api/kafka/access", { cookie: clara })).json()).items as Array<{ principal: string }>;
+    expect(estate.some((g) => g.principal === "CN=own,O=x")).toBe(false);
+    const scoped = (await (await cp.call("GET", `/api/kafka/access?topicId=${id}`, { cookie: clara })).json()).items as Array<{
+      principal: string;
+      operation: string;
+    }>;
+    // Each READ brings its DESCRIBE, so the reads are the two grants; every row of the topic is there.
+    expect(scoped.filter((g) => g.operation === "read").map((g) => g.principal).sort()).toEqual(["CN=own,O=x", "orders-a"]);
+    expect(scoped).toHaveLength(4);
+
+    // The page's own topic is in full; the navigation is the light summary.
+    const page = (await (await cp.call("GET", `/api/kafka/topics?name=${name}`, { cookie: clara })).json()).items;
+    expect(page[0]).toMatchObject({ id, canEdit: false, schemaDefinition: expect.any(String) });
+    const nav = (await (await cp.call("GET", "/api/kafka/topics?summary=1", { cookie: clara })).json()).items as Array<
+      Record<string, unknown>
+    >;
+    expect(nav.find((t) => t.id === id)).toMatchObject({ name, version: "v1", applicationId: "application_platform" });
+    expect(nav.find((t) => t.id === id)).not.toHaveProperty("schema");
+    expect(nav.find((t) => t.id === id)).not.toHaveProperty("apiBlockers");
   });
 });

@@ -147,8 +147,12 @@ carried out by a runner, not inside the request.
 - GIVEN an environment with gateways and unrevoked instances
 - WHEN convergence is computed
 - THEN it SHALL be true only when the built configuration has no errors, at least one instance
-  exists, and **every** unrevoked instance reports the digest of **its own gateway's** document and
-  was last seen within 120 seconds
+  exists, and **every** unrevoked instance reports the digest of **its own gateway's** document, was
+  last seen within 120 seconds, and reports **no** `activationBlocked`
+- AND the digest and the block SHALL be asked separately: a replica holding the digest while it
+  reports a block (a partial snapshot, `/readyz` answering 503) has been handed the change, but has
+  not applied it, and an operation or subscription waiting on the fleet SHALL NOT complete on it
+  (review 2026-12-11 §Q1)
 - AND each instance SHALL be compared against its own gateway's document rather than the union,
   because two gateways in one environment serve different subsets and comparing both to the union
   would say "behind" forever

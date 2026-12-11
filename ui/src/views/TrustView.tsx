@@ -31,6 +31,7 @@ import {
 } from "../components";
 import { ALLOWED } from "../lib/capabilities";
 import { tlsExceptionChip, tlsModeChip } from "../lib/status";
+import { resourceAddress } from "../lib/routes";
 import { CertificateList } from "./CredentialsView";
 import { TrustAnchors } from "./TrustAnchors";
 
@@ -144,7 +145,7 @@ function Exceptions({ user, environment }: { user: User; environment: string }) 
   return (
     <Panel
       title={`TLS exceptions in ${env}`}
-      hint="Administrator-only, dated and reasoned. They live here rather than in an API's backend settings so that an owner cannot decide alone to stop verifying their own backend, and so that this list exists."
+      hint="Dated and reasoned, and only administrators add or revoke them. They live here rather than in a backend's own settings, so that an owner cannot decide alone to stop verifying their own backend."
       actions={
         user.isAdmin && (
           <button type="button" className={creating ? "btn ghost sm" : "btn sm"} onClick={() => setCreating(!creating)}>
@@ -177,8 +178,8 @@ function Exceptions({ user, environment }: { user: User; environment: string }) 
         !exceptions.error && <Skeleton rows={3} />
       ) : items.length === 0 ? (
         <EmptyState
-          title={includeExpired ? "No exception has ever been made here" : "Every backend is fully verified"}
-          detail={`No live TLS exception in ${env}. This is the state to be in.`}
+          title={includeExpired ? "No exception has ever been made here" : `No TLS exception is open in ${env}`}
+          detail="A backend that fails verification here is refused, not excused."
           action={
             includeExpired ? (
               <button type="button" className="btn sm" onClick={exceptions.reload}>Refresh</button>
@@ -233,7 +234,7 @@ function ExceptionRowView({ row, isAdmin, reload }: { row: TlsExceptionRow; isAd
     <>
       <tr className={row.live ? "" : "row-dim"}>
         <td>
-          <Link to={`/apis/${row.resourceId}`}>{row.resourceName}</Link>
+          <Link to={resourceAddress({ id: row.resourceId })}>{row.resourceName}</Link>
         </td>
         <td className="mono small">{row.backendUrl ?? <span className="muted">every backend in the pool</span>}</td>
         <td>
@@ -562,7 +563,7 @@ function BlockedRouteLine({ route }: { route: BlockedRoute }) {
   const applicationName = useApplicationName();
   return (
     <li>
-      <Link to={`/apis/${route.resourceId}`}>{route.resourceName}</Link>{" "}
+      <Link to={resourceAddress({ id: route.resourceId })}>{route.resourceName}</Link>{" "}
       <span className="muted">{envLabel(route.environment)} ·</span>{" "}
       <Link to={`/applications/${route.applicationId}`}>{applicationName(route.applicationId)}</Link>{" "}
       <span className="mono small">{route.backendUrl}</span>
@@ -843,7 +844,7 @@ function Report() {
             {report.data.tlsExceptions.map((row) => (
               <tr key={row.id}>
                 <td>
-                  <Link to={`/apis/${row.resourceId}`}>{row.resourceName}</Link>
+                  <Link to={resourceAddress({ id: row.resourceId })}>{row.resourceName}</Link>
                 </td>
                 <td>{envLabel(row.environment)}</td>
                 <td className="mono small">{row.backendUrl ?? <span className="muted">every backend in the pool</span>}</td>
@@ -888,7 +889,7 @@ function Report() {
             {report.data.blockedRoutes.map((row) => (
               <tr key={`${row.resourceId}:${row.environment}:${row.hostPattern}`}>
                 <td>
-                  <Link to={`/apis/${row.resourceId}`}>{row.resourceName}</Link>
+                  <Link to={resourceAddress({ id: row.resourceId })}>{row.resourceName}</Link>
                   <div className="muted small">{applicationName(row.applicationId)}</div>
                 </td>
                 <td>{envLabel(row.environment)}</td>
@@ -915,7 +916,7 @@ function Report() {
         <ul className="plain">
           {report.data.cnOnlyRoutes.map((row) => (
             <li key={`${row.resourceId}:${row.environment}`}>
-              <Link to={`/apis/${row.resourceId}`}>{row.resourceName}</Link>{" "}
+              <Link to={resourceAddress({ id: row.resourceId })}>{row.resourceName}</Link>{" "}
               <span className="muted">{envLabel(row.environment)}</span>
             </li>
           ))}

@@ -4,8 +4,10 @@ import { runDueJobs } from "../control-plane/src/jobs.ts";
 import { grantMembership } from "../control-plane/src/principals.ts";
 import { runKeyExpiry } from "../control-plane/src/key-expiry.ts";
 import { platformKafkaKey, rotatePlatformKeys } from "../control-plane/src/kafka-proxy.ts";
+import { buildConfig, kafkaWriters } from "../control-plane/src/config-build.ts";
 import {
   PLATFORM_KAFKA_KEY_REF,
+  sharedProxyDefinition,
   topicApiBasePath,
   topicApiBlockers,
   topicApiDefinition,
@@ -554,6 +556,100 @@ describe("what only the platform writes", () => {
       expect(rotatePlatformKeys(cp.app, cp.app.config.subscriptionKeyWarnDays, later)).toBe(0);
     } finally {
       w.stop();
+    }
+  });
+});
+
+describe("a stage's writers, and the proxy's contract, are read without assumptions about names", () => {
+  test("a topic named like an object's own property is produced for, and does not break the build (§K8)", async () => {
+    const alice = await cp.login("alice");
+    const pavel = await cp.login("pavel");
+    await sharedProxy(alice, startProxyTls().url, "test", undefined);
+    const certificateId = await certificate(pavel, "test");
+    // `constructor` is a valid topic name (shared/kafka.ts); a `{}` writer table would answer it with
+    // Object's own constructor and throw while rendering the shared proxy.
+    const topicId = await topic(pavel, { name: "constructor", certificateId });
+    const granted = await cp.call("POST", `/api/kafka/topics/${topicId}/subscribe`, {
+      cookie: pavel,
+      body: {
+        applicationId: "application_platform",
+        purpose: "A writer for a name that is an object property",
+        authType: "oauth",
+        principal: "constructor-writer",
+        operations: ["write"],
+      },
+    });
+    expect(granted.ok).toBe(true);
+    runDueJobs(cp.app);
+
+    const writers = kafkaWriters(cp.app.db, "test");
+    expect(writers["constructor"]?.clients).toEqual(["constructor-writer"]);
+    expect(Object.keys(writers)).toContain("constructor");
+    // The build answers, and the shared proxy's writer list is in it.
+    expect(() => buildConfig(cp.app.db, cp.app.kek, "test", cp.app.config)).not.toThrow();
+  });
+});
+
+describe("the shared proxy's contract is brought up to date on reconfigure (§K10)", () => {
+  test("a proxy published before the batch endpoint takes it on the next reconfigure, once", async () => {
+    const alice = await cp.login("alice");
+    const backend = startProxyTls();
+    try {
+      await sharedProxy(alice, backend.url, "test");
+      const proxy = cp.app.db
+        .query<{ id: string }, []>("SELECT id FROM resource WHERE platform_role = 'kafka-proxy'")
+        .get()!.id;
+      const revisions = () =>
+        cp.app.db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM revision WHERE resource_id = ?").get(proxy)!.n;
+      const latestModel = () =>
+        cp.app.db
+          .query<{ model: string }, [string]>("SELECT model FROM revision WHERE resource_id = ? ORDER BY rev DESC LIMIT 1")
+          .get(proxy)!.model;
+
+      // The pre-batch state: the contract a proxy published before §K10 carries, written as the next revision.
+      const legacy = structuredClone(sharedProxyDefinition()) as { paths: Record<string, unknown> };
+      delete legacy.paths["/topics/{topic}/batch"];
+      const written = await cp.call("POST", `/api/resources/${proxy}/revisions`, { cookie: alice, body: { spec: legacy } });
+      expect(written.status).toBe(201);
+      expect(latestModel()).not.toContain("/topics/{topic}/batch");
+
+      // The reconfigure the administrator's form sends: the same proxy, the same address and certificate.
+      const before = revisions();
+      const reconfigured = await cp.call("POST", "/api/kafka/proxy/shared", {
+        cookie: alice,
+        headers: idem(),
+        body: {
+          environment: "test",
+          backendUrl: backend.url,
+          clusterId: "local-cluster",
+          certificateId: cp.app.db
+            .query<{ id: string }, []>("SELECT id FROM certificate WHERE name = 'kafka-super-user-test'")
+            .get()!.id,
+        },
+      });
+      expect(reconfigured.status).toBe(202);
+      runDueJobs(cp.app);
+      expect(revisions()).toBe(before + 1);
+      expect(latestModel()).toContain("/topics/{topic}/batch");
+
+      // Idempotent: the same contract again is the same revision, not another one.
+      const again = await cp.call("POST", "/api/kafka/proxy/shared", {
+        cookie: alice,
+        headers: idem(),
+        body: {
+          environment: "test",
+          backendUrl: backend.url,
+          clusterId: "local-cluster",
+          certificateId: cp.app.db
+            .query<{ id: string }, []>("SELECT id FROM certificate WHERE name = 'kafka-super-user-test'")
+            .get()!.id,
+        },
+      });
+      expect(again.status).toBe(202);
+      runDueJobs(cp.app);
+      expect(revisions()).toBe(before + 1);
+    } finally {
+      backend.stop();
     }
   });
 });

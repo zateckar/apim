@@ -251,11 +251,15 @@ export function CredentialsView({ session: s }: { session: Session }) {
       )}
       <Panel
         title={`${held.items.length} in ${envLabel(s.environment)}`}
-        hint="Held encrypted and never shown again — not to you, not to an administrator."
+        // "Never shown again" is the upload dialog's to say, where a secret is typed (ui-review D5).
+        // Only once something is held: when nothing is, the empty state's "Add a credential" is
+        // the same act, and the two sat side by side (ui-review D6).
         actions={
-          <button className="btn primary" onClick={() => setAdding(true)}>
-            <I.Plus /> Add
-          </button>
+          held.loading || held.error || held.items.length > 0 ? (
+            <button className="btn primary" onClick={() => setAdding(true)}>
+              <I.Plus /> Add
+            </button>
+          ) : undefined
         }
       >
         <Notice kind="error">{held.error}</Notice>
@@ -266,8 +270,7 @@ export function CredentialsView({ session: s }: { session: Session }) {
             title={`Nothing held in ${envLabel(s.environment)}`}
             detail="Credentials are per environment. One added here appears in the policy editor's picker on every API this application owns."
             action={
-              // Not a second primary: the head's Add is the one, and this is the same action.
-              <button className="btn" onClick={() => setAdding(true)}>
+              <button className="btn primary" onClick={() => setAdding(true)}>
                 Add a credential
               </button>
             }
@@ -330,7 +333,7 @@ export function CertificateList({ environment, user }: { environment: string; us
     <>
       <Panel
         title={`Client certificates in ${envLabel(environment)}`}
-        hint="Each application uploads its own on its Credentials screen. Held encrypted and never shown again."
+        hint="Each application uploads its own on its Credentials screen."
       >
         <Notice kind="error">{held.error}</Notice>
         {held.error ? null : held.loading ? (

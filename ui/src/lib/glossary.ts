@@ -200,7 +200,12 @@ export const GLOSSARY: Record<string, GlossaryEntry> = {
     see: ["environment", "config document"],
     group: "operating",
   },
-  "config document": {
+  simulated: {
+    term: "simulated",
+    definition:
+      "Kafka, SkoNET, email, the directory, FixMe and LeanIX are simulated in this deployment: what they return is recorded, and nothing outside the portal is changed.",
+    group: "operating",
+  },  "config document": {
     term: "config document",
     definition:
       "Everything one environment's gateways need, rendered from what this portal holds: routes, policies, subscriptions and trust. A gateway either applies all of it or keeps what it had.",

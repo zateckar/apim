@@ -12,7 +12,7 @@ import {
   useAsync,
 } from "../components";
 import { formatAgo, formatDateTime } from "../lib/datetime";
-import { integrationEventChip } from "../lib/status";
+import { attemptsNote, integrationEventChip } from "../lib/status";
 
 /**
  * External systems — the administrator's console for the systems around the portal.
@@ -212,8 +212,8 @@ export function ExternalSystemsView({ session: s }: { session: Session }) {
                       </pre>
                     </div>
                   </div>
-                  {event.attempts > 1 && (
-                    <p className="muted small">Delivered on attempt {event.attempts}.</p>
+                  {attemptsNote(event.state, event.attempts) && (
+                    <p className="muted small">{attemptsNote(event.state, event.attempts)}</p>
                   )}
                 </details>
               ))}

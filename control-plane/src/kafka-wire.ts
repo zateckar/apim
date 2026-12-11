@@ -256,10 +256,87 @@ export function crc32c(data: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+// ------------------------------------------------------------------------------- bounds
+
+/**
+ * What one playground operation may hold (review 2026-12-11 §W5). The control plane is one process
+ * that serves every portal user, so a read that can be made to allocate without limit takes all of
+ * them down. Every bound is checked before the allocation it guards, never after.
+ *
+ * A broker's answer is no longer than the fetch asked for, plus one batch Kafka sends whole even past
+ * the partition's limit (KIP-74), so the frame ceiling sits well above a default `message.max.bytes`.
+ */
+export const MAX_FRAME_BYTES = 64 * 1024 * 1024;
+/** Decoded record bytes one read may produce, across every fetch and every partition it reads. */
+export const DECODE_BYTE_BUDGET = 16 * 1024 * 1024;
+/** Records one read may decode, whatever their size: a fetch of tiny records is many objects. */
+export const DECODE_RECORD_BUDGET = 20_000;
+/** What one fetch asks a broker for, in all (§W5), and per partition. */
+export const FETCH_MAX_BYTES = 1024 * 1024;
+export const FETCH_PARTITION_MAX_BYTES = 256 * 1024;
+
+/** The budget one read draws down. `spent` is set once a batch would have gone past a bound. */
+export class DecodeBudget {
+  constructor(
+    public bytes = DECODE_BYTE_BUDGET,
+    public records = DECODE_RECORD_BUDGET,
+    /** What was decoded before the bound is kept; nothing after it is read. */
+    public spent = false,
+  ) {}
+}
+
+/** Raised inside a decoder when its next step would pass a bound; caught where a batch is read. */
+class OverBudget extends KafkaWireError {
+  constructor() {
+    super("unknown", "the read asks for more than the playground decodes");
+  }
+}
+
+/**
+ * Splits a broker's byte stream into its length-prefixed frames. A frame that declares more than
+ * `MAX_FRAME_BYTES` is refused from its four length bytes, before a byte of it is buffered. Chunks
+ * are joined once per frame, not once per chunk, so a large answer is not copied over and over.
+ */
+export class FrameSplitter {
+  private chunks: Buffer[] = [];
+  private queued = 0;
+  private size = -1;
+
+  push(chunk: Buffer): Buffer[] {
+    const frames: Buffer[] = [];
+    this.chunks.push(chunk);
+    this.queued += chunk.length;
+    for (;;) {
+      if (this.size < 0) {
+        if (this.queued < 4) return frames;
+        this.size = this.collapse().readInt32BE(0);
+        if (this.size < 0 || this.size > MAX_FRAME_BYTES) {
+          this.chunks = [];
+          this.queued = 0;
+          throw new KafkaWireError("unknown", `the broker sent a ${this.size}-byte answer; the playground reads at most ${MAX_FRAME_BYTES}`);
+        }
+      }
+      if (this.queued < 4 + this.size) return frames;
+      const all = this.collapse();
+      frames.push(all.subarray(4, 4 + this.size));
+      const rest = all.subarray(4 + this.size);
+      this.size = -1;
+      this.chunks = rest.length ? [rest] : [];
+      this.queued = rest.length;
+    }
+  }
+
+  private collapse(): Buffer {
+    const all = this.chunks.length === 1 ? this.chunks[0]! : Buffer.concat(this.chunks, this.queued);
+    this.chunks = [all];
+    return all;
+  }
+}
+
 // --------------------------------------------------------------------------- compression
 
 /** Raw snappy (the block format), as Kafka's producers write it inside or outside xerial framing. */
-export function snappyDecompress(input: Buffer): Buffer {
+export function snappyDecompress(input: Buffer, limit = Infinity): Buffer {
   const r = new Reader(input);
   let length = 0;
   for (let shift = 0; ; shift += 7) {
@@ -267,6 +344,8 @@ export function snappyDecompress(input: Buffer): Buffer {
     length |= (b & 0x7f) << shift;
     if ((b & 0x80) === 0) break;
   }
+  // The preamble names the output's size: it is refused before anything is allocated (§W5).
+  if (length > limit) throw new OverBudget();
   const out = Buffer.alloc(length);
   let o = 0;
   while (r.offset < input.length) {
@@ -280,6 +359,7 @@ export function snappyDecompress(input: Buffer): Buffer {
         r.offset += bytes;
       }
       len += 1;
+      if (o + len > out.length) throw new KafkaWireError("unknown", "a snappy block that overruns its length");
       input.copy(out, o, r.offset, r.offset + len);
       r.offset += len;
       o += len;
@@ -300,6 +380,7 @@ export function snappyDecompress(input: Buffer): Buffer {
       r.offset += 4;
     }
     if (back === 0 || back > o) throw new KafkaWireError("unknown", "a snappy block that points before its start");
+    if (o + len > out.length) throw new KafkaWireError("unknown", "a snappy block that overruns its length");
     for (let i = 0; i < len; i++, o++) out[o] = out[o - back]!;
   }
   return out.subarray(0, o);
@@ -307,26 +388,39 @@ export function snappyDecompress(input: Buffer): Buffer {
 
 const XERIAL = Buffer.from([0x82, 0x53, 0x4e, 0x41, 0x50, 0x50, 0x59, 0x00]);
 
-function snappy(input: Buffer): Buffer {
-  if (input.length < 16 || !input.subarray(0, 8).equals(XERIAL)) return snappyDecompress(input);
+function snappy(input: Buffer, limit: number): Buffer {
+  if (input.length < 16 || !input.subarray(0, 8).equals(XERIAL)) return snappyDecompress(input, limit);
   const parts: Buffer[] = [];
+  let total = 0;
   let offset = 16; // magic, version, compatible version
   while (offset + 4 <= input.length) {
     const n = input.readInt32BE(offset);
     offset += 4;
-    parts.push(snappyDecompress(input.subarray(offset, offset + n)));
+    const part = snappyDecompress(input.subarray(offset, offset + n), limit - total);
+    total += part.length;
+    parts.push(part);
     offset += n;
   }
   return Buffer.concat(parts);
 }
 
 /** The LZ4 frame format, its blocks linked or independent. */
-export function lz4Decompress(input: Buffer): Buffer {
+export function lz4Decompress(input: Buffer, limit = Infinity): Buffer {
   if (input.readUInt32LE(0) !== 0x184d2204) throw new KafkaWireError("unknown", "not an LZ4 frame");
   const flg = input[4]!;
   let offset = 6 + (flg & 0x08 ? 8 : 0) + (flg & 0x01 ? 4 : 0) + 1;
   const blockChecksum = Boolean(flg & 0x10);
-  const out: number[] = [];
+  // Grown as it is written and never past the limit (§W5): a few bytes of matches can name megabytes,
+  // so the output is not a JS array of numbers sized by whatever the blocks say.
+  let out = Buffer.alloc(Math.min(limit, Math.max(1024, input.length * 4)));
+  let o = 0;
+  const reserve = (n: number) => {
+    if (o + n > limit) throw new OverBudget();
+    if (o + n <= out.length) return;
+    const grown = Buffer.alloc(Math.min(limit, Math.max(out.length * 2, o + n)));
+    out.copy(grown, 0, 0, o);
+    out = grown;
+  };
   for (;;) {
     const size = input.readUInt32LE(offset);
     offset += 4;
@@ -336,7 +430,9 @@ export function lz4Decompress(input: Buffer): Buffer {
     const block = input.subarray(offset, offset + n);
     offset += n + (blockChecksum ? 4 : 0);
     if (raw) {
-      for (const b of block) out.push(b);
+      reserve(block.length);
+      block.copy(out, o);
+      o += block.length;
       continue;
     }
     let i = 0;
@@ -348,7 +444,8 @@ export function lz4Decompress(input: Buffer): Buffer {
         do literal += b = block[i++]!;
         while (b === 255);
       }
-      for (let k = 0; k < literal; k++) out.push(block[i++]!);
+      reserve(literal);
+      for (let k = 0; k < literal; k++) out[o++] = block[i++]!;
       if (i >= block.length) break;
       const back = block[i]! | (block[i + 1]! << 8);
       i += 2;
@@ -359,32 +456,71 @@ export function lz4Decompress(input: Buffer): Buffer {
         while (b === 255);
       }
       match += 4;
-      if (back === 0 || back > out.length) throw new KafkaWireError("unknown", "an LZ4 block that points before its start");
-      const from = out.length - back;
-      for (let k = 0; k < match; k++) out.push(out[from + k]!);
+      if (back === 0 || back > o) throw new KafkaWireError("unknown", "an LZ4 block that points before its start");
+      reserve(match);
+      const from = o - back;
+      for (let k = 0; k < match; k++) out[o++] = out[from + k]!;
     }
   }
-  return Buffer.from(out);
+  return out.subarray(0, o);
 }
 
-function decompress(codec: number, data: Buffer): Buffer {
+/** Runs a zlib call given the most it may produce; past that zlib throws, and that is a bound, not a fault. */
+function bounded(run: () => Buffer): Buffer {
+  try {
+    return run();
+  } catch (error) {
+    if ((error as { code?: string }).code === "ERR_BUFFER_TOO_LARGE") throw new OverBudget();
+    throw error;
+  }
+}
+
+/** The content size a zstd frame declares in its header, when it declares one: known before any output is made. */
+function zstdContentSize(data: Buffer): number | null {
+  if (data.length < 6 || data.readUInt32LE(0) !== 0xfd2fb528) return null;
+  const descriptor = data[4]!;
+  const single = (descriptor & 0x20) !== 0;
+  const sizeFlag = descriptor >> 6;
+  const size = sizeFlag === 0 ? (single ? 1 : 0) : sizeFlag === 1 ? 2 : sizeFlag === 2 ? 4 : 8;
+  if (size === 0) return null;
+  const at = 5 + (single ? 0 : 1) + [0, 1, 2, 4][descriptor & 3]!;
+  if (data.length < at + size) return null;
+  if (size === 1) return data[at]!;
+  if (size === 2) return data.readUInt16LE(at) + 256;
+  if (size === 4) return data.readUInt32LE(at);
+  return Number(data.readBigUInt64LE(at));
+}
+
+/** A record set's codec, decompressed to at most `limit` bytes (§W5). */
+function decompress(codec: number, data: Buffer, limit: number): Buffer {
   switch (codec) {
     case 0:
+      if (data.length > limit) throw new OverBudget();
       return data;
     case 1:
-      return zlib.gunzipSync(data);
+      return bounded(() => zlib.gunzipSync(data, { maxOutputLength: limit }));
     case 2:
-      return snappy(data);
+      return snappy(data, limit);
     case 3:
-      return lz4Decompress(data);
+      return lz4Decompress(data, limit);
     case 4: {
-      const zstd = (zlib as unknown as { zstdDecompressSync?: (b: Buffer) => Buffer }).zstdDecompressSync;
+      const zstd = (zlib as unknown as { zstdDecompressSync?: (b: Buffer, o: { maxOutputLength: number }) => Buffer }).zstdDecompressSync;
       if (!zstd) throw new KafkaWireError("unknown", "this topic's records are zstd-compressed, which this runtime cannot read");
-      return zstd(data);
+      const declared = zstdContentSize(data);
+      if (declared !== null && declared > limit) throw new OverBudget();
+      return bounded(() => zstd(data, { maxOutputLength: limit }));
     }
     default:
       throw new KafkaWireError("unknown", `unknown compression codec ${codec}`);
   }
+}
+
+/** A batch's records, decompressed and charged to the read's budget. */
+function inflate(codec: number, data: Buffer, budget: DecodeBudget): Buffer {
+  if (budget.bytes <= 0) throw new OverBudget();
+  const out = decompress(codec, data, budget.bytes);
+  budget.bytes -= out.length;
+  return out;
 }
 
 // ------------------------------------------------------------------------------ records
@@ -403,51 +539,121 @@ export interface WireRecord {
  * (the broker cuts at the size asked for) left out, control batches skipped, every batch's CRC
  * checked — a corrupt record shown as data would be worse than an error.
  */
-export function decodeRecordSet(partition: number, data: Buffer): WireRecord[] {
+export function decodeRecordSet(partition: number, data: Buffer, opts: DecodeOptions = {}): WireRecord[] {
+  const budget = opts.budget ?? new DecodeBudget();
+  const aborted = new AbortedTransactions(opts.aborted ?? []);
   const out: WireRecord[] = [];
   let offset = 0;
-  while (offset + 12 <= data.length) {
-    const baseOffset = Number(data.readBigInt64BE(offset));
-    const batchLength = data.readInt32BE(offset + 8);
-    if (offset + 12 + batchLength > data.length) break; // partial
-    const batch = new Reader(data.subarray(offset + 12, offset + 12 + batchLength));
-    offset += 12 + batchLength;
-    batch.int32(); // partition leader epoch
-    const magic = batch.int8();
-    if (magic !== 2) throw new KafkaWireError("unknown", `a record batch of magic ${magic}; only magic 2 is read`);
-    const crc = batch.uint32();
-    if (crc32c(batch.buf.subarray(batch.offset)) !== crc) throw new KafkaWireError("unknown", "a record batch failed its CRC check");
-    const attributes = batch.int16();
-    batch.int32(); // last offset delta
-    const baseTimestamp = batch.int64();
-    batch.int64(); // max timestamp
-    batch.int64(); // producer id
-    batch.int16(); // producer epoch
-    batch.int32(); // base sequence
-    const count = batch.int32();
-    if (attributes & 0x20) continue; // a control batch: a transaction marker, not a record
-    const records = new Reader(decompress(attributes & 7, batch.take(batch.remaining)));
-    for (let i = 0; i < count && records.remaining > 0; i++) {
-      const length = records.varint();
-      const record = new Reader(records.take(length));
-      record.int8(); // attributes
-      const timestampDelta = Number(record.varlong());
-      const offsetDelta = record.varint();
-      const keyLength = record.varint();
-      const key = keyLength < 0 ? null : record.take(keyLength);
-      const valueLength = record.varint();
-      const value = valueLength < 0 ? null : record.take(valueLength);
-      const headerCount = record.varint();
-      const headers: WireRecord["headers"] = [];
-      for (let h = 0; h < headerCount; h++) {
-        const k = record.take(record.varint()).toString("utf8");
-        const vl = record.varint();
-        headers.push({ key: k, value: vl < 0 ? null : record.take(vl) });
+  try {
+    while (offset + 12 <= data.length) {
+      const baseOffset = Number(data.readBigInt64BE(offset));
+      const batchLength = data.readInt32BE(offset + 8);
+      if (offset + 12 + batchLength > data.length) break; // partial
+      const batch = new Reader(data.subarray(offset + 12, offset + 12 + batchLength));
+      offset += 12 + batchLength;
+      batch.int32(); // partition leader epoch
+      const magic = batch.int8();
+      if (magic !== 2) throw new KafkaWireError("unknown", `a record batch of magic ${magic}; only magic 2 is read`);
+      const crc = batch.uint32();
+      if (crc32c(batch.buf.subarray(batch.offset)) !== crc) throw new KafkaWireError("unknown", "a record batch failed its CRC check");
+      const attributes = batch.int16();
+      batch.int32(); // last offset delta
+      const baseTimestamp = batch.int64();
+      batch.int64(); // max timestamp
+      const producerId = batch.int64();
+      batch.int16(); // producer epoch
+      batch.int32(); // base sequence
+      const count = batch.int32();
+      const codec = attributes & 7;
+      if (attributes & 0x20) {
+        // A transaction marker, not a record. An ABORT marker ends its producer's aborted transaction (§W7).
+        if (controlType(inflate(codec, batch.take(batch.remaining), budget)) === 0) aborted.end(producerId);
+        continue;
       }
-      out.push({ partition, offset: baseOffset + offsetDelta, timestamp: baseTimestamp + timestampDelta, key, value, headers });
+      // read_committed (§W7): an aborted transaction's records are not shown, from its first batch to its ABORT.
+      if (attributes & 0x10 && aborted.covers(producerId, baseOffset)) continue;
+      const records = new Reader(inflate(codec, batch.take(batch.remaining), budget));
+      for (let i = 0; i < count && records.remaining > 0; i++) {
+        if (--budget.records < 0) throw new OverBudget();
+        const length = records.varint();
+        const record = new Reader(records.take(length));
+        record.int8(); // attributes
+        const timestampDelta = Number(record.varlong());
+        const offsetDelta = record.varint();
+        const keyLength = record.varint();
+        const key = keyLength < 0 ? null : record.take(keyLength);
+        const valueLength = record.varint();
+        const value = valueLength < 0 ? null : record.take(valueLength);
+        const headerCount = record.varint();
+        const headers: WireRecord["headers"] = [];
+        for (let h = 0; h < headerCount; h++) {
+          const k = record.take(record.varint()).toString("utf8");
+          const vl = record.varint();
+          headers.push({ key: k, value: vl < 0 ? null : record.take(vl) });
+        }
+        out.push({ partition, offset: baseOffset + offsetDelta, timestamp: baseTimestamp + timestampDelta, key, value, headers });
+      }
     }
+  } catch (error) {
+    // The bound is reached: what was decoded is a prefix of the partition, and it is kept (§W5).
+    if (!(error instanceof OverBudget)) throw error;
+    budget.spent = true;
   }
   return out;
+}
+
+/** A fetch's aborted transaction for one partition: its producer and the offset its first record has. */
+export interface AbortedTransaction {
+  producerId: number;
+  firstOffset: number;
+}
+
+export interface DecodeOptions {
+  /** The fetch's aborted transactions for this partition (§W7). */
+  aborted?: readonly AbortedTransaction[];
+  /** The read's budget, shared by every partition it decodes (§W5). */
+  budget?: DecodeBudget;
+}
+
+/**
+ * read_committed's view of a fetch's aborted transactions (§W7), kept as Kafka's own fetch collector
+ * keeps it: per producer, the first offsets of its aborted transactions in order. A transactional
+ * batch at or past the earliest of them belongs to that transaction, and the ABORT marker ends it.
+ */
+class AbortedTransactions {
+  private readonly starts = new Map<number, number[]>();
+
+  constructor(list: readonly AbortedTransaction[]) {
+    for (const a of [...list].sort((x, y) => x.firstOffset - y.firstOffset)) {
+      const queue = this.starts.get(a.producerId) ?? [];
+      queue.push(a.firstOffset);
+      this.starts.set(a.producerId, queue);
+    }
+  }
+
+  covers(producerId: number, baseOffset: number): boolean {
+    const first = this.starts.get(producerId)?.[0];
+    return first !== undefined && first <= baseOffset;
+  }
+
+  end(producerId: number): void {
+    const queue = this.starts.get(producerId);
+    if (!queue) return;
+    queue.shift();
+    if (queue.length === 0) this.starts.delete(producerId);
+  }
+}
+
+/** A control batch's record key is a version then a type: 0 is ABORT, 1 is COMMIT. */
+function controlType(payload: Buffer): number | null {
+  const r = new Reader(payload);
+  r.varint(); // record length
+  r.int8(); // attributes
+  r.varlong(); // timestamp delta
+  r.varint(); // offset delta
+  const keyLength = r.varint();
+  if (keyLength < 4) return null;
+  return r.take(keyLength).readInt16BE(2);
 }
 
 /** One uncompressed magic-2 batch of one record — what a produce sends. */
@@ -524,7 +730,7 @@ const CLIENT_ID = "integration-portal-playground";
 /** One broker connection: framed requests, answers matched by correlation id. */
 class Connection {
   private socket!: TLSSocket;
-  private buffered: Buffer = Buffer.alloc(0);
+  private frames = new FrameSplitter();
   private correlation = 0;
   private waiting = new Map<number, { resolve: (r: Reader) => void; reject: (e: unknown) => void }>();
   private failure: unknown = null;
@@ -568,12 +774,16 @@ class Connection {
   }
 
   private receive(chunk: Buffer) {
-    this.buffered = this.buffered.length ? Buffer.concat([this.buffered, chunk]) : chunk;
-    while (this.buffered.length >= 4) {
-      const size = this.buffered.readInt32BE(0);
-      if (this.buffered.length < 4 + size) return;
-      const frame = this.buffered.subarray(4, 4 + size);
-      this.buffered = this.buffered.subarray(4 + size);
+    let frames: Buffer[];
+    try {
+      frames = this.frames.push(chunk);
+    } catch (error) {
+      // A frame too large to read: every waiting request fails with the reason, and the socket goes.
+      this.fail(error);
+      this.close();
+      return;
+    }
+    for (const frame of frames) {
       const r = new Reader(frame);
       const id = r.int32();
       const w = this.waiting.get(id);
@@ -717,8 +927,17 @@ export class WireClient {
     return out;
   }
 
-  /** One fetch round from each leader, from the offsets given; records per partition. */
-  async fetch(topic: string, partitions: PartitionMeta[], from: Map<number, number>, maxWaitMs: number): Promise<Map<number, WireRecord[]>> {
+  /**
+   * One fetch round from each leader, from the offsets given; records per partition, read as a
+   * read_committed consumer reads (§W7) and charged to the read's budget (§W5).
+   */
+  async fetch(
+    topic: string,
+    partitions: PartitionMeta[],
+    from: Map<number, number>,
+    maxWaitMs: number,
+    budget: DecodeBudget = new DecodeBudget(),
+  ): Promise<Map<number, WireRecord[]>> {
     const out = new Map<number, WireRecord[]>();
     for (const [leaderId, group] of byLeader(partitions)) {
       const c = await this.leader(leaderId);
@@ -726,9 +945,11 @@ export class WireClient {
         .int32(-1)
         .int32(Math.max(0, Math.min(maxWaitMs, this.target.deadline - Date.now() - 50)))
         .int32(1)
-        .int32(4 * 1024 * 1024)
-        .int8(1)
-        .array([topic], (w, t) => w.string(t).array(group, (x, p) => x.int32(p.partition).int64(from.get(p.partition) ?? 0).int32(1024 * 1024)))
+        .int32(FETCH_MAX_BYTES)
+        .int8(1) // read committed
+        .array([topic], (w, t) =>
+          w.string(t).array(group, (x, p) => x.int32(p.partition).int64(from.get(p.partition) ?? 0).int32(FETCH_PARTITION_MAX_BYTES)),
+        )
         .done();
       const r = await c.request(API.fetch, 4, body);
       r.int32();
@@ -739,17 +960,13 @@ export class WireClient {
           const error = p.int16();
           p.int64(); // high watermark
           p.int64(); // last stable offset
-          const aborted = p.int32();
-          for (let i = 0; i < aborted; i++) {
-            p.int64();
-            p.int64();
-          }
-          return { partition, error, records: p.bytes() };
+          const aborted = p.array((q) => ({ producerId: q.int64(), firstOffset: q.int64() }));
+          return { partition, error, aborted, records: p.bytes() };
         }),
       })))
         for (const p of t.partitions) {
           if (p.error !== 0 && p.error !== 1) throw brokerError(p.error, `${topic}[${p.partition}]`);
-          out.set(p.partition, p.records ? decodeRecordSet(p.partition, p.records) : []);
+          out.set(p.partition, p.records ? decodeRecordSet(p.partition, p.records, { aborted: p.aborted, budget }) : []);
         }
     }
     return out;
@@ -836,10 +1053,29 @@ export function startOffset(low: number, high: number, position: ReadPosition | 
 }
 
 /**
+ * The most a read answers with (review 2026-12-11 §W11): the server's cap, and for a latest N the N
+ * the caller asked for. Without the second, one record from each of three partitions came back as three.
+ */
+export function readCap(maxMessages: number, position: ReadPosition): number {
+  return position.kind === "latest" ? Math.min(maxMessages, position.count) : maxMessages;
+}
+
+/**
+ * The records a read answers with, of those it collected: at most `cap`, and for a latest N the
+ * newest by timestamp then offset, across every partition read (§W11).
+ */
+export function windowRecords<T extends { timestamp: number; offset: number }>(records: readonly T[], cap: number, latest: boolean): T[] {
+  const sorted = [...records].sort((a, b) => a.timestamp - b.timestamp || a.offset - b.offset);
+  return latest ? sorted.slice(Math.max(0, sorted.length - cap)) : sorted.slice(0, cap);
+}
+
+/**
  * Read up to `maxMessages`, never joining a group. Every lookup and every fetch shares one deadline
  * computed once — a topic with forty partitions does not take forty timeouts — and whatever was
  * assembled when it passes is what comes back. Latest-N across several partitions takes each
- * partition's newest records up to a share of the cap, so it is approximate, as the predecessor's was.
+ * partition's newest records up to a share of the cap (rounded up), so it is approximate, as the
+ * predecessor's was; the answer is then cut to exactly the cap (§W11). Every partition's records
+ * come out of one shared decode budget, and the read stops when it is spent (§W5).
  */
 export async function readMessages(
   target: WireTarget,
@@ -847,6 +1083,7 @@ export async function readMessages(
   opts: { partition: number | null; position: ReadPosition; maxMessages: number },
 ): Promise<{ messages: WireMessage[]; partitionsRead: number[] }> {
   const client = new WireClient(target);
+  const budget = new DecodeBudget();
   try {
     const all = await client.metadata(topic);
     const partitions = opts.partition === null ? all : all.filter((p) => p.partition === opts.partition);
@@ -854,7 +1091,8 @@ export async function readMessages(
     const low = await client.listOffsets(topic, partitions, -2);
     const high = await client.listOffsets(topic, partitions, -1);
     const at = opts.position.kind === "timestamp" ? await client.listOffsets(topic, partitions, opts.position.at) : null;
-    const perPartition = Math.max(1, Math.floor(opts.maxMessages / partitions.length));
+    const cap = readCap(opts.maxMessages, opts.position);
+    const perPartition = Math.max(1, Math.ceil(cap / partitions.length));
     const next = new Map<number, number>();
     const want = new Map<number, number>();
     for (const p of partitions) {
@@ -874,9 +1112,9 @@ export async function readMessages(
     }
     const collected: WireRecord[] = [];
     const ends = new Map<number, number>(partitions.map((p) => [p.partition, high.get(p.partition) ?? 0]));
-    while (next.size > 0 && Date.now() < target.deadline && collected.length < opts.maxMessages) {
+    while (next.size > 0 && Date.now() < target.deadline && collected.length < cap && !budget.spent) {
       const active = partitions.filter((p) => next.has(p.partition));
-      const batch = await client.fetch(topic, active, next, 500);
+      const batch = await client.fetch(topic, active, next, 500, budget);
       let progressed = false;
       for (const p of active) {
         const from = next.get(p.partition)!;
@@ -899,13 +1137,7 @@ export async function readMessages(
       // A compacted or transactional stretch can hold offsets with no record; nothing new twice is the end.
       if (!progressed) break;
     }
-    collected.sort((a, b) => a.timestamp - b.timestamp || a.offset - b.offset);
-    const windowed =
-      collected.length <= opts.maxMessages
-        ? collected
-        : opts.position.kind === "latest"
-          ? collected.slice(collected.length - opts.maxMessages)
-          : collected.slice(0, opts.maxMessages);
+    const windowed = windowRecords(collected, cap, opts.position.kind === "latest");
     return {
       messages: windowed.map((r) => ({
         partition: r.partition,

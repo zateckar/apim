@@ -147,7 +147,11 @@ export function registerMarketRoutes(router: Router): void {
       operations: operationsView(row.kind, model),
       // Which URL to call, per environment. Not derivable by a consumer from anything else, and
       // the first thing they need.
-      endpoints: routes.map((route) => ({
+      // In promotion-chain order, like the facets above: the listing read DEV, PROD, TEST — the
+      // order the routes happened to be inserted in (ui-review, listing).
+      endpoints: [...routes].sort(
+        (a, b) => chainRank(ctx.app.config.promotionChain, a.environment) - chainRank(ctx.app.config.promotionChain, b.environment),
+      ).map((route) => ({
         environment: route.environment,
         host: route.host,
         basePath: route.base_path,
@@ -410,6 +414,12 @@ function buildMatch(filters: Filters): string | null | "impossible" {
     parts.push(`tags : "${tag}"`);
   }
   return parts.length > 0 ? parts.join(" AND ") : null;
+}
+
+/** Where an environment sits in the promotion chain; one the chain does not name sorts last. */
+function chainRank(chain: readonly string[], environment: string): number {
+  const index = chain.indexOf(environment);
+  return index === -1 ? chain.length : index;
 }
 
 function boostOf(entry: { subscribers: number; requests: number } | undefined): number {

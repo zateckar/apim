@@ -26,7 +26,8 @@ test("audit search filters the whole log and can be cleared", async ({ page }) =
 test("product creation opens and cancels without saving", async ({ page }) => {
   await openPortal(page, "/products");
   await expect(page.locator("#new-product")).toHaveCount(0);
-  await page.getByRole("button", { name: "+ Create a product", exact: true }).click();
+  // The toolbar offers it once there are products; with none, only the empty state does (ui-review D6).
+  await page.getByRole("button", { name: /^(\+ Create a product|Create the first one)$/ }).first().click();
   await page.locator("#new-product-name").fill("unsaved product draft");
   await page.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(page.locator("#new-product")).toHaveCount(0);

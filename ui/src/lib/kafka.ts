@@ -72,6 +72,8 @@ export interface GrantRow {
   state: string;
   purpose: string;
   createdAt: string;
+  /** A DESCRIBE or DELETE that came with its parent grant; one asked for on its own is not (§K2). */
+  companion?: boolean;
 }
 
 /** Access that is live or on its way — what a list of "who may use this" shows. */
@@ -328,12 +330,52 @@ export interface HistoryEntry {
   ok: boolean;
   summary: string;
   response: unknown;
+  /** The response was too large to keep: the entry says what was asked and what came of it (review 2026-12-11 §W13). */
+  omitted?: boolean;
 }
 
 export const HISTORY_LIMIT = 25;
+/** What one stored entry may hold, as JSON: a read of five hundred values is megabytes (review 2026-12-11 §W13). */
+export const HISTORY_ENTRY_BYTES = 16 * 1024;
+/** What the whole history under one key may hold, so a browser's storage quota is never the thing that decides. */
+export const HISTORY_BYTES = 128 * 1024;
+const HISTORY_PREFIX = "kafka-playground:";
 
-export function historyKey(topic: string, environment: string): string {
-  return `kafka-playground:${environment}:${topic}`;
+/**
+ * Where one signed-in user's history for one application's topic in one stage is kept (review
+ * 2026-12-11 §W13). The user and the application are part of the key, so two people on one browser,
+ * or one person in two applications, never see each other's requests and responses.
+ */
+export function historyKey(user: string, application: string, environment: string, topic: string): string {
+  return `${HISTORY_PREFIX}${encodeURIComponent(user)}:${encodeURIComponent(application)}:${environment}:${encodeURIComponent(topic)}`;
+}
+
+/** Every playground history in this browser goes on sign-out (review 2026-12-11 §W13). */
+export function clearPlaygroundHistory(storage: Pick<Storage, "key" | "length" | "removeItem">): void {
+  try {
+    for (let i = storage.length - 1; i >= 0; i--) {
+      const key = storage.key(i);
+      if (key?.startsWith(HISTORY_PREFIX)) storage.removeItem(key);
+    }
+  } catch {
+    // A storage that cannot be read holds nothing this page wrote.
+  }
+}
+
+function jsonBytes(value: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(value) ?? "").length;
+}
+
+/**
+ * An entry as the history keeps it (review 2026-12-11 §W13). One that is too large keeps what was
+ * asked and what came of it, and not its response's bodies: `omitted` says so, and the tab shows the
+ * outcome without them. A request too large even so keeps no request body, only its summary.
+ */
+export function fitEntry(entry: HistoryEntry): HistoryEntry {
+  if (jsonBytes(entry) <= HISTORY_ENTRY_BYTES) return entry;
+  const omitted: HistoryEntry = { ...entry, response: null, omitted: true, summary: entry.summary.slice(0, 512) };
+  if (jsonBytes(omitted) <= HISTORY_ENTRY_BYTES) return omitted;
+  return { ...omitted, request: {} };
 }
 
 export function readHistory(storage: Pick<Storage, "getItem">, key: string): HistoryEntry[] {
@@ -345,13 +387,17 @@ export function readHistory(storage: Pick<Storage, "getItem">, key: string): His
   }
 }
 
-/** Newest first, capped, and forgiving of a full or unavailable store: history is a convenience. */
+/**
+ * Newest first, capped by count and by bytes, and forgiving of a full or unavailable store: history
+ * is a convenience. When the whole list is too large for its budget the oldest entries go first.
+ */
 export function appendHistory(
   storage: Pick<Storage, "getItem" | "setItem">,
   key: string,
   entry: HistoryEntry,
 ): HistoryEntry[] {
-  const next = [entry, ...readHistory(storage, key)].slice(0, HISTORY_LIMIT);
+  let next = [fitEntry(entry), ...readHistory(storage, key)].slice(0, HISTORY_LIMIT);
+  while (next.length > 1 && jsonBytes(next) > HISTORY_BYTES) next = next.slice(0, -1);
   try {
     storage.setItem(key, JSON.stringify(next));
   } catch {

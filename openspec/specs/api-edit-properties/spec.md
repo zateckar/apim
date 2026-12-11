@@ -27,14 +27,17 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
 - WHEN its workspace opens
 - THEN the page heading SHALL be the resource's name and version, so two workspaces open side by
   side can be told apart
-- AND the head SHALL carry the owning application, the kind, the version, the domain, the products
-  and, when it is not active, the lifecycle chip — and, once published here, the first address a
-  consumer calls, with a control that copies it
+- AND the head SHALL carry the kind, the version, the domain, the products and, when it is not
+  active, the lifecycle chip; the owning application SHALL be named only when it is not one of the
+  reader's own, because the picker already says it otherwise
+- AND the head SHALL NOT carry an *Answers at* address box: the Route tab lists every final address
+  per gateway, and the box repeated its first line on every tab (ui-review D3)
 - AND the head SHALL NOT be a card, and no panel of any tab SHALL be drawn inside another panel:
   each tab's panels are top-level sections of the page
-- AND **New version** and **Promote** SHALL be disabled with a short reason drawn beside them —
-  read-only, not published in this environment, new versions start in the first stage — rather
-  than a tooltip or a sentence standing in for the control
+- AND **New version**, **Promote** and the save bar SHALL be absent for a reader who cannot change
+  the API, because the read-only notice already says so once; for one who can, **New version** and
+  **Promote** SHALL be disabled with a short reason — not published in this environment, new
+  versions start in the first stage — rather than a sentence standing in for the control
 
 #### Scenario: Another version of the same API is opened
 
@@ -277,13 +280,13 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
 - AND the reason SHALL be that the tint used to appear on the domain pair alone, which made the one
   group that carried it look arbitrary rather than meaningful
 
-#### Scenario: The public path is shown
+#### Scenario: The public path is not a field
 
 - GIVEN a base path derived from the domain, the sub-domain and the API's name
-- WHEN it renders
-- THEN it SHALL be read-only **and look read-only**, and SHALL sit in the same group as the two
-  controls that decide it
-- AND its hint SHALL say what it is built from, so a reader who wants to change it knows where to go
+- WHEN Properties renders
+- THEN the path SHALL NOT be drawn as a read-only field beside the controls that decide it, because
+  it read as a third input that refused typing; the Route tab's gateway list shows the final
+  addresses it ends up in (ui-review D3)
 
 #### Scenario: The gateways are chosen
 

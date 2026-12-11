@@ -88,8 +88,10 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
 #### Scenario: Application metadata is rendered
 
 - GIVEN an application with a LeanIX id
-- WHEN it is rendered in the picker
+- WHEN it is rendered in the picker's open menu
 - THEN the name SHALL be the primary line and the LeanIX id a monospace subline
+- AND the closed trigger SHALL show the name alone, because the id is for choosing between
+  applications, not for reading on every screen (ui-review D8)
 - AND no environment subline SHALL be shown, because the environment is the page head's switcher
   and two places to read it is two places to disagree
 

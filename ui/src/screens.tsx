@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import type { Session } from "./App";
-import { EmptyState, Link, Panel } from "./components";
+import { EmptyState, Link, Panel, Redirect } from "./components";
 import type { Match } from "./lib/routes";
 import { Publish, Editor } from "./portal/apis";
 import { Catalog } from "./portal/catalog";
@@ -170,9 +170,14 @@ export const SCREENS: Record<string, (context: ScreenContext) => ReactNode> = {
     ) : (
       <AdministratorsOnly answer="people" />
     ),
+  // A member's own address is their account page. It used to open the administrator's view of
+  // them — role, memberships, Disable — whose every control the server then refused (ui-review,
+  // Person).
   user: ({ match, session }) =>
-    session.user.isAdmin || match.params.userId === session.user.id ? (
+    session.user.isAdmin ? (
       <UserView userId={match.params.userId!} me={session.user} />
+    ) : match.params.userId === session.user.id ? (
+      <Redirect to="/account" />
     ) : (
       <AdministratorsOnly answer="people" />
     ),

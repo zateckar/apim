@@ -91,7 +91,7 @@ export function RevisionsPanel({
     return (
       <EmptyState
         title="No definition yet"
-        detail="A revision is one upload of this API's contract. Until there is one, there is nothing to route, validate or publish."
+        detail="A revision is one upload of its contract. Until there is one, there is nothing to route, validate or publish."
         action={
           onOpenDefinition ? (
             <button type="button" className="btn" onClick={onOpenDefinition}>
@@ -571,7 +571,7 @@ function DiffBody({ diff }: { diff: ModelDiff }) {
       {summary.breaking > 0 && (
         <Notice kind="warn">
           {summary.breaking} change{summary.breaking === 1 ? "" : "s"} here would break somebody who
-          is calling this API today. Publishing a new <Term name="version" /> beside this one lets
+          is calling it today. Publishing a new <Term name="version" /> beside this one lets
           them move when they are ready.
         </Notice>
       )}
@@ -687,7 +687,7 @@ function Correct({
     canEdit,
     blockedBecause(
       draft === null,
-      "Every revision of this API has been released, so none can be corrected. Save a changed definition to make a new one.",
+      "Every revision has been released, so none can be corrected. Save a changed definition to make a new one.",
     ),
   );
 

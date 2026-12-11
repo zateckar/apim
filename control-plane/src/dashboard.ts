@@ -193,8 +193,8 @@ function trafficFor(ctx: Ctx, scope: Scope, sinceMin: number, now: number) {
   const byResource = groupBy(rows, (row) => row.resource_id);
   const names = new Map(
     ctx.app.db
-      .query<{ id: string; name: string; api_version: string }, never[]>(
-        "SELECT id, name, api_version FROM resource",
+      .query<{ id: string; name: string; api_version: string; kind: string }, never[]>(
+        "SELECT id, name, api_version, kind FROM resource",
       )
       .all()
       .map((row) => [row.id, row]),
@@ -223,6 +223,8 @@ function trafficFor(ctx: Ctx, scope: Scope, sinceMin: number, now: number) {
         const resource = names.get(resourceId);
         return {
           resourceId,
+          // So the row's drill-down opens it under its own listing (ui-review, "hand-built addresses").
+          kind: resource?.kind ?? null,
           // The `''` bucket is the estate's 404 traffic; `rowsFor` only shows it to an admin.
           name: resource
             ? `${resource.name} ${resource.api_version}`

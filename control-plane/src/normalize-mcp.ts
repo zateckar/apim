@@ -239,8 +239,9 @@ function rpcCaller(url: string, options: DiscoverOptions): RpcCall {
     if (sessionId) headers[MCP_SESSION_HEADER] = sessionId;
 
     const response = await boundedFetch(url, {
-      // Checked once, by `discoverMcp`, before the first call: every call goes to this one URL.
-      egress: null,
+      // Every call is judged and connected to the address it was judged at (review 2026-12-11 §R5), not
+      // only the first one. `discoverMcp`'s pre-check still runs, so a refusal is reported before any call.
+      egress: { where: `discovery of ${url}`, scope: options.egress },
       fetchImpl: doFetch,
       init: { method: "POST", headers, body },
       timeoutMs,

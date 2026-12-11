@@ -2,6 +2,7 @@ import { Fragment } from "react";
 import type { User } from "../api";
 import { Panel, Link, Term } from "../components";
 import { define, GLOSSARY, type GlossaryEntry } from "../lib/glossary";
+import { addressOf, navigation } from "../lib/routes";
 
 /**
  * "How this works" (plan §9.5).
@@ -111,20 +112,13 @@ export function HowView({ user }: { user: User }) {
   const journeys = JOURNEYS.filter((journey) => !journey.adminOnly || user.isAdmin);
   return (
     <>
+      {/* One paragraph: it said the same thing three times — deploy, then promote deploys, then "so
+          a key from DEV does not work in PROD" (ui-review D5). */}
       <Panel title="The one thing worth knowing first">
         <p>
-          Publishing and promotion deploy an API. Subscriptions grant an application access to a
-          product in one environment.
-        </p>
-        <p>
-          When you <Term name="promote">promote</Term>, the saved API configuration is deployed into
-          the next <Term name="environment">environment</Term>. The target backend is required the
-          first time and kept after that unless you replace it. Activity shows when the deployment
-          finishes.
-        </p>
-        <p className="muted">
-          So a key that works in DEV will not work in PROD, and a rate limit set in DEV says nothing
-          about PROD. Check the target environment's settings.
+          Everything is per <Term name="environment">environment</Term>. <Term name="promote">Promoting</Term>{" "}
+          deploys the saved configuration into the next one, and a subscription, its keys and its
+          limits hold in one environment only — a DEV key never works in PROD.
         </p>
       </Panel>
 
@@ -154,6 +148,26 @@ export function HowView({ user }: { user: User }) {
             </div>
           ))}
         </div>
+      </Panel>
+
+      {/* Each screen's one-line purpose, from the route table. It was drawn under every screen's
+          title, the same sentence on every object of a route — on an A2A agent, "One API: …" — and
+          read by nobody who had been there once (ui-review D1). It is kept here, where somebody
+          finding their way round the portal looks for it. */}
+      <Panel title="Where things are">
+        {navigation(user.isAdmin).map((group) => (
+          <div key={group.title ?? "top"} className="glossary-group">
+            {group.title && <h4 className="glossary-group-title">{group.title}</h4>}
+            <dl className="glossary">
+              {group.routes.map((route) => (
+                <Fragment key={route.id}>
+                  <dt><Link to={addressOf(route)}>{route.title}</Link></dt>
+                  <dd>{route.purpose}</dd>
+                </Fragment>
+              ))}
+            </dl>
+          </div>
+        ))}
       </Panel>
 
       <Panel

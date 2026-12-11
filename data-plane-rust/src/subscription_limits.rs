@@ -327,37 +327,54 @@ impl Counters {
             if counter.visited == 0 {
                 counter.visited = now;
             }
-            counter.fleet = wire.count;
+            // Never lowered within the window (review 2026-12-11 §Q2). The fleet count only grows while
+            // its window is open, so a lower figure is a stale or mis-summed reply, and taking it would
+            // hand back admissions this window has already spent. `RustQuota.lean`, `aggregate_never_lowers`.
+            counter.fleet = counter.fleet.max(wire.count);
         }
     }
+}
 
-    // Puts back the counts of a poll the control plane refused before applying it, so they are
-    // sent again. Callers must not use this for an unknown outcome: the spec sends each delta once.
-    pub fn restore_deltas(&self, deltas: &[WireQuota]) {
-        let now = OffsetDateTime::now_utc().unix_timestamp();
-        let mut windows = self.quota.lock().unwrap();
-        for wire in deltas {
-            let Ok(start) = OffsetDateTime::parse(&wire.window_start, &Rfc3339) else {
-                continue;
-            };
-            let key = Key {
-                subscription: wire.subscription_id.clone(),
-                scope: wire.scope_kind,
-                id: wire.scope_id.clone(),
-            };
-            let Some(counter) = quota_window(
-                &mut windows,
-                QuotaKey {
-                    key,
-                    start: start.unix_timestamp(),
-                    period: wire.period_sec,
-                },
-                now,
-            ) else {
-                continue;
-            };
-            counter.visited = now;
-            counter.local = counter.local.saturating_add(wire.count);
+/// The quota reports this gateway has sent and the control plane has not yet acknowledged
+/// (review 2026-12-11 §Q3, `formal/Formal/RustQuota.lean`).
+///
+/// A report is numbered, and the control plane counts each `(run, sequence)` once and acknowledges
+/// it on every answer. So a poll whose answer was lost, or refused after the control plane had
+/// already counted the report, is sent again unchanged under the same sequence. The counts are not
+/// put back into the counters, which is what the earlier restore did: the control plane may already
+/// have counted them, and a count taken twice is a consumer refused with a 403 for spending nothing.
+///
+/// One report is outstanding at a time. Admissions made meanwhile stay in the counters and go out
+/// in the next report, under the next sequence, so a retransmission never grows.
+#[derive(Default)]
+pub struct QuotaReports {
+    sequence: u64,
+    unacknowledged: Option<(u64, Vec<WireQuota>)>,
+}
+
+impl QuotaReports {
+    /// The report this poll carries: the outstanding one, unchanged, or a new one that takes what the
+    /// counters hold. `None` when there is nothing to report.
+    pub fn outgoing(&mut self, counters: &Counters) -> Option<(u64, &[WireQuota])> {
+        if self.unacknowledged.is_none() {
+            let deltas = counters.take_deltas();
+            if deltas.is_empty() {
+                return None;
+            }
+            self.sequence += 1;
+            self.unacknowledged = Some((self.sequence, deltas));
+        }
+        self.unacknowledged
+            .as_ref()
+            .map(|(seq, deltas)| (*seq, deltas.as_slice()))
+    }
+
+    /// The control plane's answer to the report sent as `sent`. `ack` is the sequence it applied
+    /// (`quotaAck`). An answer without one comes from a control plane that predates sequences, which
+    /// counts every report it receives, so the report is done either way.
+    pub fn acknowledge(&mut self, sent: u64, ack: Option<u64>) {
+        if ack.is_none_or(|applied| applied >= sent) {
+            self.unacknowledged = None;
         }
     }
 }
@@ -435,9 +452,8 @@ mod tests {
         assert_eq!(a.take_deltas()[0].count, 1);
     }
 
-    #[test]
-    fn refused_poll_restores_its_deltas_for_the_next_poll() {
-        let rule = Limits {
+    fn sample_rule() -> Limits {
+        Limits {
             quota: Some(
                 Limit::compile(
                     &serde_json::json!({
@@ -449,24 +465,93 @@ mod tests {
                 .unwrap(),
             ),
             rate: None,
-        };
-        let subscriber = ActiveSubscription {
+        }
+    }
+
+    fn sample_subscriber() -> ActiveSubscription {
+        ActiveSubscription {
             application_id: None,
             id: "subscriber".into(),
             product_id: "product".into(),
             subscription_name: None,
             application_name: None,
             product_name: None,
-        };
+        }
+    }
+
+    #[test]
+    fn unacknowledged_report_is_sent_again_under_its_sequence() {
+        let rule = sample_rule();
+        let subscriber = sample_subscriber();
         let counters = Counters::default();
         let mut headers = HeaderMap::new();
+        let mut reports = QuotaReports::default();
+
         counters
             .check(&rule, &subscriber, "route", None, &mut headers)
             .unwrap();
-        let deltas = counters.take_deltas();
-        assert_eq!(deltas[0].count, 1);
-        counters.restore_deltas(&deltas);
-        assert_eq!(counters.take_deltas()[0].count, 1);
+        let (seq, deltas) = reports.outgoing(&counters).unwrap();
+        assert_eq!((seq, deltas[0].count), (1, 1));
+
+        // Admitted while the report is out: it waits for the next report, not this one.
+        counters
+            .check(&rule, &subscriber, "route", None, &mut headers)
+            .unwrap();
+        // The answer was lost: the same report goes again, under the same sequence.
+        let (again, deltas) = reports.outgoing(&counters).unwrap();
+        assert_eq!((again, deltas[0].count), (1, 1));
+
+        reports.acknowledge(1, Some(1));
+        let (next, deltas) = reports.outgoing(&counters).unwrap();
+        assert_eq!((next, deltas[0].count), (2, 1));
+
+        // An answer with no acknowledgement is an older control plane: the report is done.
+        reports.acknowledge(2, None);
+        assert!(reports.outgoing(&counters).is_none());
+    }
+
+    #[test]
+    fn an_acknowledgement_below_the_sent_sequence_does_not_clear_it() {
+        let rule = sample_rule();
+        let counters = Counters::default();
+        let mut headers = HeaderMap::new();
+        counters
+            .check(&rule, &sample_subscriber(), "route", None, &mut headers)
+            .unwrap();
+        let mut reports = QuotaReports::default();
+        assert_eq!(reports.outgoing(&counters).unwrap().0, 1);
+        reports.acknowledge(1, Some(0));
+        assert_eq!(reports.outgoing(&counters).unwrap().0, 1);
+    }
+
+    #[test]
+    fn a_fleet_count_is_never_lowered_within_its_window() {
+        let rule = sample_rule();
+        let subscriber = sample_subscriber();
+        let counters = Counters::default();
+        let mut headers = HeaderMap::new();
+        let start = OffsetDateTime::now_utc().unix_timestamp().div_euclid(31_622_400) * 31_622_400;
+        let window = |count| WireQuota {
+            subscription_id: "subscriber".into(),
+            scope_kind: Scope::Route,
+            scope_id: "route".into(),
+            period_sec: 31_622_400,
+            window_start: OffsetDateTime::from_unix_timestamp(start)
+                .unwrap()
+                .format(&Rfc3339)
+                .unwrap(),
+            count,
+        };
+        counters.apply_aggregates(vec![window(2)]);
+        // A lower figure for the same window must not hand back one of the two spent admissions.
+        counters.apply_aggregates(vec![window(1)]);
+        // Two of three are spent: one more is allowed, and then the third is refused.
+        counters
+            .check(&rule, &subscriber, "route", None, &mut headers)
+            .unwrap();
+        counters
+            .check(&rule, &subscriber, "route", None, &mut headers)
+            .unwrap_err();
     }
 
     #[test]

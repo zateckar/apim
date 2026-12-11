@@ -12,9 +12,11 @@ import type { KafkaCapacity } from "../../shared/kafka.ts";
  * summed over the brokers; `available`, or total − used where a collector reports no `available`.
  *
  * The reading is *unavailable* — and then only size S may be created — when the logs provider is
- * not ELK, the stage's broker is simulated, a query fails or takes longer than five seconds, a
- * broker has no metrics host or two share one, a broker has no reading or one with neither
- * available nor used space, or a reading is older than thirty minutes.
+ * not ELK, the stage's broker is simulated, a query fails or the whole check takes longer than five
+ * seconds (one deadline, shared by every call), a broker's log directories cannot be read, a broker
+ * has no metrics host or two share one, a broker has no reading or one with neither available nor
+ * used space, or a reading is older than thirty minutes. Each broker's log directory is measured on
+ * its own filesystem; none is assumed to be `/` (review 2026-12-11 §K9).
  * An available reading is kept for five minutes per stage; an unavailable one never is, because a
  * degraded answer that outlived its cause would keep refusing topics the cluster could take. Reads
  * of one stage share one attempt, also when it fails.
@@ -75,14 +77,17 @@ async function read(app: App, environment: string): Promise<CapacityReading> {
   if (logs.provider !== "elk" || !logs.url) return unavailable(environment, "LOGS_PROVIDER is not elk");
   const target = brokerTarget(app, environment);
   if (!target) return unavailable(environment, "the broker is simulated");
-  const brokers = await KafkaRestBroker.for(app, target).brokerDisks();
+  // One deadline for the whole check, every broker and every query in it: five seconds, not five per
+  // call (review 2026-12-11 §K9). Past it, the reading is unavailable and the size S fallback applies.
+  const deadline = AbortSignal.timeout(TIMEOUT_MS);
+  const brokers = await KafkaRestBroker.for(app, target).brokerDisks(deadline);
   if (brokers.length === 0) return unavailable(environment, "the REST Proxy lists no broker");
   const search = async (body: unknown) => {
     const response = await fetch(`${logs.url}/${encodeURIComponent(app.config.kafka.capacityIndex)}/_search`, {
       method: "POST",
       headers: { "content-type": "application/json", ...elkHeaders(logs) },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: deadline,
     });
     if (!response.ok) throw new Error(`ELK answered ${response.status}`);
     return (await response.json()) as Record<string, any>;
@@ -114,14 +119,10 @@ async function read(app: App, environment: string): Promise<CapacityReading> {
   if (unmapped.length) return unavailable(environment, `no kafka.partition metrics map ${unmapped.map((b) => b.host).join(", ")} to a host`);
   if (new Set(metricHosts).size !== brokers.length) return unavailable(environment, "two brokers report metrics as one host");
 
-  let available = 0;
-  let total = 0;
-  let oldest = Date.now();
-  for (const [index, broker] of brokers.entries()) {
-    const metricHost = metricHosts[index]!;
-    let answer: Record<string, any>;
-    try {
-      answer = await search({
+  // The brokers' filesystems are asked for together, under the one deadline.
+  const answers = await Promise.all(
+    brokers.map((_, index) =>
+      search({
         size: 50,
         sort: [{ "@timestamp": "desc" }],
         _source: [
@@ -133,13 +134,23 @@ async function read(app: App, environment: string): Promise<CapacityReading> {
         ],
         query: {
           bool: {
-            filter: [{ term: { "host.name": metricHost } }, { exists: { field: "system.filesystem.total" } }, recent],
+            filter: [{ term: { "host.name": metricHosts[index]! } }, { exists: { field: "system.filesystem.total" } }, recent],
           },
         },
-      });
-    } catch (error) {
-      return unavailable(environment, `${(error as Error).message} for ${metricHost}`);
-    }
+      }).then(
+        (answer) => ({ answer }) as const,
+        (error: Error) => ({ error }) as const,
+      ),
+    ),
+  );
+  let available = 0;
+  let total = 0;
+  let oldest = Date.now();
+  for (const [index, broker] of brokers.entries()) {
+    const metricHost = metricHosts[index]!;
+    const outcome = answers[index]!;
+    if ("error" in outcome) return unavailable(environment, `${outcome.error.message} for ${metricHost}`);
+    const answer = outcome.answer;
     const hits = ((answer as { hits?: { hits?: Array<{ _source?: FilesystemHit }> } }).hits?.hits ?? []);
     // The newest reading of each filesystem, and of those the ones holding a log directory — the
     // longest mount point that is a prefix of it, as the kernel resolves a path. One filesystem
@@ -151,7 +162,10 @@ async function read(app: App, environment: string): Promise<CapacityReading> {
     }
     const mounts = [...newest.keys()];
     const used = new Set<string>();
-    for (const dir of broker.logDirs.length ? broker.logDirs : ["/"]) {
+    // Unknown log directories are no reading: "/" would be a guess at which disk the broker writes to
+    // (review 2026-12-11 §K9).
+    if (broker.logDirs === null) return unavailable(environment, `the log directories of ${broker.host} are unknown`);
+    for (const dir of broker.logDirs) {
       const mount = mounts
         .filter((m) => dir === m || dir.startsWith(m.endsWith("/") ? m : `${m}/`))
         .sort((a, b) => b.length - a.length)[0];

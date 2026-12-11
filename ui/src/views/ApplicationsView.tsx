@@ -1,6 +1,7 @@
 import { listAll } from "../portal/client";
 import * as I from "../portal/icons";
 import { formatDate } from "../lib/datetime";
+import { plural } from "../lib/status";
 import { useState } from "react";
 import { api, type ApplicationDetail, type ApplicationRow, type DirectoryUser, type User } from "../api";
 import {
@@ -47,7 +48,7 @@ export function ApplicationsView({ user, unmappedGroups }: { user: User; unmappe
         actions={user.isAdmin && creating === null && <button className="btn primary" onClick={() => setCreating("")}><I.Plus /> Create an application</button>}
       >
         <Notice kind="error">{list.error}</Notice>
-        <div className="directory-toolbar"><TextField label="Find an application" value={query} onChange={setQuery} placeholder="Name, ID or directory group" /><span className="muted small">{rows.length} applications</span></div>
+        <div className="directory-toolbar"><TextField label="Find an application" value={query} onChange={setQuery} placeholder="Name, ID or directory group" /><span className="muted small">{plural(rows.length, "application")}</span></div>
         {user.isAdmin && creating !== null && (
           <CreateApplication
             key={creating}
@@ -186,7 +187,8 @@ function CreateApplication({
 
 /** One application: who is in it, how they got there, and what stands in the way of deleting it. */
 const OWNED_LABEL: Record<string, string> = {
-  resources: "APIs",
+  // Every kind — APIs, MCP servers, A2A agents — not only APIs.
+  resources: "Resources",
   products: "Products",
   subscriptions: "Subscriptions",
   certificates: "Certificates",

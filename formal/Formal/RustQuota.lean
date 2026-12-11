@@ -1,8 +1,17 @@
 /-!
 Rust reports one local quota delta per window in a serial control-plane poll. The control response
 replaces the aggregate and admits against the aggregate plus admissions made since extraction.
-The model covers one live window. Eviction, clocks, and possible under-counts after packet loss
-are outside the invariant.
+The model covers one live window. Eviction and clocks are outside the invariant.
+
+Two changes since the first version, both from review 2026-12-11:
+
+* §Q2 — `applyAggregate` never lowers the aggregate. A fleet count only grows while its window is
+  open, so a lower reply is a stale or mis-summed one, and taking it would hand back admissions the
+  window has already spent (`aggregate_never_lowers`).
+* §Q3 — a report is no longer put back into the counters when its poll fails. The control plane may
+  already have counted it, so the report is kept and sent again under the same sequence, and the
+  control plane counts each sequence once. `Report` below models that: no report is counted twice,
+  and a report is cleared only once the control plane has applied it.
 -/
 namespace RustQuota
 
@@ -18,8 +27,9 @@ def admit (limit : Nat) (w : Window) : Bool × Window :=
 def extract (w : Window) : Nat × Window :=
   (w.unreported, { w with unreported := 0 })
 
+/-- A reply sets the aggregate, but never lowers it within the window (review 2026-12-11 §Q2). -/
 def applyAggregate (count : Nat) (w : Window) : Window :=
-  { w with aggregate := count }
+  { w with aggregate := max w.aggregate count }
 
 theorem extraction_not_retried (w : Window) :
     (extract (extract w).2).1 = 0 := rfl
@@ -27,9 +37,162 @@ theorem extraction_not_retried (w : Window) :
 theorem unchanged_reply_retains_admissions (w : Window) (count : Nat) :
     (applyAggregate count w).unreported = w.unreported := rfl
 
+theorem aggregate_never_lowers (w : Window) (count : Nat) :
+    w.aggregate ≤ (applyAggregate count w).aggregate :=
+  Nat.le_max_left _ _
+
 theorem exhausted_does_not_count (w : Window) (limit : Nat)
     (exhausted : limit ≤ w.aggregate + w.unreported) :
     admit limit w = (false, w) := by
   simp [admit, Nat.not_lt.mpr exhausted]
+
+/-! ## Sequenced reports (review 2026-12-11 §Q3)
+
+One instance's quota reports, as the gateway (`QuotaReports`, `Control::poll_document`) and the
+control plane (`QuotaService.accept`) run them. The gateway's side: `admitted` counts every
+admission, `unreported` those not yet taken into a report, `seq` the last sequence issued,
+`pending` the one report out for acknowledgement (its sequence and count), and `acked` the counts
+whose report was acknowledged. The control plane's side: `applied` is the counts it has counted and
+`lastApplied` the highest sequence it has counted.
+
+A delivery counts the report only if its sequence is above `lastApplied`; a copy is answered without
+being counted again. Either way the answer carries the sequence, and the gateway clears a report only
+when the answer acknowledges it, which the model's `ack` guard states. An answer that is lost is no
+step, and the report stays pending, so it is sent again — `deliver` may happen any number of times.
+-/
+namespace Report
+
+structure Sys where
+  admitted : Nat
+  unreported : Nat
+  seq : Nat
+  pending : Option (Nat × Nat)
+  acked : Nat
+  applied : Nat
+  lastApplied : Nat
+  deriving DecidableEq, Repr
+
+def init : Sys := ⟨0, 0, 0, none, 0, 0, 0⟩
+
+/-- The counts of the outstanding report. -/
+def outstanding : Option (Nat × Nat) → Nat
+  | none => 0
+  | some (_, n) => n
+
+/-- The counts of the outstanding report that the control plane has counted. -/
+def appliedOutstanding (s : Sys) : Nat :=
+  match s.pending with
+  | none => 0
+  | some (q, n) => if q ≤ s.lastApplied then n else 0
+
+inductive Step : Sys → Sys → Prop
+  /-- An admission. -/
+  | admit (s : Sys) :
+      Step s { s with admitted := s.admitted + 1, unreported := s.unreported + 1 }
+  /-- The gateway takes what is unreported into a new report, once none is outstanding. -/
+  | take (s : Sys) (h : s.pending = none) :
+      Step s { s with seq := s.seq + 1, pending := some (s.seq + 1, s.unreported), unreported := 0 }
+  /-- The control plane receives the outstanding report, and counts it unless it has seen its sequence. -/
+  | deliver (s : Sys) (q n : Nat) (h : s.pending = some (q, n)) :
+      Step s { s with applied := if s.lastApplied < q then s.applied + n else s.applied,
+                      lastApplied := max s.lastApplied q }
+  /-- The answer reaches the gateway and acknowledges the report. A lost answer is no step. -/
+  | ack (s : Sys) (q n : Nat) (h : s.pending = some (q, n)) (hq : q ≤ s.lastApplied) :
+      Step s { s with pending := none, acked := s.acked + n }
+
+inductive Reachable : Sys → Prop
+  | init : Reachable init
+  | step {s t : Sys} : Reachable s → Step s t → Reachable t
+
+/-- What every reachable state keeps. -/
+structure Inv (s : Sys) : Prop where
+  /-- Every admission is unreported, outstanding, or acknowledged — exactly one of them. -/
+  conserved : s.admitted = s.unreported + outstanding s.pending + s.acked
+  /-- The control plane never counts past the newest sequence issued, and the outstanding report
+  is the newest one issued. -/
+  ordered : s.lastApplied ≤ s.seq ∧ ∀ q n, s.pending = some (q, n) → q = s.seq
+  /-- The control plane's count is the acknowledged counts, plus the outstanding report if it has
+  counted that one. -/
+  counted : s.applied = s.acked + appliedOutstanding s
+
+theorem init_inv : Inv init where
+  conserved := rfl
+  ordered := ⟨Nat.le_refl 0, fun q n h => by simp [init] at h⟩
+  counted := rfl
+
+theorem step_inv {s t : Sys} (st : Step s t) (hs : Inv s) : Inv t := by
+  obtain ⟨hc, ⟨hl, hq⟩, hx⟩ := hs
+  cases st with
+  | admit =>
+    refine ⟨?_, ⟨hl, hq⟩, hx⟩
+    dsimp only
+    omega
+  | take h =>
+    have h0 : outstanding s.pending = 0 := by simp [outstanding, h]
+    have hn : ¬ (s.seq + 1 ≤ s.lastApplied) := by omega
+    refine ⟨?_, ⟨?_, ?_⟩, ?_⟩
+    · show s.admitted = 0 + outstanding (some (s.seq + 1, s.unreported)) + s.acked
+      simp only [outstanding]
+      omega
+    · show s.lastApplied ≤ s.seq + 1
+      omega
+    · show ∀ q' n', some (s.seq + 1, s.unreported) = some (q', n') → q' = s.seq + 1
+      intro q' n' e
+      cases e
+      rfl
+    · unfold appliedOutstanding at hx ⊢
+      simp only [h, hn, ↓reduceIte] at hx ⊢ <;> omega
+  | deliver q n h =>
+    have hqs : q = s.seq := hq q n h
+    refine ⟨hc, ⟨?_, hq⟩, ?_⟩
+    · show max s.lastApplied q ≤ s.seq
+      omega
+    · unfold appliedOutstanding at hx ⊢
+      simp only [h] at hx ⊢
+      by_cases h1 : s.lastApplied < q
+      · have h2 : ¬ q ≤ s.lastApplied := by omega
+        have h3 : q ≤ max s.lastApplied q := by omega
+        simp only [h1, h2, h3, ↓reduceIte] at hx ⊢ <;> omega
+      · have h2 : q ≤ s.lastApplied := by omega
+        have h3 : q ≤ max s.lastApplied q := by omega
+        simp only [h1, h2, h3, ↓reduceIte] at hx ⊢ <;> omega
+  | ack q n h hle =>
+    have h1 : outstanding s.pending = n := by simp [outstanding, h]
+    have h2 : appliedOutstanding s = n := by simp [appliedOutstanding, h, hle]
+    refine ⟨?_, ⟨hl, ?_⟩, ?_⟩
+    · show s.admitted = s.unreported + 0 + (s.acked + n)
+      omega
+    · intro q' n' e
+      cases e
+    · show s.applied = (s.acked + n) + 0
+      omega
+
+theorem reachable_inv {s : Sys} (h : Reachable s) : Inv s := by
+  induction h with
+  | init => exact init_inv
+  | @step s t _ st ih => exact step_inv st ih
+
+theorem appliedOutstanding_le (s : Sys) : appliedOutstanding s ≤ outstanding s.pending := by
+  unfold appliedOutstanding
+  rcases hp : s.pending with _ | ⟨q, n⟩
+  · simp [outstanding]
+  · simp only [outstanding]
+    split <;> omega
+
+/-- A report is counted once however often it is sent: the control plane never counts more than was
+admitted. -/
+theorem applied_le_admitted {s : Sys} (h : Reachable s) : s.applied ≤ s.admitted := by
+  have hi := reachable_inv h
+  have hle := appliedOutstanding_le s
+  have hc := hi.conserved
+  have hx := hi.counted
+  omega
+
+/-- What the gateway clears is counted: an acknowledged count is never one the control plane lacks. -/
+theorem acked_le_applied {s : Sys} (h : Reachable s) : s.acked ≤ s.applied := by
+  have hx := (reachable_inv h).counted
+  omega
+
+end Report
 
 end RustQuota

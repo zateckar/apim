@@ -167,7 +167,7 @@ describe("the refusal as the console renders it", () => {
     // The sentence, in the panel — not a toast, and not "409".
     expect(html).toContain("two APIs claim the base path /petstore/v1");
     expect(html).not.toContain("409 Conflict:");
-    expect(html).toContain('href="/apis/res_1/policies?environment=dev"');
+    expect(html).toContain('href="/apis/res_1/policies"');
   });
 
   test("follows the server's fix rather than the wording of the sentence", () => {
@@ -180,14 +180,31 @@ describe("the refusal as the console renders it", () => {
     const html = renderToStaticMarkup(
       <Refusal message={describeError(cause)} cause={cause} resourceId="res_1" environment="dev" />,
     );
-    expect(html).toContain('href="/apis/res_9/publish?environment=test"');
+    expect(html).toContain('href="/apis/res_9/publish"');
   });
 
   test("falls back to this API's publishing screen when the server named none", () => {
     const html = renderToStaticMarkup(
       <Refusal message="No gateway is configured for DEV." resourceId="res_1" environment="dev" />,
     );
-    expect(html).toContain('href="/apis/res_1/publish?environment=dev"');
+    expect(html).toContain('href="/apis/res_1/publish"');
     expect(html).toContain("No gateway is configured for DEV.");
+  });
+
+  test("opens an A2A agent's panel under A2A Agents, not under APIs", () => {
+    // The link was `/apis/…?environment=…` for every kind, and no workspace reads `?environment`
+    // (ui-review, Playground). Another resource named by the fix keeps the neutral address.
+    const html = renderToStaticMarkup(
+      <Refusal message="No gateway is configured for DEV." resourceId="res_1" kind="a2a" environment="dev" />,
+    );
+    expect(html).toContain('href="/a2a/res_1/publish"');
+    const other = new ApiError(409, "Conflict", NOT_SERVED.detail, {
+      ...NOT_SERVED,
+      fix: { screen: "publish", resourceId: "res_9", environment: "dev" },
+    });
+    const elsewhere = renderToStaticMarkup(
+      <Refusal message={describeError(other)} cause={other} resourceId="res_1" kind="a2a" environment="dev" />,
+    );
+    expect(elsewhere).toContain('href="/apis/res_9/publish"');
   });
 });

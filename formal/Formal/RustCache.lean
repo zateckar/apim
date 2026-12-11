@@ -21,6 +21,10 @@ abbrev Cache := List Entry
 
 def activate (_ : Cache) : Cache := []
 
+/-- `carriesPrivateContext` is set for an exchange with a raw `Authorization`, a verified client certificate,
+    a forwarded subscription credential, or verified caller claims (`main.rs`, the cache gate). The claims
+    reach the backend request and the response through templates, and the key holds no identity to tell
+    two callers apart by (review 2026-12-11 §G1). -/
 def admittedKey (authority address : Nat) (subscriber : Option Nat)
     (varyBySubscription carriesPrivateContext : Bool) : Option Key :=
   if carriesPrivateContext then none
@@ -70,6 +74,18 @@ theorem another_authority_cannot_hit (first second address cost expiry now : Nat
   simp [lookup, distinct]
 
 theorem private_credentials_never_select_a_cache_key (authority address : Nat)
+    (subscriber : Option Nat) (varyBySubscription : Bool) :
+    admittedKey authority address subscriber varyBySubscription true = none := rfl
+
+/-- Verified caller claims take the same bypass: no key is selected, so one caller's answer never serves another
+    (review 2026-12-11 §G1). -/
+theorem verified_claims_never_select_a_cache_key (authority address : Nat)
+    (subscriber : Option Nat) (varyBySubscription : Bool) :
+    admittedKey authority address subscriber varyBySubscription true = none := rfl
+
+/-- A route whose templates read a caller's `${header.<name>}` takes the same bypass (review 2026-12-11 follow-up):
+    the key holds only the declared `vary` headers, so the caller's other headers would let one answer serve another. -/
+theorem header_templates_never_select_a_cache_key (authority address : Nat)
     (subscriber : Option Nat) (varyBySubscription : Bool) :
     admittedKey authority address subscriber varyBySubscription true = none := rfl
 

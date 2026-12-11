@@ -2,11 +2,16 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  HISTORY_BYTES,
+  HISTORY_ENTRY_BYTES,
   HISTORY_LIMIT,
   appendHistory,
   certificatesFor,
+  clearPlaygroundHistory,
   companionRows,
+  fitEntry,
   grantSections,
+  historyKey,
   matchesSearch,
   mibToBytes,
   openingStage,
@@ -301,6 +306,82 @@ describe("the playground's history", () => {
   });
 });
 
+describe("the playground's history, bounded and scoped (review 2026-12-11 §W13)", () => {
+  const store = () => {
+    const map = new Map<string, string>();
+    return {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => void map.set(k, v),
+      removeItem: (k: string) => void map.delete(k),
+      key: (i: number) => [...map.keys()][i] ?? null,
+      get length() {
+        return map.size;
+      },
+      map,
+    };
+  };
+  const entry = (id: string, response: unknown = { items: [] }): HistoryEntry => ({
+    id,
+    at: "2026-01-01T00:00:00Z",
+    topic: "t",
+    environment: "dev",
+    action: "consume",
+    principal: "CN=a",
+    operation: "read",
+    request: { position: { kind: "latest", count: 20 } },
+    ok: true,
+    summary: "1 message",
+    response,
+  });
+
+  test("the key names the signed-in user, the application, the stage and the topic", () => {
+    const key = historyKey("u1", "app-a", "test", "orders.v1");
+    expect(historyKey("u2", "app-a", "test", "orders.v1")).not.toBe(key);
+    expect(historyKey("u1", "app-b", "test", "orders.v1")).not.toBe(key);
+    expect(historyKey("u1", "app-a", "prod", "orders.v1")).not.toBe(key);
+    expect(historyKey("u1", "app-a", "test", "orders.v2")).not.toBe(key);
+    expect(historyKey("u1", "app-a", "test", "orders.v1")).toBe(key);
+  });
+
+  test("a response too large for an entry keeps what was asked and what came of it, not its bodies", () => {
+    const big = entry("big", { items: Array.from({ length: 500 }, (_, i) => ({ offset: i, value: "x".repeat(1024) })) });
+    const kept = fitEntry(big);
+    expect(kept.omitted).toBe(true);
+    expect(kept.response).toBeNull();
+    expect(kept.ok).toBe(true);
+    expect(kept.summary).toBe("1 message");
+    expect(JSON.stringify(kept).length).toBeLessThanOrEqual(HISTORY_ENTRY_BYTES);
+    expect(fitEntry(entry("small"))).toEqual(entry("small"));
+  });
+
+  test("the whole history is capped in bytes too, and the oldest entries go first", () => {
+    const storage = store();
+    const key = historyKey("u1", "app-a", "test", "t");
+    const big = { items: [{ value: "y".repeat(12 * 1024) }] };
+    for (let i = 0; i < HISTORY_LIMIT; i++) appendHistory(storage, key, entry(String(i), big));
+    const kept = readHistory(storage, key);
+    expect(JSON.stringify(kept).length).toBeLessThanOrEqual(HISTORY_BYTES);
+    expect(kept.length).toBeLessThan(HISTORY_LIMIT);
+    expect(kept[0]!.id).toBe(String(HISTORY_LIMIT - 1));
+  });
+
+  test("sign-out clears every playground history in the browser and nothing else", () => {
+    const storage = store();
+    appendHistory(storage, historyKey("u1", "app-a", "test", "t"), entry("1"));
+    appendHistory(storage, historyKey("u2", "app-b", "prod", "t"), entry("2"));
+    storage.setItem("portal-application", "app-a");
+    clearPlaygroundHistory(storage);
+    expect([...storage.map.keys()]).toEqual(["portal-application"]);
+  });
+
+  test("the screen takes its key from the signed-in user and the application, and clears on sign-out", () => {
+    const text = source("portal", "kafka-playground.tsx");
+    expect(text).toContain("historyKey(s.user.id, s.application, topic.environment, topic.name)");
+    expect(text).toContain("current.current === storageKey");
+    expect(source("portal", "Portal.tsx")).toContain("clearPlaygroundHistory(localStorage)");
+  });
+});
+
 describe("the screens", () => {
   test("the list is not narrowed by the shell's environment; each row says where it is", () => {
     const list = source("portal", "kafka.tsx").split("export function KafkaTopics")[1]!.split("function TopicListEntry")[0]!;
@@ -315,7 +396,11 @@ describe("the screens", () => {
     }
     const shell = source("portal", "Portal.tsx");
     expect(shell).toContain("kafkaScreen ? s.meta.kafkaChain : s.meta.chain");
-    expect(shell).toContain('route.id === "kafka-proxy"');
+    // From the route table's one predicate, not a list of ids in the shell: the list missed a
+    // proxy's own page, which offered DEV (ui-review, Kafka proxy). Which routes it answers for is
+    // asserted in routes.test.ts.
+    expect(shell).toContain("onKafkaStages(route)");
+    expect(shell).not.toContain('route.id === "kafka-proxy"');
   });
 
   test("the proxy screen still offers no topic creation — that is Kafka Topics'", () => {

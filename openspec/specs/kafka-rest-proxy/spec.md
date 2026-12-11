@@ -75,6 +75,19 @@ The topic's schema, type and certificate are `kafka-workspace`'s; the `kafkaProd
   and the issuers the integrations file registers, and SHALL NOT answer anybody else with them
 - AND a non-administrator SHALL be refused with `403`
 
+#### Scenario: A proxy published before the current contract takes it on reconfigure
+
+- GIVEN a shared proxy whose stored contract predates a change to the contract the platform generates
+  (the batch endpoint, `POST /topics/{topic}/batch`)
+- WHEN an administrator reconfigures it in an environment with the same or a changed address
+- THEN the stored contract SHALL be replaced by the current one as a new revision of the resource,
+  through the normal revision path
+- AND a reconfigure over a proxy whose contract is already current SHALL write no revision, so the
+  call is idempotent
+- AND the reason SHALL be that a topic's API advertises the batch endpoint from the moment it is
+  published, while an existing proxy that never took the new contract would leave every topic's
+  batch call without a proxy to reach (review 2026-12-11 §K10)
+
 ### Requirement: The REST Proxy is reached as the platform's super-user, through its mTLS front
 
 #### Scenario: The control plane manages topics and ACLs on a real broker
@@ -252,6 +265,16 @@ predecessor portal's dedicated proxy page is.
   proxy already carries, or the environment sets for every API, stays on the page as a card; the
   predecessor's seventh, the backend client certificate, is the topic's here (`editor` returns
   `kafka.certificateValid`)
+- AND wherever the page names its Overview tab — Save, the save-blocked bar, the unsaved-changes
+  prompt — it SHALL say "Overview", the name on the tab, not the API workspace's "Properties"
+
+#### Scenario: A proxy is opened in a stage it is not in
+
+- GIVEN a proxy that exists in TEST and not in PROD
+- WHEN its page is opened in PROD
+- THEN it SHALL say the proxy is created on the topic one stage at a time, and offer the topic's page
+- AND it SHALL NOT offer to open an earlier stage and promote, because a proxy is not promoted and
+  Kafka's first stage has nothing before it
 
 #### Scenario: The topic's certificate is gone
 
@@ -374,8 +397,8 @@ predecessor portal's dedicated proxy page is.
   selected application's JSON topics in that environment that have no proxy yet — offering a topic
   to choose — with the shared proxy's absence the reason it is disabled
 - AND it SHALL list the selected application's topic proxies, one row per topic family: a KAFKA
-  PROXY badge, the API's title `(Kafka Proxy) <topic>` linking to the proxy's page, the topic's
-  name, and a version and stage picker over Kafka's stages opening the proxy in the chosen one
+  PROXY badge, the API's title `(Kafka Proxy) <topic>` linking to the proxy's page — the topic's
+  name ends it, so it is not repeated on a line of its own — and a version and stage picker over Kafka's stages opening the proxy in the chosen one
 - AND *New HTTP Proxy* SHALL offer a topic in any Kafka stage, creating its proxy there, or
   promoting it when the stage before has it
 - AND each row the owner may change SHALL carry a delete, behind a typed confirmation of the topic's

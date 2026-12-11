@@ -673,6 +673,24 @@ validation, and answers 400 where the predecessor's code threw and answered 500.
 - AND a gateway SHALL refuse the route the same way at activation, and copy the caller's headers
   only on a route whose policy names one
 
+#### Scenario: A policy value reads the query the gateway forwards
+
+- GIVEN a policy string that renders `${query.<name>}`, such as a `rewrite` query value
+- WHEN a request arrives whose subscription key rides in the query, and `forwardCredentials` is off
+- THEN the template SHALL read the query as the gateway forwards it, with the stripped key removed, so
+  the key SHALL NOT be copied into the backend's query or any other rendered value (review 2026-12-11 §G2)
+
+#### Scenario: A policy value reads the subscription key's query parameter
+
+- GIVEN `auth.subscriptionKey` with `in: "query"` and `name: "<key>"`, and a policy string containing
+  `${query.<key>}`
+- WHEN the document is saved
+- THEN it SHALL be refused, naming the unit, because the gateway takes that parameter out of the
+  request before a template reads the query, so the reference would copy the key the strip removed
+- AND with `forwardCredentials` on the key unit it SHALL be accepted, as it is for a header
+- AND any other `${query.<name>}` SHALL be accepted, and the name SHALL be matched exactly, because
+  query names are case-sensitive
+
 #### Scenario: The subscription key is a Bearer token
 
 - GIVEN `auth.subscriptionKey` with `in: "header"`, `name: "Authorization"` and `scheme: "Bearer"`

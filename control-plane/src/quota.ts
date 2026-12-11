@@ -38,9 +38,31 @@ interface Pending {
   delta: number;
 }
 
+/**
+ * The last quota report applied for one instance. A report is numbered per gateway process, so a
+ * `runId` change is a new numbering rather than a duplicate.
+ */
+interface AppliedReport {
+  runId: string;
+  seq: number;
+}
+
+/**
+ * How many instances' last reports are remembered. An instance is bounded by `MAX_INSTANCES_PER_TARGET`
+ * per gateway, so this is far above any real estate; it exists so a flood of tokens cannot grow the map.
+ */
+const MAX_REMEMBERED_REPORTERS = 4096;
+
 export class QuotaService {
   /** Counted but not yet written. Bounded by the same ceiling the wire is. */
   private pending = new Map<string, Pending>();
+  /**
+   * The newest report applied per instance, so a report the gateway sent again (its answer was lost,
+   * or refused after it was applied) is acknowledged and not counted twice (review 2026-12-11 §Q3).
+   * In memory, like `pending`: a restart forgets it, which can count one report twice only when that
+   * report was also flushed and its answer was lost in the same crash. Insertion order is LRU order.
+   */
+  private applied = new Map<string, AppliedReport>();
   /** Deltas that arrived past the ceiling, so the truncation is visible rather than silent. */
   droppedDeltas = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -55,8 +77,39 @@ export class QuotaService {
    * Takes one instance's report. Rejects nothing on grounds of size — the poll body is already
    * bounded by `MAX_REPORT_BYTES` — but stops accumulating new keys past the ceiling, because an
    * unbounded map here is a control-plane memory leak driven by data-plane traffic.
+   *
+   * With a `report` (the instance's run and sequence number) the deltas are counted once: a sequence
+   * this instance has already had applied is a retransmission and is not added again. Returns the
+   * sequence the instance may now clear, which is the report's own sequence, applied or not — the
+   * ack says "this report is safe to forget", not "this report was new". Without a `report` nothing
+   * is remembered and nothing is returned, as before.
    */
-  accept(environment: string, deltas: QuotaDelta[] | undefined): void {
+  accept(
+    environment: string,
+    deltas: QuotaDelta[] | undefined,
+    report?: { instanceId: string; runId: string; seq: number },
+  ): number | undefined {
+    if (report) {
+      const last = this.applied.get(report.instanceId);
+      const retransmission =
+        last !== undefined && last.runId === report.runId && report.seq <= last.seq;
+      // Re-inserted so the map's order is recency, and the oldest reporter is the one evicted.
+      this.applied.delete(report.instanceId);
+      this.applied.set(
+        report.instanceId,
+        retransmission && last ? last : { runId: report.runId, seq: report.seq },
+      );
+      if (this.applied.size > MAX_REMEMBERED_REPORTERS) {
+        const oldest = this.applied.keys().next().value;
+        if (oldest !== undefined) this.applied.delete(oldest);
+      }
+      if (retransmission) return report.seq;
+    }
+    this.add(environment, deltas);
+    return report?.seq;
+  }
+
+  private add(environment: string, deltas: QuotaDelta[] | undefined): void {
     for (const delta of deltas ?? []) {
       if (!Number.isFinite(delta.count) || delta.count <= 0) continue;
       if (!isScope(delta.scopeKind)) continue;
@@ -86,11 +139,41 @@ export class QuotaService {
    * The fleet's count for every window in this environment that has not closed yet, including
    * whatever is still pending — an instance must not be told a smaller number than it just
    * reported.
+   *
+   * Two properties keep this exact at the bound (review 2026-12-11 §Q2). Closed windows are filtered
+   * in the query, before the `LIMIT`: a row that has already closed must not use up a place a live
+   * window needs. And a pending delta is added to the stored count of its own window, which is read
+   * by key when the bounded read did not return it — a pending delta is an increment, never the
+   * total.
    */
   aggregatesFor(environment: string): QuotaAggregate[] {
     const at = this.now();
     const totals = new Map<string, QuotaAggregate>();
 
+    // What this instance counted comes first, so the bound can only ever leave out windows it has
+    // no traffic for. Each is the stored count plus the pending delta, read by key: the bounded read
+    // below may not return a window that is stored, and a delta is not a total.
+    for (const entry of this.pending.values()) {
+      if (entry.environment !== environment) continue;
+      if (totals.size >= this.maxEntries) break;
+      const aggregate: QuotaAggregate = {
+        subscriptionId: entry.subscriptionId,
+        scopeKind: entry.scopeKind,
+        scopeId: entry.scopeId,
+        periodSec: entry.periodSec,
+        windowStart: entry.windowStart,
+        count: entry.delta,
+      };
+      if (!isLive(aggregate, at)) continue;
+      totals.set(quotaKeyString(aggregate), {
+        ...aggregate,
+        count: this.storedCount(environment, aggregate) + entry.delta,
+      });
+    }
+
+    // Then the stored live windows, most recently written first, while there is room. A superset of
+    // the live windows is selected so that closed ones cannot take a place a live one needs: the second
+    // of slack covers `unixepoch` dropping milliseconds, and `isLive` below is the exact test.
     const rows = this.db
       .query<
         {
@@ -101,17 +184,19 @@ export class QuotaService {
           window_start: string;
           count: number;
         },
-        [string, number]
+        [string, number, number]
       >(
         `SELECT subscription_id, scope_kind, scope_id, period_sec, window_start, count
            FROM usage_counter
           WHERE environment = ?
+            AND (unixepoch(window_start) + period_sec + 1) * 1000 > ?
           ORDER BY updated_at DESC
           LIMIT ?`,
       )
-      .all(environment, this.maxEntries);
+      .all(environment, at, this.maxEntries);
 
     for (const row of rows) {
+      if (totals.size >= this.maxEntries) break;
       const aggregate: QuotaAggregate = {
         subscriptionId: row.subscription_id,
         scopeKind: row.scope_kind as QuotaScope,
@@ -121,20 +206,31 @@ export class QuotaService {
         count: row.count,
       };
       if (!isLive(aggregate, at)) continue;
-      totals.set(quotaKeyString(aggregate), aggregate);
-    }
-
-    for (const entry of this.pending.values()) {
-      if (entry.environment !== environment) continue;
-      const key = quotaKeyString(entry);
-      const existing = totals.get(key);
-      if (existing) existing.count += entry.delta;
-      else if (totals.size < this.maxEntries) {
-        totals.set(key, { ...entry, count: entry.delta });
-      }
+      // Already here when this instance counted it: its total includes the stored count.
+      const key = quotaKeyString(aggregate);
+      if (!totals.has(key)) totals.set(key, aggregate);
     }
 
     return [...totals.values()];
+  }
+
+  /** What is already written for one window; 0 when nothing is. Read by key, so the bound never hides it. */
+  private storedCount(environment: string, key: QuotaAggregate): number {
+    const row = this.db
+      .query<{ count: number }, [string, string, string, string, number, string]>(
+        `SELECT count FROM usage_counter
+          WHERE subscription_id = ? AND environment = ? AND scope_kind = ?
+            AND scope_id = ? AND period_sec = ? AND window_start = ?`,
+      )
+      .get(
+        key.subscriptionId,
+        environment,
+        key.scopeKind,
+        key.scopeId,
+        key.periodSec,
+        key.windowStart,
+      );
+    return row?.count ?? 0;
   }
 
   /** Writes what has accumulated. Called on a timer; the interval is the RPO. */

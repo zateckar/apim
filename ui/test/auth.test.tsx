@@ -174,8 +174,8 @@ describe("your own account", () => {
     const html = renderToStaticMarkup(
       <AccountView me={meFor(member, { claimsStale: true })} reload={() => {}} />,
     );
-    expect(html).toContain("when you signed in");
-    expect(html).toContain("sign out and back in");
+    expect(html).toContain("has not confirmed these applications on its last check");
+    expect(html).toContain("Sign out and back in");
   });
 
   test("a group that maps to no application is reported to the person it affects", () => {

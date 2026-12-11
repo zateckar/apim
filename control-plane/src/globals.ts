@@ -92,12 +92,21 @@ export function effectiveDocument(
   environment: string,
   overrides?: Map<string, unknown>,
 ): PolicyDocument {
-  const own = overrides ?? resourceUnits(db, resourceId, environment);
+  return effectiveOver(db, environment, overrides ?? resourceUnits(db, resourceId, environment));
+}
+
+/**
+ * The effective document for a set of own units that is not stored yet — a write being judged, a
+ * promotion being planned. The same merge `effectiveDocument` applies to the stored units, so a
+ * document judged before it is saved is the document the gateway will be given afterwards.
+ */
+export function effectiveOver(db: DB, environment: string, own: Map<string, unknown>): PolicyDocument {
   const merged: Record<string, unknown> = {};
   for (const [unit, value] of globalUnits(db, environment)) {
     if (isGloballyAttachable(unit)) merged[unit] = value;
   }
-  for (const [unit, value] of own) merged[unit] = value;
+  // An undefined value is no unit: a key the caller set to nothing is absent, not a unit with no value.
+  for (const [unit, value] of own) if (value !== undefined) merged[unit] = value;
   return merged as PolicyDocument;
 }
 

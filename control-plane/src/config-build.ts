@@ -42,6 +42,7 @@ import {
 } from "./egress.ts";
 import { credentialVault, EMPTY_VAULT, type CredentialVault } from "./credentials.ts";
 import { effectiveDocument } from "./globals.ts";
+import { foreignCredentialRefs } from "./policy-authority.ts";
 import { settingsFor } from "./settings.ts";
 import { liveAnchorsFor } from "./trust-store.ts";
 import { isPlatformRef, KAFKA_PROXY_ROLE } from "../../shared/kafka-proxy.ts";
@@ -49,6 +50,8 @@ import { isPlatformRef, KAFKA_PROXY_ROLE } from "../../shared/kafka-proxy.ts";
 interface RouteRow {
   resource_id: string;
   resource_name: string;
+  /** The owning application: the one any `app:` reference on this route has to name (§P1). */
+  application_id: string;
   api_version: string;
   kind: string;
   lifecycle: string;
@@ -101,7 +104,10 @@ export function kafkaWriters(db: DB, environment: string): Record<string, { subj
         ORDER BY t.name, a.principal`,
     )
     .all(environment);
-  const writers: Record<string, { subjects: string[]; clients: string[] }> = {};
+  // A prototype-less table: a topic may be named `constructor`, `toString` or `__proto__` (shared/kafka.ts
+  // admits them), and a `{}` would answer those names with an inherited property and throw while
+  // rendering (review 2026-12-11 §K8). The same reason every map here keyed by a name is one.
+  const writers: Record<string, { subjects: string[]; clients: string[] }> = Object.create(null);
   for (const row of rows) {
     const entry = (writers[row.topic] ??= { subjects: [], clients: [] });
     const list = row.auth_type === "mtls" ? entry.subjects : entry.clients;
@@ -371,6 +377,7 @@ function routeRowsSql(columns: "all" | "ids", targetId: boolean, resourceIds: bo
       ? "r.id AS resource_id"
       : `r.id          AS resource_id,
               r.name        AS resource_name,
+              r.application_id,
               r.api_version,
               r.kind,
               r.lifecycle,
@@ -482,6 +489,24 @@ function renderRow(
           resourceId: row.resource_id,
           resourceName: `${row.resource_name} ${row.api_version}`,
           detail: `effective policy is invalid, so this route is not being served: ${problems.join("; ")}`,
+        },
+      };
+    }
+
+    // §P1 at build time. A route naming another application's credential is not served, and is left out
+    // rather than left in with its reference unresolved: the flat `references` map is keyed by the
+    // reference text, so another route's legitimate entry for that text would hand this route the owner's
+    // secret. The same shape as an invalid document above — visible as an error, never as a route quietly
+    // presenting somebody else's password.
+    const foreign = foreignCredentialRefs(policy as Record<string, unknown>, row.application_id);
+    if (foreign.length > 0) {
+      return {
+        error: {
+          resourceId: row.resource_id,
+          resourceName: `${row.resource_name} ${row.api_version}`,
+          detail:
+            `${foreign[0]!.unit} names ${foreign[0]!.ref}, another application's credential, so this route ` +
+            "is not being served. Its owner names only its own credentials.",
         },
       };
     }
@@ -678,6 +703,14 @@ export interface UnresolvedReference {
 }
 
 /**
+ * Whether `key` is one of the map's own entries. A reference names an entry an administrator wrote, and
+ * a name such as `constructor` is not one — an inherited property would otherwise answer it (§K8).
+ */
+function hasOwn(map: object | undefined, key: string): boolean {
+  return map !== undefined && Object.prototype.hasOwnProperty.call(map, key);
+}
+
+/**
  * Only the references this environment's routes actually name. An owner writes `issuerRef`; the
  * document carries what it resolves to, and nothing else — so the blast radius is the estate that
  * is configured rather than the whole integrations file (plan `[R1-09]`).
@@ -699,19 +732,38 @@ export function buildReferences(
   integrations: Integrations,
   vault: CredentialVault = EMPTY_VAULT,
   missing: UnresolvedReference[] = [],
-  secretForRef = (ref: string) => resolveSecret(integrations, ref),
+  secretForRef = (ref: string) => (hasOwn(integrations.sharedSecrets, ref) ? resolveSecret(integrations, ref) : null),
+  /** The application that owns each route, by resource id — the owner an `app:` reference must name. */
+  ownerOf: ReadonlyMap<string, string> = new Map(),
 ): ConfigReferences {
   const issuerRefs = new Set<string>();
   const providerRefs = new Set<string>();
   const hmacRefs = new Set<string>();
   const hashRefs = new Set<string>();
   const secretRefs = new Set<string>();
+  /**
+   * The application each accepted `app:` reference resolves for. Set only when the naming route's owner
+   * is the one the reference names (review 2026-12-11 §P1), so resolution below asks the vault on the
+   * owner's behalf and never on anybody else's.
+   */
+  const resolvesFor = new Map<string, string>();
   /** Who named each reference, so a refusal can say which API stops working and why. */
   const namedBy = new Map<string, ConfigRoute[]>();
   const absent = (ref: string) => missing.push({ ref, routes: namedBy.get(ref) ?? [] });
 
   for (const route of routes) {
     const named = (into: Set<string>, ref: string) => {
+      const parsed = parseAppCredentialRef(ref);
+      if (parsed) {
+        const owner = ownerOf.get(route.resourceId);
+        // A route that names another application's credential resolves to nothing for itself. The
+        // reference is not added, so it cannot be answered from the owner's entry either.
+        if (owner !== parsed.applicationId) {
+          missing.push({ ref, routes: [route] });
+          return;
+        }
+        resolvesFor.set(ref, owner);
+      }
       into.add(ref);
       const owners = namedBy.get(ref);
       if (owners) {
@@ -756,9 +808,9 @@ export function buildReferences(
     }
   }
 
-  const issuers: ConfigReferences["issuers"] = {};
+  const issuers: ConfigReferences["issuers"] = Object.create(null);
   for (const ref of issuerRefs) {
-    const def = integrations.issuers?.[ref];
+    const def = hasOwn(integrations.issuers, ref) ? integrations.issuers![ref] : undefined;
     if (!def) {
       absent(ref);
       continue;
@@ -774,9 +826,9 @@ export function buildReferences(
     };
   }
 
-  const tokenProviders: ConfigReferences["tokenProviders"] = {};
+  const tokenProviders: ConfigReferences["tokenProviders"] = Object.create(null);
   for (const ref of providerRefs) {
-    const def = integrations.tokenProviders?.[ref];
+    const def = hasOwn(integrations.tokenProviders, ref) ? integrations.tokenProviders![ref] : undefined;
     if (!def) {
       absent(ref);
       continue;
@@ -795,19 +847,19 @@ export function buildReferences(
     };
   }
 
-  const hmacSchemes: ConfigReferences["hmacSchemes"] = {};
+  const hmacSchemes: ConfigReferences["hmacSchemes"] = Object.create(null);
   for (const ref of hmacRefs) {
     // The reference's own shape decides which source answers, with no fallback between them. An
     // `app:` reference that resolves to nothing stays unresolved rather than falling through to the
     // file, because falling through is how a deleted credential silently starts presenting an
     // administrator's entry that happens to share its name.
     if (parseAppCredentialRef(ref)) {
-      const owned = vault.hmac(ref);
+      const owned = vault.hmac(ref, resolvesFor.get(ref) ?? "");
       if (owned) hmacSchemes[ref] = owned;
       else absent(ref);
       continue;
     }
-    const def = integrations.hmacSchemes?.[ref];
+    const def = hasOwn(integrations.hmacSchemes, ref) ? integrations.hmacSchemes![ref] : undefined;
     if (!def) {
       absent(ref);
       continue;
@@ -826,15 +878,17 @@ export function buildReferences(
    * Never one standing in for the other.
    */
   const secretFor = (ref: string) =>
-    parseAppCredentialRef(ref) || isPlatformRef(ref) ? vault.secret(ref) : secretForRef(ref);
+    parseAppCredentialRef(ref) || isPlatformRef(ref)
+      ? vault.secret(ref, resolvesFor.get(ref) ?? "")
+      : secretForRef(ref);
 
-  const secretHashes: Record<string, string> = {};
+  const secretHashes: Record<string, string> = Object.create(null);
   for (const ref of hashRefs) {
     const value = secretFor(ref);
     if (value === null) absent(ref);
     else secretHashes[ref] = sha256Hex(value);
   }
-  const secrets: Record<string, string> = {};
+  const secrets: Record<string, string> = Object.create(null);
   for (const ref of secretRefs) {
     const value = secretFor(ref);
     if (value === null) absent(ref);
@@ -903,12 +957,20 @@ export function buildConfig(
    * naming a credential nobody has created there yet.
    */
   const unresolved: UnresolvedReference[] = [];
+  // Which application owns each route: the one an `app:` reference on that route must name (§P1).
+  const ownerOf = new Map(
+    db
+      .query<{ id: string; application_id: string }, []>("SELECT id, application_id FROM resource")
+      .all()
+      .map((row) => [row.id, row.application_id] as const),
+  );
   const references = buildReferences(
     routes,
     integrations,
     credentialVault(db, kek, environment),
     unresolved,
     secretForRef,
+    ownerOf,
   );
   for (const { ref, routes: named } of unresolved) {
     for (const route of named) {

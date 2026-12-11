@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { fleetApplied } from "../control-plane/src/operations.ts";
 import { makeCp, poll, publishApi, type TestCp } from "./helpers.ts";
 import { FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
 
@@ -164,6 +165,37 @@ describe("the fleet view", () => {
     expect(health.inSync).toBe(true);
     expect(health.liveInstances).toBe(2);
     expect(health.routes).toBe(1);
+  });
+
+  test("replicas that hold the digest but report a coverage block have not applied the change (review 2026-12-11 §Q1)", async () => {
+    await publishApi(cp, { backendUrl: "http://127.0.0.1:9999" });
+    const alice = await cp.login("alice");
+    const digest = (await poll(cp)).config!.digest;
+    // Both DEV replicas, as the seed minted them: each holds the digest, and each reports what the
+    // gateway reports while it serves a partial snapshot (`/readyz` is 503 for it).
+    const replicas = cp.instances.filter((i) => i.environment === "dev");
+    expect(replicas.length).toBeGreaterThanOrEqual(2);
+    const block = "Rust coverage: 1 unsupported routes, 0 unsupported operations";
+    for (const replica of replicas) {
+      await poll(cp, { token: replica.token, name: replica.name, activeDigest: digest, activationBlocked: block });
+    }
+
+    // The digest agrees everywhere, and the fleet still has not applied the change: the operation
+    // that promises it reached the fleet must keep waiting, and the fleet view must not say "in sync".
+    let health = await (await cp.call("GET", "/api/targets/dev/health", { cookie: alice })).json();
+    expect(health.inSync).toBe(false);
+    expect(health.gateways[0].blockedReplicas).toBe(replicas.length);
+    expect(health.gateways[0].behindReplicas).toBe(replicas.length);
+    expect(fleetApplied(cp.app, "dev")).toBe(false);
+
+    // Once each replica serves the document whole, the same digests are the change having reached it.
+    for (const replica of replicas) {
+      await poll(cp, { token: replica.token, name: replica.name, activeDigest: digest });
+    }
+    health = await (await cp.call("GET", "/api/targets/dev/health", { cookie: alice })).json();
+    expect(health.inSync).toBe(true);
+    expect(health.gateways[0].blockedReplicas).toBe(0);
+    expect(fleetApplied(cp.app, "dev")).toBe(true);
   });
 
   test("the rendered config is admin-only, because it is the estate in one document", async () => {

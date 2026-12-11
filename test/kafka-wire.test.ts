@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import zlib from "node:zlib";
 import {
+  DecodeBudget,
+  FETCH_MAX_BYTES,
+  FETCH_PARTITION_MAX_BYTES,
+  FrameSplitter,
   KafkaWireError,
+  MAX_FRAME_BYTES,
   VALUE_PREVIEW_BYTES,
   classifySocketError,
   crc32c,
@@ -10,8 +15,10 @@ import {
   lz4Decompress,
   murmur2Partition,
   previewValue,
+  readCap,
   snappyDecompress,
   startOffset,
+  windowRecords,
   withWireSlot,
 } from "../control-plane/src/kafka-wire.ts";
 
@@ -213,5 +220,130 @@ describe("the in-flight cap", () => {
     for (const r of release) r();
     expect(await Promise.all(running)).toEqual(["done", "done", "done", "done"]);
     expect(await withWireSlot(async () => "again")).toBe("again");
+  });
+});
+
+/** A batch as a producer in a transaction, or a transaction marker, writes it: its offset, producer and attribute bits. */
+function asProducer(batch: Buffer, opts: { baseOffset: number; producerId: number; attributes: number }): Buffer {
+  const out = Buffer.from(batch);
+  out.writeBigInt64BE(BigInt(opts.baseOffset), 0);
+  out.writeInt16BE(opts.attributes, HEAD);
+  out.writeBigInt64BE(BigInt(opts.producerId), HEAD + 22);
+  out.writeUInt32BE(crc32c(out.subarray(HEAD)), HEAD - 4);
+  return out;
+}
+
+const text = (value: string) => encodeRecordBatch({ key: null, value: Buffer.from(value), headers: [] }, 0);
+
+describe("read_committed (review 2026-12-11 §W7)", () => {
+  // A partition as a broker keeps it. Producer 7 commits (0-2), aborts (3-5) and commits again (9-10);
+  // producer 9 writes a plain record (6) and a committed transaction (7-8). Markers are control batches.
+  const partition = Buffer.concat([
+    asProducer(text("p7-committed-1"), { baseOffset: 0, producerId: 7, attributes: 0x10 }),
+    asProducer(text("p7-committed-2"), { baseOffset: 1, producerId: 7, attributes: 0x10 }),
+    asProducer(encodeRecordBatch({ key: Buffer.from([0, 0, 0, 1]), value: Buffer.alloc(0), headers: [] }, 0), { baseOffset: 2, producerId: 7, attributes: 0x30 }),
+    asProducer(text("p7-aborted-1"), { baseOffset: 3, producerId: 7, attributes: 0x10 }),
+    asProducer(text("p7-aborted-2"), { baseOffset: 4, producerId: 7, attributes: 0x10 }),
+    asProducer(encodeRecordBatch({ key: Buffer.from([0, 0, 0, 0]), value: Buffer.alloc(0), headers: [] }, 0), { baseOffset: 5, producerId: 7, attributes: 0x30 }),
+    asProducer(text("plain"), { baseOffset: 6, producerId: 9, attributes: 0 }),
+    asProducer(text("p9-committed"), { baseOffset: 7, producerId: 9, attributes: 0x10 }),
+    asProducer(encodeRecordBatch({ key: Buffer.from([0, 0, 0, 1]), value: Buffer.alloc(0), headers: [] }, 0), { baseOffset: 8, producerId: 9, attributes: 0x30 }),
+    asProducer(text("p7-after-abort"), { baseOffset: 9, producerId: 7, attributes: 0x10 }),
+    asProducer(encodeRecordBatch({ key: Buffer.from([0, 0, 0, 1]), value: Buffer.alloc(0), headers: [] }, 0), { baseOffset: 10, producerId: 7, attributes: 0x30 }),
+  ]);
+  const shown = (set: Buffer, aborted?: Array<{ producerId: number; firstOffset: number }>) =>
+    decodeRecordSet(0, set, aborted ? { aborted } : {}).map((r) => [r.offset, r.value!.toString()]);
+
+  test("an aborted transaction is skipped from its first batch to its ABORT marker, and nothing else", () => {
+    expect(shown(partition, [{ producerId: 7, firstOffset: 3 }])).toEqual([
+      [0, "p7-committed-1"],
+      [1, "p7-committed-2"],
+      [6, "plain"],
+      [7, "p9-committed"],
+      [9, "p7-after-abort"],
+    ]);
+  });
+
+  test("without the aborted list the aborted records are the ones shown, which is the defect", () => {
+    expect(shown(partition).map(([offset]) => offset)).toContain(4);
+  });
+});
+
+describe("what one read may hold (review 2026-12-11 §W5)", () => {
+  test("a frame that declares more than the ceiling is refused from its four length bytes", () => {
+    const header = Buffer.alloc(4);
+    header.writeInt32BE(MAX_FRAME_BYTES + 1);
+    expect(() => new FrameSplitter().push(header)).toThrow(KafkaWireError);
+    header.writeInt32BE(-1);
+    expect(() => new FrameSplitter().push(header)).toThrow(KafkaWireError);
+  });
+
+  test("frames split across chunks come back whole, and several in one chunk come back apart", () => {
+    const framed = (body: string) => {
+      const h = Buffer.alloc(4);
+      h.writeInt32BE(body.length);
+      return Buffer.concat([h, Buffer.from(body)]);
+    };
+    const bytes = Buffer.concat([framed("hello"), framed("world!")]);
+    const splitter = new FrameSplitter();
+    expect(splitter.push(bytes.subarray(0, 3))).toEqual([]);
+    expect(splitter.push(bytes.subarray(3)).map((f) => f.toString())).toEqual(["hello", "world!"]);
+  });
+
+  test("a gzip batch that inflates past the budget is refused before it is inflated; what came before is kept", () => {
+    const bomb = recompress(encodeRecordBatch({ key: null, value: Buffer.alloc(200_000, 0x61), headers: [] }, 0), 1, (r) => zlib.gzipSync(r));
+    expect(decodeRecordSet(0, bomb)[0]!.value!.length).toBe(200_000);
+    const budget = new DecodeBudget(100_000, 1000);
+    expect(decodeRecordSet(0, bomb, { budget })).toEqual([]);
+    expect(budget.spent).toBe(true);
+  });
+
+  test("one byte budget is shared by every batch of a read: the second is not read once the first spends it", () => {
+    const set = Buffer.concat([text("x".repeat(60)), text("y".repeat(60))]);
+    const budget = new DecodeBudget(100, 1000);
+    expect(decodeRecordSet(0, set, { budget })).toHaveLength(1);
+    expect(budget.spent).toBe(true);
+  });
+
+  test("a record budget stops the decoding after that many records, keeping the prefix", () => {
+    const set = Buffer.concat(Array.from({ length: 5 }, () => text("x")));
+    const budget = new DecodeBudget(1_000_000, 3);
+    expect(decodeRecordSet(0, set, { budget })).toHaveLength(3);
+    expect(budget.spent).toBe(true);
+  });
+
+  test("zstd that declares, or produces, more than the budget is refused", () => {
+    const zstdCompress = (zlib as unknown as { zstdCompressSync?: (b: Buffer) => Buffer }).zstdCompressSync;
+    if (!zstdCompress) return;
+    const big = recompress(encodeRecordBatch({ key: null, value: Buffer.alloc(200_000, 0x61), headers: [] }, 0), 4, (r) => zstdCompress(r));
+    const budget = new DecodeBudget(100_000, 1000);
+    expect(decodeRecordSet(0, big, { budget })).toEqual([]);
+    expect(budget.spent).toBe(true);
+  });
+
+  test("snappy names its size before allocating, and LZ4 stops at its limit", () => {
+    // A varint of 1 GiB, as the snappy preamble of a block that would expand to it.
+    expect(() => snappyDecompress(Buffer.from([0x80, 0x80, 0x80, 0x80, 0x04]), 1000)).toThrow(KafkaWireError);
+    const block = Buffer.from([0x32, 0x61, 0x62, 0x63, 3, 0, 0x30, 0x78, 0x79, 0x7a]); // expands to twelve bytes
+    const size = Buffer.alloc(4);
+    size.writeUInt32LE(block.length);
+    const frame = Buffer.concat([Buffer.from([0x04, 0x22, 0x4d, 0x18, 0x60, 0x40, 0x82]), size, block, Buffer.alloc(4)]);
+    expect(lz4Decompress(frame, 12).toString()).toBe("abcabcabcxyz");
+    expect(() => lz4Decompress(frame, 10)).toThrow(KafkaWireError);
+  });
+
+  test("the fetch asks a broker for no more than the frame ceiling, per partition and in all", () => {
+    expect(FETCH_PARTITION_MAX_BYTES).toBeLessThanOrEqual(FETCH_MAX_BYTES);
+    expect(FETCH_MAX_BYTES).toBeLessThan(MAX_FRAME_BYTES);
+  });
+});
+
+describe("the latest N (review 2026-12-11 §W11)", () => {
+  test("the answer is the count asked for, however many partitions answered", () => {
+    expect(readCap(100, { kind: "latest", count: 1 })).toBe(1);
+    expect(readCap(100, { kind: "earliest" })).toBe(100);
+    // Three partitions, each with one record: latest 1 is the newest of the three, not all three.
+    const each = [0, 1, 2].map((partition) => ({ partition, offset: 5, timestamp: 1000 + partition }));
+    expect(windowRecords(each, readCap(100, { kind: "latest", count: 1 }), true)).toEqual([{ partition: 2, offset: 5, timestamp: 1002 }]);
   });
 });

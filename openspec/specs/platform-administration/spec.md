@@ -132,8 +132,18 @@ screen explains something about their own APIs.
 - GIVEN a person's page or an application's page
 - WHEN it has loaded
 - THEN the page title SHALL be the person's display name or the application's name, rather than the
-  route's generic "Account" or "Application"
+  route's generic "Person" or "Application"
 - AND the page SHALL NOT draw its own link back to the list, because the shell's trail already does
+
+#### Scenario: A member opens their own person page
+
+- GIVEN a member who is not an administrator, at `/users/<their own id>`
+- WHEN the page renders
+- THEN the address SHALL be replaced by `/account`, their account page — who they are, their
+  applications, where they are signed in — titled as that page and with no trail back to People
+- AND it SHALL NOT show the administrator's controls for a person (role, memberships, sessions,
+  password reset, disable), every one of which the server refuses them
+- AND another person's page SHALL still say it is for administrators
 
 #### Scenario: Somebody is signed out
 

@@ -66,6 +66,16 @@ export function replaceAddress(to: string) {
 }
 
 /**
+ * An address that, for this reader, is another screen's: replaced in place, so the shell draws that
+ * screen's title, trail and purpose rather than this route's around the other's content. A member's
+ * own `/users/<id>` is their account (ui-review, Person).
+ */
+export function Redirect({ to }: { to: string }) {
+  useEffect(() => replaceAddress(to), [to]);
+  return null;
+}
+
+/**
  * Mark this screen as holding unsaved edits while `dirty` is true. `what` is the object, as the
  * question will name it: "the policy for checkout v2 in DEV".
  */
@@ -431,7 +441,14 @@ export function Segmented<T extends string>({
   onChange: (next: T) => void;
   options: ReadonlyArray<{ value: T; label: ReactNode; disabled?: boolean; reason?: string }>;
 }) {
-  const reasons = options.filter((option) => option.disabled && option.reason);
+  // A greyed option's reason, while that option is pointed at or focused. It used to be a standing
+  // line under the control — "Not in TEST yet — promote it there from the stage before. Not in
+  // PROD yet — …" — which said in prose what the greyed option already showed, on every visit
+  // (ui-review D4). `aria-disabled` rather than `disabled`, so the option can still take focus and
+  // a keyboard reaches the reason a mouse gets by hovering.
+  const [pointed, setPointed] = useState<T | null>(null);
+  const reasonId = useId();
+  const reason = options.find((option) => option.value === pointed && option.disabled)?.reason;
   return (
     <div className="seg-wrap">
       <div className="seg" role="group" aria-label={label}>
@@ -441,17 +458,22 @@ export function Segmented<T extends string>({
             key={option.value}
             className={option.value === value ? "active" : ""}
             aria-pressed={option.value === value}
-            disabled={option.disabled}
+            aria-disabled={option.disabled || undefined}
+            aria-describedby={option.disabled && option.reason ? reasonId : undefined}
             title={option.reason}
-            onClick={() => onChange(option.value)}
+            onMouseEnter={() => setPointed(option.value)}
+            onMouseLeave={() => setPointed(null)}
+            onFocus={() => setPointed(option.value)}
+            onBlur={() => setPointed(null)}
+            onClick={() => {
+              if (!option.disabled) onChange(option.value);
+            }}
           >
             {option.label}
           </button>
         ))}
       </div>
-      {reasons.length > 0 && (
-        <span className="seg-reason">{reasons.map((option) => option.reason).join(" ")}</span>
-      )}
+      <span className="seg-reason" id={reasonId} aria-live="polite">{reason ?? ""}</span>
     </div>
   );
 }
@@ -1027,6 +1049,7 @@ export function useTicker(busy = false) {
 
 // Beside its one user rather than in the block above, so the processes pass edits one hunk here.
 import { operationKindLabel } from "./lib/status";
+import { resourceAddress } from "./lib/routes";
 
 /**
  * Changes in flight, and how far each has reached the gateways.
@@ -1038,25 +1061,33 @@ import { operationKindLabel } from "./lib/status";
  */
 export function OperationList({ items, linked = true }: { items: any[]; linked?: boolean }) {
   if (items.length === 0) {
+    // On a resource's own History tab (`linked={false}`) publishing something else is not the
+    // next step; the application's other changes are.
     return (
       <EmptyState
         title="No changes yet"
-        detail="Publishing, configuring or promoting an API records a change here, with how far it has reached the gateways."
-        action={<Link className="btn sm" to="/publish">Publish an API</Link>}
+        detail="Publishing, configuring or promoting records a change here, with how far it has reached the gateways."
+        action={
+          linked ? (
+            <Link className="btn sm" to="/publish">Publish</Link>
+          ) : (
+            <Link className="btn sm" to="/activity">Open Activity</Link>
+          )
+        }
       />
     );
   }
   return (
     <div className="native-list">
       {items.map((operation) => {
-        const name = operation.resourceName ?? "an API that no longer exists";
+        const name = operation.resourceName ?? "something that no longer exists";
         return (
           <div className="native-row" key={operation.id}>
             <div>
               <strong>
                 {operationKindLabel(operation.kind)}{" "}
                 {linked && operation.resourceId && operation.resourceName ? (
-                  <Link to={`/${operation.applicationId}/apis/${operation.resourceId}`}>{name}</Link>
+                  <Link to={resourceAddress({ id: operation.resourceId, kind: operation.resourceKind }, operation.applicationId)}>{name}</Link>
                 ) : (
                   name
                 )}

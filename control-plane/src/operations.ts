@@ -28,14 +28,11 @@ import {
   type ResourceRow,
 } from "./api/common.ts";
 import { assertNotGenerated, revisionSource, writeRevision } from "./api/resources.ts";
+import { activationBlockedIn } from "./api/fleet.ts";
 import { newId, nowIso, retryAt, type DB } from "./db.ts";
-import {
-  operationsFromIndex,
-  validateDocument,
-  type PolicyDocument,
-  type PolicyOperation,
-} from "../../shared/policy.ts";
-import { effectiveDocument, globalOverrideRefusal, globalUnitChanges, inheritedUnits } from "./globals.ts";
+import { operationsFromIndex, type PolicyDocument, type PolicyOperation } from "../../shared/policy.ts";
+import { effectiveDocument, inheritedUnits } from "./globals.ts";
+import { authorizePolicy, DEFAULT_POLICY } from "./policy-authority.ts";
 import { domainError, domainPrefix, publishedPath } from "../../shared/domains.ts";
 import { normalizeBasePath, normalizeHost } from "../../shared/routing.ts";
 import { checkEgress } from "./egress.ts";
@@ -57,7 +54,8 @@ import { writeAudit } from "./audit.ts";
 import { reindexResource } from "./search.ts";
 import { emitIntegration } from "./integrations.ts";
 import { digestOf } from "../../shared/canonical.ts";
-import { isKafkaProxyPath, isPlatformRef, KAFKA_PROXY_PATH_PREFIX, KAFKA_PROXY_ROLE } from "../../shared/kafka-proxy.ts";
+import { resourceNoun } from "../../shared/resource-kind.ts";
+import { isKafkaProxyPath, KAFKA_PROXY_PATH_PREFIX, KAFKA_PROXY_ROLE } from "../../shared/kafka-proxy.ts";
 import { certificateUsable, ensurePlatformSubscription, managedUnitsFor, topicApiBinding } from "./kafka-proxy.ts";
 import { mergePromotedPolicy, sourceUnits, unitsWithOrigin } from "./promotion.ts";
 
@@ -96,6 +94,7 @@ interface OperationRow {
   kind: string;
   resource_id: string;
   resource_name?: string;
+  resource_kind?: string | null;
   environment: string;
   state: string;
   input_json: string;
@@ -151,9 +150,7 @@ interface Taxonomy {
  * Named rather than written inline, because it is now two facts in one place — the default *and*
  * the value a non-admin's save is held to.
  */
-export const DEFAULT_POLICY: Record<string, unknown> = {
-  "auth.subscriptionKey": { in: "header", name: "X-Api-Key" },
-};
+export { DEFAULT_POLICY } from "./policy-authority.ts";
 
 /**
  * The taxonomy a write is asking for, refusing anything the closed list does not offer.
@@ -230,6 +227,9 @@ function operationView(row: OperationRow) {
     kind: row.kind,
     resourceId: row.resource_id,
     resourceName: row.resource_name,
+    // So a row's link opens the resource under its own kind's listing (ui-review, "hand-built
+    // addresses"): an MCP server's change linked to `/apis/…` and lit APIs in the sidebar.
+    resourceKind: row.resource_kind ?? null,
     environment: row.environment,
     state: row.state,
     error: row.error,
@@ -393,19 +393,13 @@ async function settings(
   // A unit the platform manages is forced below whatever was sent, so it is no owner's change to make
   // and none to refuse (a topic's API, kafka-rest-proxy).
   if (!ctx.user?.isAdmin && managed?.["auth.subscriptionKey"] === undefined) {
-    const before = defaults?.policy?.["auth.subscriptionKey"] ?? DEFAULT_POLICY["auth.subscriptionKey"];
-    // Only a document that actually carries the unit can be trying to change it. The unit is
-    // stored explicitly once somebody has set it and not before, so reading its *absence* as an
-    // attempt to remove it refused every save that had nothing to do with policy at all — a
-    // description, a backend, a gateway selection — for any API nobody had touched it on.
+    // A document that does not carry the unit keeps the requirement the API serves: absence is not an
+    // attempt to remove it, so a save about a description or a backend is not refused over a key nobody
+    // touched. A new API (nothing served) gets the publish default. A document that carries a different
+    // key is refused by `authorizePolicy`, which judges the requirement the gateway will enforce (§P2).
     const sent = body.policy?.["auth.subscriptionKey"];
-    if (sent !== undefined && JSON.stringify(sent) !== JSON.stringify(before)) {
-      throw badRequest(
-        "auth.subscriptionKey: only an administrator can change whether this API requires a " +
-          "subscription key",
-      );
-    }
-    policy["auth.subscriptionKey"] = before;
+    const kept = defaults ? defaults.policy?.["auth.subscriptionKey"] : DEFAULT_POLICY["auth.subscriptionKey"];
+    if (sent === undefined && kept !== undefined) policy["auth.subscriptionKey"] = kept;
   }
   /**
    * A unit the environment defines globally cannot be taken off one API from that API's own
@@ -432,22 +426,31 @@ async function settings(
           "API on the Global policy screen.",
       );
     }
-    /**
-     * And overriding one — a different value, or naming it in `disabled` — is an administrator's
-     * act (see `globalOverrides`). Judged as a difference from what this API was already running,
-     * so an exception an administrator granted earlier does not start refusing the owner's saves:
-     * the editor sends the whole effective document back on every save, including the parts
-     * nobody touched.
-     */
-    if (!ctx.user?.isAdmin) {
-      const moved = globalUnitChanges(
-        environmentWide,
-        (defaults?.policy ?? {}) as Record<string, unknown>,
-        policy as Record<string, unknown>,
-      );
-      if (moved.length > 0) throw forbidden(globalOverrideRefusal(environment, moved));
-    }
   }
+  /**
+   * Everything else this write may change is judged once, by `authorizePolicy`, on the document the
+   * gateway would be given: the subscription key an owner cannot change (the requirement, not the
+   * stored row — a `disabled` entry switches a key off without touching it), an environment-wide
+   * unit an owner cannot override, a `platform:` reference, another application's credential, and
+   * validity. Judging the effective document is what lets a local rate limit stand on an environment's
+   * subscription key (review 2026-12-11 §P2, §P3). The same function answers the per-unit writer, the
+   * deletion and the release planner, so they cannot disagree.
+   */
+  const refusal = authorizePolicy(
+    ctx.app.db,
+    { isAdmin: Boolean(ctx.user?.isAdmin) },
+    {
+      ownerApplicationId: body.applicationId ?? "",
+      environment,
+      kind,
+      operations,
+      own: policy,
+      managed,
+      served: (defaults?.policy as Record<string, unknown> | undefined) ?? null,
+      defaults: DEFAULT_POLICY as Record<string, unknown>,
+    },
+  );
+  if (refusal) throw refusal.status === 403 ? forbidden(refusal.detail) : badRequest(refusal.detail);
   /**
    * The platform's units last, over whatever was sent, so no document — an administrator's
    * included — can leave a topic's API without the key it reaches the shared Kafka proxy with.
@@ -455,21 +458,6 @@ async function settings(
    * and a save about a rate limit should not fail over a unit the owner never touched.
    */
   if (managed) Object.assign(policy, managed);
-  // And a `platform:` reference anywhere else is refused. It resolves to the platform's own
-  // subscription key, so a unit that named it on any other API would present that key to a backend
-  // of its owner's choosing (kafka-rest-proxy, "The platform's key is presented only where the
-  // platform put it").
-  for (const [unit, value] of Object.entries(policy)) {
-    if (managed?.[unit] !== undefined) continue;
-    if (namesPlatformRef(value)) {
-      throw forbidden(
-        `${unit}: a "platform:" reference is the portal's own credential and only the portal ` +
-          "writes one, on the APIs it generates",
-      );
-    }
-  }
-  const errors = validateDocument(policy, { kind, operations });
-  if (errors.length) throw badRequest(errors.join("; "));
   return {
     host: h.host,
     basePath: p.basePath,
@@ -479,19 +467,8 @@ async function settings(
   };
 }
 
-/**
- * Whether a unit value names a `platform:` reference in any of its reference fields — every
- * `…Ref` key the vocabulary has (`credentialRef`, `schemeRef`, `issuerRef`, `tokenProviderRef`).
- * The keys rather than any string, so a header whose value happens to start `platform:` is not a
- * reference and is not refused.
- */
-export function namesPlatformRef(value: unknown): boolean {
-  if (Array.isArray(value)) return value.some(namesPlatformRef);
-  if (!value || typeof value !== "object") return false;
-  return Object.entries(value as Record<string, unknown>).some(([name, entry]) =>
-    name.endsWith("Ref") && typeof entry === "string" ? isPlatformRef(entry) : namesPlatformRef(entry),
-  );
-}
+/** Re-exported: the definition moved to `policy-authority.ts`, with the rest of the write rules. */
+export { namesPlatformRef } from "./policy-authority.ts";
 
 /**
  * Which gateways this API answers on in this environment.
@@ -1052,7 +1029,7 @@ export function registerOperationRoutes(router: Router) {
         : ` WHERE o.application_id IN (${scope.map(() => "?").join(",") || "NULL"})`;
     const rows = ctx.app.db
       .query<OperationRow, string[]>(
-        `SELECT o.*,r.name AS resource_name FROM operation o LEFT JOIN resource r ON r.id=o.resource_id${where} ORDER BY o.rowid DESC LIMIT 500`,
+        `SELECT o.*,r.name AS resource_name,r.kind AS resource_kind FROM operation o LEFT JOIN resource r ON r.id=o.resource_id${where} ORDER BY o.rowid DESC LIMIT 500`,
       )
       .all(...(scope ?? []));
     return json({ items: rows.map(operationView) });
@@ -1139,7 +1116,8 @@ export function registerOperationRoutes(router: Router) {
         // everybody so the screen never has to decide whether to render a reason it does not have.
         editReason: canEdit
           ? null
-          : `This API belongs to ${owner?.name ?? row.application_id}. You can read it here; ` +
+          : // In the resource's own noun: an A2A agent was told "This API belongs to …" (ui-review).
+            `This ${resourceNoun(row.kind, Boolean(row.kafka_topic))} belongs to ${owner?.name ?? row.application_id}. You can read it here; ` +
             "only somebody in that application can change it.",
       },
       environment,
@@ -1270,6 +1248,10 @@ export function registerOperationRoutes(router: Router) {
  *
  * No instance left after that filter is still false. An environment with nothing serving it has not
  * converged on anything; it is an environment that is down.
+ *
+ * And a counted replica has applied the change only if it also reports no `activationBlocked`
+ * (review 2026-12-11 §Q1, `control-plane-surface` "Report whether the fleet has applied..."). The
+ * digest alone said the replica was handed the document; the block says it is not serving it whole.
  */
 export function fleetApplied(app: App, environment: string): boolean {
   if (app.gatewayConfig.forEnvironment(environment).errors.length) {
@@ -1285,10 +1267,15 @@ export function fleetApplied(app: App, environment: string): boolean {
   const abandonedBefore = Date.now() - app.config.instanceAbandonedAfterSec * 1000;
   const counted = app.db
     .query<
-      { target_id: string; config_digest: string | null; last_seen_at: string | null },
+      {
+        target_id: string;
+        config_digest: string | null;
+        last_seen_at: string | null;
+        process_json: string | null;
+      },
       [string]
     >(
-      `SELECT gi.target_id,gi.config_digest,gi.last_seen_at FROM gateway_instance gi JOIN target t ON t.id=gi.target_id WHERE t.environment=? AND gi.revoked_at IS NULL`,
+      `SELECT gi.target_id,gi.config_digest,gi.last_seen_at,gi.process_json FROM gateway_instance gi JOIN target t ON t.id=gi.target_id WHERE t.environment=? AND gi.revoked_at IS NULL`,
     )
     .all(environment)
     // `digests.has` drops the orphan too: a replica whose gateway has since been deleted belongs to
@@ -1298,9 +1285,18 @@ export function fleetApplied(app: App, environment: string): boolean {
         digests.has(i.target_id) &&
         (i.last_seen_at === null || Date.parse(i.last_seen_at) >= abandonedBefore),
     );
+  // Two facts, asked separately (review 2026-12-11 §Q1). The digest says the replica was handed the
+  // current document; the block says whether it is serving it whole. A replica with the digest and a
+  // coverage block is running a partial snapshot, and an operation that promises the change reached
+  // the fleet must not complete on it — the gateway's own `/readyz` answers 503 for that replica.
   return (
     counted.length > 0 &&
-    counted.every((i) => i.config_digest === digests.get(i.target_id) && i.last_seen_at !== null)
+    counted.every(
+      (i) =>
+        i.config_digest === digests.get(i.target_id) &&
+        i.last_seen_at !== null &&
+        activationBlockedIn(i.process_json) === null,
+    )
   );
 }
 export function runOperations(app: App): void {

@@ -172,8 +172,9 @@ them read from.
 
 - GIVEN a chosen environment and a range of `1h`, `6h`, `24h` or `48h`
 - WHEN the panel renders
-- THEN each monitor SHALL show an availability strip, its availability percentage, and its average
-  and peak response time over the window
+- THEN each monitor SHALL show an availability strip, and its availability percentage; the average
+  response time SHALL be in each bucket's description rather than in an *avg · peak* line that
+  restated the strip (ui-review D5)
 - AND a bucket with no data SHALL say "no data" rather than a count, because the difference between
   "nobody checked" and "every check passed" is the one thing a grey mark has to convey
 - AND a failed bucket's error text SHALL be shown only to administrators
@@ -279,12 +280,17 @@ them read from.
 - WHEN it renders
 - THEN under the shell's heading it SHALL greet the reader as the predecessor did — *Good morning*,
   *afternoon* or *evening* and a first name taken from the email's local part (skipping markers such
-  as `ext.` and numbers), else the display name, else the username — and say which application and
-  environment it describes, with a **Refresh** that re-reads the dashboard
-- AND below the figures it SHALL offer the predecessor's *Quick actions*, grouped Global (Browse the
-  Catalog, Check health), APIs (Publish API, Subscribe to API) and Kafka (Publish topic, Subscribe to
-  topic), each a link resolved through the route table; *Subscribe to API* SHALL lead to the
-  Catalog, because a subscription is to a product chosen there
+  as `ext.` and numbers), else the display name, else the username — with a **Refresh** that re-reads the dashboard; it
+  SHALL NOT restate the application and environment, which the picker and the switcher beside it
+  already say (ui-review D2)
+- AND below the figures it SHALL offer the predecessor's *Quick actions*, grouped APIs (Publish API,
+  Subscribe to a product) and Kafka (Publish topic, Subscribe to topic), each a link resolved through the route table; *Subscribe to a product* SHALL lead to
+  the Catalog and say so, because a subscription is to a product chosen there, never to one API
+  (ui-review D11)
+- AND it SHALL NOT offer the predecessor's Global group (Browse the Catalog, Check health), which were
+  the sidebar's Catalog and Health Status under other names (ui-review D6)
+- AND the page head SHALL NOT carry a second *Publish* link beside the quick action that already
+  offers it
 
 ### Requirement: Serve per-API health for one application's list
 

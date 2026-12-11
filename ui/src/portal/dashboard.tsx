@@ -16,7 +16,7 @@ import {
 } from "../components";
 import * as I from "./icons";
 import { formatDuration } from "../lib/datetime";
-import { addressOf, ROUTES } from "../lib/routes";
+import { addressOf, resourceAddress, ROUTES } from "../lib/routes";
 
 /**
  * The application dashboard: what my application publishes, how it is being called, and what
@@ -49,8 +49,13 @@ const WINDOWS = [
  * (dashboard-health, "Make traffic drillable"). The link used to carry the tab and drop the window,
  * so a reader looking at a spike in the last six hours landed on the last hour.
  */
-export function trafficDrillHref(applicationId: string, resourceId: string, sinceMin: number): string {
-  return `/${applicationId}/apis/${encodeURIComponent(resourceId)}?tab=logs&sinceMin=${sinceMin}`;
+export function trafficDrillHref(
+  applicationId: string,
+  resource: { id: string; kind?: string | null },
+  sinceMin: number,
+): string {
+  // Under the resource's own listing: an MCP server's row opened it under APIs (ui-review).
+  return `${resourceAddress(resource, applicationId)}?tab=logs&sinceMin=${sinceMin}`;
 }
 
 /** "last 6h" for a window the control plane may have chosen itself, which need not be one of ours. */
@@ -112,11 +117,10 @@ export function Dashboard({
       {/* The predecessor's greeting and Refresh. The `<h1>` is the shell's, so the greeting is the
           line under it rather than a second heading. */}
       <div className="page-toolbar dash-greeting">
+        {/* The greeting alone: "— here's what's happening across Platform APIs in DEV" repeated the
+            application picker and the environment switcher beside it (ui-review D2). */}
         <p>
-          <strong>{greetingFor(new Date(), s.user)}</strong>{" "}
-          <span className="muted">
-            — here's what's happening across {s.applicationName(s.application)} in {env}.
-          </span>
+          <strong>{greetingFor(new Date(), s.user)}</strong>
         </p>
         <button className="btn sm" onClick={data.reload} disabled={data.loading}>
           <I.Refresh /> Refresh
@@ -157,8 +161,8 @@ export function Dashboard({
           delta={delta(traffic?.requests, previous?.requests, "more")}
           spark={<Sparkline series={traffic?.series ?? []} />}
           // No chevron: it opened the APIs list, which says nothing about requests. "Which API is
-          // this traffic" is answered by the "Traffic by API" table directly below.
-          hint={`in ${env}`}
+          // this traffic" is answered by the "Traffic by API" table directly below. No "in DEV"
+          // hint: the switcher says which environment every figure here is (ui-review D2).
         />
         <Kpi
           label="Refused by the gateway"
@@ -261,7 +265,7 @@ export function Dashboard({
                         Everything else is a link — navigation, so an `<a>` that opens in a new tab
                         like any other — into that API's log lines for this same window. */}
                     {row.resourceId ? (
-                      <Link to={trafficDrillHref(s.application, row.resourceId, d.sinceMin)}>
+                      <Link to={trafficDrillHref(s.application, { id: row.resourceId, kind: row.kind }, d.sinceMin)}>
                         {row.name}
                       </Link>
                     ) : (
@@ -305,7 +309,15 @@ export function Dashboard({
           ) : undefined
         }
       >
-        {operationsLoading ? <Skeleton rows={3} /> : <OperationList items={operations.slice(0, 8)} />}
+        {/* A sentence rather than the list's empty state, whose action was a third Publish on this
+            screen beside the quick action and the head's (ui-review D6). */}
+        {operationsLoading ? (
+          <Skeleton rows={3} />
+        ) : operations.length === 0 ? (
+          <p className="muted">No changes yet. Publishing, configuring or promoting records one here.</p>
+        ) : (
+          <OperationList items={operations.slice(0, 8)} />
+        )}
       </Panel>
     </>
   );
@@ -333,24 +345,21 @@ export function greetingFor(now: Date, user: { name?: string; email?: string | n
   return `${part}, ${name}`;
 }
 
-/** Where to start, grouped as the predecessor grouped it: the whole estate, APIs, Kafka. */
+/** Where to start, grouped as the predecessor grouped it: APIs, Kafka. */
 function QuickActions({ applicationId }: { applicationId: string }) {
   // Through the route table, so an address moved there moves here (ui/test/screens.test.ts).
   const href = (id: string) => addressOf(ROUTES.find((route) => route.id === id)!, applicationId);
+  // No Global group: its "Browse the Catalog" and "Check health" were the sidebar's Catalog and
+  // Health Status under other names, one click away on every screen. The predecessor had them; the
+  // owner removed them (ui-review D6).
   const groups = [
-    {
-      label: "Global",
-      actions: [
-        { icon: I.Search, title: "Browse the Catalog", sub: "Every API and topic across the platform", to: href("catalog") },
-        { icon: I.Activity, title: "Check health", sub: "Gateway uptime and incidents", to: href("fleet") },
-      ],
-    },
     {
       label: "APIs",
       actions: [
         { icon: I.Upload, title: "Publish API", sub: "OpenAPI, SOAP, MCP or A2A", to: href("publish") },
-        // A subscription is to a product, chosen in the Catalog (api-subscription-management).
-        { icon: I.Key, title: "Subscribe to API", sub: "Find a product and request access", to: href("catalog") },
+        // A subscription is to a product, chosen in the Catalog (api-subscription-management). The
+        // predecessor said "Subscribe to API"; renamed by the owner's decision (ui-review D11).
+        { icon: I.Key, title: "Subscribe to a product", sub: "Find one in the Catalog and request access", to: href("catalog") },
       ],
     },
     {

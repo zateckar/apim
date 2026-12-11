@@ -3,6 +3,7 @@ import type { User } from "./auth.ts";
 import { badRequest, json, notFound, READ, readJson, Router, SELF } from "./router.ts";
 import { assertCan } from "./api/common.ts";
 import { nowIso } from "./db.ts";
+import { resourceSection } from "../../shared/resource-kind.ts";
 
 /**
  * The notification feed — what happened that you may not have seen.
@@ -141,10 +142,10 @@ function subjectsOf(app: App, rows: Row[]): Map<string, Subject> {
 
   for (const row of app.db
     .query<
-      { id: string; kind: string; environment: string; application_id: string; name: string | null; api_version: string | null; resource_id: string | null },
+      { id: string; kind: string; environment: string; application_id: string; name: string | null; api_version: string | null; resource_id: string | null; resource_kind: string | null },
       string[]
     >(
-      `SELECT o.id, o.kind, o.environment, o.application_id, o.resource_id, r.name, r.api_version
+      `SELECT o.id, o.kind, o.environment, o.application_id, o.resource_id, r.name, r.api_version, r.kind AS resource_kind
          FROM operation o
          LEFT JOIN resource r ON r.id = o.resource_id
         WHERE o.id IN (${marks})`,
@@ -160,7 +161,11 @@ function subjectsOf(app: App, rows: Row[]): Map<string, Subject> {
     out.set(row.id, {
       what,
       environment: row.environment,
-      href: row.resource_id ? `/${row.application_id}/apis/${row.resource_id}` : `/${row.application_id}/activity`,
+      // Under the listing of its kind, the same mapping the portal's links use: an MCP server's
+      // notification opened it under APIs (ui-review, "hand-built addresses").
+      href: row.resource_id
+        ? `/${row.application_id}/${resourceSection(row.resource_kind)}/${row.resource_id}`
+        : `/${row.application_id}/activity`,
     });
   }
 

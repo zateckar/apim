@@ -132,9 +132,8 @@ export function MarketListing({
           is the page's own title now, so the header carries what the title does not. */}
       <div className="object-head consumer-resource-head">
         <div className="listing-head">
-          <span className="listing-icon big" aria-hidden>
-            {item.icon || "🔗"}
-          </span>
+          {/* The publisher's icon or none — a 🔗 stand-in repeated the kind badge (ui-review D7). */}
+          {item.icon && <span className="listing-icon big" aria-hidden>{item.icon}</span>}
           <div>
             <p className="listing-head-facts">
               <KindBadge kind={item.kind as Kind} />
@@ -142,7 +141,7 @@ export function MarketListing({
               {item.unpublished && <StatusChip chip={unpublishedChip()} />}
               <span className="muted">Published by {publisherName}</span>
             </p>
-            <p className="muted">{item.summary?.trim() || "No summary provided."}</p>
+            {item.summary?.trim() && <p className="muted">{item.summary}</p>}
           </div>
         </div>
         <div className="inline">
@@ -231,7 +230,7 @@ function TryIt({ item, meta }: { item: MarketListingDetail; meta: Meta }) {
           <EnvironmentPicker chain={live} value={environment} onChange={setEnvironment} />
         </div>
       )}
-      <PlaygroundPanel resourceId={item.id} environment={environment} />
+      <PlaygroundPanel resourceId={item.id} kind={item.kind} environment={environment} />
     </>
   );
 }
@@ -246,8 +245,11 @@ function Overview({ item }: { item: MarketListingDetail }) {
   const requests = item.traffic.reduce((sum, entry) => sum + entry.requests, 0);
   return (
     <div className="listing-overview">
+      {/* Only when there is something to say: "What it is: No description provided." under a
+          header that had just said "No summary provided." (ui-review D5). */}
+      {(item.description?.trim() || item.tags.length > 0 || item.docsUrl) && (
       <Panel title="What it is" className="listing-description">
-        {item.description?.trim() ? <DescriptionMarkdown source={item.description} /> : <p className="muted">No description provided.</p>}
+        {item.description?.trim() && <DescriptionMarkdown source={item.description} />}
         {item.tags.length > 0 && (
           <div className="listing-tags">
             {item.tags.map((tag) => (
@@ -265,6 +267,7 @@ function Overview({ item }: { item: MarketListingDetail }) {
           </p>
         )}
       </Panel>
+      )}
 
       <Panel
         title="Where it is live"
@@ -305,7 +308,7 @@ function Overview({ item }: { item: MarketListingDetail }) {
       {item.a2a && (
         <Panel
           title="Agent card"
-          hint="Served by the gateway with its address and security scheme rewritten, so following it reaches the gateway rather than the agent behind it."
+          hint="Rewritten to point at the gateway."
         >
           <dl className="kv">
             <dt>Protocol</dt>
@@ -398,7 +401,8 @@ function Operations({ item }: { item: MarketListingDetail }) {
 
   if (item.kind === "a2a") {
     return (
-      <Panel title="Skills" hint="What the agent's card says it can do.">
+      // No panel title: the tab above is called Skills (ui-review D7).
+      <Panel>
         {item.operations.map((operation) => (
           <div className="unit" key={operation.id}>
             <header>
@@ -428,7 +432,7 @@ function Operations({ item }: { item: MarketListingDetail }) {
   }
 
   return (
-    <Panel title="Operations">
+    <Panel>
       <table>
         <thead>
           <tr>
@@ -499,7 +503,8 @@ function GettingStarted({ item }: { item: MarketListingDetail }) {
                 </li>
               ))}
             </ul>
-            <Link className="btn primary" to={`/catalog/${item.id}/subscribe`}>New subscription</Link>
+            {/* No third New subscription: the head's is on every tab (ui-review D6). */}
+            <p className="muted">Subscribe with <strong>New subscription</strong> at the top of this page.</p>
           </>
         ) : (
           <p className="muted">It is not in any product yet, so there is nothing to subscribe to.</p>

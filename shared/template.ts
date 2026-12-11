@@ -70,6 +70,21 @@ export function referencedHeadersDeep(value: unknown): string[] {
   return [];
 }
 
+/**
+ * Every query parameter a value reads through `${query.<name>}`, named as written. Query names are
+ * case-sensitive, so unlike `referencedHeadersDeep` nothing is folded.
+ */
+export function referencedQueriesDeep(value: unknown): string[] {
+  if (typeof value === "string") {
+    return referencedVars(value)
+      .filter((name) => name.startsWith("query.") && name.length > "query.".length)
+      .map((name) => name.slice("query.".length));
+  }
+  if (Array.isArray(value)) return value.flatMap(referencedQueriesDeep);
+  if (value && typeof value === "object") return Object.values(value).flatMap(referencedQueriesDeep);
+  return [];
+}
+
 /** Every `${...}` used in a string, in order of appearance. */
 export function referencedVars(input: string): string[] {
   const found: string[] = [];

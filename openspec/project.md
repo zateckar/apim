@@ -127,8 +127,8 @@ Modules named by more than one capability spec:
 - `control-plane/src/config-build.ts` — the environment's configuration document, built from the
   database.
 - `control-plane/src/attention.ts` — what needs somebody's attention, across every capability.
-- `ui/src/lib/routes.ts` — every address, with the title, one-line purpose and sidebar entry the
-  shell renders. The only route table.
+- `ui/src/lib/routes.ts` — every address, with the title and sidebar entry the shell renders and the
+  one-line purpose How this works lists. The only route table.
 - `ui/src/screens.tsx` — which component answers each route id. The only screen registry.
 - `ui/src/components.tsx` — the shared component vocabulary: the banner, the empty state, the two
   field shapes, the section (`Panel`), the modal, the typed confirmation and the two async hooks.
@@ -212,13 +212,23 @@ stripped, and what is left is matched identically either way — so a bookmark, 
 The first pattern is canonical — the one the sidebar writes. The rest are addresses somebody
 already has, kept because losing one costs a working link.
 
+A resource's workspace lives under the listing of its kind: `/mcp/…` for an MCP server, `/a2a/…`
+for an A2A agent, `/apis/…` for everything else. A link that knows the kind is written through
+`resourceAddress` (`ui/src/lib/routes.ts`); one that does not — Trust, Audit, an attention row —
+may write `/apis/…`, and the workspace replaces that address with its kind's once it has read the
+resource, keeping the tab, the way it replaces a Kafka topic's proxy with `/kafka-proxy/…`.
+An operation in `GET /api/operations` carries its resource's `resourceKind`, and a notification about
+one links under that kind's listing, so Activity, a workspace's History and the bell are links that
+know the kind. A head's **Publish** opens the wizard on the listing's kind (`?kind=mcp`,
+`?kind=a2a`) through `publishAddress`.
+
 | Route | Addresses | Title | Scope | Nav group |
 |---|---|---|---|---|
 | `dashboard` | `/dashboard` · `/` | Dashboard | application | Overview |
 | `apis` | `/apis` | APIs | application | API |
 | `mcp` | `/mcp` | MCP Servers | application | API |
 | `a2a` | `/a2a` | A2A Agents | application | API |
-| `api` | `/apis/:resourceId` · `/apis/:resourceId/:tab` · `/mcp/:resourceId` · `/a2a/:resourceId` | API *(the API's name once loaded)* | application | — |
+| `api` | `/apis/:resourceId` · `/apis/:resourceId/:tab` · `/mcp/:resourceId` · `/mcp/:resourceId/:tab` · `/a2a/:resourceId` · `/a2a/:resourceId/:tab` | Resource *(the resource's name once loaded)* | application | — |
 | `publish` | `/publish` · `/apis/new` | Publish an API | application | — |
 | `products` | `/products` | Products | application | API |
 | `subscriptions` | `/subscriptions` | Subscriptions | application | API |
@@ -245,7 +255,7 @@ already has, kept because losing one costs a working link.
 | `applications` | `/applications` | Applications | global | Administration |
 | `application` | `/applications/:applicationId` | Application | global | — |
 | `users` | `/users` | People | global | Administration |
-| `user` | `/users/:userId` | Account | global | — |
+| `user` | `/users/:userId` | Person *(the person's name once loaded; a member's own id shows Your account)* | global | — |
 | `telemetry` | `/telemetry` | Telemetry | global | Administration |
 | `global-policy` | `/policy` | Global policy | global | Administration |
 | `trust` | `/trust` | Trust | global | Administration |
@@ -423,7 +433,7 @@ defines — see *Policy Vocabulary* and `api-policy-controls`.
 | GET | `/api/playground/form` | ses |
 | GET · DELETE | `/api/playground/history` | ses |
 | DELETE | `/api/playground/history/:id` | ses |
-| GET · POST | `/api/kafka/topics` | ses |
+| GET · POST | `/api/kafka/topics` (`?name=` one topic's rows · `?summary=1` navigation fields only) | ses |
 | PATCH · DELETE | `/api/kafka/topics/:id` | ses |
 | POST | `/api/kafka/topics/:id/stage` | ses |
 | GET | `/api/kafka/limits` | ses |
@@ -433,7 +443,7 @@ defines — see *Policy Vocabulary* and `api-policy-controls`.
 | POST | `/api/kafka/topics/:id/proxy` | ses |
 | GET | `/api/kafka/proxy` | ses |
 | POST | `/api/kafka/proxy/shared` | ses (admin) |
-| GET | `/api/kafka/access` | ses |
+| GET | `/api/kafka/access` (`?topicId=` every grant on one topic) | ses |
 | DELETE | `/api/kafka/access/:id` | ses |
 
 ### The instance channel
@@ -625,6 +635,9 @@ they say the same sentence:
 - A READ grant's consumer group is `groupIdFor(topic, random)` — `<topic>-cg-<8 hex>`.
 - The playground returns at most `PLAYGROUND_MAX_MESSAGES` (100) records and writes a value of at
   most `PLAYGROUND_MAX_VALUE` (32768) characters with at most `PLAYGROUND_MAX_HEADERS` (20) headers.
+- A real-broker read holds at most 16 MiB decoded and 20 000 records across its whole run, and refuses
+  a broker frame over 64 MiB before buffering it; a fetch asks for 1 MiB in all and 256 KiB per
+  partition (`kafka-playground`, "A read holds a bounded amount").
 
 ### Base Path Matching
 
@@ -757,9 +770,9 @@ GatewayConfig = { configVersion, environment, digest, generatedAt, limits, setti
 ```
 PollRequest  = { wireVersion, instance: { name, runId, startedAt, activeDigest, process,
                                           requestsTotal, activationBlocked?, acceptsDelta? },
-                 telemetry, quota?: { deltas[] } }
+                 telemetry, quota?: { deltas[], seq? } }
 PollResponse = { wireVersion, unchanged, digest, acceptedWindows[], config? | delta?,
-                 quotaAggregates? }
+                 quotaAggregates?, quotaAck? }
 ConfigDelta  = { base, digest, generatedAt, set{}, unset[],
                  routes: { order[], upsert[] }, subscriptions: { order[], upsert[] } }
 ```
@@ -772,8 +785,11 @@ ConfigDelta  = { base, digest, generatedAt, set{}, unset[],
   digest covers every member except `digest` and `generatedAt`.
 - `acceptedWindows` are the closed telemetry windows the control plane took responsibility for;
   the instance clears exactly those and no others.
-- Quota deltas are **best-effort**: a lost report under-counts and is never retried, because a
-  retried delta would double-count a consumer into a 403.
+- Quota reports are **sequenced** (review 2026-12-11 §Q3): `quota.seq` numbers each report per
+  process (`runId`). The control plane counts each `(runId, seq)` once and answers `quotaAck` with
+  the sequence it has applied. The gateway clears a report only up to that ack and otherwise sends
+  the same report again, so a lost answer under-counts nothing and never double-counts a consumer
+  into a 403. A report without `seq` is an older gateway and is counted as before.
 
 Upstream concurrency slots cover ordinary HTTP response transfer. Admitted SSE responses hand
 off to the stream registry, which enforces the route and instance stream ceilings.
@@ -1234,8 +1250,9 @@ there before deploying.
 
 Enforced over the source by `ui/test/hygiene.test.ts`, not by review:
 
-- **Every screen has a title and a one-line purpose**, taken from `ui/src/lib/routes.ts`. The shell
-  renders both, so a screen cannot exist without them.
+- **Every screen has a title and a one-line purpose**, declared in `ui/src/lib/routes.ts`. The shell
+  renders the title, so a screen cannot exist without one; the purposes are listed on How this works
+  rather than repeated under every title.
 - No colour written into a view — no `#rrggbb` outside the stylesheet.
 - No click handler a keyboard cannot reach: only `button`, `a` and capitalised components may
   carry `onClick`.

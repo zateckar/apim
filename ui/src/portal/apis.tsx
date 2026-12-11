@@ -34,6 +34,7 @@ import {
   replaceAddress,
 } from "../components";
 import { ALLOWED, type Permission } from "../lib/capabilities";
+import { aResourceNoun, publishAddress, resourceAddress, resourceNoun, workspaceAddress } from "../lib/routes";
 import { lifecycleChip, localityChip } from "../lib/status";
 import { KindBadge } from "./components/KindBadge";
 import { VersionEnvPicker } from "./components/VersionEnvPicker";
@@ -80,7 +81,7 @@ function DescriptionField({
         rows={rows}
         disabled={disabled}
         ariaLabel="Description"
-        placeholder="What this API is for, who should call it, what it is not."
+        placeholder="What it is for, who should call it, what it is not."
       />
     </div>
   );
@@ -264,8 +265,7 @@ export function GatewayPicker({
         );
       })}
       <p className="hint">
-        An API must be published on at least one gateway, so the last one ticked cannot be
-        unticked.
+        It must be published on at least one gateway, so the last one ticked cannot be unticked.
       </p>
     </div>
   );
@@ -390,11 +390,10 @@ export function Publish({ session: s }: { session: Session }) {
     s.setEnvironment(s.meta.chain[0]!);
     // Under the list the kind belongs to, so the sidebar and the trail say MCP Servers or A2A
     // Agents after publishing one, the way opening it from its list does.
-    const section = kind === "mcp" || kind === "a2a" ? kind : "apis";
-    go(`/${s.application}/${section}/${published}`);
+    go(resourceAddress({ id: published, kind }, s.application));
   }, [published]);
   // The route's title is "Publish an API"; the wizard also publishes the other two kinds.
-  usePageTitle(fixedKind ? `Publish ${noun === "API" ? "an API" : `an ${noun}`}` : null);
+  usePageTitle(fixedKind ? `Publish ${aResourceNoun(fixedKind)}` : null);
 
   const duplicate = resources.data?.items.find(resource => resource.applicationId === s.application && resource.name.toLowerCase() === name.trim().toLowerCase());
   const nameProblem = nameError(name) ?? (duplicate ? `This application already has ${name}. Open its workspace to edit it or create a new version.` : null);
@@ -429,7 +428,9 @@ export function Publish({ session: s }: { session: Session }) {
   const blocked = missing(at);
 
   return (
-    <Panel title={`Publish ${noun} to ${envLabel(first)}`} className="publish-flow">
+    // No panel title: it said "Publish API to DEV" under the page's "Publish an API"; the stage is
+    // on the last step's button (ui-review D7).
+    <Panel className="publish-flow">
       <Stepper
         steps={PUBLISH_STEPS.map((entry) => entry.label)}
         current={at}
@@ -486,7 +487,7 @@ export function Publish({ session: s }: { session: Session }) {
                   hint={VERSION_HINT} error={apiVersion ? versionProblem : null} maxLength={32} />
               </div>
             </div>
-            {duplicate && <p><Link to={`/${s.application}/apis/${duplicate.id}`}>Open {duplicate.name} workspace →</Link></p>}
+            {duplicate && <p><Link to={resourceAddress(duplicate, s.application)}>Open {duplicate.name} workspace →</Link></p>}
             {resources.error && <><Notice kind="error">{resources.error}</Notice><button type="button" className="btn" onClick={resources.reload}>Retry name check</button></>}
             <DomainPicker domain={domain} subdomain={subdomain} onChange={(next) => { setDomain(next.domain); setSubdomain(next.subdomain); }} />
             {!nameProblem && !versionProblem && domain && (
@@ -494,10 +495,7 @@ export function Publish({ session: s }: { session: Session }) {
                 <code>{publishedPath({ domain, subdomain, name, apiVersion })}</code>
               </Field>
             )}
-            <p className="muted">
-              Address: domain / sub-domain (if chosen) / name / version.
-              {" "}Full URLs appear after you choose gateways in the Route step.
-            </p>
+            <p className="muted">Full URLs appear after you choose gateways in the Route step.</p>
           </>
         )}
 
@@ -582,12 +580,10 @@ export function Publish({ session: s }: { session: Session }) {
                 but the product for an API sold on its own is a bundle of one and the answer people
                 typed was the API's name — so it is made, named after the API, and only a publisher
                 who genuinely wants to bundle has anything to do. */}
+            {/* One line, not four sentences about a default (ui-review D5). */}
             <p className="muted">
-              <Term name="product">A product</Term> named <strong>{name || "…"}</strong> will be
-              created for this {kindNoun === "API" ? <Term name="api">API</Term> : kindNoun}, because that is what consumers subscribe
-              to. Later versions of {name || "it"} join the same one. To sell several APIs together
-              instead, put them in one product on{" "}
-              <Link to={`/${s.application}/products`}>Products</Link>.
+              Consumers will subscribe through a new <Term name="product">product</Term>, <strong>{name || "…"}</strong>;
+              bundle it with others on <Link to={`/${s.application}/products`}>Products</Link>.
             </p>
             <GatewayPicker
               localities={localities}
@@ -674,6 +670,15 @@ export function Editor({
     if (!kafkaTopic || !owner || location.pathname.includes("/kafka-proxy/")) return;
     replaceAddress(`/${owner}/kafka-proxy/${id}${tab ? `/${tab}` : ""}${location.search}`);
   }, [kafkaTopic, owner]);
+  // An MCP server or A2A agent reached by a `/apis/:id` link — Trust, Telemetry, an attention row,
+  // a bookmark — moves under its own listing, so the sidebar and the trail name the list it is in.
+  // Declared after the prefix correction so it reads the address that one left.
+  const kind: string | undefined = data.data?.resource.kind;
+  useEffect(() => {
+    if (!kind || kafkaTopic) return;
+    const corrected = workspaceAddress(location.pathname, id, kind);
+    if (corrected) replaceAddress(`${corrected}${location.search}`);
+  }, [kind, owner]);
   return (
     <>
       <Notice kind="error">{data.error}</Notice>
@@ -829,6 +834,15 @@ const TAB_LABEL: Record<string, string> = {
   revisions: "Revisions",
   history: "History",
 };
+
+/**
+ * A tab's name as its strip shows it. A proxy's properties tab is "Overview", and Save, the
+ * save-blocked bar and the leave-with-unsaved-changes prompt said "Properties" for the same tab
+ * (ui-review, Kafka proxy).
+ */
+export function workspaceTabLabel(tab: string, proxy = false): string {
+  return proxy && tab === "properties" ? "Overview" : TAB_LABEL[tab]!;
+}
 
 /** "Definition", "Definition and Properties", "Definition, Properties and Policies". */
 function listOf(words: string[]): string {
@@ -1023,7 +1037,11 @@ function EditorForm({
   const ENV = envLabel(s.environment);
   // The link in the chain before this one, which is where an unpublished API is promoted from.
   // `null` at the head of the chain, where there is nothing before it and the answer is to publish.
-  const previousEnvironment = s.meta.chain[s.meta.chain.indexOf(s.environment) - 1] ?? null;
+  // A proxy is not promoted at all — each stage's is created on that stage's topic — so it has no
+  // stage to come from, and its not-published state sends the reader to the topic instead.
+  const previousEnvironment = d.resource.kafkaTopic
+    ? null
+    : (s.meta.chain[s.meta.chain.indexOf(s.environment) - 1] ?? null);
   const environmentMeta = s.meta.environments.find(
     (e) => e.environment === s.environment,
   );
@@ -1035,9 +1053,12 @@ function EditorForm({
    * the topic's certificate is gone — nothing but the reason it cannot produce.
    */
   const proxy = Boolean(d.resource.kafkaTopic);
+  // What this resource is called in a sentence: the workspace said "this API" to MCP servers, A2A
+  // agents and proxies alike (ui-review, "wrong noun"; hygiene.test.ts holds it).
+  const thing = resourceNoun(d.resource.kind, proxy);
   const certificateLock = proxy && d.published && d.kafka && !d.kafka.certificateValid;
   const tabs = certificateLock ? ["properties"] : proxy ? PROXY_TABS : EDITOR_TABS;
-  const tabLabel = (t: string) => (proxy && t === "properties" ? "Overview" : TAB_LABEL[t]!);
+  const tabLabel = (t: string) => workspaceTabLabel(t, proxy);
   const w = useAction(),
     // How a link lands on the right panel: the dashboard's traffic table opens the Logs tab, an
     // attention row opens Policies. The address may name it as a segment — `/apis/:id/policy`,
@@ -1131,14 +1152,15 @@ function EditorForm({
   const blockers = saveBlockers({
     domain, docsUrl, pool, policy, spec, kind: d.resource.kind, definitionChanged: definitionEdited,
   });
-  const dirtyNames = listOf(dirty.map((t) => TAB_LABEL[t]!.toLowerCase()));
+  const dirtyNames = listOf(dirty.map((t) => tabLabel(t).toLowerCase()));
   useLeaveGuard(
     dirty.length > 0,
     `the ${dirtyNames} of ${d.resource.name} ${d.resource.apiVersion} in ${ENV}`,
   );
   /**
-   * The first address a consumer would call, for the head of the workspace. The full list, one
-   * line per gateway and network, is on Properties; this is the one somebody came to copy.
+   * The first address a consumer would call — for a proxy's head, whose `POST …/topics/<topic>` line
+   * is the predecessor's. An API's head had the same box ("Answers at"), a third copy of an address
+   * Properties lists per gateway and the Playground calls; it was removed (ui-review D3).
    */
   const storedPath = d.settings?.basePath ?? "";
   const publicUrl = d.published && storedPath
@@ -1148,10 +1170,13 @@ function EditorForm({
         return address ? `${address.url}${storedPath}` : null;
       })()
     : null;
-  const readOnly = d.resource.canEdit ? null : "Read-only";
-  const promotePermission: Permission = readOnly
-    ? { enabled: false, reason: readOnly }
-    : !d.published
+  /**
+   * Whose it is, in the head — only for a reader outside it who is not already told by the banner
+   * below (an administrator acting across applications). For its own members it repeated the
+   * application picker, and for anybody else the banner names the owner (ui-review D2).
+   */
+  const ownerShown = !s.user.applications?.includes(d.resource.applicationId) && !d.resource.editReason;
+  const promotePermission: Permission = !d.published
       ? { enabled: false, reason: `Not published in ${ENV}` }
       : ALLOWED;
   const versionPermission: Permission =
@@ -1239,7 +1264,7 @@ function EditorForm({
         <div className="workspace-head">
           <div className="workspace-identity">
             <p className="workspace-summary">
-              {s.applicationName(d.resource.applicationId)} · <KindBadge kind="kproxy" /> ·{" "}
+              {ownerShown && <>{s.applicationName(d.resource.applicationId)} · </>}<KindBadge kind="kproxy" /> ·{" "}
               {d.published ? <StatusChip chip={{ label: "Published", tone: "live", title: `published in ${ENV}` }} /> : `Not in ${ENV}`}
             </p>
             {storedPath && (
@@ -1273,7 +1298,7 @@ function EditorForm({
       <div className="workspace-head">
         <div className="workspace-identity">
           <p className="workspace-summary">
-            {s.applicationName(d.resource.applicationId)} ·{" "}
+            {ownerShown && <>{s.applicationName(d.resource.applicationId)} ·{" "}</>}
             <KindBadge kind={d.resource.kind} /> · {d.resource.apiVersion} ·{" "}
             {d.resource.domain
               ? `${d.resource.domain}${d.resource.subdomain ? ` / ${d.resource.subdomain}` : ""}`
@@ -1286,13 +1311,6 @@ function EditorForm({
               </>
             )}
           </p>
-          {publicUrl && (
-            <div className="copy-row workspace-url">
-              <span className="muted small">Answers at</span>
-              <code>{publicUrl}</code>
-              <CopyButton value={publicUrl} what="the public address" />
-            </div>
-          )}
         </div>
         <div className="native-actions">
           {/* The documentation link, where somebody looking at the API is: the description says
@@ -1316,7 +1334,7 @@ function EditorForm({
               <select
                 aria-label="Version"
                 value={d.resource.id}
-                onChange={(e) => go(`/${s.application}/apis/${e.target.value}`)}
+                onChange={(e) => go(resourceAddress({ id: e.target.value, kind: d.resource.kind }, s.application))}
               >
                 {versions.map((v) => (
                   <option key={v.id} value={v.id}>
@@ -1327,14 +1345,17 @@ function EditorForm({
               </select>
             </label>
           )}
-          {/* Present and disabled rather than absent, with a short reason under each: a control
-              that vanishes leaves somebody wondering whether the feature exists at all, and on a
-              foreign API that was the only answer this workspace gave (finding 8). The reason used
-              to be a tooltip on one and a sentence in place of the other. */}
-          <Action permission={versionPermission} busy={w.busy} onClick={() => setVersion(true)}>
-            New version
-          </Action>
-          {next && (
+          {/* Present and disabled rather than absent, with a short reason under each, for a reader
+              who could act but not here and now. For a reader who cannot change it at all they are
+              absent: the banner under the head says whose it is and why, and the two buttons said
+              "Read-only" twice beside it (ui-review D4; finding 8's "the only answer this workspace
+              gave" is the banner now). */}
+          {d.resource.canEdit && (
+            <Action permission={versionPermission} busy={w.busy} onClick={() => setVersion(true)}>
+              New version
+            </Action>
+          )}
+          {next && d.resource.canEdit && (
             <Action
               permission={promotePermission}
               busy={w.busy}
@@ -1358,7 +1379,7 @@ function EditorForm({
           .
         </Notice>
       )}
-      <div className="workspace-tabs" role="tablist" aria-label="API workspace panels">
+      <div className="workspace-tabs" role="tablist" aria-label={`${thing} panels`}>
         {tabs.map((t) => (
           <button
             className={tab === t ? "active" : ""}
@@ -1405,11 +1426,23 @@ function EditorForm({
           <Panel>
             <EmptyState
               title={`Not published to ${ENV}`}
-              detail="Everything on these tabs is per environment, and this one serves none of it. A version reaches an environment by being promoted from the one before."
+              detail={
+                proxy
+                  ? `A topic's HTTP proxy is created on the topic, one stage at a time.`
+                  : previousEnvironment
+                    ? `It reaches ${ENV} by being promoted from ${envLabel(previousEnvironment)}.`
+                    : `Nothing has been published to ${ENV} yet.`
+              }
               // The action is the environment it would come *from*, because "promote it" with no
-              // way to reach the screen that promotes is the dead end this rule exists to stop.
+              // way to reach the screen that promotes is the dead end this rule exists to stop. A
+              // proxy has none: it was told "Open DEV and promote it", a stage Kafka does not have,
+              // by an act a proxy does not support (ui-review, Kafka proxy).
               action={
-                previousEnvironment ? (
+                proxy ? (
+                  <Link className="btn" to={`/${d.resource.applicationId}/kafka/${encodeURIComponent(generatedFrom!)}`}>
+                    Open the topic →
+                  </Link>
+                ) : previousEnvironment ? (
                   <button
                     className="btn"
                     onClick={() => whenLeaving(() => s.setEnvironment(previousEnvironment))}
@@ -1417,8 +1450,8 @@ function EditorForm({
                     Open {envLabel(previousEnvironment)} and promote it →
                   </button>
                 ) : (
-                  <Link className="btn" to={`/${s.application}/publish`}>
-                    Publish an API →
+                  <Link className="btn" to={publishAddress(s.application, d.resource.kind)}>
+                    Publish {aResourceNoun(d.resource.kind)} →
                   </Link>
                 )
               }
@@ -1651,17 +1684,12 @@ function EditorForm({
                     setSubdomain(nextTaxonomy.subdomain);
                   }}
                 />
-                <Field
-                  label="Public path"
-                  hint="Built from the domain, the sub-domain and the API's name — change those to change this."
-                >
-                  {/* Derived, not typed: the domain is the first segment of the address, so a path
-                      somebody could edit freely is a path that could contradict the catalog. */}
-                  <input readOnly value={basePath} aria-label="Public path" />
-                </Field>
+                {/* No Public path field: it was a read-only copy of the path the gateway list
+                    below already shows in full, and a change to it is said by the "Saving moves it"
+                    notice, from and to (ui-review D3). */}
                 {!d.resource.domain && !domain && (
                   <Notice kind="warn">
-                    This API was published before the catalog had domains. Choose one to give it a
+                    This {thing} was published before the catalog had domains. Choose one to give it a
                     catalog location — its address will change to match when you save.
                   </Notice>
                 )}
@@ -1692,7 +1720,7 @@ function EditorForm({
               <Notice kind="info">
                 Backend authentication is the portal's: it presents the portal's key to the shared Kafka
                 proxy, and it is kept on every save. The client certificate is the topic's. Every other
-                unit is this API's own.
+                unit is this proxy's own.
               </Notice>
             )}
             <PolicyForm
@@ -1729,7 +1757,7 @@ function EditorForm({
                   Changing {(d.globalUnits ?? []).length === 1 ? "it" : "them"} here, or naming{" "}
                   {(d.globalUnits ?? []).length === 1 ? "it" : "them"} in{" "}
                   <span className="mono">disabled</span>, is refused on Save: only a platform
-                  administrator can override the environment for one API.
+                  administrator can override the environment for one {thing}.
                 </Notice>
               )}
               <CodeMirror
@@ -1746,7 +1774,7 @@ function EditorForm({
         )}
         {tab === "playground" && (
           <div className="native-legacy">
-              <PlaygroundPanel resourceId={d.resource.id} environment={s.environment} />
+              <PlaygroundPanel resourceId={d.resource.id} kind={d.resource.kind} environment={s.environment} />
           </div>
         )}
         {tab === "logs" && (
@@ -1757,7 +1785,9 @@ function EditorForm({
               resourceId={d.resource.id}
               environment={s.environment}
               canRead={d.resource.canEdit}
-              reason={d.resource.editReason}
+              // Not `editReason`: that says who may *change* it, which is not why the logs are
+              // hidden, and it left the empty state without a next step (ui-review, Logs).
+              onTry={proxy ? undefined : () => setTab("playground")}
             />
           </Panel>
         )}
@@ -1779,11 +1809,14 @@ function EditorForm({
         {tab === "history" && (
           /* The one place deployment progress is reported. Finishing is announced by the bell
              rather than by a table somebody has to be looking at (`operation.complete`). */
-          <Panel title="History" hint="Every change to this API, and how far each has reached the gateways.">
-            <OperationList items={operations} />
+          <Panel title="History" hint={`Every change to this ${thing}, and how far each has reached the gateways.`}>
+            {/* Unlinked: every row names the resource on screen, and linked it to this page. */}
+            <OperationList items={operations} linked={false} />
           </Panel>
         )}
-        {saveTab && (
+        {/* No Save bar for a reader who cannot change it: a disabled Save and "Read-only — see the
+            note above" said the banner's sentence a third time (ui-review D4). */}
+        {saveTab && d.resource.canEdit && (
           <div className="workspace-save">
             {/* Every problem that stops Save, named, with the tab it is on. It used to be one
                 reason at a time, and only the missing domain — a policy that was not JSON failed
@@ -1803,7 +1836,7 @@ function EditorForm({
                             className="linklike"
                             onClick={() => setTab(blocker.tab)}
                           >
-                            Open {TAB_LABEL[blocker.tab]}
+                            Open {tabLabel(blocker.tab)}
                           </button>
                         </>
                       )}
@@ -1818,10 +1851,8 @@ function EditorForm({
               </button>
               {/* The reason a disabled Save is disabled, or what pressing it will do. */}
               <span className="muted">
-                {!d.resource.canEdit ? (
-                  "Read-only — see the note above."
-                ) : !d.published ? (
-                  `Nothing to save: this API is not in ${ENV}.`
+                {!d.published ? (
+                  `Nothing to save: this ${thing} is not in ${ENV}.`
                 ) : blockers.length > 0 ? (
                   "Fix the problems above first."
                 ) : dirty.length === 0 ? (
@@ -1830,14 +1861,9 @@ function EditorForm({
                   <>
                     Saves your changes to the {dirtyNames} and deploys them to {ENV}.
                   </>
-                )}{" "}
-                {/* Where the progress went. One sentence beside the button that starts a
-                    deployment, rather than a table on every panel. */}
-                {inFlight > 0 && (
-                  <button type="button" className="linklike" onClick={() => setTab("history")}>
-                    {inFlight} change{inFlight === 1 ? "" : "s"} still rolling out
-                  </button>
                 )}
+                {/* No "N changes still rolling out" here: the topbar's in-flight link says it on
+                    every screen, this one included, and History lists them (ui-review D6). */}
               </span>
             </div>
           </div>
@@ -1859,7 +1885,7 @@ function EditorForm({
           // What it answers on here, as the preview's path until the destination has one of its
           // own — the address is derived from the taxonomy, so it is the same in every environment.
           basePath={basePath}
-          unsaved={dirty.map((t) => TAB_LABEL[t]!)}
+          unsaved={dirty.map(tabLabel)}
           close={() => setPromote(false)}
         />
       )}
@@ -2093,7 +2119,7 @@ function PromotionChanges({
       {heading}
       {preview.firstPromotion && (
         <p className="hint">
-          This is the first promotion: {name} has never had this API, so everything below arrives.
+          This is the first promotion: {name} has never had it, so everything below arrives.
         </p>
       )}
       {nothingElse && (
@@ -2317,13 +2343,13 @@ function NewVersion({
             // both the environment switch and the navigation would discard them.
             whenLeaving(() => {
               s.setEnvironment(first);
-              go(`/${s.application}/apis/${result.resourceId}`);
+              go(resourceAddress({ id: result.resourceId, kind: d.resource.kind }, s.application));
             });
           });
         }}
       >
         <p>
-          This publishes a separate API to {envLabel(first)}.{" "}
+          This publishes a separate {resourceNoun(d.resource.kind)} to {envLabel(first)}.{" "}
           <strong>{d.resource.apiVersion}</strong> keeps serving on its own path.
         </p>
         {/* Conditional on the product chosen below, because that is what actually decides it: a

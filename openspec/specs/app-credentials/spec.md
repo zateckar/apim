@@ -103,6 +103,36 @@ estate believes.
 - AND the destination environment SHALL resolve it against its own credential of that name
 - AND the reason SHALL be that a test backend and a production backend do not share a password
 
+### Requirement: A route names only its own application's credentials
+
+#### Scenario: An owner names another application's credential
+
+- GIVEN an API owned by one application and an `app:<other>:<name>` reference on one of its units
+- WHEN the unit is written, by anybody, administrators included
+- THEN the write SHALL be refused, naming the unit and the reference
+- AND the reason SHALL be that the secret belongs to the other application, and the owner is the only
+  party entitled to say which of its credentials a route presents
+
+#### Scenario: A stored policy names another application's credential
+
+- GIVEN a stored policy, whether reached by a carried promotion, a restored backup or a hand-edited
+  row, that names another application's credential on a route
+- WHEN the configuration is built
+- THEN that route SHALL NOT be served, and the build SHALL report it as an error naming the reference
+- AND the route SHALL be left out rather than left in with its reference unresolved, because the
+  document's reference map is keyed by the reference text: another route's legitimate entry for the
+  same text would hand this route the owner's secret
+- AND the owner's own credential of the same name, on an API the same application owns, SHALL still
+  resolve
+
+#### Scenario: An application's credential is resolved for its owner only
+
+- GIVEN two applications, each with a credential called `backend` in one environment
+- WHEN a route owned by one asks for the other's reference text
+- THEN the lookup SHALL answer nothing, and the other application's entry SHALL NOT be returned for it
+- AND the reason SHALL be that resolution is checked against the owning application of the route
+  asking, not against the reference alone (review 2026-12-11 §P1)
+
 ### Requirement: A stored secret is never readable again
 
 #### Scenario: A credential is read back

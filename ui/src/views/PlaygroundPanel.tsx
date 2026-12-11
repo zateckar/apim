@@ -25,8 +25,9 @@ import {
   useAction,
   useAsync,
 } from "../components";
-import { httpStatusChip } from "../lib/status";
+import { httpStatusChip, plural } from "../lib/status";
 import { subscribeHref } from "../lib/subscribe";
+import { resourceAddress } from "../lib/routes";
 
 /**
  * A byte count as a person reads one: `812 B`, `4.2 KB`, `256 KB`. The body limit used to be
@@ -105,9 +106,12 @@ interface Row {
 
 export function PlaygroundPanel({
   resourceId,
+  kind,
   environment,
 }: {
   resourceId: string;
+  /** So the line to the panel that fixes a refusal opens it under its own listing. */
+  kind?: string | null;
   environment: string;
 }) {
   const form = useAsync(
@@ -122,6 +126,7 @@ export function PlaygroundPanel({
         message={form.error}
         cause={form.cause}
         resourceId={resourceId}
+        kind={kind}
         environment={environment}
       />
     );
@@ -150,16 +155,23 @@ export function Refusal({
   message,
   cause,
   resourceId,
+  kind,
   environment,
 }: {
   message: string;
   cause?: unknown;
   resourceId: string;
+  kind?: string | null;
   environment: string;
 }) {
   const fix = fixOf(cause);
   const where = fix?.screen === "policy" ? "policies" : "publish";
-  const to = `/apis/${fix?.resourceId ?? resourceId}/${where}?environment=${fix?.environment ?? environment}`;
+  // Under the resource's own listing, and without the `?environment=` it used to carry, which no
+  // workspace reads: the refusal is about the environment this panel is already calling.
+  // The fix may name another resource — the one holding the base path — whose kind is not known
+  // here; that one lands under APIs and the workspace moves it.
+  const target = fix?.resourceId ?? resourceId;
+  const to = `${resourceAddress({ id: target, kind: target === resourceId ? kind : null })}/${where}`;
   return (
     <EmptyState
       title={`Nothing to call in ${envLabel(environment)} yet`}
@@ -255,7 +267,7 @@ function Console({
       : missing.length > 0
         ? `Fill ${missing.map((p) => p.name).join(", ")} before sending.`
         : noSubscription
-          ? `This API requires a key in ${form.key!.in === "header" ? form.key!.name : `?${form.key!.name}`}. Choose a subscription.`
+          ? `A key is required in ${form.key!.in === "header" ? form.key!.name : `?${form.key!.name}`}. Choose a subscription.`
           : !agentCard && !operation
             ? "Choose an operation."
             : null;
@@ -327,11 +339,11 @@ function Console({
       {form.needsSubscription && (
         <Panel title="You need a subscription to call this">
           <p className="muted">
-            This API requires a <Term name="key" /> in{" "}
+            Calls here need a <Term name="key" /> in{" "}
             <span className="mono">
               {form.key!.in === "header" ? form.key!.name : `?${form.key!.name}`}
             </span>
-            . Owning an API is not the same as being one of its callers, so you need a{" "}
+            . Owning it is not the same as being one of its callers, so you need a{" "}
             <Term name="subscription" /> like anybody else.
           </p>
           {/* "New subscription", the same words the Subscriptions panel uses for the same act.
@@ -602,7 +614,7 @@ function ResultCard({ result }: { result: PlaygroundResponse }) {
       {request.droppedHeaders.length > 0 && (
         <Notice kind="warn">
           These headers were not sent: {request.droppedHeaders.join(", ")}. The gateway sets them, or
-          they would let one API's console address another's route.
+          they would let one console address another resource's route.
         </Notice>
       )}
       {response.truncated && (
@@ -676,7 +688,7 @@ function History({
   return (
     <Panel
       title="Your calls"
-      hint={`The last ${history.data.cap} you made, across every environment, kept for ${history.data.retentionDays} days. Only you can see them.`}
+      hint={`The last ${history.data.cap} you made, across every environment, kept for ${plural(history.data.retentionDays, "day")}. Only you can see them.`}
     >
       <Notice kind="error">{remove.error}</Notice>
       <table>

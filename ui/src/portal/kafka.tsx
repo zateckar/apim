@@ -26,7 +26,7 @@ import {
   Stepper,
 } from "../components";
 import { ALLOWED } from "../lib/capabilities";
-import { kafkaGrantChip, kafkaTopicChip, topicApiChip } from "../lib/status";
+import { kafkaGrantChip, kafkaTopicChip, plural, topicApiChip } from "../lib/status";
 import {
   grantSections,
   companionRows,
@@ -109,6 +109,15 @@ function domainOf(t: { domain: string | null; subdomain: string | null }): strin
 }
 
 // ------------------------------------------------------------------------------------ the list
+
+/**
+ * `companion` says a DESCRIBE or DELETE came with its parent, so it is folded under it with no
+ * action; one asked for on its own is an ordinary grant (review 2026-12-11 §K2).
+ */
+const isCompanion = (g: GrantRow) => g.companion === true;
+
+/** A topic's navigation fields (`?summary=1`): its versions and stages, with no schema or API (§K12). */
+type TopicSummary = Pick<TopicRow, "id" | "name" | "environment" | "state" | "applicationId" | "family" | "version" | "displayName">;
 
 export function KafkaTopics({ session: s, tick }: { session: Session; tick: number }) {
   const topics = useAsync(() => api.get<{ items: TopicRow[] }>("/api/kafka/topics"), [tick]);
@@ -704,7 +713,7 @@ export function KafkaCreate({ session: s }: { session: Session }) {
         <Notice kind="error">{w.error}</Notice>
 
         {at === 0 && (
-          <div className="split-cols">
+          <div>
             <div>
               <div className="native-form-grid">
                 <Field label="Type">
@@ -741,9 +750,19 @@ export function KafkaCreate({ session: s }: { session: Session }) {
                   }}
                 />
               </Field>
+              {/* The template and Clear beside the editor's label: they were a side card titled "Start
+                  from scratch" holding two buttons and a sentence (ui-review D5). */}
               <div className="kafka-schema-head">
                 <span className="lbl">Or paste the definition</span>
-                <SchemaCheckChip type={schemaType} text={definition} topic={name} />
+                <span className="native-actions">
+                  <button type="button" className="btn sm" onClick={() => setDefinition(BLANK_SCHEMAS[schemaType])}>
+                    Blank {schemaType.toUpperCase()} template
+                  </button>
+                  <button type="button" className="btn sm ghost" onClick={() => setDefinition("")} disabled={!definition}>
+                    Clear
+                  </button>
+                  <SchemaCheckChip type={schemaType} text={definition} topic={name} />
+                </span>
               </div>
               <CodeMirror
                 aria-label="Schema definition"
@@ -754,19 +773,7 @@ export function KafkaCreate({ session: s }: { session: Session }) {
                 onChange={setDefinition}
               />
             </div>
-            <aside className="kafka-side-card">
-              <Panel title="Start from scratch">
-                <p className="muted small">A valid, empty {schemaType.toUpperCase()} definition to fill in.</p>
-                <div className="native-actions">
-                  <button type="button" className="btn sm" onClick={() => setDefinition(BLANK_SCHEMAS[schemaType])}>
-                    Blank {schemaType.toUpperCase()} template
-                  </button>
-                  <button type="button" className="btn sm ghost" onClick={() => setDefinition("")} disabled={!definition}>
-                    Clear
-                  </button>
-                </div>
-              </Panel>
-            </aside>
+
           </div>
         )}
 
@@ -874,7 +881,7 @@ export function KafkaCreate({ session: s }: { session: Session }) {
             <div className="kv"><span className="k">Owner</span><span className="v">{s.applicationName(s.application)}</span></div>
             <div className="kv"><span className="k">Domain</span><span className="v">{domainOf({ domain: taxonomy.domain, subdomain: taxonomy.subdomain || null })}</span></div>
             <div className="kv"><span className="k">Stage</span><span className="v">{envLabel(first)}</span></div>
-            <div className="kv"><span className="k">Size</span><span className="v">{numbers.partitions} partitions · {numbers.replication} replicas · {numbers.retentionDays} days retention</span></div>
+            <div className="kv"><span className="k">Size</span><span className="v">{numbers.partitions} partitions · {numbers.replication} replicas · {plural(numbers.retentionDays, "day")} retention</span></div>
             <div className="kv"><span className="k">Retention size</span><span className="v">{mibLabel(retentionBytes ?? 0)} per partition · segments of {mibLabel(sized.segment ?? 0)} · up to {mibLabel(sized.footprint ?? 0)} on disk</span></div>
             <div className="kv"><span className="k">Schema</span><span className="v">{schemaType.toUpperCase()} · {compatibility || "registry default"} · subject <span className="mono">{name}-value</span> v1</span></div>
             {wikiLink.trim() && <div className="kv"><span className="k">Wiki</span><span className="v">{wikiLink.trim()}</span></div>}
@@ -925,22 +932,29 @@ export function KafkaTopic({
   session: Session;
   tick: number;
 }) {
-  const topics = useAsync(() => api.get<{ items: TopicRow[] }>("/api/kafka/topics"), [tick]);
-  const access = useAsync(() => api.get<{ items: GrantRow[] }>("/api/kafka/access"), [tick]);
+  // The page loads what it shows (review 2026-12-11 §K12): this name's topic in each stage, the grants on
+  // this one topic by its id — everybody's, not only the reader's — and the light list of versions the
+  // navigation draws. Not the estate's schemas, nor its whole access list.
+  const named = useAsync(() => api.get<{ items: TopicRow[] }>(`/api/kafka/topics?name=${encodeURIComponent(name)}`), [name, tick]);
+  const navigation = useAsync(() => api.get<{ items: TopicSummary[] }>("/api/kafka/topics?summary=1"), [tick]);
   const [tab, setTab] = useState<TopicTab>(TOPIC_TABS.includes(asked as TopicTab) ? (asked as TopicTab) : "schema");
   const [dialog, setDialog] = useState<"stage" | "proxy" | null>(null);
   const tabId = useId();
-  const all = topics.data?.items ?? [];
-  const rows = all.filter((t) => t.name === name && t.state !== "deleted");
+  const rows = (named.data?.items ?? []).filter((t) => t.state !== "deleted");
   const topic = rows.find((t) => t.environment === s.environment) ?? null;
+  const access = useAsync(
+    () => (topic ? api.get<{ items: GrantRow[] }>(`/api/kafka/access?topicId=${encodeURIComponent(topic.id)}`) : Promise.resolve({ items: [] as GrantRow[] })),
+    [topic?.id, tick],
+  );
   usePageTitle(topic?.displayName ?? rows[0]?.displayName ?? name);
   const reload = () => {
-    topics.reload();
+    named.reload();
+    navigation.reload();
     access.reload();
   };
 
-  if (topics.error) return <Notice kind="error">{topics.error}</Notice>;
-  if (!topics.data) return <Skeleton rows={6} />;
+  if (named.error) return <Notice kind="error">{named.error}</Notice>;
+  if (!named.data) return <Skeleton rows={6} />;
   if (rows.length === 0)
     return (
       <Panel>
@@ -958,10 +972,12 @@ export function KafkaTopic({
       <Panel>
         <EmptyState
           title={clustered ? `Not in ${envLabel(s.environment)}` : `Kafka has no ${envLabel(s.environment)}`}
+          // One sentence: the title says where it is not, the action where it is. Two sentences
+          // repeated both (ui-review D4).
           detail={
             clustered
-              ? `${name} is in ${here.map(envLabel).join(", ")}. A topic reaches a stage by being staged from the one before it.`
-              : `Topics live in ${s.meta.kafkaChain.map(envLabel).join(" and ")}; ${name} is in ${here.map(envLabel).join(", ")}.`
+              ? "A topic reaches a stage by being staged from the one before it."
+              : `Kafka's stages are ${s.meta.kafkaChain.map(envLabel).join(" and ")}.`
           }
           action={<button type="button" className="btn primary" onClick={() => s.setEnvironment(here.at(-1)!)}>Open in {envLabel(here.at(-1))}</button>}
         />
@@ -971,15 +987,20 @@ export function KafkaTopic({
 
   const present = new Set(rows.map((t) => t.environment));
   const stage = stageAction(topic, s.meta.kafkaChain, present);
+  const all = navigation.data?.items ?? [];
   const siblings = [...new Set(all.filter((t) => t.family === topic.family && t.applicationId === topic.applicationId && t.state !== "deleted").map((t) => t.name))];
-  const grants = (access.data?.items ?? []).filter((g) => g.topicId === topic.id);
+  // The API answers this topic's grants whole, for any reader, so nothing is filtered here.
+  const grants = access.data?.items ?? [];
 
   return (
     <div className="api-workspace kafka-workspace">
       <div className="workspace-head">
         <div className="workspace-identity">
           <p className="workspace-summary">
-            {topic.applicationName} · <KafkaTopicBadge schemaType={topic.schemaType} /> · {domainOf(topic)}{" "}
+            {/* Whose it is, only for a reader outside it — for its own members it repeated the
+                application picker (ui-review D2). */}
+            {!s.user.applications?.includes(topic.applicationId) && <>{topic.applicationName} · </>}
+            <KafkaTopicBadge schemaType={topic.schemaType} /> · {domainOf(topic)}{" "}
             <StatusChip chip={topic.state === "ready" ? { label: "Published", tone: "live", title: `ready in ${envLabel(topic.environment)}` } : kafkaTopicChip(topic.state as "provisioning")} />
           </p>
           <div className="copy-row workspace-url">
@@ -997,9 +1018,7 @@ export function KafkaTopic({
                 ))}
               </select>
             </label>
-          ) : (
-            <span className="chip" title="The version is part of the topic's name">Ver {topic.version ?? "—"}</span>
-          )}
+          ) : null /* No "Ver v1" chip: the version ends the name above it (ui-review D7). */}
           {topic.wikiLink && (
             <a className="btn" href={topic.wikiLink} target="_blank" rel="noopener noreferrer">Open wiki ↗</a>
           )}
@@ -1025,7 +1044,7 @@ export function KafkaTopic({
           )}
         </div>
       </div>
-      <Notice kind="error">{access.error}</Notice>
+      <Notice kind="error">{access.error ?? navigation.error}</Notice>
       {!topic.canEdit && (
         <Notice kind="info">
           {topic.applicationName} owns this topic. You can read everything here, ask for access on Subscriptions and try your grants in the Playground.
@@ -1060,7 +1079,7 @@ export function KafkaTopic({
       <div role="tabpanel" className="workspace-panel" id={`${tabId}-panel`} aria-labelledby={`${tabId}-${tab}`} tabIndex={0}>
         {tab === "schema" && <SchemaTab key={`${topic.id}:${topic.schemaVersion}`} topic={topic} onSaved={reload} />}
         {tab === "subscriptions" && (
-          <SubscriptionsTab topic={topic} grants={grants} session={s} topics={all} onChanged={reload} />
+          <SubscriptionsTab topic={topic} grants={grants} session={s} topics={rows} onChanged={reload} />
         )}
         {tab === "playground" && <KafkaPlayground topic={topic} grants={grants} session={s} />}
       </div>
@@ -1242,7 +1261,7 @@ function PropertiesCard({ topic, onSaved }: { topic: TopicRow; onSaved: () => vo
         <div className="kv-list">
           <div className="kv"><span className="k">Partitions</span><span className="v">{topic.partitions}</span></div>
           <div className="kv"><span className="k">Replication</span><span className="v">{topic.replication}</span></div>
-          <div className="kv"><span className="k">Retention</span><span className="v">{topic.retentionDays === null ? "broker default" : `${topic.retentionDays} days`}</span></div>
+          <div className="kv"><span className="k">Retention</span><span className="v">{topic.retentionDays === null ? "broker default" : plural(topic.retentionDays, "day")}</span></div>
           <div className="kv"><span className="k">min.insync.replicas</span><span className="v">{topic.minInsyncReplicas ?? "broker default"}</span></div>
           <div className="kv"><span className="k">Retention size</span><span className="v">{topic.retentionBytes === null ? "broker default" : `${mibLabel(topic.retentionBytes)} per partition · segments of ${mibLabel(topic.segmentBytes ?? 0)}`}</span></div>
           <div className="kv"><span className="k">Consumers</span><span className="v">{topic.consumers}</span></div>
@@ -1381,7 +1400,11 @@ function SubscriptionsTab({
   const mine = grants.filter((g) => g.applicationId === s.application);
   const sections = grantSections(mine);
   const others = grantSections(grants.filter((g) => g.applicationId !== s.application));
-  const count = sections.read.length + sections.write.length + companionRows(sections.other).length;
+  const count =
+    sections.read.length +
+    sections.write.length +
+    companionRows(sections.other.filter(isCompanion)).length +
+    sections.other.filter((g) => !isCompanion(g)).length;
   const owner = topic.canEdit && topic.applicationId === s.application;
   const connection = useAsync(
     () => api.get<{ bootstrap: string | null; variable: string; listeners: Array<{ authType: string; port: number; address: string | null }> }>(
@@ -1414,7 +1437,7 @@ function SubscriptionsTab({
           // Disabled with the reason beside it, not a button that simply does nothing.
           <span className="action">
             <button type="button" className="btn sm primary" onClick={() => setAsking(true)} disabled={topic.state !== "ready"}>
-              <I.Plus /> New subscription
+              <I.Plus /> Subscribe to Topic
             </button>
             {topic.state !== "ready" && (
               <span className="action-reason">The topic is not ready in {envLabel(topic.environment)} yet.</span>
@@ -1497,8 +1520,11 @@ function GrantSections({
   withApp?: (g: Pick<GrantRow, "applicationId" | "applicationName">) => string;
   empty?: string;
 }) {
-  const companions = companionRows(sections.other);
-  if (empty && sections.read.length + sections.write.length + companions.length === 0)
+  // Companions fold per principal with no state or action; a DESCRIBE or DELETE asked for on its own is
+  // a grant of its own, listed with its state and revoked like any other (review 2026-12-11 §K2).
+  const companions = companionRows(sections.other.filter(isCompanion));
+  const standalone = sections.other.filter((g) => !isCompanion(g));
+  if (empty && sections.read.length + sections.write.length + companions.length + standalone.length === 0)
     return <p className="muted kafka-grant-none">{empty}</p>;
   const app = (g: Pick<GrantRow, "applicationId" | "applicationName">) => (withApp ? <td>{withApp(g)}</td> : null);
   const appHead = withApp ? <th>Application</th> : null;
@@ -1548,9 +1574,9 @@ function GrantSections({
         <p className="muted kafka-grant-none">No WRITE grants here.</p>
       )}
       <h4 className="kafka-grant-head">Delete / Describe</h4>
-      {companions.length ? (
+      {companions.length || standalone.length ? (
         <table className="tbl">
-          <thead><tr>{appHead}<th>Principal</th><th>Auth</th><th>Permissions</th></tr></thead>
+          <thead><tr>{appHead}<th>Principal</th><th>Auth</th><th>Permissions</th><th>State</th><th /></tr></thead>
           <tbody>
             {companions.map((row) => (
               <tr key={row.key}>
@@ -1558,6 +1584,18 @@ function GrantSections({
                 <td>{principalCell(row)}</td>
                 <td>{AUTH_LABEL[row.authType ?? ""] ?? "—"}</td>
                 <td>{row.operations.map((op) => <span key={op} className="chip">{op.toUpperCase()}</span>)}</td>
+                <td />
+                <td />
+              </tr>
+            ))}
+            {standalone.map((g) => (
+              <tr key={g.id}>
+                {app(g)}
+                <td>{principalCell(g)}</td>
+                <td>{AUTH_LABEL[g.authType ?? ""] ?? "—"}</td>
+                <td><span className="chip">{g.operation.toUpperCase()}</span></td>
+                <td><StatusChip chip={kafkaGrantChip(g.state as "active")} /></td>
+                <td className="row-end">{action(g)}</td>
               </tr>
             ))}
           </tbody>
@@ -1644,7 +1682,7 @@ function StageDialog({
         <>
           <p>
             Creates <span className="mono">{topic.name}</span> in {envLabel(next)} with the same {topic.partitions} partitions,
-            replication {topic.replication}, {topic.retentionDays === null ? "the broker's retention" : `${topic.retentionDays} days' retention`},
+            replication {topic.replication}, {topic.retentionDays === null ? "the broker's retention" : `${topic.retentionDays} day${topic.retentionDays === 1 ? "'s" : "s'"} retention`},
             description and schema ({topic.schemaType?.toUpperCase() ?? "none"}
             {topic.schemaVersion ? `, version ${topic.schemaVersion}` : ""}).
           </p>
@@ -1763,7 +1801,7 @@ export function NewHttpProxyDialog({
           <Notice kind="warn">{certificates.error && `Certificates could not be read: ${certificates.error}`}</Notice>
           {certificates.data && usable.length === 0 && (
             <p className="hint">
-              No certificate in {ENV} yet. <Link to={`/${s.application}/credentials`}>Add one on Certificates</Link>
+              No certificate in {ENV} yet. <Link to={`/${s.application}/credentials`}>Add one on Credentials</Link>
             </p>
           )}
         </>

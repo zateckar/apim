@@ -170,9 +170,11 @@ describe("the portal shell", () => {
     }
   });
 
-  test("the title and the purpose both come from the table, on every screen", () => {
-    // The house rule is structural: a screen cannot exist without either, because the shell — not
-    // the screen — renders them, and it has only the table to read them from.
+  test("the title comes from the table on every screen, and the purpose is not drawn under it", () => {
+    // The house rule is structural: a screen cannot exist without a title, because the shell — not
+    // the screen — renders it from the table. The purpose is declared there too (routes.test.ts)
+    // and listed on How this works; under the title it repeated itself on every object of a route
+    // (ui-review D1).
     for (const [path, id] of [
       ["/application_platform/apis", "apis"],
       ["/application_platform/apis/res_1", "api"],
@@ -182,8 +184,8 @@ describe("the portal shell", () => {
       const route = ROUTES.find((entry) => entry.id === id)!;
       const html = shellFor(admin, path).html;
       expect(html, path).toContain(`<h1>${route.title}</h1>`);
-      // React escapes text nodes, so a purpose with an apostrophe in it is not a substring as authored.
-      expect(html, path).toContain(route.purpose.replaceAll("'", "&#x27;"));
+      expect(html, path).not.toContain(route.purpose.replaceAll("'", "&#x27;"));
+      expect(html, path).not.toContain("native-page-purpose");
     }
   });
 

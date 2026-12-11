@@ -128,6 +128,16 @@ Control-plane downtime SHALL never be a traffic outage.
   default on reload, so an upgraded binary starting into an outage does not read a key that is not
   there and get `undefined` where the block is supposed to be complete
 
+#### Scenario: A replica refused for its wire version is treated as cut off
+
+- GIVEN an instance whose polls are answered with a refusal for its wire version
+- WHEN the refusal persists
+- THEN the instance SHALL keep serving the configuration it last activated, as it does for an
+  unreachable control plane
+- AND the reason SHALL be that a refusal is not an outage, and the replica is not failed over; what it
+  loses is every change made after its version was refused, revocations included, so the release
+  procedure drains it rather than relying on it to converge
+
 #### Scenario: A time-bounded permission would outlive the outage
 
 - GIVEN an active TLS exception or trust anchor carrying `expiresAt` / `notAfter`
@@ -214,6 +224,13 @@ A configuration SHALL NOT be activated unless everything it needs is already hel
 - THEN the instance SHALL refuse it, keep serving what it has, and report the refusal as
   `activationBlocked`
 - AND a mixed-version fleet SHALL keep serving and say so
+- AND an adjacent version SHALL be refused like any other: a version is raised when an older gateway
+  would serve the newer document form as a wrong answer, so no older gateway may be admitted on the
+  strength of being close (review 2026-12-11 §R3)
+- AND the refused replica SHALL appear on the portal's attention list as a replica that refused the
+  current configuration, so an operator finds it there rather than by the absence of traffic
+- AND such a replica SHALL NOT receive revocations or further configuration until it is upgraded or
+  taken out of rotation, which is why the release procedure in the README drains it
 
 #### Scenario: A route this instance cannot answer is refused, not forwarded
 
@@ -585,13 +602,40 @@ the backend reads is the gateway's.
 - THEN enforcement SHALL be `aggregate_at_last_poll + own_delta_since >= calls`
 - AND the worst-case overshoot before convergence SHALL be the fleet's traffic in one poll interval
 
-#### Scenario: Counts are lost
+#### Scenario: A report the control plane has not acknowledged is sent again
 
-- GIVEN an instance that restarts, or a poll whose quota report is lost
+- GIVEN a poll that carried a quota report, whose answer was lost or refused (a 4xx or 5xx, a
+  timeout, a dropped connection)
+- WHEN the next poll goes out
+- THEN the same report SHALL be sent again unchanged, under the same `seq`, and no new report SHALL
+  be taken from the counters until it is acknowledged
+- AND the counts SHALL NOT be put back into the counters, because the control plane may already have
+  counted them
+- AND the report SHALL be cleared only up to the `quotaAck` of an answer; an answer without
+  `quotaAck` to a report that carried a `seq` SHALL clear it, as an older control plane counts every
+  report it receives
+
+#### Scenario: The control plane counts a report once
+
+- GIVEN a poll whose quota report carries `seq`
+- WHEN the control plane has already applied that `(runId, seq)`, or a later one
+- THEN it SHALL NOT add the deltas again
+- AND it SHALL answer with `quotaAck` set to that `seq`
+- AND a `seq` that is not a positive integer SHALL be refused with `400` before anything is counted
+
+#### Scenario: A report without a sequence
+
+- GIVEN an instance that predates report sequences
+- WHEN it reports deltas
+- THEN the control plane SHALL count them as it did before, and answer without `quotaAck`
+
+#### Scenario: Counts are lost on a restart
+
+- GIVEN an instance that restarts, or a control plane that restarts with a report in memory
 - WHEN counts are reconciled
-- THEN the unreported delta SHALL be dropped and never retried
-- AND the reason SHALL be that losing a restart's worth of counts beats double-counting a consumer
-  into a `403`
+- THEN the unflushed counts SHALL be lost rather than reconciled, which is the stated flush-interval
+  bound of the control plane
+- AND a restarted instance SHALL number its reports from a new `runId`, so its first report is counted
 
 #### Scenario: The control plane is unreachable
 
@@ -602,8 +646,17 @@ the backend reads is the gateway's.
 #### Scenario: More live windows exist than the bound
 
 - GIVEN more than `MAX_QUOTA_ENTRIES` live counters
-- WHEN a new one is needed
-- THEN the oldest SHALL be evicted rather than the map grown
+- WHEN the control plane builds an instance's aggregates
+- THEN windows this instance has counted SHALL be reported first, each as its stored count plus the
+  pending delta
+- AND closed windows SHALL NOT be selected in place of live ones
+- AND the remaining places SHALL go to the most recently written live windows
+
+#### Scenario: A fleet count is never lowered within its window
+
+- GIVEN a fleet count reply for a window the instance already holds
+- WHEN it is lower than the count held
+- THEN the held count SHALL be kept, because a fleet count only grows while its window is open
 
 ### Requirement: Cache responses under the active configuration digest
 
@@ -640,6 +693,19 @@ the backend reads is the gateway's.
 - WHEN the gateway evaluates a local cache policy
 - THEN the exchange SHALL bypass the local cache
 - AND a partial response, a response carrying Set-Cookie, no-store, no-cache or private, or one varying on an uncovered header SHALL NOT be stored
+
+#### Scenario: A caller's verified claims bypass the local cache
+
+- GIVEN a request whose caller passed `auth.jwt` or `auth.introspection`, so that its verified claims are available to templates
+- WHEN the gateway evaluates a local cache policy
+- THEN the exchange SHALL bypass the local cache, because a template may copy those claims into the backend request or the response, and the key holds no identity to tell callers apart (review 2026-12-11 §G1)
+- AND the cache SHALL neither look up nor store an answer for it, whatever `varyBySubscription` and `vary` declare
+
+#### Scenario: A route whose templates read a caller's header bypasses the local cache
+
+- GIVEN a route whose policy renders `${header.<name>}` from the caller's headers
+- WHEN the gateway evaluates a local cache policy
+- THEN the exchange SHALL bypass the local cache, because the key holds only the declared `vary` headers and another caller's value for the header the template reads would be served (review 2026-12-11 follow-up)
 
 #### Scenario: The cache exceeds its bounds
 

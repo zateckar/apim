@@ -315,10 +315,12 @@ export interface PollRequest {
   };
   telemetry: TelemetryReport;
   /**
-   * Quota deltas since the last poll. Best-effort: a lost report under-counts and is never
-   * retried, because a retried delta would double-count a consumer into a 403 (design section 8.5).
+   * Quota deltas since the last acknowledged report. A report that is not acknowledged is sent again
+   * unchanged under the same `seq`, and the control plane counts a `(runId, seq)` once
+   * (review 2026-12-11 §Q3, `formal/Formal/RustQuota.lean`). Without `seq` (an older gateway) the
+   * report is counted each time it arrives, as it always was.
    */
-  quota?: { deltas: QuotaDelta[] };
+  quota?: { deltas: QuotaDelta[]; seq?: number };
 }
 
 export interface PollResponse {
@@ -336,6 +338,11 @@ export interface PollResponse {
   delta?: unknown;
   /** The fleet's quota counts as of this poll, for the subscriptions this environment carries. */
   quotaAggregates?: QuotaAggregate[];
+  /**
+   * The `seq` of the quota report this answer applied, or had applied before (a retransmission).
+   * Present exactly when the request carried a `seq`; the gateway clears its report only up to it.
+   */
+  quotaAck?: number;
 }
 
 export const TELEMETRY_DEFAULTS = {

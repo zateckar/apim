@@ -217,10 +217,19 @@ export function registerKafkaProxyRoutes(router: Router) {
     const here = currentSnapshot(ctx, row.id, environment);
     if (here) {
       // Its other units — a rate limit an administrator added on the workspace — are kept.
+      // The contract is sent too, so a proxy published before a contract change (the batch endpoint,
+      // §K10) takes the current one here. `storeRevision` answers the same digest as "unchanged" without
+      // writing a revision, so this is idempotent: a second call over an up-to-date proxy changes nothing.
       return configureResource(
         ctx,
         row,
-        { environment, backendUrl, ...identity, policy: { ...here.policy, ...produce } },
+        {
+          environment,
+          backendUrl,
+          ...identity,
+          policy: { ...here.policy, ...produce },
+          spec: sharedProxyDefinition(),
+        },
         { generated: true },
       );
     }

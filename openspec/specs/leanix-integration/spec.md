@@ -61,7 +61,8 @@ ported and never wired are not part of this capability.
 
 - GIVEN an application with a known LeanIX id
 - WHEN the card renders
-- THEN the application's name SHALL be the primary line and the LeanIX id a monospace subline
+- THEN the application's name SHALL be the primary line and the LeanIX id a monospace subline in
+  the picker's open menu; the closed trigger SHALL show the name alone
 - AND an application without one SHALL render its name alone, with no placeholder
 
 #### Scenario: An application's page renders

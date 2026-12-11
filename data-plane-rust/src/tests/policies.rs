@@ -44,6 +44,8 @@ struct Hooks {
     rotated: Mutex<String>,
     /// Makes `ba-oauth`'s origin refuse, as an origin does when the token it was given has expired.
     reject_oauth: AtomicBool,
+    /// Makes the introspection endpoint answer after a delay, so that callers of one token overlap its lookup.
+    slow_introspection: AtomicBool,
 }
 
 impl Hooks {
@@ -138,14 +140,21 @@ fn origin_answer(hooks: &Hooks, seen: &Seen) -> Response<Body> {
                 let active = String::from_utf8_lossy(&seen.body)
                     .split('&')
                     .any(|pair| pair == "token=good");
-                json_reply(
-                    if active {
-                        json!({"active": true, "sub": "u1", "scope": "orders.read"})
-                    } else {
-                        json!({"active": false})
-                    }
-                    .to_string(),
-                )
+                let text = if active {
+                    json!({"active": true, "sub": "u1", "scope": "orders.read"})
+                } else {
+                    json!({"active": false})
+                }
+                .to_string();
+                if hooks.slow_introspection.load(Relaxed) {
+                    // Answers after a while, so the callers of one token are in flight together (review 2026-12-11 §G3).
+                    streamed(stream::once(async move {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        Ok::<_, BoxError>(Frame::data(Bytes::from(text)))
+                    }))
+                } else {
+                    json_reply(text)
+                }
             }
             "/idp/token" => json_reply(
                 json!({"access_token": format!("t-{count}"), "expires_in": 3600, "token_type": "Bearer"})
@@ -1749,7 +1758,8 @@ async fn a_missing_scope_is_named_and_an_operation_scope_names_its_scope() {
 }
 
 /// `IntrospectionCache.check`: an inactive token and a provider that could not be asked are
-/// different refusals, and both are 401.
+/// different refusals: the first is 401, the second 503 — nothing is known about the token, so the
+/// client is not told to discard it (review 2026-12-11 §G3).
 #[tokio::test]
 async fn an_inactive_token_is_not_active_and_an_unreachable_provider_is_not_introspected() {
     let (plane, backend, _) = estate(&[POLICIES]).await;
@@ -1764,9 +1774,123 @@ async fn an_inactive_token_is_not_active_and_an_unreachable_provider_is_not_intr
             &[("authorization", "Bearer anything")],
         )
         .await;
-    assert_eq!(dead.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(dead.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(detail_of(&dead), "the token could not be introspected");
     assert!(to(&backend, "introspect-dead").is_empty());
+}
+
+/// Review 2026-12-11 §G3: callers of one token that arrive while its lookup is in flight wait for that one lookup,
+/// and none of them asks the provider again.
+#[tokio::test]
+async fn callers_of_one_token_share_one_provider_lookup() {
+    let (plane, backend, hooks) = estate(&[POLICIES]).await;
+    hooks.slow_introspection.store(true, Relaxed);
+    let answers = join_all(
+        (0..8).map(|_| plane.get("/introspect/orders", &[("authorization", "Bearer good")])),
+    )
+    .await;
+    assert!(answers.iter().all(|answer| answer.status == StatusCode::OK));
+    assert_eq!(hooks.calls("/idp/introspect"), 1);
+    assert_eq!(to(&backend, "introspect").len(), 8);
+}
+
+/// Review 2026-12-11 §G1: a verified caller's claims reach the backend request through a template, so such an
+/// exchange is never looked up in or stored to the shared cache. One caller's answer never serves another.
+#[tokio::test]
+async fn a_caller_with_verified_claims_never_shares_a_cached_answer() {
+    let hooks = Arc::new(Hooks::default());
+    let backend = origin(&hooks).await;
+    let mut plane = mutated_plane(POLICIES, backend.addr, |document| {
+        for route in document["routes"].as_array_mut().unwrap() {
+            if route["resourceName"] == "cache-hits" {
+                route["policy"]["auth.jwt"] = json!({"issuerRef": "vwidp", "headerName": "x-jwt"});
+                route["policy"]["headers.request"] = json!({"set": {"X-Who": "${jwt.sub}"}});
+            }
+        }
+    })
+    .await;
+    assert!(plane.poll().await.unwrap());
+    let signer = Signer::new();
+    *hooks.jwks.lock().unwrap() = signer.jwks("k1");
+    let mut answers = Vec::new();
+    for subject in ["u1", "u2", "u1"] {
+        let token = bearer(&signer.token(
+            "k1",
+            "ES256",
+            json!({"iss": ISSUER, "sub": subject, "exp": now() + 600, "scope": "orders.read"}),
+        ));
+        answers.push(
+            plane
+                .get("/cache-hits/orders", &[("x-jwt", token.as_str())])
+                .await,
+        );
+    }
+    assert!(answers.iter().all(|answer| answer.status == StatusCode::OK));
+    let seen: Vec<Option<String>> = to(&backend, "cache-hits")
+        .iter()
+        .map(|seen| seen.header("x-who").map(str::to_owned))
+        .collect();
+    assert_eq!(
+        seen,
+        [Some("u1".to_owned()), Some("u2".to_owned()), Some("u1".to_owned())]
+    );
+}
+
+/// Review 2026-12-11 follow-up (the G1 gap): a route whose templates read a caller's `${header.<name>}` answers each
+/// caller from that header, which the key does not hold, so such an exchange is never answered from the shared cache.
+#[tokio::test]
+async fn a_caller_header_a_template_reads_is_never_shared_from_the_cache() {
+    let hooks = Arc::new(Hooks::default());
+    let backend = origin(&hooks).await;
+    let mut plane = mutated_plane(POLICIES, backend.addr, |document| {
+        for route in document["routes"].as_array_mut().unwrap() {
+            if route["resourceName"] == "cache-hits" {
+                route["policy"]["headers.request"] = json!({"set": {"X-Who": "${header.x-tenant}"}});
+            }
+        }
+    })
+    .await;
+    assert!(plane.poll().await.unwrap());
+    for tenant in ["acme", "globex", "acme"] {
+        let answer = plane
+            .get("/cache-hits/orders", &[("x-tenant", tenant)])
+            .await;
+        assert_eq!(answer.status, StatusCode::OK);
+    }
+    let seen: Vec<Option<String>> = to(&backend, "cache-hits")
+        .iter()
+        .map(|seen| seen.header("x-who").map(str::to_owned))
+        .collect();
+    assert_eq!(
+        seen,
+        [Some("acme".to_owned()), Some("globex".to_owned()), Some("acme".to_owned())]
+    );
+}
+
+/// Review 2026-12-11 §G2: a template reads the query the gateway forwards. The subscription credential that the
+/// gateway strips from the query (`forwardCredentials` off) is not a value a template can copy into the backend's query.
+#[tokio::test]
+async fn a_template_cannot_copy_a_subscription_key_the_gateway_strips() {
+    let hooks = Arc::new(Hooks::default());
+    let backend = origin(&hooks).await;
+    let mut plane = mutated_plane(POLICIES, backend.addr, |document| {
+        for route in document["routes"].as_array_mut().unwrap() {
+            if route["resourceName"] == "headers" {
+                route["policy"]["auth.subscriptionKey"] = json!({"in": "query", "name": "api_key"});
+                route["policy"]["rewrite"]["query"] = json!({"set": {"leak": "${query.api_key}"}});
+            }
+        }
+    })
+    .await;
+    assert!(plane.poll().await.unwrap());
+    let answer = plane
+        .get("/headers/orders?api_key=sk_dev_fixture_headers", &[])
+        .await;
+    assert_eq!(answer.status, StatusCode::OK);
+    let seen = to(&backend, "headers");
+    assert_eq!(seen.len(), 1);
+    assert!(!query_of(&seen[0]).contains("sk_dev_fixture_headers"));
+    assert!(!query_of(&seen[0]).contains("api_key"));
 }
 
 /// `verifyMtls`: each refusal names what it refused, in the gateway's words, and an untrusted peer's

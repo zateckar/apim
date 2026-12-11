@@ -282,6 +282,9 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
     let document = state.phases[state.phase].clone();
     // The gateway applies aggregates before it looks at the document, so an unchanged reply carries them too.
     let aggregates = state.aggregates.clone();
+    // The report's sequence is acknowledged as the control plane does (`quotaAck`): applied here, and
+    // every answer says so. Null when the poll carried no report, which the gateway reads as none.
+    let quota_ack = poll["quota"]["seq"].clone();
     // A delta, to an instance that holds the document it is a difference from and asks for one.
     if let Some(delta) = state.delta.clone()
         && poll["instance"]["acceptsDelta"] == true
@@ -290,7 +293,7 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
         return response(
             Status::OK,
             "application/json",
-            json!({"wireVersion": 8, "delta": delta, "quotaAggregates": aggregates})
+            json!({"wireVersion": 8, "delta": delta, "quotaAggregates": aggregates, "quotaAck": quota_ack})
                 .to_string()
                 .into(),
         );
@@ -299,7 +302,7 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
         return response(
             Status::OK,
             "application/json",
-            json!({"wireVersion": 8, "unchanged": true, "quotaAggregates": aggregates})
+            json!({"wireVersion": 8, "unchanged": true, "quotaAggregates": aggregates, "quotaAck": quota_ack})
                 .to_string()
                 .into(),
         );
@@ -307,7 +310,7 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
     response(
         Status::OK,
         "application/json",
-        json!({"wireVersion": 8, "config": document, "quotaAggregates": aggregates})
+        json!({"wireVersion": 8, "config": document, "quotaAggregates": aggregates, "quotaAck": quota_ack})
             .to_string()
             .into(),
     )

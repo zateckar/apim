@@ -196,6 +196,12 @@ What it already has:
 - No trust in client-supplied forwarded headers: direct TLS requires `TRUSTED_PROXY_CIDRS` to be
   empty.
 
+Exposure (review 2026-12-11 §R2): the gateway is not meant to take traffic from the internet directly.
+The intended public path is the TLS ingress in front of it (NGINX, README.md). The Compose file
+publishes this listener on `127.0.0.1` by default, and `BIND_ADDRESS` names another interface only
+when the ingress is on another host. Until the items below are done, a listener reachable from
+untrusted networks is not a supported shape.
+
 What it would need:
 
 1. **Connection limits.** A cap on open connections, a per-client-address connection cap, and a
@@ -212,8 +218,9 @@ What it would need:
    rotation, no ACME, no OCSP stapling and a single certificate (no SNI selection). Add TLS 1.2 if
    older clients must connect.
 6. **Edge protection in front anyway.** Volumetric and layer-3/4 attacks have to be absorbed by
-   the network: a cloud load balancer in TCP pass-through mode or a scrubbing service. Bind 443
-   through the container's port mapping.
+   the network: a cloud load balancer in TCP pass-through mode or a scrubbing service, in front of
+   the ingress. Publishing 443 on a public address through the container's port mapping is the
+   thing this list says not to do yet.
 7. **A security test of the listener.** Fuzzing and an external penetration test against the TLS,
    HTTP/1.1 and HTTP/2 surfaces before it takes public traffic.
 

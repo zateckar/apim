@@ -40,6 +40,9 @@ registry says which component answers each of them. The shell resolves nothing o
   in — SHALL be shown only to an administrator
 - AND the journey count SHALL be derived from the rendered journeys, so a member is not promised a
   journey the page does not show them
+- AND it SHALL open with one paragraph on the one thing worth knowing first — everything is per
+  environment — and SHALL list, under *Where things are*, every sidebar entry the reader has with
+  its one-line purpose from the route table, each a link to that screen
 
 ### Requirement: Render a two-column shell around every screen
 
@@ -48,8 +51,9 @@ registry says which component answers each of them. The shell resolves nothing o
 - GIVEN a signed-in user
 - WHEN any screen renders
 - THEN it SHALL sit beside a neutral branded sidebar, separated from the main column by a subtle border, with both content surfaces following the selected theme and a continuous dark-green brand row and topbar
-- AND the main column SHALL carry a topbar, then a page head with an `h1` and the screen's one-line
-  purpose, then the screen's content
+- AND the main column SHALL carry a topbar, then a page head with an `h1`, then the screen's content;
+  the screen's one-line purpose SHALL NOT be drawn under the `h1` (see *Every screen has a title and a
+  one-line purpose*)
 - AND a detail screen's page head SHALL carry, above the `h1`, one link back to the list it was
   opened from (its *trail*), and a list screen SHALL carry none, because the sidebar already says
   where a list is
@@ -140,7 +144,7 @@ registry says which component answers each of them. The shell resolves nothing o
 
 - GIVEN an address that matches no pattern
 - WHEN it renders
-- THEN the *Not found* screen SHALL be shown with its own title and purpose
+- THEN the *Not found* screen SHALL be shown with its own title
 
 #### Scenario: A screen is chosen for a matched address
 
@@ -172,8 +176,12 @@ The rule SHALL be enforced structurally rather than by review.
 
 - GIVEN any route
 - WHEN the shell renders it
-- THEN the title and the one-line purpose SHALL be taken from `ui/src/lib/routes.ts` and rendered
-  by the shell
+- THEN the title SHALL be taken from `ui/src/lib/routes.ts` and rendered by the shell, and the
+  one-line purpose SHALL be declared there and listed, per sidebar entry, on *How this works* under
+  *Where things are*
+- AND the purpose SHALL NOT be drawn under the title, because it is the same sentence on every
+  object of a route — on an A2A agent's page it said "One API: …" — and a returning reader learns
+  nothing from it; the page's own content says what it is
 - AND the document title SHALL name that screen followed by Integration Portal
 - AND a screen about one object MAY hand the shell that object's name once it has loaded, and the
   shell SHALL then use it as the `h1` and the document title in place of the route's title; until
@@ -304,7 +312,8 @@ The rule SHALL be enforced structurally rather than by review.
 
 - GIVEN any screen
 - WHEN the topbar renders
-- THEN it SHALL show a chip saying *External systems simulated*, whose tooltip names them, the
+- THEN it SHALL show a chip saying *External systems simulated*, a link to the glossary's
+  *simulated* entry on How this works with that definition as its accessible name, the
   portal version as a **button**, a light/dark toggle drawn as an icon with an accessible name, a
   link to Activity while deployments are in progress, and the notifications bell
 - AND it SHALL NOT show a breadcrumb: `<application> / <screen title>` repeated what the picker and
@@ -347,8 +356,11 @@ The rule SHALL be enforced structurally rather than by review.
 - AND changing it SHALL change what the screen below shows, without navigating
 - AND the active environment SHALL be exposed as pressed to assistive technology
 - AND an environment the object on screen is not in SHALL be disabled rather than hidden, with the
-  reason written as a line under the control and not only as a tooltip, which a keyboard and a
-  touch screen never see
+  reason written as a line under the control while that option is pointed at or focused — tied to
+  it by `aria-describedby` and announced politely — and not only as a tooltip, which a keyboard and
+  a touch screen never see
+- AND the reason SHALL NOT stand under the control the rest of the time: a standing "Not in TEST
+  yet — promote it…" said what the disabled option already showed (ui-review D4)
 - AND every environment switcher in the portal — the shell's and any a screen draws for itself —
   SHALL be the same control and SHALL write environments the same way (`DEV`, `TEST`, `PROD`)
 - AND pages that show all environments, an object's fixed environment, or no environmental data
@@ -356,7 +368,8 @@ The rule SHALL be enforced structurally rather than by review.
 
 #### Scenario: A publishing screen is open
 
-- GIVEN the APIs, MCP Servers, A2A Agents or Dashboard section, with no resource open
+- GIVEN the APIs, MCP Servers or A2A Agents section, with no resource open — not the Dashboard,
+  whose *Quick actions* already offer *Publish API* (ui-review D6)
 - WHEN the page head renders
 - THEN a primary **Publish API** action SHALL be offered, as a link, because it goes somewhere
 - AND from MCP Servers or A2A Agents it SHALL carry the kind, so the wizard opens on the right one,

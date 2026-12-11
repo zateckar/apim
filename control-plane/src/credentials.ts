@@ -191,6 +191,13 @@ function refsIn(value: unknown, into: Set<string>): void {
   }
 }
 
+/** The same walk, as a list — what the policy write path checks each unit's credential names against. */
+export function credentialRefsIn(value: unknown): string[] {
+  const found = new Set<string>();
+  refsIn(value, found);
+  return [...found];
+}
+
 /**
  * Which routes in an environment name this credential — the question `DELETE` has to answer before
  * it agrees, and the one a rotation reports afterwards.
@@ -286,22 +293,25 @@ export function credentialsUsing(db: DB, environment: string, ref: string): Cred
  * cache miss.
  */
 export interface CredentialVault {
-  /** The value behind a purely-secret reference, or `null` when nothing answers to it. */
-  secret(ref: string): string | null;
-  /** The `SaKeyLite` pair behind a scheme reference, or `null`. */
-  hmac(ref: string): { appId: string; appKey: string } | null;
+  /**
+   * The value behind a purely-secret reference, or `null` when nothing answers to it. `forApplication`
+   * is the application that owns the route asking: an `app:` reference naming anybody else answers
+   * nothing (review 2026-12-11 §P1), so a route can never present another application's secret.
+   */
+  secret(ref: string, forApplication: string): string | null;
+  /** The `SaKeyLite` pair behind a scheme reference, or `null`. Same owner check as `secret`. */
+  hmac(ref: string, forApplication: string): { appId: string; appKey: string } | null;
 }
 
 export function credentialVault(db: DB, kek: Buffer, environment: string): CredentialVault {
   const cache = new Map<string, { kind: string; principal: string | null; secret: string } | null>();
 
-  const load = (ref: string) => {
-    if (cache.has(ref)) return cache.get(ref)!;
+  const load = (ref: string, forApplication: string) => {
+    // The owner is checked before the cache, not cached with it: the same reference text asked for by
+    // another application must not be answered from this one's lookup (review 2026-12-11 §P1).
     const parsed = parseAppCredentialRef(ref);
-    if (!parsed) {
-      cache.set(ref, null);
-      return null;
-    }
+    if (!parsed || parsed.applicationId !== forApplication) return null;
+    if (cache.has(ref)) return cache.get(ref)!;
     const row = db
       .query<{ kind: string; principal: string | null; secret_enc: string }, [string, string, string]>(
         `SELECT kind, principal, secret_enc FROM app_credential
@@ -316,11 +326,11 @@ export function credentialVault(db: DB, kek: Buffer, environment: string): Crede
   };
 
   return {
-    secret(ref) {
+    secret(ref, forApplication) {
       // The portal's own key to the shared Kafka proxy (kafka-rest-proxy). Resolved here so the build
       // treats it like any other secret reference, including reporting it when it resolves to nothing.
       if (ref === PLATFORM_KAFKA_KEY_REF) return platformKafkaKey(db, kek, environment);
-      const entry = load(ref);
+      const entry = load(ref, forApplication);
       if (!entry) return null;
       // `basic` composes; `secret` is the value itself. An `hmac` credential is deliberately not
       // usable as a plain secret: presenting an app key as a bearer value is not what it signs.
@@ -328,8 +338,8 @@ export function credentialVault(db: DB, kek: Buffer, environment: string): Crede
       if (entry.kind === "secret") return entry.secret;
       return null;
     },
-    hmac(ref) {
-      const entry = load(ref);
+    hmac(ref, forApplication) {
+      const entry = load(ref, forApplication);
       if (!entry || entry.kind !== "hmac") return null;
       return { appId: entry.principal ?? "", appKey: entry.secret };
     },

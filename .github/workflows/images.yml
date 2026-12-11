@@ -4,6 +4,10 @@
 #
 # The smoke test below is what makes this workflow worth having. Building an image nobody has
 # started proves that the COPY lines are spelled right and nothing else.
+#
+# Publication is NOT gated on the lifecycle suite (scripts/lifecycle.sh), which is the only check that
+# runs the two images together. Each image is pushed when its own smoke test passes; a release is gated
+# by hand, as README.md "Continuous integration" describes (review 2026-12-11 §R4).
 name: images
 
 on:

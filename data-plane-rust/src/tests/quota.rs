@@ -5,8 +5,8 @@
 //! two-instance and delta tests send are recorded for the bun replays (`testdata/quota_report_*.json`);
 //! the control plane's half of the exchange is bun's.
 //!
-//! The counter itself (the table bound, a refused poll's deltas being restored) is covered by the unit
-//! tests in `subscription_limits.rs`, which this file does not repeat.
+//! The counter itself (the table bound, the sequenced report, the monotone fleet count) is covered by
+//! the unit tests in `subscription_limits.rs`, which this file does not repeat.
 
 use super::*;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -274,6 +274,41 @@ async fn deltas_ride_the_poll_that_already_exists_and_are_recorded_for_the_contr
     let body = plane.fake.polls().last().unwrap().clone();
     assert_eq!(last_deltas(&plane)[0]["count"], 3);
     check_poll_report("quota_report_deltas", &recorded(body));
+}
+
+#[tokio::test]
+async fn a_report_the_control_plane_did_not_answer_is_sent_again_under_the_same_sequence() {
+    let backend = Backend::echo().await;
+    let mut plane = Plane::start(&[QUOTA], backend.addr).await;
+    assert!(plane.poll().await.unwrap());
+    let key = fixture_key("meter");
+    let keyed = [("X-Api-Key", key.as_str())];
+    for _ in 0..3 {
+        assert_eq!(
+            plane.get("/meter/tick", &keyed).await.status,
+            StatusCode::OK
+        );
+    }
+
+    // The control plane fails the answer: it may already have counted the report, so the gateway
+    // must not put the counts back into its own counters.
+    plane.fake.refuse(500, "application/json", "{}");
+    assert!(plane.poll().await.is_err());
+    plane.fake.resume();
+    plane.poll().await.unwrap();
+
+    // Sent twice, and identically: the same deltas under the same sequence, so the control plane
+    // counts the three once.
+    let polls = plane.fake.polls();
+    let first = &polls[polls.len() - 2]["quota"];
+    let second = &polls[polls.len() - 1]["quota"];
+    assert_eq!(second["seq"], 1);
+    assert_eq!(first, second);
+    assert_eq!(second["deltas"][0]["count"], 3);
+
+    // Acknowledged, so the next poll reports nothing for it.
+    plane.poll().await.unwrap();
+    assert!(last_deltas(&plane).is_empty());
 }
 
 #[tokio::test]

@@ -28,7 +28,12 @@ export interface StubIdpOptions {
   /** Advertise `revocation_endpoint` and `end_session_endpoint`, whose URLs need the live port. */
   revocation?: boolean;
   endSession?: boolean;
+  /** Advertise `userinfo_endpoint`. On by default; off for a provider that does not offer one. */
+  userinfo?: boolean;
 }
+
+/** The only access token this provider issues, and the one its userinfo endpoint accepts. */
+export const STUB_ACCESS_TOKEN = "access-token-nobody-here-stores";
 
 export interface StubIdp {
   issuer: string;
@@ -152,7 +157,7 @@ export function startStubIdp(options: StubIdpOptions = {}): StubIdp {
     state.refreshTokens.push(refresh);
     return {
       token_type: "Bearer",
-      access_token: "access-token-nobody-here-stores",
+      access_token: STUB_ACCESS_TOKEN,
       expires_in: 300,
       refresh_token: refresh,
       // The authorization request's nonce first, `claims` last: by default the token echoes the
@@ -175,6 +180,7 @@ export function startStubIdp(options: StubIdpOptions = {}): StubIdp {
           authorization_endpoint: `${state.issuer}/authorize`,
           token_endpoint: `${state.issuer}/token`,
           jwks_uri: `${state.issuer}/jwks`,
+          ...(options.userinfo === false ? {} : { userinfo_endpoint: `${state.issuer}/userinfo` }),
           // Composed here rather than passed in, because the port is not known until the server
           // is listening and the caller has to be able to ask for these by name.
           ...(options.revocation ? { revocation_endpoint: `${state.issuer}/revoke` } : {}),
@@ -184,6 +190,15 @@ export function startStubIdp(options: StubIdpOptions = {}): StubIdp {
       }
 
       if (url.pathname === "/jwks") return Response.json({ keys: [jwk] });
+
+      if (url.pathname === "/userinfo") {
+        // Answers with what the id_token would have carried, as the claims are at this moment, and
+        // only to the access token this provider issued.
+        if (req.headers.get("authorization") !== `Bearer ${STUB_ACCESS_TOKEN}`) {
+          return Response.json({ error: "invalid_token" }, { status: 401 });
+        }
+        return Response.json({ ...state.claims });
+      }
 
       if (url.pathname === "/token") {
         const form = Object.fromEntries(new URLSearchParams(await req.text()));

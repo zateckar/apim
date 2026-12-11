@@ -21,6 +21,7 @@ import {
 } from "../auth-local.ts";
 import {
   authorizeUrl,
+  claimsAreStale,
   claimsToIdentity,
   discover,
   endSessionUrl,
@@ -47,6 +48,7 @@ import {
   userOf,
   type PrincipalRow,
 } from "../principals.ts";
+import { trustedFetch } from "../trust-store.ts";
 import { json, PUBLIC, readJson, SELF, type Ctx, type Router } from "../router.ts";
 
 /**
@@ -134,7 +136,7 @@ function meFor(ctx: Ctx, user: User | null): Record<string, unknown> {
      */
     claimsStale:
       row?.provider === "oidc" && ctx.app.config.oidc !== null
-        ? claimsAreStale(ctx)
+        ? claimsAreStale(ctx.app.db, ctx.sessionId)
         : false,
     /** Groups the token carried that map to no application — the Applications screen offers to create them. */
     unmappedGroups: unmappedGroupsFor(user.id),
@@ -146,16 +148,6 @@ function meFor(ctx: Ctx, user: User | null): Record<string, unknown> {
      */
     noGroupsInToken: row?.provider === "oidc" ? groupClaimWasEmpty(user.id) : false,
   };
-}
-
-function claimsAreStale(ctx: Ctx): boolean {
-  if (!ctx.sessionId) return false;
-  const row = ctx.app.db
-    .query<{ refresh_token_enc: string | null }, [string]>(
-      "SELECT refresh_token_enc FROM session WHERE id = ?",
-    )
-    .get(ctx.sessionId);
-  return !row?.refresh_token_enc;
 }
 
 export function registerAuthRoutes(router: Router): void {
@@ -327,7 +319,9 @@ export function registerAuthRoutes(router: Router): void {
       });
     }
 
-    const verified = await verifyIdToken(tokens.id_token, oidc, discovery, flow.nonce);
+    const verified = await verifyIdToken(tokens.id_token, oidc, discovery, flow.nonce, {
+      fetchImpl: trustedFetch(ctx.app.db),
+    });
     const identity = claimsToIdentity(verified.claims, oidc);
     const row = principalForSubject(ctx.app, oidc, verified.sub, identity);
     if (row.disabled_at) {
@@ -440,6 +434,11 @@ function signedIn(
     userAgent: userAgentOf(ctx),
     claimsRefreshedAt: provider === "oidc" ? nowIso() : null,
   });
+  // A sign-in has just verified its claims (`signedIn` is only reached after `applyClaims`), so the
+  // verified time starts where the refresh time does (review 2026-12-11 §O4).
+  if (provider === "oidc") {
+    ctx.app.db.run("UPDATE session SET claims_verified_at = claims_refreshed_at WHERE id = ?", [sessionId]);
+  }
   ctx.app.db.run("UPDATE principal SET last_login_at = ? WHERE id = ?", [nowIso(), row.id]);
   writeAudit(ctx.app.db, {
     actor: row.id,

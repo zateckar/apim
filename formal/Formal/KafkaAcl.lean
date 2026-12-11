@@ -11,12 +11,15 @@ The statements this file covers:
 
 * `kafka.ts` `POST /api/kafka/topics/:id/subscribe` — an owner's own request inserts the row
   `activating` and queues `access.grant` (`init`); another application's is approved to the same
-  place by `integrations.ts`.
+  place by `integrations.ts`. The row's `companion` flag is written with it: a DESCRIBE or DELETE that
+  came with its READ or WRITE in its request is a companion (`init` with `comp` set); one asked for
+  on its own is not.
 * `kafka.ts` `DELETE /api/kafka/access/:id` — `UPDATE kafka_access SET state='revoking'` from
-  `activating` or `active`, and queues `access.revoke` (`revoke`). Revoking the principal's last
-  READ or WRITE also revokes its DESCRIBE, and its last WRITE its DELETE, in the same transaction:
-  that is the same `revoke` step on each companion row, which is a grant like any other here; a
-  companion is refused on its own (`409`) and so never takes this step except with its parent.
+  `activating` or `active`, and queues `access.revoke`. A grant that is not a companion takes it on
+  its own (`revoke`). A companion is refused on its own (`409`) and takes it only with its parent,
+  in the same transaction as the parent's (`revokeWithParent`, which stands for the parent's
+  `companionsLeaving` writing this row). The parent's own revoke is not modelled here; this file is
+  about the one row. (Review 2026-12-11 §K2: before, a standalone DELETE could not be revoked at all.)
 * The CLUSTER `DESCRIBE` binding created beside every grant is the principal's, shared by all its
   grants and never revoked; it is not a grant's binding, and `acl` below does not include it.
   Likewise the sweep of a deleted topic's ACLs runs after every grant on it is `revoked`, so it
@@ -65,13 +68,16 @@ structure Sys where
   g : Phase
   /-- The revoke handler has deleted the binding and not yet written the row. -/
   r : Bool
+  /-- A companion: it came with its parent and is revoked only with it. Fixed when the row is written. -/
+  comp : Bool
   deriving DecidableEq, Repr
 
-def init : Sys := ⟨.activating, false, true, false, .idle, false⟩
+/-- A grant asked for on its own: not a companion, so `revoke` takes it. -/
+def init : Sys := ⟨.activating, false, true, false, .idle, false, false⟩
 
 inductive Ev where
   | grantCheck | grantCall | grantFail | grantWrite
-  | revoke | revokeCall | revokeFail | revokeWrite
+  | revoke | revokeWithParent | revokeCall | revokeFail | revokeWrite
   deriving DecidableEq, Repr
 
 /-- `serial`: one handler at a time (`runKafkaBroker`). `recheck`: the grant handler re-reads its row
@@ -89,7 +95,13 @@ def step (serial recheck : Bool) (s : Sys) : Ev → Option Sys
       some { s with row := if s.row = .activating then .active else s.row, g := .idle, grantQ := false }
     else none
   | .revoke =>
-    if s.row = .activating ∨ s.row = .active then some { s with row := .revoking, revokeQ := true } else none
+    if (s.row = .activating ∨ s.row = .active) ∧ s.comp = false then
+      some { s with row := .revoking, revokeQ := true }
+    else none
+  | .revokeWithParent =>
+    if (s.row = .activating ∨ s.row = .active) ∧ s.comp = true then
+      some { s with row := .revoking, revokeQ := true }
+    else none
   | .revokeCall =>
     if s.revokeQ ∧ s.r = false ∧ (serial → s.g = .idle) then
       if s.row = .revoking then some { s with acl := false, r := true } else some { s with revokeQ := false }
@@ -151,8 +163,8 @@ theorem inv_init : inv init = true := by decide
 
 theorem inv_step : ∀ (s : Sys) (e : Ev) (t : Sys), inv s = true → step true true s e = some t → inv t = true := by
   intro s e t hs ht
-  rcases s with ⟨row, acl, gq, rq, g, r⟩
-  cases row <;> cases acl <;> cases gq <;> cases rq <;> cases g <;> cases r <;> cases e <;>
+  rcases s with ⟨row, acl, gq, rq, g, r, comp⟩
+  cases row <;> cases acl <;> cases gq <;> cases rq <;> cases g <;> cases r <;> cases comp <;> cases e <;>
     simp (config := { decide := true }) [step, inv] at hs ht ⊢ <;> subst ht <;> decide
 
 theorem inv_run : ∀ {s t : Sys} (es : List Ev), inv s = true → run true true s es = some t → inv t = true
@@ -172,7 +184,20 @@ when its row is `active`. -/
 theorem settled_acl_is_row {s : Sys} (h : Reachable s) (hs : settled s = true) :
     s.acl = (s.row == .active) := by
   have hi := reachable_inv h
-  rcases s with ⟨row, acl, gq, rq, g, r⟩
-  cases row <;> cases acl <;> cases gq <;> cases rq <;> cases g <;> cases r <;> revert hi hs <;> decide
+  rcases s with ⟨row, acl, gq, rq, g, r, comp⟩
+  cases row <;> cases acl <;> cases gq <;> cases rq <;> cases g <;> cases r <;> cases comp <;> revert hi hs <;> decide
+
+/-! ## Companions -/
+
+/-- A companion cannot be revoked on its own: `revoke` refuses it, so `409` is the only way out of
+`activating` or `active` for it except with its parent. A grant asked for alone is revoked on its own,
+and its binding is gone once the revoke is written. A companion revoked with its parent runs the same
+handler. -/
+theorem companion_needs_parent :
+    step true true { init with comp := true } .revoke = none ∧
+    (run true true { init with comp := true } [.revokeWithParent, .revokeCall, .revokeWrite]).map
+      (fun s => (s.row, s.acl)) = some (.revoked, false) ∧
+    (run true true init [.revoke, .revokeCall, .revokeWrite]).map
+      (fun s => (s.row, s.acl)) = some (.revoked, false) := by decide
 
 end KafkaAcl

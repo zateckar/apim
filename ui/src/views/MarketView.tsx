@@ -269,7 +269,6 @@ export function MarketView({
             )}
           </div>
         </details>
-        {browsing && <p className="catalog-guidance">Browse by domain, or search when you know what you need.</p>}
       </Panel>
 
       <Notice kind="error">{listing.error}</Notice>
@@ -439,7 +438,9 @@ function ListingCard({
   return (
     <article className="listing catalog-result">
       <div className="catalog-result-main">
-        <span className="listing-icon" aria-hidden>{item.icon || defaultIcon(item.kind)}</span>
+        {/* The publisher's own icon, or none: a 🔗 or 🧼 stand-in said what the kind badge beside
+            the title already says (ui-review D7). */}
+        {item.icon && <span className="listing-icon" aria-hidden>{item.icon}</span>}
         <div className="catalog-result-copy">
           <div className="catalog-result-title">
             <Link to={`/catalog/${item.id}`}><strong>{item.title}</strong></Link>
@@ -456,7 +457,7 @@ function ListingCard({
             <span>{publisherName ?? item.applicationId}</span>
             {item.domain && <><span aria-hidden>·</span><span>{item.domain}{item.subdomain ? ` / ${item.subdomain}` : ""}</span></>}
           </div>
-          <p className="catalog-result-summary">{item.summary?.trim() || "No summary provided."}</p>
+          {item.summary?.trim() && <p className="catalog-result-summary">{item.summary}</p>}
           {item.tags.length > 0 && (
             <div className="listing-tags">
               {item.tags.slice(0, 3).map((tag) => <button key={tag} type="button" className="chip small" aria-label={`Filter by tag ${tag}`} onClick={() => onTag(tag)}>{tag}</button>)}
@@ -479,9 +480,7 @@ function ListingCard({
           {item.subscriberCount > 0 && <><span aria-hidden> · </span>{item.subscriberCount} subscriber{item.subscriberCount === 1 ? "" : "s"}</>}
         </span>
       </div>
-      <Link className="catalog-result-open" to={`/catalog/${item.id}`} ariaLabel={`View ${item.title}`}>
-        View <span aria-hidden>→</span>
-      </Link>
+      {/* No "View →": the title is the link, to the same address (ui-review D6). */}
     </article>
   );
 }
@@ -498,9 +497,3 @@ function kindLabel(kind: string): string {
   return kind.toUpperCase();
 }
 
-function defaultIcon(kind: string): string {
-  if (kind === "mcp") return "🔌";
-  if (kind === "a2a") return "🤝";
-  if (kind === "soap") return "🧼";
-  return "🔗";
-}

@@ -8,6 +8,7 @@ import {
   type UnitCatalogueEntry,
 } from "../../../shared/policy";
 import { Field, Link, Modal, Notice } from "../components";
+import { aResourceNoun } from "../lib/routes";
 import * as I from "./icons";
 
 /**
@@ -456,7 +457,7 @@ function IssuerPicker({
   return (
     <AdminRefPicker
       label="Token issuer"
-      hint="The algorithm allowlist and the JWKS come from the issuer's own registration, so an API cannot widen what its issuer will accept."
+      hint="The algorithm allowlist and the JWKS come from the issuer's own registration, so no single route can widen what its issuer will accept."
       nothing="No token issuer is registered yet. Deciding whose tokens the gateways believe is an administrator's decision — ask one to add it, then it appears here."
       value={value}
       onChange={onChange}
@@ -481,7 +482,7 @@ export function attachedKeys(document: Record<string, unknown>): string[] {
 
 /** Said on Remove, which takes an inherited unit off this one API and is refused for everybody. */
 const INHERITED_TITLE =
-  "Set for every API in this environment — it cannot be taken off one API, on Global policy " +
+  "Set for everything in this environment — it cannot be taken off one here, on Global policy " +
   "instead";
 
 /**
@@ -589,7 +590,7 @@ export function PolicyForm({
       {unrecognised.length > 0 && (
         <Notice kind="warn">
           {unrecognised.length} unit{unrecognised.length === 1 ? "" : "s"} in this document
-          {unrecognised.length === 1 ? " is" : " are"} not offered for a {kind.toUpperCase()} API:{" "}
+          {unrecognised.length === 1 ? " is" : " are"} not offered for {aResourceNoun(kind)}:{" "}
           <span className="mono">{unrecognised.join(", ")}</span>. They are kept exactly as they are
           and can be edited in the advanced JSON below.
         </Notice>
@@ -638,13 +639,13 @@ export function PolicyForm({
                   globalUnits.includes(unit.key) && !isAdmin
                     ? INHERITED_ADMIN_ONLY
                     : unit.key === "auth.subscriptionKey" && !isAdmin
-                      ? "Whether this API requires a subscription key is an administrator's " +
+                      ? "Whether a subscription key is required here is an administrator's " +
                         "decision. You can see it here; ask an administrator to change it."
                       : null
                 }
                 warning={
                   NEEDS_POOL[unit.key] && poolSize < 2
-                    ? `${NEEDS_POOL[unit.key]} This API has ${poolSize === 1 ? "one backend" : "no backends"}.`
+                    ? `${NEEDS_POOL[unit.key]} It has ${poolSize === 1 ? "one backend" : "no backends"}.`
                     : null
                 }
                 instances={instances}
@@ -685,7 +686,7 @@ export function PolicyForm({
           <I.Plus /> Add policy
         </button>
         <span className="muted">
-          {attached.length} attached · {available.length} available for a {kind.toUpperCase()} API
+          {attached.length} attached · {available.length} available for {aResourceNoun(kind)}
         </span>
       </div>
 
@@ -1041,7 +1042,7 @@ export function UnitForm({
         </Field>
         <p className="muted">
           The algorithm allowlist and the JWKS come from the issuer's own registration, not from
-          here — an API cannot widen what its issuer will accept.
+          here — no single route can widen what its issuer will accept.
         </p>
       </>
     );
@@ -1382,7 +1383,7 @@ export function UnitForm({
           </select>
         </Field>
         <p className="muted">
-          Each gateway keeps its own copy in memory, emptied whenever this API's configuration
+          Each gateway keeps its own copy in memory, emptied whenever this configuration
           changes. GET and HEAD only.
         </p>
       </>
@@ -1629,7 +1630,7 @@ export function UnitForm({
               </Notice>
             )}
             <p className="muted">
-              The certificate is bound per environment: promoting this API carries the policy, not
+              The certificate is bound per environment: promoting carries the policy, not
               the certificate, so each environment presents its own identity.
             </p>
           </>

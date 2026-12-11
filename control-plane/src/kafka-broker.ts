@@ -126,6 +126,32 @@ const TIMEOUT_MS = 15_000;
 const DAY_MS = 86_400_000;
 
 /**
+ * What the portal knows about the broker's topic of a row's name (`kafka_topic.broker_claim`, migration
+ * 29; review 2026-12-11 §K1). Only `ours` is deleted on the broker or swept of its ACLs: a topic the
+ * portal never sent, or was refused, is someone else's until shown otherwise.
+ */
+export const CLAIM = { none: 0, sent: 1, ours: 2, refused: 3 } as const;
+
+/**
+ * A name the broker already holds that this provisioning did not create. Not adopted: adopting an
+ * existing topic is an administrator's decision the portal does not take (kafka-workspace, "A topic
+ * is created by an API client with its own name"). The row stays `provisioning` with this as its
+ * event's error until its owner deletes it.
+ */
+export class TopicNotOurs extends Error {
+  constructor(
+    readonly topic: string,
+    readonly broker: string,
+  ) {
+    super(
+      `${topic} already exists on ${broker} and was not created by this topic's provisioning, so the portal does not ` +
+        `adopt it. Its name belongs to a topic the portal did not make: choose another version, or ask the platform ` +
+        `administrator who owns it.`,
+    );
+  }
+}
+
+/**
  * One JSON call to the REST Proxy or the schema registry: both answer errors as
  * `{ error_code, message }`, which becomes a `BrokerError` carrying the status and the code, and
  * both are reached with the stage's trust and super-user certificate.
@@ -139,6 +165,8 @@ async function restCall(
   body?: unknown,
   contentType = "application/json",
   accept?: string,
+  /** A caller's own deadline, shared by every call it makes (the capacity gate's five seconds). */
+  deadline?: AbortSignal,
 ): Promise<unknown> {
   let response: Response;
   try {
@@ -149,7 +177,7 @@ async function restCall(
         ...(accept ? { accept } : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: deadline ? AbortSignal.any([deadline, AbortSignal.timeout(TIMEOUT_MS)]) : AbortSignal.timeout(TIMEOUT_MS),
       ...(tls.cert || tls.ca ? { tls: { ...tls } } : {}),
     } as RequestInit);
   } catch (error) {
@@ -254,8 +282,8 @@ export class KafkaRestBroker {
     return new KafkaRestBroker(target, restTls(app, target));
   }
 
-  private call(method: string, path: string, body?: unknown, contentType = "application/json", accept?: string) {
-    return restCall("the Kafka REST Proxy", this.target.url, this.tls, method, path, body, contentType, accept);
+  private call(method: string, path: string, body?: unknown, contentType = "application/json", accept?: string, deadline?: AbortSignal) {
+    return restCall("the Kafka REST Proxy", this.target.url, this.tls, method, path, body, contentType, accept, deadline);
   }
 
   /** The cluster the stage names, or the first one the proxy lists. */
@@ -275,26 +303,31 @@ export class KafkaRestBroker {
   /**
    * Each broker's host and the directories it keeps its logs in — what the capacity gate looks up
    * the free space of (kafka-workspace, "Topic size limits and cluster capacity gate"). The REST
-   * Proxy reports no disk usage itself.
+   * Proxy reports no disk usage itself. A broker whose log directories cannot be read says so with
+   * `null`, never with an empty list: the gate must not guess which disk is the broker's (review
+   * 2026-12-11 §K9). The brokers are asked in parallel, under the caller's `deadline`.
    */
-  async brokerDisks(): Promise<Array<{ id: number; host: string; logDirs: string[] }>> {
+  async brokerDisks(deadline?: AbortSignal): Promise<Array<{ id: number; host: string; logDirs: string[] | null }>> {
     const base = await this.base();
-    const list = (await this.call("GET", `${base}/brokers`)) as { data?: Array<{ broker_id: number; host: string }> };
-    const out: Array<{ id: number; host: string; logDirs: string[] }> = [];
-    for (const broker of list?.data ?? []) {
-      const config = (await this.call("GET", `${base}/brokers/${broker.broker_id}/configs/log.dirs`).catch(() => null)) as {
-        value?: string | null;
-      } | null;
-      const fallback = (await (config?.value
-        ? Promise.resolve(null)
-        : this.call("GET", `${base}/brokers/${broker.broker_id}/configs/log.dir`).catch(() => null))) as { value?: string | null } | null;
-      const dirs = (config?.value ?? fallback?.value ?? "")
-        .split(",")
-        .map((dir) => dir.trim())
-        .filter(Boolean);
-      out.push({ id: broker.broker_id, host: broker.host, logDirs: dirs });
-    }
-    return out;
+    const list = (await this.call("GET", `${base}/brokers`, undefined, undefined, undefined, deadline)) as {
+      data?: Array<{ broker_id: number; host: string }>;
+    };
+    return Promise.all(
+      (list?.data ?? []).map(async (broker) => {
+        const dirsOf = async (config: string): Promise<string[]> => {
+          const answer = (await this.call("GET", `${base}/brokers/${broker.broker_id}/configs/${config}`, undefined, undefined, undefined, deadline).catch(
+            () => null,
+          )) as { value?: string | null } | null;
+          return (answer?.value ?? "")
+            .split(",")
+            .map((dir) => dir.trim())
+            .filter(Boolean);
+        };
+        const current = await dirsOf("log.dirs");
+        const dirs = current.length ? current : await dirsOf("log.dir");
+        return { id: broker.broker_id, host: broker.host, logDirs: dirs.length ? dirs : null };
+      }),
+    );
   }
 
   /** `retention.bytes` and `segment.bytes`, in the order that is harmless if the second fails. */
@@ -325,12 +358,16 @@ export class KafkaRestBroker {
   }
 
   /**
-   * Create a topic, or find it already there — the outbox retries, and a create whose answer was
-   * lost has still created it. The replication factor is capped at the cluster's broker count: the
-   * portal's sizes say 2 for a three-broker production cluster, and a one-broker lab would refuse
-   * every topic. What was asked for and what was made are both returned.
+   * Create a topic. The replication factor is capped at the cluster's broker count: the portal's
+   * sizes say 2 for a three-broker production cluster, and a one-broker lab would refuse every topic.
+   * What was asked for and what was made are both returned.
+   *
+   * A topic that already exists is adopted only when `adopt` says this provisioning's own earlier
+   * attempt was sent — a create whose answer was lost has still created it, and a retry must finish
+   * it (`CLAIM.sent`). Without that proof the name belongs to someone else, and nothing on the broker
+   * is changed: `TopicNotOurs` (review 2026-12-11 §K1).
    */
-  async createTopic(topic: BrokerTopic): Promise<{ replication: number; existed: boolean }> {
+  async createTopic(topic: BrokerTopic, adopt: boolean): Promise<{ replication: number; existed: boolean }> {
     const replication = Math.min(topic.replication, await this.brokerCount());
     try {
       await this.call("POST", `${await this.base()}/topics`, {
@@ -362,6 +399,7 @@ export class KafkaRestBroker {
         error instanceof BrokerError &&
         (error.status === 409 || error.code === 40002 || /already exists/i.test(error.message))
       ) {
+        if (!adopt) throw new TopicNotOurs(topic.name, this.target.url);
         await this.configureTopic(topic);
         return { replication, existed: true };
       }
@@ -603,6 +641,7 @@ interface TopicFields {
   schema_json: string | null;
   schema_text: string | null;
   compatibility: string | null;
+  broker_claim: number;
 }
 
 /** The stage an outbox event is about, read from the row it names. */
@@ -632,7 +671,7 @@ function topicRow(app: App, id: string): TopicFields | null {
   return app.db
     .query<TopicFields, [string]>(
       `SELECT id,name,environment,state,partitions,replication,retention_days,min_insync_replicas,retention_bytes,
-              schema_type,schema_json,schema_text,compatibility
+              schema_type,schema_json,schema_text,compatibility,broker_claim
          FROM kafka_topic WHERE id=?`,
     )
     .get(id);
@@ -696,9 +735,39 @@ async function handle(
     case "topic.create": {
       const t = topicRow(app, event.subject);
       if (!t || t.state !== "provisioning") return { skipped: `the topic is ${t?.state ?? "gone"}` };
-      const made = await broker.createTopic(asBrokerTopic(t));
+      // Refused once, refused for good: the name was someone else's before this provisioning, and
+      // the retry must not find that out as "ours" (review 2026-12-11 §K1).
+      if (t.broker_claim === CLAIM.refused) throw new TopicNotOurs(t.name, broker.target.url);
+      // The claim is written before the create is sent, so a retry knows a create of this provisioning
+      // may already have reached the broker. A retry adopts only then (`createTopic`'s `adopt`).
+      if (t.broker_claim === CLAIM.none)
+        db.run("UPDATE kafka_topic SET broker_claim=? WHERE id=? AND state='provisioning' AND broker_claim=?", [
+          CLAIM.sent,
+          t.id,
+          CLAIM.none,
+        ]);
+      let made: Awaited<ReturnType<KafkaRestBroker["createTopic"]>>;
+      try {
+        made = await broker.createTopic(asBrokerTopic(t), t.broker_claim === CLAIM.sent);
+      } catch (error) {
+        // The claim written above was `sent` and the topic is not ours: record the refusal.
+        if (error instanceof TopicNotOurs)
+          db.run("UPDATE kafka_topic SET broker_claim=? WHERE id=? AND state='provisioning' AND broker_claim=?", [
+            CLAIM.refused,
+            t.id,
+            CLAIM.sent,
+          ]);
+        throw error;
+      }
       const subject = await register(t);
-      db.run("UPDATE kafka_topic SET state='ready' WHERE id=? AND state='provisioning'", [t.id]);
+      const finished = db.run("UPDATE kafka_topic SET state='ready', broker_claim=? WHERE id=? AND state='provisioning'", [CLAIM.ours, t.id]);
+      // The owner deleted the row while this create was in flight. The topic the create made (or
+      // adopted, its claim having been sent) is the portal's, so it is removed here rather than left
+      // with no row to delete it (`formal/Formal/KafkaClaim.lean`, `finishStale`).
+      if (finished.changes === 0) {
+        const removed = await broker.deleteTopic(t.name);
+        return { topic: t.name, ...made, ...removed, deletedAfterCreate: true };
+      }
       return {
         topic: t.name,
         ...made,
@@ -716,6 +785,11 @@ async function handle(
     case "topic.delete": {
       const t = topicRow(app, event.subject);
       if (!t || t.state !== "deleted") return { skipped: `the topic is ${t?.state ?? "gone"}` };
+      // A topic this portal never created, or was refused, is not deleted: its name on the broker may
+      // be someone else's topic, and deleting it by name would delete their data (review 2026-12-11 §K1).
+      // A create that was sent and never confirmed is left too; the row says it was not seen to succeed.
+      if (t.broker_claim !== CLAIM.ours)
+        return { topic: t.name, skipped: "the broker's topic was not created by this portal, so it is left alone" };
       const deleted = await broker.deleteTopic(t.name);
       // The subject goes with the topic, as the predecessor's delete does it; one never registered
       // is already gone.

@@ -149,11 +149,47 @@ the broker is simulated. Every response says which.
   committing nothing
 - AND it SHALL read records compressed with gzip, snappy, lz4 or zstd, skip transaction markers, and
   refuse a batch that fails its CRC rather than show it
-- AND the latest N SHALL be the newest N across the partitions read, newest first, approximate across
-  several partitions
+- AND it SHALL read as a `read_committed` consumer does (review 2026-12-11 §W7): for each partition,
+  the fetch's aborted transactions SHALL be applied, and a transactional batch of an aborted
+  transaction SHALL NOT be shown — from the first batch of that transaction, for its producer, until
+  the ABORT marker that ends it; a later transaction of the same producer SHALL be shown
+- AND the answer SHALL hold at most the count asked for (review 2026-12-11 §W11): for a latest N, the
+  newest N of the records read across the partitions, newest first, approximate across several
+  partitions in that each is asked for its newest share of N, rounded up, before the answer is cut to N
 - AND a value SHALL be shown as text when it is text, and as base64 — saying so — when it starts with
   the schema registry's magic byte or holds a NUL; only its first 64 KiB SHALL be returned, with
   `valueTruncated` saying when there was more
+
+### Requirement: A read holds a bounded amount
+
+The control plane is one process for every portal user, so a read SHALL NOT be able to make it
+allocate without limit (review 2026-12-11 §W5).
+
+#### Scenario: A broker's frame is refused before it is buffered
+
+- GIVEN a broker's answer whose frame declares more than 64 MiB, or a negative length
+- WHEN the playground reads its length
+- THEN the frame SHALL be refused from its four length bytes, before it is buffered, with stage
+  `unknown`, and the connection SHALL close
+
+#### Scenario: Decoding is bounded across a read
+
+- GIVEN a read over one or more partitions
+- WHEN its records are decoded
+- THEN the decoded bytes SHALL be at most 16 MiB and the decoded records at most 20 000, shared by
+  every fetch and partition of that read
+- AND a compressed batch SHALL be refused before its output is allocated when its size is known
+  (snappy's preamble, a zstd frame's content size) and SHALL be decompressed under a ceiling otherwise
+  (gzip, zstd, LZ4, snappy's blocks as they expand)
+- AND when a bound is reached the decoding SHALL stop and the records decoded so far SHALL be the
+  answer, as a read at its deadline is
+
+#### Scenario: A fetch asks a broker for no more than it can hold
+
+- GIVEN a fetch of a read
+- WHEN it is sent
+- THEN it SHALL ask for at most 1 MiB in all and 256 KiB per partition; a single batch Kafka sends
+  whole is still read, and the frame ceiling above covers it
 
 #### Scenario: An unknown action is requested
 
@@ -167,10 +203,34 @@ the broker is simulated. Every response says which.
 
 - GIVEN a read or a write, answered or refused
 - WHEN it completes
-- THEN it SHALL be added to a history of at most 25 per topic and stage, newest first, kept in the
-  browser only and cleared on request
+- THEN it SHALL be added to a history of at most 25, newest first, kept in the browser only and
+  cleared on request
 - AND an entry SHALL hold what was asked and what came back, naming a certificate by its name and
   never holding credential material
+
+#### Scenario: The history belongs to one user and one application
+
+- GIVEN a history kept in one browser (review 2026-12-11 §W13)
+- WHEN it is kept or shown
+- THEN it SHALL be kept under the signed-in user, the application, the stage and the topic, so one
+  person's requests never show for another user, nor for another application
+- AND when the application or the user changes, the tab SHALL show that one's history and not the
+  one it was showing, and a request that completes after the change SHALL be kept under the key it
+  was sent with, and shown nowhere else
+
+#### Scenario: The history is bounded in bytes
+
+- GIVEN a history entry
+- WHEN it is stored
+- THEN an entry SHALL hold at most 16 KiB of JSON; one that is larger SHALL keep what was asked and
+  its outcome, with the response omitted and the tab saying it was too large to keep
+- AND the whole history under one key SHALL hold at most 128 KiB, the oldest entries going first
+
+#### Scenario: Sign-out clears the playground's history
+
+- GIVEN a signed-in user with playground history in the browser
+- WHEN they sign out from the portal
+- THEN every playground history in that browser SHALL be removed before the session ends
 
 ### Requirement: Say whether every result is simulated
 

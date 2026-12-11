@@ -31,8 +31,12 @@ import { isCanonicalBase64 } from "../../shared/base64.ts";
  * OAuth token providers, HMAC schemes and shared secrets. That is what keeps design section 5's
  * promise that no secret an owner writes is stored.
  *
- * Not implemented, and stated rather than implied: per-request DNS pinning against rebinding. The
- * write-time resolution below closes the static case only.
+ * Enforced at connection time for every request `boundedFetch` makes (spec imports, MCP and A2A
+ * discovery): the name is resolved once, every answer is judged, and the request is sent to the
+ * address that was judged (`pinnedRequest`), with the name kept for Host and TLS. A name that does not
+ * resolve is refused. Outside this function: the gateway's own connections to a route's backend are
+ * dialled by the Rust data plane, which this control-plane check does not run in, and network egress
+ * policy is the operator's.
  */
 
 /** A port set. Neither field means every port. */
@@ -147,7 +151,10 @@ export const DEFAULT_TLS_EXCEPTION_MAX_DAYS = 30;
  * for the values the gateway must present; never from a request path.
  */
 export function resolveSecret(integrations: Integrations, ref: string): string | null {
-  const entry = integrations.sharedSecrets?.[ref];
+  // An own-property lookup: a ref like `constructor` must not reach Object.prototype
+  // (review 2026-12-11 §K8, the same class as the writer table).
+  const secrets = integrations.sharedSecrets;
+  const entry = secrets && Object.hasOwn(secrets, ref) ? secrets[ref] : undefined;
   if (!entry) return null;
   if (typeof entry.value === "string") return entry.value;
   if (typeof entry.file === "string") {
@@ -297,44 +304,103 @@ export async function checkEgress(
   where: string,
   scope: EgressScope,
 ): Promise<string[]> {
+  return (await checkEgressAt(rawUrl, where, scope)).errors;
+}
+
+/**
+ * What a check decided, and the address a connection has to be made to.
+ *
+ * `address` is the one address the name resolved to that was checked, and it is what the connection
+ * dials (`pinnedRequest`). Checking the answers and then letting the transport resolve the name
+ * again is two lookups, and a resolver that answers differently the second time — a rebinding
+ * record — walks past every check above (review 2026-12-11 §R5). An IPv4 literal is its own address.
+ * `null` exactly when there are errors.
+ */
+export interface EgressCheck {
+  errors: string[];
+  address: string | null;
+}
+
+export async function checkEgressAt(
+  rawUrl: string,
+  where: string,
+  scope: EgressScope,
+): Promise<EgressCheck> {
+  const refuse = (...errors: string[]): EgressCheck => ({ errors, address: null });
   let url: URL;
   try {
     url = new URL(rawUrl);
   } catch {
-    return [`${where}: not a valid absolute URL`];
+    return refuse(`${where}: not a valid absolute URL`);
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
-    return [`${where}: only http and https are allowed`];
+    return refuse(`${where}: only http and https are allowed`);
   }
   if (url.username || url.password) {
-    return [`${where}: credentials in the URL are not allowed`];
+    return refuse(`${where}: credentials in the URL are not allowed`);
   }
   // `URL` keeps the brackets on an IPv6 literal, which is the only host form that reaches here
   // wearing them. Refused rather than resolved: `denyCidrs` is IPv4-only, so `http://[::1]:9000`
   // would otherwise walk straight past a denied `127.0.0.0/8`.
   if (url.hostname.startsWith("[")) {
-    return [
+    return refuse(
       `${where}: ${url.hostname} is an IPv6 literal, which cannot be checked against the denied ` +
         "ranges — use a hostname, or an IPv4 address",
-    ];
+    );
   }
 
   const rule = matchingDenyRule(rawUrl, scope.rules ?? [], scope.environment ?? null);
   if (rule) {
     const scopeName = rule.environment === null ? "every environment" : rule.environment;
-    return [
+    return refuse(
       `${where}: ${url.hostname} is blocked by the rule "${rule.hostPattern}" (${scopeName}) — ` +
         `${rule.reason}`,
-    ];
+    );
   }
 
-  const denied = await resolvesIntoDeniedRange(url.hostname, scope.integrations.denyCidrs);
-  if (denied) return [`${where}: resolves to ${denied.ip}, inside denied range ${denied.cidr}`];
-  return [];
+  const resolved = await resolveChecked(url.hostname, scope.integrations.denyCidrs);
+  if (resolved.unresolved) {
+    return refuse(
+      `${where}: ${url.hostname} does not resolve, so its address cannot be checked against the ` +
+        "denied ranges",
+    );
+  }
+  if (resolved.denied) {
+    return refuse(
+      `${where}: resolves to ${resolved.denied.ip}, inside denied range ${resolved.denied.cidr}`,
+    );
+  }
+  return { errors: [], address: resolved.pinned };
+}
+
+/**
+ * The request a checked URL is sent as: the same URL with its name replaced by the checked address,
+ * and the original name kept where the name is what matters — the `Host` header (which selects the
+ * virtual host) and, for `https`, the TLS server name (which the certificate is verified against).
+ * Nothing is sent to the name's address that was not checked. Verified against Bun's fetch: a
+ * connection to an IP with `tls.serverName` set verifies the certificate against the name, and an
+ * IP-only override without it fails certificate verification, so the name cannot be dropped.
+ */
+export function pinnedRequest(
+  rawUrl: string,
+  address: string,
+): { url: string; host: string; serverName: string | null } {
+  const url = new URL(rawUrl);
+  const host = url.host;
+  const serverName = url.protocol === "https:" ? url.hostname : null;
+  // An IPv4 literal is its own address, and an IPv6 one never reaches here (refused above). An IPv6
+  // address is bracketed, because `URL` silently keeps the old host when handed a bare one.
+  if (ipv4ToInt(url.hostname) === null) {
+    url.hostname = address.includes(":") ? `[${address}]` : address;
+  }
+  return { url: url.toString(), host, serverName };
 }
 
 export interface BoundedFetchOptions {
-  /** Checked before anything is sent; `null` only when the caller already checked this exact URL. */
+  /**
+   * Checked before anything is sent, and the connection made to the address the check judged. `null`
+   * skips both, and no caller may pass it: a URL checked once and then fetched by name is the gap §R5 closed.
+   */
   egress: { where: string; scope: EgressScope } | null;
   fetchImpl: typeof fetch;
   init?: Omit<RequestInit, "redirect" | "signal">;
@@ -346,24 +412,38 @@ export interface BoundedFetchOptions {
 }
 
 /**
- * One outbound request to an owner-supplied URL, on design section 5.3's terms: `checkEgress`
- * first, a redirect refused rather than followed, and a deadline. The spec import, A2A card
+ * One outbound request to an owner-supplied URL, on design section 5.3's terms: `checkEgressAt`
+ * first, the connection made to the address it judged, a redirect refused rather than followed, and a
+ * deadline. The spec import, A2A card
  * discovery and the MCP handshake each wrote this out, and three copies of an SSRF boundary are
  * three places for one of them to forget a step. What a non-2xx status means is left to the
  * caller, because it differs: an import refuses it, card discovery tries the next location.
  */
 export async function boundedFetch(url: string, options: BoundedFetchOptions): Promise<Response> {
+  let target = url;
+  let headers = options.init?.headers;
+  let tls: Record<string, unknown> | undefined;
   if (options.egress) {
-    const errors = await checkEgress(url, options.egress.where, options.egress.scope);
-    if (errors.length > 0) throw badRequest(errors.join("; "));
+    const check = await checkEgressAt(url, options.egress.where, options.egress.scope);
+    if (check.errors.length > 0) throw badRequest(check.errors.join("; "));
+    // Connect to the address that was checked, not to whatever the name resolves to when the
+    // transport asks (review 2026-12-11 §R5). The name travels with the request as the Host header
+    // and, for https, as the server name the certificate is verified against.
+    const pin = pinnedRequest(url, check.address!);
+    target = pin.url;
+    headers = new Headers(headers);
+    headers.set("host", pin.host);
+    if (pin.serverName) tls = { ...(options.init as { tls?: object } | undefined)?.tls, serverName: pin.serverName };
   }
   let response: Response;
   try {
-    response = await options.fetchImpl(url, {
+    response = await options.fetchImpl(target, {
       ...options.init,
+      ...(headers !== undefined ? { headers } : {}),
+      ...(tls ? { tls } : {}),
       redirect: "manual",
       signal: AbortSignal.timeout(options.timeoutMs),
-    });
+    } as RequestInit);
   } catch (err) {
     throw options.unreachable(err as Error);
   }
@@ -435,21 +515,46 @@ export async function readBounded(
  * answer is an IPv4 host and goes through `denyCidrs` like any other. A genuine IPv6 address in no
  * named range is public and allowed, so an ordinary dual-stack backend is unaffected.
  */
-async function resolvesIntoDeniedRange(
+/** Every address a name has, in the order the resolver gives them. */
+async function systemResolve(hostname: string): Promise<string[]> {
+  return (await lookup(hostname, { all: true })).map((r) => r.address);
+}
+
+let resolveName: (hostname: string) => Promise<string[]> = systemResolve;
+
+/**
+ * Test seam: the resolver every check uses. Tests name hosts that do not exist (`*.example.com` is
+ * a documentation name and some hosts a test writes are invented), and the rule under test is what
+ * happens to an answer, not whether the sandbox can resolve the name. `null` restores the system
+ * resolver. Nothing in the server calls this.
+ */
+export function setResolverForTests(fn: ((hostname: string) => Promise<string[]>) | null): void {
+  resolveName = fn ?? systemResolve;
+}
+
+async function resolveChecked(
   hostname: string,
   denyCidrs: string[],
-): Promise<{ ip: string; cidr: string } | null> {
+): Promise<{
+  denied: { ip: string; cidr: string } | null;
+  /** The first address, once every address has been judged; the one a connection dials. */
+  pinned: string | null;
+  /** No answer at all. Refused: an address nothing checked cannot be admitted (spec §5.3). */
+  unresolved: boolean;
+}> {
   const addresses: string[] = [];
   if (ipv4ToInt(hostname) !== null) {
     addresses.push(hostname);
   } else {
     try {
-      const results = await lookup(hostname, { all: true });
-      for (const r of results) addresses.push(r.address);
+      addresses.push(...(await resolveName(hostname)));
     } catch {
-      // A name that does not resolve is not a policy failure here; the fetch will fail loudly.
-      return null;
+      // A name that does not resolve has no address to check, so nothing is admitted for it. The
+      // previous reading — "the fetch will fail loudly" — let a name resolve at write time and then
+      // not at connection time, which is the gap this function was asked to close (review §R5).
+      return { denied: null, pinned: null, unresolved: true };
     }
+    if (addresses.length === 0) return { denied: null, pinned: null, unresolved: true };
   }
   for (const address of addresses) {
     const bytes = ipv4ToInt(canonicalIp(address)) === null ? ipv6ToBytes(address) : null;
@@ -457,17 +562,23 @@ async function resolvesIntoDeniedRange(
     const ip = bytes ? mappedIpv4(bytes) : canonicalIp(address);
     if (ip !== null) {
       for (const cidr of denyCidrs) {
-        if (ipInCidr(ip, cidr)) return { ip, cidr };
+        if (ipInCidr(ip, cidr)) return { denied: { ip, cidr }, pinned: null, unresolved: false };
       }
       continue;
     }
     if (!bytes) {
       // Neither family parsed. The resolver produced something this cannot judge, and admitting an
       // address nothing checked is the failure this function exists to prevent.
-      return { ip: address, cidr: "an address this platform cannot parse" };
+      return {
+        denied: { ip: address, cidr: "an address this platform cannot parse" },
+        pinned: null,
+        unresolved: false,
+      };
     }
     const range = internalIpv6Range(bytes);
-    if (range) return { ip: address, cidr: range };
+    if (range) return { denied: { ip: address, cidr: range }, pinned: null, unresolved: false };
   }
-  return null;
+  // Every address judged and none refused. The first one is what the connection dials; for an IPv4
+  // literal that is the literal itself.
+  return { denied: null, pinned: addresses[0]!, unresolved: false };
 }

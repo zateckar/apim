@@ -15,7 +15,7 @@ import {
   type TargetDef,
 } from "./config.ts";
 import { ensureBootstrapAdmin } from "./auth-local.ts";
-import { loadOrCreateKek } from "./crypto.ts";
+import { loadKek } from "./crypto.ts";
 import { newId, openDb } from "./db.ts";
 import { GatewayConfigCache } from "./gateway-config-cache.ts";
 import { startJobRunner } from "./jobs.ts";
@@ -78,7 +78,9 @@ export function createRouter(): Router {
 
 export function createApp(config: CpConfig): App {
   const db = openDb(config.dbPath);
-  const kek = loadOrCreateKek(config.kekPath);
+  // After the database is open and migrated, because the key is checked against what the database holds
+  // (review 2026-12-11 §R1); a key that does not belong to it stops the process here, before /readyz.
+  const kek = loadKek(db, config.kekPath);
   const telemetry = new TelemetryAggregator(db, config.maxRunsPerInstanceWindow);
   const quota = new QuotaService(db, config.maxQuotaEntries);
   const gatewayConfig = new GatewayConfigCache(db, kek, config, {

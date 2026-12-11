@@ -9,6 +9,7 @@ import {
   owner,
   ownerInBody,
   READ,
+  reauthorize,
   type Ctx,
   type SessionCtx,
 } from "./router.ts";
@@ -48,7 +49,7 @@ import {
   wikiLinkError,
   type TopicOperation,
 } from "../../shared/kafka.ts";
-import { certificateUsable, parseSchema, topicApiOf, topicFacts, type TopicRow } from "./kafka-proxy.ts";
+import { certificateUsable, parseSchema, topicApiOf, type TopicRow } from "./kafka-proxy.ts";
 import { configureResource, currentSnapshot } from "./operations.ts";
 import { getResource } from "./api/common.ts";
 import { HttpError } from "./errors.ts";
@@ -91,7 +92,12 @@ interface AccessRow {
   operation: string;
   group_id: string | null;
   request_id: string | null;
+  /** 1 when this DESCRIBE or DELETE came with its parent in its request (migration 29). */
+  companion: number;
 }
+
+/** The columns a topic's navigation needs — its versions and stages — and nothing of its schema or API. */
+type TopicHead = Pick<Topic, "id" | "name" | "environment" | "state" | "application_id" | "display_name">;
 
 const LIVE = "('pending','activating','active','revoking')";
 
@@ -185,16 +191,23 @@ function readContract(
   };
 }
 
-/** The definition as the editor shows it, whichever column holds it. */
-function definitionOf(t: Pick<TopicRow, "schema_json" | "schema_text">): string | null {
-  if (t.schema_json) {
-    try {
-      return JSON.stringify(JSON.parse(t.schema_json), null, 2);
-    } catch {
-      return t.schema_json;
-    }
-  }
+/**
+ * The definition as the editor shows it, whichever column holds it. `parsed` is the JSON column's one
+ * parse, passed in so a row's schema is parsed once for a whole list (review 2026-12-11 §K12).
+ */
+function definitionOf(t: Pick<TopicRow, "schema_json" | "schema_text">, parsed: unknown): string | null {
+  if (t.schema_json) return parsed === undefined ? t.schema_json : JSON.stringify(parsed, null, 2);
   return t.schema_text;
+}
+
+/** A JSON column's value, or `undefined` when it is empty or does not parse. */
+function jsonOf(raw: string | null): unknown {
+  if (!raw) return undefined;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
 }
 
 function intIn(value: unknown, field: keyof typeof TOPIC_LIMITS, label: string): number {
@@ -248,40 +261,67 @@ function consumerCounts(ctx: Ctx): Map<string, number> {
   );
 }
 
-/** A topic as the portal reads it: the row, in camel case where the screens read it, and its API. */
-function topicView(ctx: Ctx, t: Topic, names: Map<string, string>, consumers: Map<string, number>) {
-  const api = topicApiOf(ctx.app.db, t);
-  return {
-    ...t,
-    applicationId: t.application_id,
-    applicationName: names.get(t.application_id) ?? t.application_id,
-    canEdit: can(ctx.user, t.application_id),
-    displayName: t.display_name || t.name,
-    version: topicVersion(t.name),
-    family: topicFamily(t.name),
-    replication: t.replication,
-    retentionDays: t.retention_days,
-    minInsyncReplicas: t.min_insync_replicas,
-    // The cap and its segment; `null` for a topic from before the rule, which keeps the broker's.
-    retentionBytes: t.retention_bytes,
-    segmentBytes: t.retention_bytes === null ? null : segmentBytesFor(t.retention_bytes),
-    schemaType: t.schema_type,
-    schema: parseSchema(t.schema_json),
-    schemaDefinition: definitionOf(t),
-    schemaVersion: t.schema_version,
-    compatibility: t.compatibility,
-    // The registry's subject for a record's value — TopicNameStrategy, the one every client defaults to.
-    subject: `${t.name}-value`,
-    wikiLink: t.wiki_link,
-    certificateId: t.certificate_id,
-    consumers: consumers.get(t.id) ?? 0,
-    createdAt: t.created_at,
-    apiResourceId: api?.id ?? null,
-    apiPublished: api ? currentSnapshot(ctx, api.id, t.environment) !== null : false,
-    apiBlockers: topicApiBlockers(topicFacts(ctx.app.db, t)),
-    // Per row: one stage can be pointed at a real cluster while the other is still simulated.
-    simulated: kafkaSimulated(ctx.app, t.environment),
-  };
+/**
+ * Topics as the portal reads them — the rows, in camel case where the screens read them, and each
+ * one's API. Built for a whole list at once (review 2026-12-11 §K12): the API each topic is generated
+ * into comes from one query, not one per row, and each row's schema is parsed once and serialized
+ * once. The API's publication is still asked per topic that has an API, since it is the operation
+ * spine's own answer.
+ */
+function topicViews(ctx: Ctx, rows: readonly Topic[], names: Map<string, string>, consumers: Map<string, number>) {
+  const apis = new Map<string, string>();
+  for (const api of ctx.app.db
+    .query<{ id: string; application_id: string; name: string }, []>(
+      "SELECT id, application_id, kafka_topic AS name FROM resource WHERE kafka_topic IS NOT NULL AND lifecycle <> 'retired' ORDER BY created_at",
+    )
+    .all()) {
+    // The first by creation, as `topicApiOf` picks it for one topic.
+    const key = `${api.application_id}\u0000${api.name}`;
+    if (!apis.has(key)) apis.set(key, api.id);
+  }
+  return rows.map((t) => {
+    const apiId = apis.get(`${t.application_id}\u0000${t.name}`) ?? null;
+    const parsed = jsonOf(t.schema_json);
+    const schema = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+    return {
+      ...t,
+      applicationId: t.application_id,
+      applicationName: names.get(t.application_id) ?? t.application_id,
+      canEdit: can(ctx.user, t.application_id),
+      displayName: t.display_name || t.name,
+      version: topicVersion(t.name),
+      family: topicFamily(t.name),
+      replication: t.replication,
+      retentionDays: t.retention_days,
+      minInsyncReplicas: t.min_insync_replicas,
+      // The cap and its segment; `null` for a topic from before the rule, which keeps the broker's.
+      retentionBytes: t.retention_bytes,
+      segmentBytes: t.retention_bytes === null ? null : segmentBytesFor(t.retention_bytes),
+      schemaType: t.schema_type,
+      schema,
+      schemaDefinition: definitionOf(t, parsed),
+      schemaVersion: t.schema_version,
+      compatibility: t.compatibility,
+      // The registry's subject for a record's value — TopicNameStrategy, the one every client defaults to.
+      subject: `${t.name}-value`,
+      wikiLink: t.wiki_link,
+      certificateId: t.certificate_id,
+      consumers: consumers.get(t.id) ?? 0,
+      createdAt: t.created_at,
+      apiResourceId: apiId,
+      apiPublished: apiId ? currentSnapshot(ctx, apiId, t.environment) !== null : false,
+      // The same facts `topicFacts` gathers, from the schema already parsed above.
+      apiBlockers: topicApiBlockers({
+        state: t.state,
+        schemaType: t.schema_type,
+        schema,
+        certificateId: t.certificate_id,
+        certificateValid: certificateUsable(ctx.app.db, t.certificate_id, t),
+      }),
+      // Per row: one stage can be pointed at a real cluster while the other is still simulated.
+      simulated: kafkaSimulated(ctx.app, t.environment),
+    };
+  });
 }
 
 function topic(ctx: Ctx): Topic {
@@ -341,10 +381,11 @@ function companionsLeaving(
     ...(row.operation === "write" && !remaining.includes("write") ? ["delete"] : []),
   ];
   if (leaving.length === 0) return [];
+  // Only companions ride their parent: a DESCRIBE or DELETE asked for on its own is independent of it.
   return db
     .query<{ id: string; operation: string }, [string, string, string | null]>(
       `SELECT id, operation FROM kafka_access
-        WHERE topic_id=? AND application_id=? AND principal IS ? AND state IN ('activating','active')`,
+        WHERE topic_id=? AND application_id=? AND principal IS ? AND state IN ('activating','active') AND companion = 1`,
     )
     .all(row.topic_id, row.application_id, row.principal ?? null)
     .filter((r) => leaving.includes(r.operation))
@@ -397,23 +438,56 @@ function readHeaders(raw: unknown): Array<{ key: string; value: string }> {
 }
 
 export function registerKafkaRoutes(router: Router) {
+  /**
+   * The topics. `?name=` is one name's rows, every stage it is in, in full — the topic page asks for
+   * the one it shows and nothing else. `?summary=1` is only the navigation fields (the versions and
+   * stages a page offers), so a page never loads the estate's schemas to draw its sidebar (review
+   * 2026-12-11 §K12).
+   */
   router.add("GET", "/api/kafka/topics", READ, (ctx) => {
     const name = ctx.url.searchParams.get("name");
-    const all = name
-      ? ctx.app.db.query<Topic, [string]>("SELECT * FROM kafka_topic WHERE name = ? ORDER BY created_at").all(name)
-      : ctx.app.db.query<Topic, []>("SELECT * FROM kafka_topic ORDER BY name, created_at").all();
+    const summary = ctx.url.searchParams.get("summary") === "1";
+    const where = name ? "WHERE name = ?" : "";
+    const params: string[] = name ? [name] : [];
     const names = applicationNames(ctx);
-    const consumers = consumerCounts(ctx);
     // A row in a stage with no cluster was written before Kafka had its own stages; it names a topic
     // nobody can connect to, so it is not listed rather than drawn with no chevron to open it by.
     const stages = new Set(ctx.app.config.kafka.environments);
+    // Kafka's stages, not the API chain's: the list and the topic page draw one chevron per stage
+    // a cluster exists in (kafka-workspace, "Kafka has its own stages").
+    const chain = ctx.app.config.kafka.environments;
+    if (summary) {
+      const heads = ctx.app.db
+        .query<TopicHead, string[]>(
+          `SELECT id, name, environment, state, application_id, display_name FROM kafka_topic ${where} ORDER BY ${name ? "created_at" : "name, created_at"}`,
+        )
+        .all(...params);
+      return json({
+        simulated: kafkaAnySimulated(ctx.app),
+        chain,
+        items: heads
+          .filter((t) => stages.has(t.environment))
+          .map((t) => ({
+            id: t.id,
+            name: t.name,
+            environment: t.environment,
+            state: t.state,
+            applicationId: t.application_id,
+            applicationName: names.get(t.application_id) ?? t.application_id,
+            displayName: t.display_name || t.name,
+            family: topicFamily(t.name),
+            version: topicVersion(t.name),
+          })),
+      });
+    }
+    const all = ctx.app.db
+      .query<Topic, string[]>(`SELECT * FROM kafka_topic ${where} ORDER BY ${name ? "created_at" : "name, created_at"}`)
+      .all(...params);
     const rows = all.filter((t) => stages.has(t.environment));
     return json({
       simulated: kafkaAnySimulated(ctx.app),
-      // Kafka's stages, not the API chain's: the list and the topic page draw one chevron per stage
-      // a cluster exists in (kafka-workspace, "Kafka has its own stages").
-      chain: ctx.app.config.kafka.environments,
-      items: rows.map((t) => topicView(ctx, t, names, consumers)),
+      chain,
+      items: topicViews(ctx, rows, names, consumerCounts(ctx)),
     });
   });
 
@@ -534,8 +608,9 @@ export function registerKafkaRoutes(router: Router) {
     let name: string;
     let displayName: string;
     if (body.name !== undefined) {
-      // An explicit name is still accepted from an API client — a topic that already exists on a
-      // broker keeps the name it has — and held to the broker's pattern.
+      // An explicit name is still accepted from an API client and held to the broker's pattern. A name
+      // the broker already holds, which this topic did not create, is refused by the outbox rather than
+      // adopted (kafka-workspace, "A topic is created by an API client with its own name"; §K1).
       name = body.name;
       if (!TOPIC_NAME_PATTERN.test(name))
         throw badRequest("topic name: 2–101 letters, numbers, dots, underscores or hyphens");
@@ -567,6 +642,9 @@ export function registerKafkaRoutes(router: Router) {
       retentionBytesOf(body.retentionBytes) ?? Math.min(size.retentionBytes, retentionLimitBytes(partitions, replication));
     const shape: TopicShape = { partitions, replication, retentionBytes, minInsyncReplicas: minInsync };
     await assertSize(ctx, environment, shape, footprintBytes(retentionBytes, partitions, replication));
+    // The capacity read is an await: the caller may have lost this application while it waited, and
+    // the row below is written on the decision made before the wait (review 2026-12-11 §K3).
+    reauthorize(ctx);
     const wikiProblem = wikiLinkError(body.wikiLink);
     if (wikiProblem) throw badRequest(wikiProblem);
     const description = body.description ?? "";
@@ -755,6 +833,9 @@ export function registerKafkaRoutes(router: Router) {
        * compiler refuses leaves both as they were, rather than the topic saying one thing and its
        * API another. What the API cannot run without cannot be taken off while it exists.
        */
+      // The registry call above is an await, and what follows queues writes: the caller's authority is
+      // judged again first (review 2026-12-11 §K3).
+      reauthorize(ctx);
       const api = topicApiOf(ctx.app.db, t);
       let operation: unknown = null;
       if (api && currentSnapshot(ctx, api.id, t.environment)) {
@@ -798,6 +879,8 @@ export function registerKafkaRoutes(router: Router) {
         retentionDays !== t.retention_days ||
         retentionBytes !== t.retention_bytes ||
         minInsync !== t.min_insync_replicas;
+      // The API configure above awaited: judged again before the row is written (review 2026-12-11 §K3).
+      reauthorize(ctx);
       const { changes } = ctx.app.db.transaction(() => {
         const written = ctx.app.db.run(
         `UPDATE kafka_topic SET description=?,partitions=?,retention_days=?,min_insync_replicas=?,display_name=?,wiki_link=?,
@@ -883,6 +966,8 @@ export function registerKafkaRoutes(router: Router) {
       { partitions: t.partitions, replication: t.replication, retentionBytes, minInsyncReplicas: t.min_insync_replicas },
       footprintBytes(retentionBytes, t.partitions, t.replication),
     );
+    // Judged again after the capacity read's wait, before the row is written (review 2026-12-11 §K3).
+    reauthorize(ctx);
     // Re-read after the capacity read: the topic may have been deleted, or staged by another
     // request, while this one waited on ELK.
     const now = ctx.app.db
@@ -962,23 +1047,23 @@ export function registerKafkaRoutes(router: Router) {
   router.add("GET", "/api/kafka/access", READ, (ctx) => {
     const user = ctx.user;
     const topicId = ctx.url.searchParams.get("topicId");
-    const rows = ctx.app.db
-      .query<AccessRow & { topicName: string; publisher: string; environment: string }, []>(
-        `SELECT ka.*, kt.name AS topicName, kt.display_name AS topicDisplayName, kt.application_id AS publisher,
+    // One topic's grants are everybody's to read — who consumes a topic is what its page is for
+    // ("Other apps' subscriptions"), and reading is the one authorization rule's open half. They are
+    // selected in SQL, so the topic page loads its own grants and not the estate's (review 2026-12-11
+    // §K12). The estate-wide list stays the caller's own: it is the "subscribed" side of the Kafka list.
+    const sql = `SELECT ka.*, kt.name AS topicName, kt.display_name AS topicDisplayName, kt.application_id AS publisher,
                 kt.environment, a.name AS applicationName
            FROM kafka_access ka
            JOIN kafka_topic kt ON kt.id = ka.topic_id
            LEFT JOIN application a ON a.id = ka.application_id
-          ORDER BY ka.created_at DESC`,
-      )
-      .all();
+          ${topicId ? "WHERE ka.topic_id = ?" : ""}
+          ORDER BY ka.created_at DESC`;
+    type Joined = AccessRow & { topicName: string; publisher: string; environment: string; applicationName: string | null };
+    const rows = topicId ? ctx.app.db.query<Joined, [string]>(sql).all(topicId) : ctx.app.db.query<Joined, []>(sql).all();
     return json({
       simulated: kafkaAnySimulated(ctx.app),
       items: rows
-        // One topic's grants are everybody's to read — who consumes a topic is what its page is for
-        // ("Other apps' subscriptions"), and reading is the one authorization rule's open half. The
-        // estate-wide list stays the caller's own: it is the "subscribed" side of the Kafka list.
-        .filter((r) => (topicId ? r.topic_id === topicId : can(user, r.application_id) || can(user, r.publisher)))
+        .filter((r) => Boolean(topicId) || can(user, r.application_id) || can(user, r.publisher))
         .map((r) => ({
           ...r,
           topicId: r.topic_id,
@@ -986,6 +1071,9 @@ export function registerKafkaRoutes(router: Router) {
           authType: r.auth_type,
           groupId: r.group_id,
           requestId: r.request_id ?? r.id,
+          // A DESCRIBE or DELETE that came with its parent is shown folded under it, and is not revoked
+          // on its own; one asked for alone is an ordinary grant (kafka-workspace, "Companions follow their parent").
+          companion: r.companion === 1,
           createdAt: r.created_at,
         })),
     });
@@ -1054,6 +1142,16 @@ export function registerKafkaRoutes(router: Router) {
       ...(operations.includes("write") ? ["delete"] : []),
     ].filter((op) => !operations.includes(op) && !held.includes(op));
     operations.push(...companions);
+    // Whether a DESCRIBE or DELETE came with its parent in this request — DESCRIBE with a READ or WRITE,
+    // DELETE with a WRITE — and so goes with it. One asked for alone is not a companion: it is revoked
+    // on its own (review 2026-12-11 §K2; migration 29). Read over the final list, so a companion added
+    // above and one the client named both count.
+    const cameWithParent = (op: string) =>
+      op === "describe"
+        ? operations.includes("read") || operations.includes("write")
+        : op === "delete"
+          ? operations.includes("write")
+          : false;
     const application = ctx.app.db
       .query<{ name: string }, [string]>("SELECT name FROM application WHERE id = ?")
       .get(body.applicationId!);
@@ -1065,15 +1163,16 @@ export function registerKafkaRoutes(router: Router) {
       operation,
       state,
       groupId: operation === "read" ? groupIdFor(t.name, randomBytes(4).toString("hex")) : null,
+      companion: cameWithParent(operation) ? 1 : 0,
     }));
     const requestId = items[0]!.id;
     ctx.app.db.transaction(() => {
       const at = nowIso();
       for (const item of items) {
         ctx.app.db.run(
-          `INSERT INTO kafka_access(id,topic_id,application_id,purpose,state,requested_by,created_at,principal,auth_type,operation,group_id,request_id)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-          [item.id, t.id, body.applicationId!, purpose, state, u.id, at, principal, authType, item.operation, item.groupId, requestId],
+          `INSERT INTO kafka_access(id,topic_id,application_id,purpose,state,requested_by,created_at,principal,auth_type,operation,group_id,request_id,companion)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          [item.id, t.id, body.applicationId!, purpose, state, u.id, at, principal, authType, item.operation, item.groupId, requestId, item.companion],
         );
         if (own) emitIntegration(ctx.app, body.applicationId!, "kafka", "access.grant", item.id, {});
       }
@@ -1121,8 +1220,10 @@ export function registerKafkaRoutes(router: Router) {
           : row.state;
     // A companion rides its parent (kafka-workspace, "Companions follow their parent"): it is not
     // revoked on its own, because DESCRIBE alone is no access anybody asked for, and a producer
-    // without DELETE is still a producer.
-    if (state === "revoking" && COMPANIONS.includes(row.operation))
+    // without DELETE is still a producer. One asked for on its own is not a companion, and is revoked
+    // like any grant — a standalone DELETE left in force would also block its topic's deletion
+    // (review 2026-12-11 §K2; `formal/Formal/KafkaAcl.lean`, `revokeWithParent`).
+    if (state === "revoking" && row.companion === 1)
       throw conflict(
         `${row.operation.toUpperCase()} comes with READ or WRITE and goes with the last of them; revoke those instead`,
       );

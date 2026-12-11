@@ -345,6 +345,24 @@ dialects: an OpenAPI `$ref` and a WSDL's `message` and body `element` are the sa
 - AND the reason SHALL be that an open route is the one policy change whose blast radius is the
   whole internet, and the owner is exactly the person with a reason to want it
 
+#### Scenario: The requirement is judged, not the stored row
+
+- GIVEN a member who is not an administrator
+- WHEN a write would leave the API without a subscription key the gateway enforces — by listing the
+  key in `disabled`, by deleting its unit, or by a save that drops it — whether the write is a whole
+  document, a single unit, a disabling or a deletion
+- THEN it SHALL be refused with the same sentence, on every one of those paths
+- AND the requirement SHALL be the one the gateway will enforce, which is the document with the
+  `disabled` units subtracted and the environment's global units merged under the API's own
+- AND the reason SHALL be that a stored key switched off by `disabled` is still stored, so judging the
+  row would let an owner open a route the row still says is protected (review 2026-12-11 §P2)
+
+#### Scenario: An administrator changes the requirement
+
+- GIVEN an administrator
+- WHEN the same write is made
+- THEN it SHALL be accepted, and the requirement SHALL then be the one the administrator wrote
+
 #### Scenario: A non-administrator saves something unrelated
 
 - GIVEN a member saving a description, a backend or a gateway selection

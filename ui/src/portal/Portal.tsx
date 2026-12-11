@@ -16,13 +16,15 @@ import {
   useTicker,
   whenLeaving,
 } from "../components";
-import { addressOf, matchRoute, navigation, parentOf, switchApplication, type RouteDef } from "../lib/routes";
+import { addressOf, matchRoute, navigation, onKafkaStages, parentOf, publishAddress, switchApplication, type RouteDef } from "../lib/routes";
 import { screenFor } from "../screens";
 import * as I from "./icons";
 import { NotificationsBell } from "./notifications";
 import { ApplicationPicker } from "./components/ApplicationPicker";
 import { ChangeLog } from "./components/ChangeLog";
 import { portalVersion } from "../lib/changelog";
+import { clearPlaygroundHistory } from "../lib/kafka";
+import { define } from "../lib/glossary";
 
 /**
  * The frame around every screen, and nothing else.
@@ -33,6 +35,18 @@ import { portalVersion } from "../lib/changelog";
  * disagree — and did. What is left here is the chrome: which application, which environment, what
  * is in flight, what changed since you were last here, and where the one screen goes.
  */
+/**
+ * Why a stage on the switcher is greyed, by what is on screen. A topic is staged and a resource
+ * promoted; a topic's HTTP proxy is neither — each stage's is created on that stage's topic — and
+ * it was told to "promote it there from the stage before" (ui-review, Kafka proxy).
+ */
+export function stageAbsentReason(routeId: string, environment: string): string {
+  const stage = envLabel(environment);
+  if (routeId === "kafka-topic") return `Not in ${stage} yet — stage it there from the stage before.`;
+  if (routeId === "kafka-proxy-edit") return `Not in ${stage} — create it on the topic's ${stage} stage.`;
+  return `Not in ${stage} yet — promote it there from the stage before.`;
+}
+
 export function Portal({ session: s, path }: { session: Session; path: string }) {
   const match = matchRoute(path, s.applications);
   const { route, section, applicationId: named } = match;
@@ -72,11 +86,13 @@ export function Portal({ session: s, path }: { session: Session; path: string })
    * refreshes it, which is how a stage a promotion has just reached becomes selectable without a
    * reload. Every other screen answers `null`, and `null` means "offer the whole chain".
    */
-  const resourceId = route.id === "api" ? (match.params.resourceId ?? null) : null;
+  // A topic's HTTP proxy is a resource too, so its page asks the same question its workspace does.
+  const resourceId =
+    route.id === "api" || route.id === "kafka-proxy-edit" ? (match.params.resourceId ?? null) : null;
   // A topic is one row per stage under one name, so the stages it is in are the rows that exist
   // (kafka-workspace, "A topic is staged along the chain") — the same question, asked of the topic list.
   const topicName = route.id === "kafka-topic" ? (match.params.topic ?? null) : null;
-  const kafkaScreen = Boolean(topicName) || route.id === "kafka-proxy";
+  const kafkaScreen = onKafkaStages(route);
   const reachScope = resourceId ? `api:${resourceId}` : topicName ? `kafka:${topicName}` : "";
   const reach = useAsync(
     () =>
@@ -211,6 +227,8 @@ export function Portal({ session: s, path }: { session: Session; path: string })
             disabled={signout.busy}
             onClick={() =>
               void signout.run(async () => {
+                // The playground's request history is this user's, and goes with the session (review 2026-12-11 §W13).
+                clearPlaygroundHistory(localStorage);
                 const r = await api.post<{ endSessionUrl?: string }>("/api/auth/logout");
                 if (r.endSessionUrl) location.href = r.endSessionUrl;
                 else s.reload();
@@ -240,12 +258,16 @@ export function Portal({ session: s, path }: { session: Session; path: string })
               that says where this screen hangs. */}
           <span className="topbar-spacer" />
           <div className="native-actions">
-            <span
+            {/* The one place "simulated" is said for every screen (ui-review D5): the bell, Mail and
+                Approvals each said it again. A link, so a keyboard reaches the explanation its
+                tooltip held — the definition on How this works, from the glossary. */}
+            <Link
               className="chip neutral"
-              title="Kafka, SkoNET, email, the directory, FixMe and LeanIX are simulated in this deployment. What they return is recorded, and nothing outside the portal is changed."
+              to="/how#term-simulated"
+              ariaLabel={`External systems simulated. ${define("simulated")!.definition}`}
             >
               External systems simulated
-            </span>
+            </Link>
             {/* The version is a button because it answers a question: what changed since the last
                 time I was here. A chip that only states a number leaves that question unanswered
                 and the answer in a file nobody using the portal can open. */}
@@ -291,9 +313,9 @@ export function Portal({ session: s, path }: { session: Session; path: string })
                 </nav>
               )}
               <h1>{title}</h1>
-              {/* Every screen has a one-line purpose, and it comes from the same table as the
-                  title — so a screen cannot be added without one. */}
-              <p className="native-page-purpose">{route.purpose}</p>
+              {/* No purpose line. Every route still declares one, and How this works lists them;
+                  under the title it was the same sentence on every object of a route, and named
+                  the wrong kind on most of them (ui-review D1). */}
             </div>
             <div className="native-actions">
               {route.environmentScoped && (
@@ -319,30 +341,24 @@ export function Portal({ session: s, path }: { session: Session; path: string })
                       value: environment,
                       label: envLabel(environment),
                       disabled: absent,
-                      reason: absent
-                        ? topicName
-                          ? `Not in ${envLabel(environment)} yet — stage it there from the stage before.`
-                          : `Not in ${envLabel(environment)} yet — promote it there from the stage before.`
-                        : undefined,
+                      reason: absent ? stageAbsentReason(route.id, environment) : undefined,
                     };
                   })}
                 />
               )}
               <span className="page-actions-slot" ref={setActionsSlot} />{/* PageActions portal here */}
               {/* Not on the wizard itself: `/apis/new` is under the APIs section, and the button
-                  linked to the page it was drawn on. */}
-              {["apis", "mcp", "a2a", "dashboard"].includes(section) && route.id !== "api" && route.id !== "publish" && applicationId && (
+                  linked to the page it was drawn on. Not on the dashboard either, whose quick
+                  actions carry the predecessor's Publish (ui-review D6). */}
+              {["apis", "mcp", "a2a"].includes(section) && route.id !== "api" && route.id !== "publish" && applicationId && (
                 <Link
                   className="btn primary"
-                  to={
-                    `/${applicationId}/publish` +
-                    (section === "mcp" || section === "a2a" ? `?kind=${section}` : "")
-                  }
+                  to={publishAddress(applicationId, section)}
                 >
                   <I.Plus />
                   {/* The link already carries the section into the wizard as `?kind=`; saying
                       "Publish API" while doing so put the wrong noun on two of the three screens
-                      it appears on. The dashboard is the general case and keeps the general word. */}
+                      it appears on. */}
                   {section === "mcp"
                     ? "Publish MCP server"
                     : section === "a2a"
@@ -355,7 +371,7 @@ export function Portal({ session: s, path }: { session: Session; path: string })
           {/* Where the read of which stages this API is in failed. It degrades to the safe answer —
               every stage offered — so this is a line, not a banner. */}
           {reach.error && (
-            <p className="hint">Every stage is offered: which ones this {topicName ? "topic" : "API"} is in could not be read — {reach.error}</p>
+            <p className="hint">Every stage is offered: which ones this is in could not be read — {reach.error}</p>
           )}
           <Notice kind="error">{operations.error}</Notice>
           {/* Screens written before this shell bring no table styling of their own; `.native-legacy`

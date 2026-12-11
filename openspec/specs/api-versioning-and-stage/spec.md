@@ -64,7 +64,8 @@ an order. See *Release States* in `openspec/project.md`.
 - THEN the published path SHALL be re-derived from the API's catalog location and that identifier,
   and shown **read-only**
 - AND it SHALL NOT be an editable field, because a path somebody may type freely is a path that
-  can contradict the catalog it is derived from — the same rule the workspace's Public path obeys
+  can contradict the catalog it is derived from — the same rule that keeps the public path out of
+  the workspace's editable fields
 - AND it SHALL still be shown rather than dropped, because the dialog promises that the current
   version keeps serving on its own path and this is the claim that makes that checkable
 
@@ -231,11 +232,23 @@ and the promotion preview all compute it with one function (`mergePromotedPolicy
 - WHEN the plan is computed
 - THEN an `invalid-merge` blocker SHALL be produced, quoting the validation errors
 
+#### Scenario: The plan judges the document the gateway will be given
+
+- GIVEN a carried unit that is valid only with a unit the destination stage supplies globally — a
+  rate limit counted by a subscription key the environment's global policy attaches
+- WHEN the plan is computed
+- THEN the merged document SHALL be the destination's effective document: its global units under the
+  carried ones, with the platform's units laid over them, as a configuration build assembles it
+- AND the plan SHALL NOT be blocked for a rule the gateway will satisfy from the global tier
+- AND the reason SHALL be that a plan which judged only the rows refused a release the gateway would
+  serve, and the refusal named nothing the publisher could change (review 2026-12-11 §P3)
+
 #### Scenario: The merged document has no authentication
 
-- GIVEN a merged document with no `auth.subscriptionKey`
+- GIVEN a merged document with no `auth.subscriptionKey` in its effective form
 - WHEN the plan is computed
 - THEN a warning SHALL say this route is open to anyone who can reach the gateway
+- AND a key the destination supplies globally SHALL count as present, so no warning is raised for it
 - AND it SHALL be a warning, not a blocker, because an intentionally public route is a real case
 
 ### Requirement: Confirm a promotion against the plan that was shown

@@ -962,6 +962,7 @@ export interface Dashboard {
     traffic: DashboardTraffic;
     topApis: Array<{
       resourceId: string;
+      kind?: string | null;
       name: string;
       requests: number;
       ok: number;

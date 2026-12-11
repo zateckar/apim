@@ -31,9 +31,15 @@ response says which. Trying a grant is `kafka-playground`'s; producing to a topi
 
 - GIVEN a request carrying an explicit `name`
 - WHEN it is validated
-- THEN the name SHALL be accepted when it matches the pattern above, because a topic that already
-  exists on a broker keeps the name it has
+- THEN the name SHALL be accepted when it matches the pattern above
 - AND its display name SHALL default to the name
+- AND a name the broker already holds that this portal did not create SHALL NOT be adopted: the row
+  stays `provisioning`, its event retries with the refusal as its error, and the broker's topic and
+  its ACLs SHALL be left as they are; the owner ends it by deleting the row, which deletes nothing on
+  the broker (review 2026-12-11 §K1)
+- AND adopting an existing broker topic is an administrator's decision that the portal does not take;
+  it SHALL be refused, not done on a retry — the only topic the portal adopts is one its own earlier
+  create sent (`broker_claim`, migration 29)
 
 #### Scenario: A name is taken
 
@@ -58,8 +64,10 @@ response says which. Trying a grant is `kafka-playground`'s; producing to a topi
 - AND `KAFKA_ENVIRONMENTS`, when set, SHALL name stages of the chain once each in the chain's order,
   refused at boot otherwise, because staging walks it and a list out of order would stage a topic
   out of PROD; unset on a chain with neither TEST nor PROD it SHALL be the whole chain
-- AND `/api/meta` SHALL carry them as `kafkaChain`, and every Kafka screen SHALL draw its stages
-  from it rather than from the chain
+- AND `/api/meta` SHALL carry them as `kafkaChain`, and every Kafka screen — the topics, a topic,
+  the REST proxy list and a proxy's own page — SHALL draw its stages from it rather than from the
+  chain, decided by one predicate over the route table (`onKafkaStages`) so a new Kafka screen
+  cannot be left offering DEV
 - AND a topic row in a stage outside them — written before Kafka had its own stages — SHALL NOT be
   listed, and SHALL NOT be staged
 
@@ -160,15 +168,23 @@ infra group; a bigger topic is an exception the infra group makes on the cluster
   (the `kafka.partition` metrics), the port ignored — in ELK (index `KAFKA_CAPACITY_INDEX`, default
   `metrics-*`)
 - AND the free space SHALL be the newest `system.filesystem` reading of that host's filesystem holding
-  the broker's `log.dirs` (the longest mount point that holds it), summed over the brokers; a reading
-  without `available` SHALL count `total − used.bytes`
+  each of the broker's log directories — `log.dirs` (or `log.dir` where that is what the broker has),
+  each the longest mount point that holds it — summed over the brokers; a reading without `available`
+  SHALL count `total − used.bytes`
+- AND a broker whose log directories cannot be read — neither `log.dirs` nor `log.dir` has a value —
+  SHALL make the reading unavailable; no directory SHALL be assumed (in particular not `/`), because
+  that would measure a disk the broker may not write to (review 2026-12-11 §K9)
 - AND a change needing more than that SHALL be refused with `400` and `code: "kafka-capacity"`
-- AND while the free space cannot be read — the logs provider is not ELK, ELK fails or takes over
-  five seconds, a broker has no metrics host or two brokers share one, a broker has no reading, one
-  with neither available nor used space, or one older than thirty minutes — only size S SHALL be
-  allowed: at most 8 partitions and replication 2
+- AND while the free space cannot be read — the logs provider is not ELK, the whole check takes longer
+  than five seconds (one deadline, shared by every broker and every query in it, not five per call),
+  a broker's log directories cannot be read, a broker has no metrics host or two brokers share one, a
+  broker has no reading, one with neither available nor used space, or one older than thirty minutes —
+  only size S SHALL be allowed: at most 8 partitions and replication 2
 - AND an available reading SHALL be kept five minutes per stage and an unavailable one not at all
 - AND a simulated stage has no disks: only the budget SHALL apply there
+- AND the caller's authority SHALL be judged again once the gate has answered, before the row is
+  written: a membership lost while the request waited on the gate SHALL refuse the create, stage or
+  edit it was making, with nothing written (review 2026-12-11 §K3)
 
 #### Scenario: The wizard and the topic's page say it first
 
@@ -344,6 +360,12 @@ predecessor portal relies on it to.
 - AND a stage the topic is not in SHALL say where it is, with a control to open it there
 - AND anybody who is not a member of the owning application SHALL see everything read-only, with a
   sentence naming the owner
+- AND the page SHALL load what it shows and no more (review 2026-12-11 §K12): the topic's rows in each
+  stage by name (`GET /api/kafka/topics?name=`, in full), its grants by the topic's id for any reader
+  (`GET /api/kafka/access?topicId=`, selected in the database), and the versions the head offers from
+  the light list (`GET /api/kafka/topics?summary=1`, which carries no schema and no API) — so a reader
+  of another application's topic sees all of its subscriptions, and opening one topic does not load
+  the estate's schemas or its whole access list
 
 #### Scenario: The Schema & Properties tab
 
@@ -415,7 +437,8 @@ predecessor portal relies on it to.
 - GIVEN a grant
 - WHEN `DELETE /api/kafka/access/:id` is called by either side
 - THEN a pending request SHALL be cancelled whole, every operation asked for with it
-- AND a granted READ or WRITE SHALL be revoked on its own, so a consumer can drop WRITE and keep READ
+- AND a granted operation that is not a companion SHALL be revoked on its own, so a consumer can drop
+  WRITE and keep READ, or drop a DELETE asked for alone (review 2026-12-11 §K2)
 - AND in the portal it SHALL sit behind the typed confirmation, and a request pending on the owner's
   topic SHALL link to Approvals instead
 
@@ -431,15 +454,29 @@ predecessor portal relies on it to.
 
 #### Scenario: Companions follow their parent
 
-- GIVEN a principal's DESCRIBE and DELETE grants on a topic — the companions that come with READ and
-  WRITE
+- GIVEN a principal's DESCRIBE and DELETE grants on a topic that came with its READ or WRITE — a
+  companion is a DESCRIBE written with a READ or WRITE in its request, or a DELETE written with a WRITE
+  in its request, whether the server added it or the client named it
 - WHEN the principal's last live (`pending`, `activating` or `active`) READ or WRITE of that
   application on the topic is revoked
 - THEN its DESCRIBE SHALL be revoked in the same transaction; and with its last WRITE, its DELETE
 - AND a companion SHALL NOT be revoked on its own: `DELETE /api/kafka/access/:id` on an active
-  DESCRIBE or DELETE SHALL answer `409` naming the parent to revoke instead
+  DESCRIBE or DELETE that is a companion SHALL answer `409` naming the parent to revoke instead
 - AND the reason SHALL be the predecessor's: DESCRIBE alone is access nobody asked for, and left
   behind it would outlive every grant it came with
+
+#### Scenario: A DESCRIBE or DELETE asked for on its own
+
+- GIVEN a request naming DELETE, or DESCRIBE, with no READ or WRITE that it comes with
+- WHEN it is granted
+- THEN that grant SHALL be an ordinary grant, not a companion: it SHALL be listed with its own state
+  and revoked on its own by `DELETE /api/kafka/access/:id`, which SHALL answer `200`
+- AND it SHALL NOT be revoked when the principal's READ or WRITE is revoked, because nothing it came
+  with has gone
+- AND while it is granted it SHALL block the topic's deletion, as any grant does, until it is revoked
+  (review 2026-12-11 §K2: a standalone DELETE was once neither revocable nor released)
+- AND the flag SHALL be recorded with the grant when it is written, and rows written before the flag
+  were given it by the same rule, applied to the request they were asked for in (migration 29)
 
 #### Scenario: A grant written before principals existed
 
@@ -459,8 +496,9 @@ predecessor portal relies on it to.
 - AND it SHALL list them in three sections: Read (principal, consumer group with a copy control,
   authentication, state), Write (principal, authentication, state), and Delete / Describe — one
   row per principal with its companion permissions and no state or action of its own, because a
-  companion goes with its parent — the last saying, when empty, that they come with Read and Write
-  and go with the last of them
+  companion goes with its parent — and, beside them, each DESCRIBE or DELETE asked for on its own as
+  a grant with its state and its revoke action (review 2026-12-11 §K2); the section says, when empty,
+  that companions come with Read and Write and go with the last of them
 - AND an *Other apps' subscriptions* section SHALL list every other application's grants on the
   topic in the same three sections with an Application column, to anybody — one topic's grants are
   everybody's to read (`GET /api/kafka/access?topicId=`); the estate-wide list stays the caller's own
@@ -507,7 +545,8 @@ predecessor portal relies on it to.
 - WHEN it is deleted
 - THEN that stage's row SHALL be marked deleted rather than removed, and the deletion SHALL be audited
 - AND a `topic.delete` event SHALL be queued in the same transaction, so a real broker drops the
-  topic and the ACLs left on it
+  topic and the ACLs left on it — the portal's own topic only; a name the broker held before the
+  portal's create is not the portal's to drop (see "The broker is real where a stage names one")
 - AND the control SHALL sit behind the typed confirmation and name the stage
 
 ### Requirement: The broker is real where a stage names one
@@ -519,16 +558,32 @@ predecessor portal relies on it to.
 - WHEN that stage's Kafka events are delivered
 - THEN they SHALL be delivered to the broker through the Confluent REST Proxy's v3 API by
   `control-plane/src/kafka-broker.ts`, and the simulated integration SHALL leave them alone
-- AND `topic.create` SHALL create the topic with its partitions, its replication — capped at the
-  broker's broker count, the asked figure kept in the event's result — and its retention, retention
-  size, segment size and min.insync.replicas, a topic that already exists being configured instead;
-  register its schema where the stage has a registry ("A topic's schema is registered where the stage
-  has a registry"); then write `UPDATE kafka_topic SET state='ready' WHERE id=? AND state='provisioning'`
+- AND `topic.create` SHALL write the row's `broker_claim` to `sent` before it sends the create, so a
+  retry knows an earlier create of this topic may have reached the broker (`kafka_topic.broker_claim`,
+  migration 29: 0 none sent, 1 sent, 2 ours, 3 refused)
+- AND it SHALL create the topic with its partitions, its replication — capped at the broker's broker
+  count, the asked figure kept in the event's result — and its retention, retention size, segment size
+  and min.insync.replicas
+- AND a topic that already exists on the broker SHALL be configured instead ONLY when `broker_claim`
+  was `sent` before this attempt, that is when this topic's own earlier create was sent — a create whose
+  answer was lost is finished that way (review 2026-12-11 §K1)
+- AND a topic that already exists when no earlier create of this topic was sent SHALL NOT be adopted:
+  the row's `broker_claim` SHALL become `refused` (3), the event SHALL retry with the refusal as its
+  error, and every later attempt SHALL fail with that refusal without calling the broker
+- AND a refused row SHALL leave the broker alone, and SHALL stay `provisioning` until its owner deletes
+  it (`topic.delete` then does nothing on the broker)
+- AND if the owner deleted the row while the create was in flight, the topic the create made or
+  finished SHALL be deleted again at once, so nothing is left with no row to remove it
+- AND `topic.create` SHALL register its schema where the stage has a registry ("A topic's schema is
+  registered where the stage has a registry"); then write `UPDATE kafka_topic SET state='ready', broker_claim=2 WHERE id=? AND state='provisioning'`
+  (`formal/Formal/KafkaClaim.lean`: a ready topic is one this portal created)
 - AND `topic.configure` SHALL set the retention size before it raises partitions (never lowering
   them), and set or delete retention and min.insync.replicas
 - AND `topic.delete` SHALL delete the topic, a topic already gone being success, and then every ACL
-  left on it and on its grants' consumer groups, whoever holds it — Kafka keeps a deleted topic's
-  ACLs, and the next topic of that name would inherit them
+  left on it and on its grants' consumer groups, and the subject in the registry, ONLY when the row's
+  `broker_claim` is `ours` — Kafka keeps a deleted topic's ACLs, and the next topic of that name would
+  inherit them. A row whose claim is `none`, `sent` or `refused` SHALL leave the broker's topic, its
+  ACLs and its subject untouched, because that name may be someone else's (review 2026-12-11 §K1)
 - AND `access.grant` SHALL create, per grant, `User:<principal>` ALLOW on the topic for its operation,
   for a READ also READ on its consumer group, and DESCRIBE on the cluster (`kafka-cluster`) — which
   SHALL never be revoked, because it is read-only metadata shared by every grant the principal holds

@@ -240,7 +240,9 @@ whole list (dashboard-health, "Serve per-API health for one application's list")
 - AND the reason SHALL be that the row of environments answers "how far along the chain has this
   got"; in the order the rows happen to come back it read `dev · prod · test` and left the reader
   to work out that the middle pill is the last stage
-- AND the same ordering SHALL apply to the environment facets, which already used it
+- AND the same ordering SHALL apply to the environment facets, which already used it, and to the
+  listing's own endpoints in *Where it is live*, which came back in the order the routes were
+  written and read DEV · PROD · TEST
 
 ### Requirement: Group the catalogue by domain
 
@@ -296,7 +298,8 @@ whole list (dashboard-health, "Serve per-API health for one application's list")
 - WHEN a result is rendered
 - THEN the result SHALL present its name, kind, version, publisher, short summary and live environments
   in one compact row
-- AND it SHALL identify whether the resource is available to subscribe to or already subscribed
+- AND it SHALL identify a resource already subscribed, or one not yet in a product, so whatever is
+  unmarked is available to subscribe to
 - AND it SHALL offer one clear action to open the read-only listing, where the full contract and
   subscription action live
 - AND the default browse view SHALL keep the domain grouping while a search, filter or explicit sort
@@ -305,8 +308,12 @@ whole list (dashboard-health, "Serve per-API health for one application's list")
   search and kind controls remain easy to find
 - AND type and environment SHALL each be one segmented control with an "All" choice, and the
   environments SHALL be written `DEV`, `TEST`, `PROD`
-- AND a card SHALL say "Subscribed", "Available to subscribe" or "Not in a product" as a status
-  chip, and a card only its owners can see SHALL say "Not published" the same way
+- AND a card SHALL say "Subscribed" or "Not in a product" as a status chip, and nothing for the
+  ordinary case — in a product, not yet subscribed — because a chip on nearly every card tells the
+  reader nothing; a card only its owners can see SHALL say "Not published" the same way
+- AND the title SHALL be the one link to the listing, with no second "View" control to the same
+  address; a card with no summary SHALL omit the line rather than say "No summary provided", and a
+  card SHALL show the publisher's icon only when it has one
 
 #### Scenario: The result set is very large
 

@@ -20,6 +20,7 @@ import {
 } from "../components";
 import { blockedBecause, first, permit } from "../lib/capabilities";
 import { subscriptionChip } from "../lib/status";
+import { resourceAddress } from "../lib/routes";
 
 /**
  * My products (plan §9.7).
@@ -60,8 +61,8 @@ function MemberPicker({
     return (
       <EmptyState
         title="Nothing to bundle yet"
-        detail="This application publishes nothing yet. A product bundles the APIs it publishes."
-        action={<Link className="btn sm" to="/publish">Publish an API</Link>}
+        detail="This application publishes nothing yet. A product bundles what it publishes."
+        action={<Link className="btn sm" to="/publish">Publish something</Link>}
       />
     );
   }
@@ -119,7 +120,11 @@ export function ProductsView({ session }: { session: Session }) {
     <>
       <div className="page-toolbar">
         <span className="muted">{shown.length} {shown.length === 1 ? "product" : "products"}</span>
-        <button className={creating ? "btn" : "btn primary"} onClick={() => setCreating(!creating)}>{creating ? "Cancel" : "+ Create a product"}</button>
+        {/* Not while the list is empty: the empty state's "Create the first one" is the same act
+            (ui-review D6). */}
+        {(shown.length > 0 || creating) && (
+          <button className={creating ? "btn" : "btn primary"} onClick={() => setCreating(!creating)}>{creating ? "Cancel" : "+ Create a product"}</button>
+        )}
       </div>
       {creating && <div id="new-product">
         <NewProduct
@@ -134,24 +139,15 @@ export function ProductsView({ session }: { session: Session }) {
           Subscriber counts are unavailable ({subscriptions.error}); the products below are correct.
         </Notice>
       )}
-      {/* Once, above the products, rather than under every subscriber table: it is one rule about
-          what publishing a product entitles you to, and repeating it per product made a screen of
-          six products a screen of six copies of the same paragraph. */}
-      {(subscriptions.data?.items ?? []).some((row) =>
-        shown.some((product) => product.id === row.productId),
-      ) && (
-        <p className="muted small">
-          You can withdraw anybody's access to these products. Their keys stay theirs: you cannot see
-          or replace them.
-        </p>
-      )}
+      {/* No paragraph on what a publisher may do to a subscription: the subscription's own page says
+          it beside Revoke, where it is acted on (ui-review D5). */}
       {shown.length === 0 ? (
         <EmptyState
           title="No products yet"
-          detail="Until an API is in a product, nobody can subscribe to it — a subscription is to a product, never to an API directly."
+          detail="Until something is in a product, nobody can subscribe to it — a subscription is to a product, never to what is in it directly."
           action={
             <button
-              className="btn sm"
+              className="btn primary sm"
               onClick={() => { setCreating(true); requestAnimationFrame(() => document.getElementById("new-product-name")?.focus()); }}
             >
               Create the first one
@@ -181,7 +177,8 @@ export function ProductsView({ session }: { session: Session }) {
   );
 }
 
-function ProductCard({
+/** Exported for `ui/test/render.test.tsx`, which renders it without a control plane. */
+export function ProductCard({
   product,
   resources,
   subscriptions,
@@ -224,23 +221,25 @@ function ProductCard({
       <Notice kind="ok">{action.message}</Notice>
 
       <p className="product-members">
-        {product.members.length === 0 ? "No APIs in this product." : product.members.map((member) => {
+        {product.members.length === 0 ? "Nothing in this product yet." : product.members.map((member) => {
           const resource = resources.find((row) => row.id === member.id);
-          return <Link key={member.id} to={`/apis/${member.id}`}>{resource?.name ?? member.id}{resource?.apiVersion ? ` · ${resource.apiVersion}` : ""}</Link>;
+          // Under the listing of its kind: a product bundles A2A agents and MCP servers too, and a
+          // bare `/apis/` link opened an agent under APIs.
+          return <Link key={member.id} to={resourceAddress({ id: member.id, kind: resource?.kind }, product.applicationId)}>{resource?.name ?? member.id}{resource?.apiVersion ? ` · ${resource.apiVersion}` : ""}</Link>;
         })}
       </p>
       <details className="product-editor">
-        <summary>Edit APIs in this product{dirty ? " · Unsaved changes" : ""}</summary>
+        <summary>Edit what is in this product{dirty ? " · Unsaved changes" : ""}</summary>
         <MemberPicker
           id={`members-${product.id}`}
-          label="APIs in this product"
+          label="In this product"
           resources={resources}
           selected={members}
           disabled={!canEdit.enabled}
           onChange={setMembers}
         />
         <p className="muted small">
-          Removing an API stops every subscriber from calling it at the next gateway poll.
+          Removing one stops every subscriber from calling it at the next gateway poll.
         </p>
         <Action
           permission={canEdit}
@@ -254,7 +253,7 @@ function ProductCard({
             if (ok) onChanged();
           }}
         >
-          Save APIs
+          Save the contents
         </Action>
       </details>
 
@@ -262,7 +261,7 @@ function ProductCard({
       {!subscriptionsKnown ? <p className="muted">Subscriptions have not been loaded.</p> : subscriptions.length === 0 ? (
         <p className="muted small">
           Nobody yet. It appears in the <Link to="/catalog">Catalog</Link> for anybody allowed to see
-          its APIs.
+          what is in it.
         </p>
       ) : (
         <>
@@ -303,7 +302,7 @@ function ProductCard({
       <DangerZone
         what={`Delete ${product.name}`}
         name={product.name}
-        consequence="It disappears from the catalogue. The APIs in it are not affected."
+        consequence="It disappears from the catalogue. What is in it is not affected."
         permission={canDelete}
         busy={removal.busy}
         error={removal.error}
@@ -335,7 +334,7 @@ function NewProduct({
   return (
     <Panel
       title="Create a product"
-      hint="Bundle the APIs a consumer would want together. One subscription, one key, every API in it."
+      hint="Bundle what a consumer would want together. One subscription, one key, everything in it."
     >
       <Notice kind="error">{action.error}</Notice>
       <TextField
@@ -348,7 +347,7 @@ function NewProduct({
       />
       <MemberPicker
         id="new-product-members"
-        label="APIs to include"
+        label="What to include"
         resources={resources}
         selected={selected}
         onChange={setSelected}

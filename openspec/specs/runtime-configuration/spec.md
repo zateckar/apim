@@ -304,6 +304,71 @@ a signal to PID 1 when no handler is installed for it, so a plane without one is
 - AND the reason SHALL be that an interval's worth of counters is the RPO a crash costs, and a
   stop somebody asked for should not also pay it
 
+### Requirement: The key-encryption key belongs to one database
+
+The control plane SHALL refuse to start with a key that does not belong to the database it opens, and
+SHALL generate a key only for an empty installation.
+
+#### Scenario: Encrypted contents and no key file
+
+- GIVEN a database holding encrypted contents (a subscription key, a certificate's private key, a
+  refresh token or an application credential) and a `KEK_PATH` with no file
+- WHEN the control plane starts
+- THEN it SHALL refuse to start, naming the file, and SHALL NOT generate a key
+- AND the reason SHALL be that a generated key cannot open those contents, and that before this rule
+  `/readyz` answered `200` while every gateway poll that needed a subscription key failed (review
+  2026-12-11 §R1)
+
+#### Scenario: A key that does not open the database
+
+- GIVEN a key file that does not decrypt the database's verifier
+- WHEN the control plane starts
+- THEN it SHALL refuse to start, naming the file
+
+#### Scenario: An empty installation
+
+- GIVEN an empty database and no key file
+- WHEN the control plane starts
+- THEN it SHALL generate a key and write a verifier under it, so every later start can check the key
+
+#### Scenario: An installation that predates the verifier
+
+- GIVEN a database with encrypted contents and no verifier
+- WHEN the control plane starts with a key file
+- THEN the key SHALL be accepted, and a verifier written, only if it opens one of those contents
+- AND a key that opens none of them SHALL be refused, because a verifier written under it would accept
+  the wrong key from then on
+
+### Requirement: A backup is taken consistently and checked against its key
+
+The backup of a running database SHALL be a consistent copy, and SHALL be verified under the key that
+goes with it before it is reported as a backup.
+
+#### Scenario: A backup while the portal is serving
+
+- GIVEN a database in WAL mode with the portal running
+- WHEN the backup script runs
+- THEN the copy SHALL be written with `VACUUM INTO`, so it is one point in time and a single file
+- AND the copy's verifier SHALL be opened under the key file given, read-only
+- AND a copy the key does not open SHALL be removed and the script SHALL fail
+- AND the key SHALL NOT be written by the script, and the operator SHALL keep it apart from the copy
+- AND the reason SHALL be that a file copy of the live database can miss committed pages in its
+  write-ahead log, and a backup that cannot be restored is found out at restore time otherwise
+
+### Requirement: Publish the ports on loopback unless told otherwise
+
+The Compose files SHALL publish the portal and the gateway on the loopback interface by default.
+
+#### Scenario: A deployment is brought up with no BIND_ADDRESS
+
+- GIVEN either Compose file and no `BIND_ADDRESS`
+- WHEN its services start
+- THEN the published port SHALL be bound to `127.0.0.1`
+- AND reaching it from another host SHALL require `BIND_ADDRESS` to name an interface, which is the
+  operator's decision to make
+- AND the reason SHALL be that the intended public path is the TLS ingress in front, and a published
+  port on every interface is a path around it (review 2026-12-11 §R2)
+
 ### Requirement: Serve the portal and the API from one process
 
 The control plane SHALL serve the built SPA alongside `/api/**`.

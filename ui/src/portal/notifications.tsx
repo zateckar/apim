@@ -261,11 +261,9 @@ export function NotificationsBell({
                 took the request to land told somebody with mail that they had none. */}
             {!feed.data && !feed.error && <Skeleton rows={3} />}
             {feed.data && items.length === 0 && (
-              <EmptyState
-                title="Nothing yet"
-                detail="Access requests, decisions and finished deployments arrive here."
-                action={<Link className="btn sm" to={`/${applicationId}/mail`}>Open Mail</Link>}
-              />
+              // A sentence, not an empty state whose action was a second link to Mail beside the
+              // footer's (ui-review D6).
+              <p className="muted notif-none">Nothing yet. Access requests, decisions and finished deployments arrive here.</p>
             )}
             {items.map((item) => (
               // A button rather than a link even when there is somewhere to go: pressing it marks the
@@ -301,7 +299,7 @@ export function NotificationsBell({
             ))}
           </div>
           <div className="notif-head">
-            <span className="muted">Delivery is simulated.</span>
+            <span />
             <Link className="btn sm" to={`/${applicationId}/mail`}>
               Open mailbox
             </Link>
@@ -328,7 +326,8 @@ export function Mailbox({ session: s, tick }: { session: Session; tick: number }
       className="mailbox-page"
       // The count, not "Mail for <application>": the picker and the page head already name both.
       title={feed.data ? `${unread} unread` : "Messages"}
-      hint="Simulated delivery: 'Sent' means handed to the simulated mail transport. No real email goes out of the portal."
+      // "Simulated" is the topbar's to say (ui-review D5); what "Sent" means is this screen's.
+      hint="'Sent' means handed to the mail transport."
       actions={
         <button
           className="btn sm"

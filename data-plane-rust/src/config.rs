@@ -21,7 +21,7 @@ use crate::{
     snapshot_cache::{ARTIFACT_LIMIT, Assets, Saved, SnapshotCache},
     streaming::StreamRule,
     subscription_limits::{
-        Counters, Limit as SubscriberLimit, Limits as SubscriberLimits, WireQuota,
+        Counters, Limit as SubscriberLimit, Limits as SubscriberLimits, QuotaReports, WireQuota,
     },
     telemetry::Telemetry,
     transform::SoapTransform,
@@ -61,6 +61,10 @@ struct Envelope<'a> {
     delta: Option<&'a RawValue>,
     #[serde(default)]
     quota_aggregates: Vec<WireQuota>,
+    /// The sequence of the quota report this answer applied, or had applied before. Absent from a
+    /// control plane that predates sequences, which counts every report it is sent.
+    #[serde(default)]
+    quota_ack: Option<u64>,
     #[serde(default)]
     accepted_windows: Vec<String>,
 }
@@ -2243,20 +2247,6 @@ fn asset_refusal(error: ControlError) -> ControlError {
     }
 }
 
-// The control plane refused the poll before applying it: revoked, or an HTTP error status. A
-// timeout or a dropped connection is not one of these, because the deltas may already be applied.
-fn refused_before_apply(error: &ControlError) -> bool {
-    match error {
-        ControlError::Revoked | ControlError::Skew(_) => true,
-        ControlError::Resync(_) => false,
-        ControlError::Retry(reason) => reason
-            .split(' ')
-            .next()
-            .and_then(|code| code.parse::<u16>().ok())
-            .is_some_and(|code| (400..600).contains(&code)),
-    }
-}
-
 /// What the control loop has learned, read by `/healthz` on the request side. The gateway keeps
 /// these facts on its config client (`lastPollAt`, `lastError`, `activationBlocked`,
 /// `decommissioned`), and the split is the same one: a control plane that cannot be reached is an
@@ -2388,6 +2378,8 @@ pub struct Control {
     breakers: HashMap<(String, Uri), Arc<Breaker>>,
     client_certificates_configured: bool,
     counters: Arc<Counters>,
+    /// The quota report outstanding at the control plane, sent again until it is acknowledged.
+    quota_reports: QuotaReports,
     cache: Option<SnapshotCache>,
     telemetry: Option<(Arc<Telemetry>, Arc<Warnings>)>,
     report_bytes: usize,
@@ -2436,6 +2428,7 @@ impl Control {
             breakers: HashMap::new(),
             client_certificates_configured: false,
             counters: Arc::default(),
+            quota_reports: QuotaReports::default(),
             cache: None,
             telemetry: None,
             report_bytes: DEFAULT_REPORT_BYTES,
@@ -2714,10 +2707,12 @@ impl Control {
             "startedAt":self.started_at, "requestsTotal":requests_total, "activationBlocked":blocked,
             "acceptsDelta":accepts_delta
         }});
-        let deltas = self.counters.take_deltas();
-        if !deltas.is_empty() {
-            body["quota"] = json!({"deltas": &deltas});
-        }
+        // The outstanding report goes again unchanged if the control plane has not acknowledged it;
+        // otherwise a new one takes what the counters hold (`QuotaReports`, review 2026-12-11 §Q3).
+        let sent_quota = self.quota_reports.outgoing(&self.counters).map(|(seq, deltas)| {
+            body["quota"] = json!({"deltas": deltas, "seq": seq});
+            seq
+        });
         // The validation counters are reported as what was counted since the last accepted poll. They
         // are taken back only when this report is accepted, after the round trip (below), so a count
         // made during the poll is in the next report and none is lost or sent twice.
@@ -2753,11 +2748,8 @@ impl Control {
         if matches!(&fetched, Err(ControlError::Retry(reason)) if reason.starts_with("413")) {
             self.report_bytes = halved_report_bytes(self.report_bytes);
         }
-        if let Err(error) = &fetched
-            && refused_before_apply(error)
-        {
-            self.counters.restore_deltas(&deltas);
-        }
+        // No restore on a failed poll: a refused or unanswered report may already be counted by the
+        // control plane, so it is kept and sent again under the same sequence until acknowledged.
         let bytes = fetched?;
         // The control plane answered with a body: from here on a failure is a document refused.
         self.answered = true;
@@ -2781,6 +2773,9 @@ impl Control {
         self.report_bytes = DEFAULT_REPORT_BYTES;
         if let (Some((telemetry, _)), Some(report)) = (&self.telemetry, report) {
             telemetry.acknowledge(report, &envelope.accepted_windows);
+        }
+        if let Some(seq) = sent_quota {
+            self.quota_reports.acknowledge(seq, envelope.quota_ack);
         }
         self.counters.apply_aggregates(envelope.quota_aggregates);
         if envelope.unchanged && !digest.is_empty() {
@@ -3137,24 +3132,6 @@ use hyper::body::Body as _;
 #[cfg(test)]
 mod response_tests {
     use super::*;
-
-    #[test]
-    fn only_refusals_before_apply_return_quota_deltas() {
-        assert!(refused_before_apply(&ControlError::Revoked));
-        assert!(refused_before_apply(&ControlError::retry(
-            StatusCode::SERVICE_UNAVAILABLE
-        )));
-        assert!(refused_before_apply(&ControlError::retry(
-            StatusCode::PAYLOAD_TOO_LARGE
-        )));
-        // An elapsed timeout or a dropped connection may follow an applied poll.
-        assert!(!refused_before_apply(&ControlError::retry(
-            "deadline has elapsed"
-        )));
-        assert!(!refused_before_apply(&ControlError::retry(
-            "connection reset by peer"
-        )));
-    }
 
     #[test]
     fn response_status_precedence_and_header_coercion() {

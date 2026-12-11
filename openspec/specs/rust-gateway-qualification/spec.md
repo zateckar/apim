@@ -837,6 +837,14 @@ describes.
 - **AND** a reshape on a streamed route SHALL be refused as `unsupported stream policy combination`, and an empty one as `empty JSON reshape`
 - **AND** the pinning test is `migrated::a_json_answer_is_selected_stamped_shortened_and_renamed`
 
+#### Scenario: A reshape's literals are held against the budget before the document is built
+
+- **GIVEN** a reshape whose `set` literals are large, applied to a body the budget can hold but not with those literals
+- **WHEN** the body is parsed and edited
+- **THEN** the gateway SHALL charge the parsed tree and the policy's literals to the blocking-buffer budget before it clones them into the document, and SHALL send the body as it was read when that charge is refused (review 2026-12-11 §G4)
+- **AND** the edited document SHALL be written under the body cap and stop at the first byte past it, so an edited body over the cap is never built in full
+- **AND** the reshaped body SHALL hold a charge for its own length, released with the body
+
 #### Scenario: A subscription key arrives as a Bearer token
 
 - **GIVEN** a header subscription key with `scheme: "Bearer"`
@@ -1000,6 +1008,14 @@ The gateway SHALL apply outbound authentication using credentials registered in 
 The gateway SHALL authenticate supported signed JWTs and introspected tokens against the route's
 registered issuer. The gateway SHALL bound identity-provider time, response size, and cache lifetime.
 Routes in one active snapshot SHALL share a JWKS cache by registered issuer.
+
+#### Scenario: Callers of one introspected token share one provider lookup
+
+- GIVEN an introspected token whose verdict is not yet stored and whose lookup is in flight
+- WHEN further callers present the same token
+- THEN they SHALL wait for that lookup and SHALL NOT ask the identity provider again (review 2026-12-11 §G3)
+- AND no caller SHALL hold a shared cache lock while the provider is asked, so a slow provider SHALL NOT delay other tokens
+- AND a provider that cannot be asked or does not answer SHALL refuse with `503` and `the token could not be introspected`, which is not the refusal an invalid token gets: nothing is known about the token, so the client SHALL NOT be told to discard it
 
 #### Scenario: An identity provider verifies an eligible token
 

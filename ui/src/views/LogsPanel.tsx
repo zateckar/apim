@@ -91,13 +91,14 @@ export function LogsPanel({
   resourceId,
   environment,
   canRead,
-  reason,
+  onTry,
 }: {
   resourceId: string;
   environment: string;
-  /** False for somebody who may see the API but not its traffic. */
+  /** False for somebody who may see the resource but not its traffic. */
   canRead: boolean;
-  reason?: string | null;
+  /** Where a reader who may not see the logs can make — and see — calls of their own. */
+  onTry?: () => void;
 }) {
   // An explicit window, not a moving one: a page that silently re-anchored to "now" on every
   // reload would renumber the rows under somebody who is reading them.
@@ -155,11 +156,16 @@ export function LogsPanel({
       <EmptyState
         title="Request logs are the publisher's view"
         detail={
-          reason ??
           "An access line carries the backend's latency and its error text, which belong to the " +
-            "application that publishes this API. Ask its owners if you need one."
+          "application that publishes it. Your own calls, and what came back, are in the Playground."
         }
-        action={null}
+        action={
+          onTry ? (
+            <button type="button" className="btn" onClick={onTry}>
+              Open the Playground
+            </button>
+          ) : null
+        }
       />
     );
   }
@@ -443,7 +449,7 @@ function BodyCapture({ resourceId, environment }: { resourceId: string; environm
 
       {live ? (
         <Notice kind="warn">
-          <strong>Bodies are being captured</strong> for this API in {envLabel(environment)}, for
+          <strong>Bodies are being captured</strong> here in {envLabel(environment)}, for
           another {formatDuration(remainingMs)}. Requested by {live.openedBy}:{" "}
           <em>{live.reason}</em>. The first {kib} KiB of each request and response is written into
           the log index, with credential-shaped fields replaced. Headers never are.{" "}
@@ -473,14 +479,14 @@ function BodyCapture({ resourceId, environment }: { resourceId: string; environm
       {asking && (
         <Modal title="Capture request and response bodies" close={() => setAsking(false)}>
           <p className="hint">
-            For {minutes === 60 ? "one hour" : `${minutes} minutes`}, on this API in{" "}
+            For {minutes === 60 ? "one hour" : `${minutes} minutes`}, here in{" "}
             {envLabel(environment)}, the first {kib} KiB of each request and response body is written
-            into its log lines. Anyone who can read this API's traffic can read them. The window
+            into its log lines. Anyone who can read this traffic can read them. The window
             cannot be extended — opening a second one is a second decision.
           </p>
           <Field
             label="Why"
-            hint="At least 20 characters. Name the ticket and the call you are trying to reproduce; this is shown beside the API for as long as the record exists."
+            hint="At least 20 characters. Name the ticket and the call you are trying to reproduce; this is shown here for as long as the record exists."
           >
             <textarea
               rows={3}

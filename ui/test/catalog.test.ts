@@ -96,8 +96,8 @@ describe("the reader's access, named", () => {
   });
 
   test("a card says whether it can be asked for at all", () => {
-    expect(catalogAccessChip({ subscribed: true, products: [{}] }).label).toBe("Subscribed");
-    expect(catalogAccessChip({ subscribed: false, products: [{}] }).label).toBe("Available to subscribe");
-    expect(catalogAccessChip({ subscribed: false, products: [] }).label).toBe("Not in a product");
+    expect(catalogAccessChip({ subscribed: true, products: [{}] })!.label).toBe("Subscribed");
+    expect(catalogAccessChip({ subscribed: false, products: [{}] })).toBeNull();
+    expect(catalogAccessChip({ subscribed: false, products: [] })!.label).toBe("Not in a product");
   });
 });

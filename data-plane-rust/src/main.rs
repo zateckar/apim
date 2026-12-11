@@ -930,8 +930,29 @@ impl Gateway {
             })
     }
 
+    /// Whether the active document lets this gateway serve: one is active, and when full coverage is required,
+    /// it covers every route and operation. The one readiness rule, read by `GET` and `HEAD /readyz` alike.
+    fn eligible(&self, snapshot: Option<&Snapshot>) -> bool {
+        snapshot.is_some_and(|cfg| !self.require_full_coverage || cfg.complete())
+    }
+
+    /// `HEAD /readyz`: the readiness status `GET /readyz` answers, with no diagnostics collected and no body
+    /// (data-plane-gateway, "Liveness and readiness are probed"). Diagnostics walk the whole estate, so a
+    /// probe that asks only for the status must not pay for them on every call (review 2026-12-11 §G5).
+    fn readiness_status(&self, snapshot: Option<&Snapshot>) -> Response<Body> {
+        response(
+            if self.eligible(snapshot) {
+                Status::OK
+            } else {
+                Status::SERVICE_UNAVAILABLE
+            },
+            "application/json",
+            Bytes::new(),
+        )
+    }
+
     fn status(&self, snapshot: Option<&Snapshot>, ready: bool) -> Response<Body> {
-        let eligible = snapshot.is_some_and(|cfg| !self.require_full_coverage || cfg.complete());
+        let eligible = self.eligible(snapshot);
         let poll = self.poll.view();
         // The fields `/healthz` carries that a consumer relies on: the control
         // plane's poll state, what this instance enforces, and the counters an operator reads first.
@@ -1041,6 +1062,9 @@ impl Gateway {
         let started = std::time::Instant::now();
         let snapshot = self.active.load_full();
         let path = request.uri().path();
+        if path == "/readyz" && request.method() == hyper::Method::HEAD {
+            return self.readiness_status(snapshot.as_deref());
+        }
         if path == "/healthz" || path == "/readyz" {
             return self.status(snapshot.as_deref(), path == "/readyz");
         }
@@ -1423,6 +1447,13 @@ impl Gateway {
         // `${header.<name>}` reads the caller's headers as they arrived, and the request itself is changed and
         // consumed long before the response's templates render, so a route that names one keeps a copy.
         let inbound_headers = rules.reads_headers.then(|| request.headers().clone());
+        // `${query.<name>}` reads the query the gateway forwards, so a subscription credential the gateway
+        // strips from the query (`forwardCredentials` off) is not a value a template can copy (review
+        // 2026-12-11 §G2). The same filter the forwarded query takes, below.
+        let template_query = rules.subscription_key.as_ref().map_or_else(
+            || ingress_uri.query().map(std::borrow::Cow::Borrowed),
+            |key| key.upstream_query(ingress_uri.query()),
+        );
         let mut template_context = template::Context {
             route,
             environment: &config.environment,
@@ -1431,7 +1462,7 @@ impl Gateway {
             request_id: errors.request_id,
             trace_id,
             client_ip,
-            query: ingress_uri.query(),
+            query: template_query.as_deref(),
             headers: inbound_headers.as_ref(),
             claims: if admission.mtls.is_some() {
                 None
@@ -1865,10 +1896,22 @@ impl Gateway {
             .as_ref()
             .or(rules.cache.as_ref())
             .and_then(|rule| {
+                // A caller's verified claims (a JWT or an introspected token) can reach the backend request
+                // and the response through templates, and the key holds no identity but the subscription, so
+                // such an exchange is never looked up or stored. The claims are not a key: keying on them
+                // would keep one entry per token, and a token's claims change at each refresh (review
+                // 2026-12-11 §G1; formal/Formal/RustCache.lean, `admittedKey`).
                 if has_body
                     || operation.request_required
                     || !config.cache.enabled()
                     || admission.mtls.is_some()
+                    || template_context.claims.is_some()
+                    // A route whose templates read a caller's `${header.<name>}` answers each caller from
+                    // those headers, and the key keys only the declared `vary` headers. Keying on the
+                    // inbound values would need the referenced names kept on the route (config.rs), so such a
+                    // route is not cached shared; `template_context.headers` is set exactly when it reads them
+                    // (review 2026-12-11 follow-up, the G1 gap; formal/Formal/RustCache.lean, `admittedKey`).
+                    || template_context.headers.is_some()
                     || template_context.certificate.is_some()
                     || rules
                         .subscription_key
@@ -3331,16 +3374,29 @@ impl Gateway {
                     _charge: charge,
                 })
             };
-            // A parsed document is several times its text; the same reserve the SOAP conversion takes.
-            let Some(charge) = pool.try_charge(decoded.len().saturating_mul(8), budget) else {
+            // The parsed tree and the policy's literals are held while the edit runs: the literals are cloned
+            // into the tree before anything is serialized, so they are charged with it (review 2026-12-11 §G4).
+            let Some(working) = pool.try_charge(reshape.working_bytes(decoded.len()), budget) else {
                 return (decoded, false, coded);
             };
-            let Some(edited) = serde_json::from_slice::<serde_json::Value>(&decoded)
+            let Some(value) = serde_json::from_slice::<serde_json::Value>(&decoded)
                 .ok()
                 .and_then(|value| reshape.apply(value))
-                .and_then(|value| serde_json::to_vec(&value).ok())
-                .filter(|bytes| bytes.len() <= cap)
             else {
+                return (decoded, false, coded);
+            };
+            // The writer stops at the cap, so an edited body that is too large is never built in full. The
+            // window covers every byte it can reach; the body then keeps only a charge for the bytes it has.
+            let Some(window) = pool.try_charge(cap, budget) else {
+                return (decoded, false, coded);
+            };
+            let Some(edited) = json_reshape::to_capped_vec(&value, cap) else {
+                return (decoded, false, coded);
+            };
+            drop(window);
+            drop(value);
+            drop(working);
+            let Some(charge) = pool.try_charge(edited.len(), budget) else {
                 return (decoded, false, coded);
             };
             (

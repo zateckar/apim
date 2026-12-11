@@ -51,6 +51,9 @@ control plane, so it is the same on every device the reader uses.
 - GIVEN a notification whose subject can be acted on
 - WHEN it renders
 - THEN it SHALL link to the screen that acts on it
+- AND a notification about an operation on an MCP server or A2A agent SHALL link to it under its
+  kind's listing (`/<application>/mcp/<id>`, `/<application>/a2a/<id>`), so the sidebar, the trail
+  and the kind badge on the page it opens agree
 - AND a notification with nothing to do but know SHALL carry no link rather than a link to nowhere
 
 ### Requirement: Read state is kept per reader on the control plane
@@ -211,9 +214,11 @@ class.
 
 #### Scenario: The hint agrees with the chip
 
-- GIVEN the Mail section, which says delivery is simulated
+- GIVEN the Mail section, while the topbar's chip says the external systems are simulated
 - WHEN its hint renders
-- THEN the hint SHALL say what *Sent* means in this phase — handed to the simulated transport
+- THEN the hint SHALL say what *Sent* means — handed to the mail transport — and SHALL NOT say
+  again that delivery is simulated, nor SHALL the bell's footer; the chip says it once
+  (ui-review D5)
 - AND it SHALL NOT say that no email was sent while a message is marked *Sent*
 
 #### Scenario: The feed has not answered yet

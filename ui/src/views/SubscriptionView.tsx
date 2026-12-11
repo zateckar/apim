@@ -23,7 +23,7 @@ import {
 } from "../components";
 import { ALLOWED } from "../lib/capabilities";
 import { formatDateTime } from "../lib/datetime";
-import { endpointChip, subscriptionChip } from "../lib/status";
+import { endpointChip, plural, subscriptionChip } from "../lib/status";
 import { listAll } from "../portal/client";
 import { KindBadge, type Kind } from "../portal/components/KindBadge";
 
@@ -108,7 +108,7 @@ export function perPeriod(seconds: number): string {
 
 /** How long until a window resets, to the unit a reader plans in. Approximate on purpose. */
 function resetsIn(seconds: number): string {
-  if (seconds >= 86400) return `${Math.round(seconds / 86400)} days`;
+  if (seconds >= 86400) return plural(Math.round(seconds / 86400), "day");
   if (seconds >= 3600) return `${Math.round(seconds / 3600)} h`;
   if (seconds >= 60) return `${Math.round(seconds / 60)} min`;
   return `${seconds} s`;
@@ -165,7 +165,7 @@ export function SubscriptionView({ subscriptionId }: { subscriptionId: string })
           <dt>Product</dt>
           <dd>{subscription.productName ?? subscription.productId}</dd>
           <dt>Environment</dt>
-          <dd>{environment} <span className="muted small">— its keys work here and nowhere else</span></dd>
+          <dd>{environment}</dd>
           {subscription.purpose && (
             <>
               <dt>Purpose</dt>

@@ -162,6 +162,63 @@ An OIDC session SHALL NOT be a frozen copy of the claims it was issued with.
 - AND a screen SHALL be able to say where an admin flag came from — `local`, `idp` or `both` — so a
   local demotion that changes nothing is explicable
 
+#### Scenario: A refresh omits the id_token
+
+- GIVEN a refresh that succeeds without returning an `id_token` (OIDC Core §12.2 permits this)
+- WHEN the claims are read
+- THEN they SHALL be read from the discovered `userinfo_endpoint`, with the access token that refresh
+  issued, and applied exactly as an `id_token`'s would be
+- AND a userinfo answer whose `sub` is not the session's subject SHALL NOT be applied
+- AND a userinfo answer carrying neither the configured role claim nor the configured group claim
+  SHALL NOT be applied, because it cannot confirm the claims and would strip them
+- AND a refresh that confirms nothing SHALL record its attempt, and SHALL leave the time the claims
+  were last confirmed where it was (review 2026-12-11 §O4)
+
+#### Scenario: The claims have gone unconfirmed for too long
+
+- GIVEN a session holding a refresh token whose claims were last confirmed more than three
+  `OIDC_CLAIMS_REFRESH_SEC` ago, and no less than 60 seconds
+- WHEN it makes any request
+- THEN the session SHALL be revoked
+- AND the request SHALL be answered `401` with `code: "session_expired"` and `reason: "claims_expired"`
+- AND the portal SHALL show its claims as stale, from the first refresh that did not confirm them,
+  rather than reporting them current
+
+#### Scenario: A session without a refresh token
+
+- GIVEN an OIDC session that holds no refresh token, so nothing can re-read its claims
+- WHEN the portal reports on its claims
+- THEN they SHALL be reported as stale
+- AND the session SHALL NOT be ended by the expiry bound, which applies only where a refresh can
+  re-read the claims
+
+### Requirement: The identity provider's signing keys are cached on a bounded clock
+
+The control plane SHALL NOT trust a signing key the identity provider has withdrawn for longer than
+the cache's bounded grace, and SHALL read the key set over the same trusted transport that discovery
+uses (review 2026-12-11 §O14). The clocks match the data plane's.
+
+#### Scenario: A key withdrawn at the issuer stops verifying after its TTL
+
+- GIVEN a key set fetched successfully more than 300 seconds ago
+- WHEN an `id_token` presents the `kid` of a key the issuer no longer publishes
+- THEN the set SHALL be refetched before the key is used
+- AND the withdrawn key SHALL NOT verify, without any restart or unknown `kid` being needed to trigger it
+
+#### Scenario: An identity-provider outage keeps the last set only for a bounded grace
+
+- GIVEN a refetch that fails after the TTL has passed
+- WHEN a token is verified
+- THEN the previous set SHALL answer for a further 300 seconds, and not after that
+
+#### Scenario: The key set is read through the trusted transport
+
+- GIVEN an identity provider whose certificate is signed by a CA the portal has registered as a trust
+  anchor
+- WHEN discovery succeeds through that transport
+- THEN the key set SHALL be read through the same transport, so verification does not fail where
+  discovery succeeded
+
 ### Requirement: Provision an application from the group that names it
 
 A group in the token SHALL be enough to own APIs, products, subscriptions and certificates under.

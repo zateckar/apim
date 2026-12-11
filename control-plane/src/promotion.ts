@@ -1,9 +1,11 @@
 import { digestOf } from "../../shared/canonical.ts";
-import { operationsFromIndex, validateDocument } from "../../shared/policy.ts";
+import { activeDocument, operationsFromIndex } from "../../shared/policy.ts";
 import type { Blocker, PolicyPlanEntry, ReleasePlan } from "../../shared/promotion.ts";
 import { REACHED_FLEET_STATES } from "../../shared/types.ts";
 import { nowIso, type DB } from "./db.ts";
-import { inheritedUnits } from "./globals.ts";
+import { effectiveOver, inheritedUnits } from "./globals.ts";
+import { managedUnitsFor } from "./kafka-proxy.ts";
+import { authorizePolicy } from "./policy-authority.ts";
 import type { App } from "./router.ts";
 
 /**
@@ -170,7 +172,15 @@ export function mergePromotedPolicy(
 }
 
 export interface PlanInput {
-  resource: { id: string; name: string; api_version: string; kind: string; application_id: string };
+  resource: {
+    id: string;
+    name: string;
+    api_version: string;
+    kind: string;
+    application_id: string;
+    /** A topic's API carries the platform's units (kafka-rest-proxy), so the plan judges them too. */
+    kafka_topic?: string | null;
+  };
   revision: { id: string; rev: number };
   environment: string;
   skipChain?: boolean;
@@ -216,22 +226,39 @@ export function computePlan(app: App, input: PlanInput): ReleasePlan {
   const { units, ...lists } = mergePromotedPolicy(carried, unitsWithOrigin(db, input.resource.id, to), from, to);
   const { create } = lists;
 
-  const merged: Record<string, unknown> = Object.fromEntries([...units].map(([unit, entry]) => [unit, entry.value]));
+  const own: Record<string, unknown> = Object.fromEntries([...units].map(([unit, entry]) => [unit, entry.value]));
   // The operations the release carries: the policy is checked against the API it is released with.
   const revisionIndex = db
     .query<{ index_json: string | null }, [string]>("SELECT index_json FROM revision WHERE id = ?")
     .get(input.revision.id);
-  const mergeErrors = validateDocument(merged, {
-    kind: input.resource.kind,
-    operations: operationsFromIndex(revisionIndex?.index_json),
-  });
-  if (mergeErrors.length > 0) {
+  // The plan judges what the gateway will be given: the destination's globals under the carried units,
+  // with the platform's units laid over them, as a configuration build does. Judging the rows alone
+  // refused a rate limit that the environment's subscription key satisfies (review 2026-12-11 §P3).
+  // `isAdmin` because a plan checks the document, not who may write it; the owner rules were applied
+  // when each unit was written, and the carried units are the predecessor's own.
+  const managed = managedUnitsFor({ kafka_topic: input.resource.kafka_topic ?? null });
+  const refusal = authorizePolicy(
+    db,
+    { isAdmin: true },
+    {
+      ownerApplicationId: input.resource.application_id,
+      environment: to,
+      kind: input.resource.kind,
+      operations: operationsFromIndex(revisionIndex?.index_json),
+      own,
+      managed,
+      served: null,
+      defaults: {},
+    },
+  );
+  if (refusal) {
     blockers.push({
       code: "invalid-merge",
-      detail: `the merged policy document would be invalid: ${mergeErrors.join("; ")}`,
+      detail: `the merged policy document would be invalid: ${refusal.detail}`,
     });
   }
-  if (merged["auth.subscriptionKey"] === undefined) {
+  const served = activeDocument(effectiveOver(db, to, new Map(Object.entries({ ...own, ...(managed ?? {}) }))));
+  if (served["auth.subscriptionKey"] === undefined) {
     warnings.push(
       `no authentication policy attached in ${to}: this route is open to anyone who can reach the gateway`,
     );

@@ -4,7 +4,7 @@ import { CertificateError, daysUntil, parseCertificate } from "../certificates.t
 import { encrypt } from "../crypto.ts";
 import { newId, nowIso } from "../db.ts";
 import { displayNames } from "../principals.ts";
-import { checkEgress, DEFAULT_TLS_EXCEPTION_MAX_DAYS } from "../egress.ts";
+import { checkEgressAt, DEFAULT_TLS_EXCEPTION_MAX_DAYS, pinnedRequest } from "../egress.ts";
 import {
   denyRulesFor,
   DenyRuleError,
@@ -1296,12 +1296,12 @@ async function probeBackend(
 ): Promise<{ url: string; wouldVerify: boolean; detail: string }> {
   // The environment's deny rules apply: probing a host is reaching it, and an exception whose
   // backend has since been blocked should say so here rather than open a connection to it.
-  const errors = await checkEgress(
+  const check = await checkEgressAt(
     url,
     "backendUrl",
     egressScope(ctx.app.db, ctx.app.config, environment),
   );
-  if (errors.length > 0) return { url, wouldVerify: false, detail: errors.join("; ") };
+  if (check.errors.length > 0) return { url, wouldVerify: false, detail: check.errors.join("; ") };
   if (new URL(url).protocol !== "https:") {
     return {
       url,
@@ -1311,11 +1311,15 @@ async function probeBackend(
   }
 
   try {
-    const response = await fetch(url, {
+    // Dialled at the address the check judged, with the name as Host and as the certificate name
+    // (review 2026-12-11 §R5): the probe must test the same address the backend would be reached at.
+    const pin = pinnedRequest(url, check.address!);
+    const response = await fetch(pin.url, {
       method: "HEAD",
       redirect: "manual",
+      headers: { host: pin.host },
       signal: AbortSignal.timeout(10_000),
-      ...(bundle ? { tls: { ca: bundle } } : {}),
+      tls: { ...(bundle ? { ca: bundle } : {}), serverName: pin.serverName },
     } as RequestInit);
     return {
       url,

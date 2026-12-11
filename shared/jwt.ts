@@ -16,9 +16,11 @@ import { constants, createPublicKey, verify as verifySignature } from "node:cryp
  *
  *  - **`alg` is checked against an allowlist the caller supplies**, so `alg: "none"` and the
  *    HMAC-signed-with-a-public-key confusion both die before a key is looked up.
- *  - **JWKS is cached with rotation**: an unknown `kid` triggers at most one refetch per cooldown,
- *    so a rotated key is picked up without a restart and an unknown one cannot be used to hammer
- *    the identity provider.
+ *  - **JWKS is cached with rotation, and the cache has an age** (review 2026-12-11 §O14): an unknown
+ *    `kid` triggers at most one refetch per cooldown, and a known one answers from a set that is
+ *    refetched once it is older than the TTL — so a key the issuer removed stops verifying without
+ *    waiting for an unknown `kid` or a restart. The constants match the data plane's
+ *    (`data-plane-rust/src/bearer.rs` `JWKS_TTL` / `JWKS_GRACE`).
  */
 
 export interface JwkKey {
@@ -51,13 +53,23 @@ export const ALG_TO_HASH: Record<
 
 export class JwksCache {
   private readonly keys = new Map<string, Map<string, JwkKey>>();
-  private readonly fetchedAtMs = new Map<string, number>();
+  /** The last successful fetch. Freshness and the grace period are both measured from here. */
+  private readonly loadedAtMs = new Map<string, number>();
+  /** The last attempt, successful or not. The refetch cooldown is measured from here. */
+  private readonly attemptedAtMs = new Map<string, number>();
   private readonly inFlight = new Map<string, Promise<void>>();
 
   constructor(
     private readonly options: {
       /** Never refetch more often than this, whatever an unknown `kid` asks for. */
       minRefetchMs?: number;
+      /** How long a fetched set answers without a request (`JWKS_TTL`, 300 s, as the gateway). */
+      ttlMs?: number;
+      /**
+       * How long the previous set keeps answering after its TTL while refetches fail (`JWKS_GRACE`,
+       * 300 s, as the gateway). Bounded, so a removed key is not trusted indefinitely through an outage.
+       */
+      graceMs?: number;
       fetchImpl?: typeof fetch;
       log?: (message: string) => void;
     } = {},
@@ -65,6 +77,21 @@ export class JwksCache {
 
   private get minRefetchMs(): number {
     return this.options.minRefetchMs ?? 60_000;
+  }
+
+  private get ttlMs(): number {
+    return this.options.ttlMs ?? 300_000;
+  }
+
+  private get graceMs(): number {
+    return this.options.graceMs ?? 300_000;
+  }
+
+  /** Forgets every set. For tests, which stand up a new identity provider and must not inherit one. */
+  clear(): void {
+    this.keys.clear();
+    this.loadedAtMs.clear();
+    this.attemptedAtMs.clear();
   }
 
   /**
@@ -76,26 +103,52 @@ export class JwksCache {
     this.options.minRefetchMs = minRefetchMs;
   }
 
-  async keyFor(jwksUrl: string, kid: string | undefined): Promise<JwkKey | null> {
-    const known = this.keys.get(jwksUrl);
-    if (known) {
-      const key = kid ? known.get(kid) : [...known.values()][0];
+  /**
+   * A fresh set answers a known `kid` with no request. Otherwise the set is refetched, subject to the
+   * cooldown, and if that fails the last good set still answers until its grace period ends. The
+   * grace is a bound: past it an identity provider that stays down stops vouching for its keys.
+   *
+   * `fetchImpl` is the transport for this identity provider's JWKS. The control plane passes its
+   * trust-anchored fetch here, the same one discovery uses, so an IdP behind a portal-managed CA
+   * verifies (review 2026-12-11 §O14); a caller that passes nothing gets the constructor's, then `fetch`.
+   */
+  async keyFor(jwksUrl: string, kid: string | undefined, fetchImpl?: typeof fetch): Promise<JwkKey | null> {
+    const loaded = this.loadedAtMs.get(jwksUrl);
+    if (loaded !== undefined && Date.now() - loaded < this.ttlMs) {
+      const key = this.pick(jwksUrl, kid);
       if (key) return key;
     }
-    const last = this.fetchedAtMs.get(jwksUrl) ?? 0;
-    if (Date.now() - last < this.minRefetchMs) return null;
-    await this.refresh(jwksUrl);
-    const refreshed = this.keys.get(jwksUrl);
-    if (!refreshed) return null;
-    return (kid ? refreshed.get(kid) : [...refreshed.values()][0]) ?? null;
+    const pending = this.inFlight.get(jwksUrl);
+    if (pending) {
+      // Single-flight: a request that arrives during a refetch waits for it, rather than being told
+      // "no such key" by a cooldown that the in-flight attempt is already honouring.
+      await pending;
+    } else if (Date.now() - (this.attemptedAtMs.get(jwksUrl) ?? 0) >= this.minRefetchMs) {
+      await this.refresh(jwksUrl, fetchImpl);
+    }
+    // Whatever the refetch did, the last good set answers until TTL + grace has passed since it loaded.
+    const current = this.loadedAtMs.get(jwksUrl);
+    if (current === undefined || Date.now() - current >= this.ttlMs + this.graceMs) return null;
+    return this.pick(jwksUrl, kid);
+  }
+
+  private pick(jwksUrl: string, kid: string | undefined): JwkKey | null {
+    const set = this.keys.get(jwksUrl);
+    if (!set) return null;
+    return (kid ? set.get(kid) : [...set.values()][0]) ?? null;
   }
 
   /** Single-flight: N concurrent requests on an unknown `kid` fetch once, not N times. */
-  private async refresh(jwksUrl: string): Promise<void> {
+  private refresh(jwksUrl: string, fetchImpl?: typeof fetch): Promise<void> {
     const existing = this.inFlight.get(jwksUrl);
     if (existing) return existing;
-    const doFetch = this.options.fetchImpl ?? fetch;
+    const doFetch = fetchImpl ?? this.options.fetchImpl ?? fetch;
+    this.attemptedAtMs.set(jwksUrl, Date.now());
     const promise = (async () => {
+      // Yield before doing anything, so the in-flight entry is set before the `finally` below can
+      // clear it. A transport that throws synchronously would otherwise leave a settled promise in
+      // the map, and every later lookup would await it and never refetch.
+      await Promise.resolve();
       try {
         const response = await doFetch(jwksUrl, { signal: AbortSignal.timeout(5_000) });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -106,10 +159,10 @@ export class JwksCache {
           map.set(typeof key.kid === "string" ? key.kid : "", key);
         }
         this.keys.set(jwksUrl, map);
+        this.loadedAtMs.set(jwksUrl, Date.now());
       } catch (err) {
         this.options.log?.(`JWKS ${jwksUrl} could not be fetched: ${(err as Error).message}`);
       } finally {
-        this.fetchedAtMs.set(jwksUrl, Date.now());
         this.inFlight.delete(jwksUrl);
       }
     })();
@@ -158,7 +211,7 @@ export async function verifyJwtSignature(
   decoded: DecodedJwt,
   // `jwksUrl` is optional because an issuer registered without one is a real configuration state
   // (`ConfigIssuer.jwksUrl` is optional), and the answer to "verify against no key set" is no.
-  options: { jwksUrl: string | undefined; allowedAlgorithms: readonly string[] },
+  options: { jwksUrl: string | undefined; allowedAlgorithms: readonly string[]; fetchImpl?: typeof fetch },
   jwks: JwksCache,
 ): Promise<boolean> {
   const alg = typeof decoded.header.alg === "string" ? decoded.header.alg : "";
@@ -167,7 +220,7 @@ export async function verifyJwtSignature(
   if (!options.jwksUrl) return false;
 
   const kid = typeof decoded.header.kid === "string" ? decoded.header.kid : undefined;
-  const jwk = await jwks.keyFor(options.jwksUrl, kid);
+  const jwk = await jwks.keyFor(options.jwksUrl, kid, options.fetchImpl);
   if (!jwk) return false;
 
   try {

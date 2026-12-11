@@ -33,7 +33,28 @@ export interface InstanceView {
   lastSeenAt: string | null;
   revoked: boolean;
   stale: boolean;
+  /**
+   * Why this replica is not serving the document it was given, when it says so (`activationBlocked`,
+   * reported on every poll). Digest agreement is not enough: a replica that holds the current digest
+   * but reports a block is running a partial snapshot, so it is not converged (review 2026-12-11 §Q1).
+   */
+  activationBlocked: string | null;
   process: Record<string, unknown> | null;
+}
+
+/**
+ * The `activationBlocked` a replica last reported, from its stored process report; `null` when it
+ * reported none or the stored report is unreadable. Shared by the fleet view and the convergence
+ * check (`fleetApplied`), so "ready" cannot mean one thing on the dashboard and another in the runner.
+ */
+export function activationBlockedIn(processJson: string | null): string | null {
+  if (!processJson) return null;
+  try {
+    const reason = (JSON.parse(processJson) as { activationBlocked?: unknown }).activationBlocked;
+    return typeof reason === "string" && reason.length > 0 ? reason : null;
+  } catch {
+    return null;
+  }
 }
 
 export function instancesFor(ctx: Ctx, environment?: string): InstanceView[] {
@@ -82,6 +103,7 @@ export function instancesOf(app: App, environment?: string): InstanceView[] {
     lastSeenAt: row.last_seen_at,
     revoked: Boolean(row.revoked_at),
     stale: !row.last_seen_at || Date.now() - Date.parse(row.last_seen_at) > staleAfterMs,
+    activationBlocked: activationBlockedIn(row.process_json),
     process: row.process_json ? (JSON.parse(row.process_json) as Record<string, unknown>) : null,
   }));
 }
@@ -638,8 +660,10 @@ export function healthFor(ctx: Ctx, environment: string) {
     const own = ctx.app.gatewayConfig.forTarget(environment, row.id);
     const mine = instances.filter((i) => i.targetId === row.id);
     const mineExpected = mine.filter((i) => !i.revoked);
+    // A replica is behind when it is stale, on another digest, or serving the digest with a block:
+    // the block is what keeps a partial snapshot from counting as the change having reached it.
     const mineBehind = mineExpected.filter(
-      (i) => i.stale || i.configDigest !== own.digest,
+      (i) => i.stale || i.configDigest !== own.digest || i.activationBlocked !== null,
     );
     return {
       name: row.name,
@@ -652,6 +676,8 @@ export function healthFor(ctx: Ctx, environment: string) {
       liveReplicas: mine.filter((i) => !i.stale && !i.revoked).length,
       expectedReplicas: mineExpected.length,
       behindReplicas: mineBehind.length,
+      /** Of those, the ones that hold the digest but report they are not serving it whole. */
+      blockedReplicas: mineExpected.filter((i) => i.activationBlocked !== null).length,
       inSync: mineExpected.length > 0 && mineBehind.length === 0,
       behind: mineBehind.map((i) => i.name),
     };

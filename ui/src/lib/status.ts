@@ -165,13 +165,13 @@ export function subscriptionKeyChip(key: {
       };
     case "ageing":
       return {
-        label: `${key.ageDays} days`,
+        label: key.ageDays === null ? "Ageing" : plural(key.ageDays, "day"),
         tone: "warn",
         title: `${minted}, and stops working on ${key.expiresAt?.slice(0, 10) ?? "an unknown date"} — soon enough to plan the rotation with the teams that call you.`,
       };
     case "ok":
       return {
-        label: key.ageDays === null ? "In use" : `${key.ageDays} days`,
+        label: key.ageDays === null ? "In use" : plural(key.ageDays, "day"),
         tone: "live",
         title: `${minted}${key.expiresAt ? `, and stops working on ${key.expiresAt.slice(0, 10)}` : ""}.`,
       };
@@ -236,6 +236,28 @@ export function integrationEventChip(state: IntegrationEventState): Chip {
     case "rejected":
       return { label: "Rejected", tone: "stop", title: "rejected — the publisher declined, and nothing was provisioned" };
   }
+}
+
+/**
+ * What an exchange's attempt count says, given where it stands. "Delivered on attempt 3." was
+ * printed under every row with more than one attempt — including the ones still marked Retrying,
+ * which had not been delivered at all (ui-review, External systems).
+ */
+export function attemptsNote(state: IntegrationEventState, attempts: number): string | null {
+  if (attempts <= 1) return null;
+  if (state === "queued" || state === "retrying") return `Tried ${attempts} times so far; it is tried again, further apart each time.`;
+  return `Delivered on attempt ${attempts}.`;
+}
+
+/**
+ * What a FixMe run with no steps to list says. It was always "Waiting for FixMe to pick it up.",
+ * so a run that had finished, or was being retried, read as one nobody had started (ui-review,
+ * Health Status).
+ */
+export function fixMeNoSteps(state: IntegrationEventState): string {
+  if (state === "queued") return "Waiting for FixMe to pick it up.";
+  if (state === "retrying") return "FixMe did not answer; it is asked again.";
+  return "FixMe reported no steps.";
 }
 
 export function instanceChip(instance: { revoked: boolean; stale: boolean; inSync?: boolean }): Chip {
@@ -353,12 +375,14 @@ export function unpublishedChip(): Chip {
  * Three answers, because "not in a product" is the one a consumer otherwise discovers only after
  * opening the listing: there is nothing to subscribe to until its owner puts it in one.
  */
-export function catalogAccessChip(card: { subscribed: boolean; products: ReadonlyArray<unknown> }): Chip {
+export function catalogAccessChip(card: { subscribed: boolean; products: ReadonlyArray<unknown> }): Chip | null {
   if (card.subscribed) {
     return { label: "Subscribed", tone: "live", title: "one of your applications holds an active subscription that reaches this" };
   }
   if (card.products.length > 0) {
-    return { label: "Available to subscribe", tone: "neutral", title: "it is in at least one product, so any application can ask for access" };
+    // No chip for the ordinary case: "Available to subscribe" on nearly every card said nothing
+    // the exceptions do not (ui-review D7).
+    return null;
   }
   return { label: "Not in a product", tone: "neutral", title: "nothing to subscribe to yet — its owner has not added it to a product" };
 }

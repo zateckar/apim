@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { Session } from "../App";
 import { ApiError, api } from "../api";
 import { EmptyState, Field, Link, Notice, Panel, Segmented, StatusChip, envLabel, useAction, useAsync } from "../components";
@@ -107,9 +107,20 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
   const [value, setValue] = useState("");
   const [prodConfirmed, setProdConfirmed] = useState(false);
   const [result, setResult] = useState<HistoryEntry | null>(null);
-  const storageKey = historyKey(topic.name, topic.environment);
+  const storageKey = historyKey(s.user.id, s.application, topic.environment, topic.name);
   const [history, setHistory] = useState<HistoryEntry[]>(() => readHistory(localStorage, storageKey));
   const [shown, setShown] = useState<HistoryEntry | null>(null);
+  // The history belongs to the signed-in user and this application (review 2026-12-11 §W13). When
+  // either changes, this page shows that one's history, and not the one it was showing before.
+  const [loadedFor, setLoadedFor] = useState(storageKey);
+  const current = useRef(storageKey);
+  current.current = storageKey;
+  if (loadedFor !== storageKey) {
+    setLoadedFor(storageKey);
+    setHistory(readHistory(localStorage, storageKey));
+    setShown(null);
+    setResult(null);
+  }
   const w = useAction();
   // The last stage is the one real consumers read; a write there is said out loud before it is sent.
   const lastStage = topic.environment === s.meta.kafkaChain.at(-1);
@@ -121,8 +132,12 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
     if (same) setGrantId(same.id);
   }
 
+  // With no active grant the list on the left is empty, and "choose one of your active grants on
+  // the left" pointed at nothing (ui-review, Kafka playground).
   const problem = !grant
-    ? "Choose one of your active grants on the left."
+    ? active.length === 0
+      ? "None of your grants here is active yet."
+      : "Choose one of your active grants on the left."
     : grant.authType === "mtls" && !chosenCertificate
       ? "An mTLS grant is tested with a certificate whose subject is its principal."
       : grant.authType === "oauth" && oauthOff
@@ -132,7 +147,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
           : operation === "write" && value.length > PLAYGROUND_MAX_VALUE
         ? `The value is over ${PLAYGROUND_MAX_VALUE} characters.`
         : operation === "write" && lastStage && !prodConfirmed
-          ? `Confirm the write to ${envLabel(topic.environment)} below.`
+          ? `Confirm the write to ${envLabel(topic.environment)} above.`
           : operation === "read" && position === "offset" && partition === ""
             ? "An offset belongs to one partition — choose it."
             : operation === "read" && position === "timestamp" && !from
@@ -203,9 +218,13 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
             : `${typeof stage === "string" ? `[${STAGE_LABEL[stage] ?? STAGE_LABEL.unknown}] ` : ""}${error instanceof Error ? error.message : String(error)}`;
         throw error;
       } finally {
-        setHistory(appendHistory(localStorage, storageKey, entry));
-        setResult(entry);
-        setShown(null);
+        // Kept under the key it was sent with, even if the reader has moved on; shown only where it belongs.
+        const next = appendHistory(localStorage, storageKey, entry);
+        if (current.current === storageKey) {
+          setHistory(next);
+          setResult(entry);
+          setShown(null);
+        }
       }
     });
   }
@@ -216,7 +235,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
         <EmptyState
           title={`${s.applicationName(s.application)} holds no READ or WRITE grant here`}
           detail={`The playground reads and writes as one of your grants on ${topic.name} in ${envLabel(topic.environment)}, so there has to be one first.`}
-          action={<Link className="btn sm" to={`/${s.application}/kafka/${encodeURIComponent(topic.name)}/subscriptions`}>Ask for access</Link>}
+          action={<Link className="btn sm" to={`/${s.application}/kafka/${encodeURIComponent(topic.name)}/subscriptions`}>Subscribe to Topic</Link>}
         />
       </Panel>
     );
@@ -354,7 +373,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
             </div>
             {operation === "read" && grant?.groupId && (
               <p className="hint">
-                Consumer group ACL: <span className="mono">{grant.groupId}</span> ✓ (not used by this test — reads are group-less)
+                Consumer group <span className="mono">{grant.groupId}</span> (not used by this test — reads are group-less)
               </p>
             )}
             {operation === "write" && (
@@ -412,7 +431,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
       </div>
       <Panel
         title={`Request history · ${history.length}`}
-        hint="Kept in this browser only, and never with a credential in it."
+        hint="Kept in this browser for you and this application only, cleared on sign-out, and never with a credential in it."
         actions={
           history.length > 0 ? (
             <button
@@ -459,6 +478,13 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
 
 function PlaygroundResult({ entry }: { entry: HistoryEntry }) {
   const response = entry.response as { record?: KafkaRecord; items?: KafkaRecord[] } | null;
+  if (entry.omitted)
+    return (
+      <p>
+        <span className={entry.ok ? "chip ok" : "chip err"}>{entry.ok ? "OK" : "Refused"}</span> {entry.summary}{" "}
+        <span className="muted small">The response was too large to keep in the history; send the request again to see it.</span>
+      </p>
+    );
   if (!entry.ok || !response)
     return (
       <p>

@@ -57,6 +57,15 @@ mix (`newest_document_serves`, whose last clause now reads "every answer process
 serving document alone"), and a delta cannot bring back a revoked instance (`revoked_stays_down`,
 unchanged: a delta finds no base on an empty table).
 
+## Quota reports (review 2026-12-11 §Q3)
+
+The poll's quota report is part of the `process k` tail too, but it is not a document, so it is not
+modelled here. The tail's rule for it is: an answer clears the outstanding report only up to the
+`quotaAck` it carries (`data-plane-rust/src/config.rs` `poll_document`, `QuotaReports::acknowledge`).
+A refused or lost answer clears nothing and the report is sent again under the same sequence. The
+counting that makes this safe is `RustQuota.Report`, which proves no report is counted twice and that
+a report is cleared only once it has been counted.
+
 ## Wire-version skew
 
 A control plane that speaks another wire version refuses the poll with a `400` whose body names

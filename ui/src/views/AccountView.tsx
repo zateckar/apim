@@ -11,6 +11,17 @@ import { Panel, EmptyState, Link, Notice, Skeleton, Term, TextField, useAction, 
  * a session list a person can act on is the only self-service control this portal has against a
  * browser left signed in somewhere else.
  */
+/**
+ * What to do about a session you do not recognise. "Then change your password" was said to every
+ * reader, though only a local account has a password here; a directory account's is its identity
+ * provider's (ui-review, Your account).
+ */
+export function sessionsHint(provider: string): string {
+  return provider === "local"
+    ? "One row per browser. Revoke any you do not recognise, then change your password."
+    : "One row per browser. Revoke any you do not recognise, then change your password where you sign in.";
+}
+
 export function AccountView({ me, reload }: { me: Me; reload: () => void }) {
   const user = me.user!;
   const sessions = useAsync(() => api.get<{ items: SessionView[] }>("/api/my/sessions"), []);
@@ -47,14 +58,11 @@ export function AccountView({ me, reload }: { me: Me; reload: () => void }) {
         </dl>
       </Panel>
 
-      <Panel
-        title="Your applications"
-        hint="Membership is what lets you publish and change what an application owns."
-      >
+      <Panel title="Your applications">
         {me.claimsStale && (
           <Notice kind="warn">
-            These are the applications your identity provider reported when you signed in. A change
-            made there since shows after you sign out and back in.
+            Your identity provider has not confirmed these applications on its last check, so a change
+            made there may not show yet. Sign out and back in to re-read them.
           </Notice>
         )}
         {(me.applications ?? []).length === 0 ? (
@@ -123,7 +131,7 @@ export function AccountView({ me, reload }: { me: Me; reload: () => void }) {
 
       <Panel
         title="Where you are signed in"
-        hint="One row per browser. Revoke any you do not recognise, then change your password."
+        hint={sessionsHint(user.provider ?? "")}
       >
         <Notice kind="error">{sessions.error}</Notice>
         {/* A skeleton until the list arrives. The table used to render straight away with no rows,

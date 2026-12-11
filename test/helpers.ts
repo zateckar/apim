@@ -17,6 +17,7 @@ import {
 import { loadConfig } from "../control-plane/src/config.ts";
 import { newId, nowIso } from "../control-plane/src/db.ts";
 import { invalidateDenyRules } from "../control-plane/src/deny-rules.ts";
+import { setResolverForTests } from "../control-plane/src/egress.ts";
 import { dispatch, type App, type Router } from "../control-plane/src/router.ts";
 import { seedBaseline } from "../control-plane/src/seed.ts";
 import { createApp, createRouter, startServer } from "../control-plane/src/server.ts";
@@ -49,8 +50,19 @@ export interface TestCp {
   close(): void;
 }
 
+/**
+ * Names resolve the same way in every test. A host written in a test is usually a documentation name
+ * (`*.example.com`) that the sandbox cannot resolve, and since a name that does not resolve is refused
+ * at write time (review 2026-12-11 §R5), each one would fail for the wrong reason. Localhost names
+ * answer loopback, so a rule about loopback still bites; every other name answers TEST-NET-3, which
+ * no denied range covers.
+ */
+const TEST_RESOLUTION = (host: string): Promise<string[]> =>
+  Promise.resolve(host === "localhost" || host.endsWith(".localhost") ? ["127.0.0.1"] : ["203.0.113.10"]);
+
 /** An in-process control plane on a temp SQLite file: every test gets a pristine world. */
 export function makeCp(overrides: Record<string, unknown> = {}): TestCp {
+  setResolverForTests(TEST_RESOLUTION);
   const dir = mkdtempSync(join(tmpdir(), "apim-test-"));
   const config = loadConfig({
     dbPath: join(dir, "db.sqlite"),
@@ -114,6 +126,7 @@ export function makeCp(overrides: Record<string, unknown> = {}): TestCp {
       app = createApp(config);
     },
     close() {
+      setResolverForTests(null);
       app.db.close();
       rmSync(dir, { recursive: true, force: true });
     },
@@ -362,15 +375,19 @@ export async function publishApi(cp: TestCp, options: PublishOptions) {
     body: { environment: "dev", urls: [options.backendUrl] },
   });
 
+  const alice = await cp.login("alice");
   for (const [unitKey, value] of Object.entries(options.policy ?? {})) {
     // `undefined` means "do not attach this unit", so a caller can spread over a helper's default
     // and end up with the API carrying no such unit — which is a state worth being able to test,
     // and the one a hand-published API is in.
     if (value === undefined) continue;
+    // The subscription key's requirement is an administrator's to set on an owner's API: an owner's
+    // value for it is refused (api-publish-flow, "let only an administrator remove it").
+    const cookie = unitKey === "auth.subscriptionKey" ? alice : pavel;
     const response = await cp.call(
       "PUT",
       `/api/resources/${resourceId}/policy/units/${encodeURIComponent(unitKey)}`,
-      { cookie: pavel, body: { value } },
+      { cookie, body: { value } },
     );
     if (!response.ok) throw new Error(`policy ${unitKey}: ${response.status} ${await response.text()}`);
   }

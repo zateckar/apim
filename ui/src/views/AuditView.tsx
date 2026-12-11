@@ -5,6 +5,7 @@ import { Panel, Link, Notice, Skeleton, EmptyState, StatusChip, TextField, descr
 import { formatDateTime } from "../lib/datetime";
 import { auditActionLabel } from "../lib/audit-actions";
 import { auditOutcomeChip } from "../lib/status";
+import { resourceAddress } from "../lib/routes";
 
 interface AuditRow {
   id: string;
@@ -54,7 +55,7 @@ export function subjectHref(subject: string): string | null {
   const id = encodeURIComponent(subject.slice(at + 1));
   switch (kind) {
     case "resource":
-      return `/apis/${id}`;
+      return resourceAddress({ id });
     case "application":
       return `/applications/${id}`;
     case "user":
@@ -215,7 +216,9 @@ export function AuditView() {
       </div>
       <div className="native-actions">
         <span className="muted small">
-          {filtered ? "Filters search the whole audit log." : "Showing the whole audit log, newest first."}
+          {/* Unfiltered only: with a filter on, the empty state already says the filters search the
+              whole log, and this line said it again above it (ui-review D5). */}
+          {filtered ? "" : "Showing the whole audit log, newest first."}
         </span>
         <button type="button" className="btn sm" onClick={exportCsv} disabled={exporting}>
           {exporting ? "Exporting…" : "Export CSV"}

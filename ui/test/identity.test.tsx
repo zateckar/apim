@@ -59,8 +59,14 @@ describe("what stands between an account and signing in", () => {
 describe("the dashboard's traffic drill-down", () => {
   test("opens the Logs panel for the window the dashboard is showing", () => {
     // It carried the tab and dropped the window (dashboard-health, "Make traffic drillable").
-    const href = trafficDrillHref("orders", "res_1", 360);
+    const href = trafficDrillHref("orders", { id: "res_1", kind: "rest" }, 360);
     expect(href).toBe("/orders/apis/res_1?tab=logs&sinceMin=360");
+  });
+
+  test("opens an MCP server or an A2A agent under its own listing", () => {
+    // Every row linked under APIs, so the sidebar lit APIs for an agent (ui-review).
+    expect(trafficDrillHref("orders", { id: "res_1", kind: "mcp" }, 60)).toBe("/orders/mcp/res_1?tab=logs&sinceMin=60");
+    expect(trafficDrillHref("orders", { id: "res_1", kind: "a2a" }, 60)).toBe("/orders/a2a/res_1?tab=logs&sinceMin=60");
   });
 });
 

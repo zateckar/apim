@@ -69,6 +69,14 @@ export const MIGRATIONS: Migration[] = [
   { version: 25, name: "a grant marks the shared Kafka proxy", file: "schema-025-kafka-writers.sql" },
   // A topic's size cap, written to the broker with half of it as its segment (kafka-workspace).
   { version: 26, name: "a topic's size cap", file: "schema-026-kafka-retention-bytes.sql" },
+  // The last time an OIDC session's claims were confirmed, not merely refreshed (review 2026-12-11 §O4).
+  { version: 27, name: "when OIDC claims were verified", file: "schema-027-claims-verified.sql" },
+  // Whether the broker's topic is this portal's to delete, and whether a grant came with its parent
+  // (kafka-workspace; review 2026-12-11 §K1, §K2).
+  { version: 28, name: "a broker topic's claim, and a grant's companions", file: "schema-028-kafka-claims.sql" },
+  // The KEK's verifier: a boot that cannot open this database's encrypted contents refuses to start
+  // (review 2026-12-11 §R1).
+  { version: 29, name: "the key-encryption key's verifier", file: "schema-029-kek-verifier.sql" },
 ];
 
 /**
@@ -89,6 +97,18 @@ export function openDb(path: string): DB {
   db.exec("PRAGMA busy_timeout = 5000");
   migrate(db);
   return db;
+}
+
+/**
+ * A consistent copy of a live database at `destination` (review 2026-12-11 §R1). `VACUUM INTO` reads
+ * through the write-ahead log, so the copy is one point in time and is a single self-contained file.
+ * A file copy of `apim.sqlite` taken while the portal runs can miss pages that are still in
+ * `apim.sqlite-wal`, and restores to a database that is quietly older than its key or newer than it.
+ * SQLite refuses a destination that already exists, which is what a backup should do.
+ */
+export function backupDatabase(db: DB, destination: string): void {
+  mkdirSync(dirname(destination), { recursive: true });
+  db.run("VACUUM INTO ?", [destination]);
 }
 
 export function migrate(db: DB): void {

@@ -24,6 +24,7 @@ import {
 } from "../components";
 import { formatClock, formatDuration } from "../lib/datetime";
 import { instanceChip, plural, telemetryOutcomeChip } from "../lib/status";
+import { resourceAddress } from "../lib/routes";
 
 /**
  * G4: gateway telemetry, in the control plane.
@@ -63,7 +64,7 @@ export function uptime(seconds: number | undefined): string {
   if (!seconds) return "—";
   if (seconds < 3600) return `${Math.max(1, Math.round(seconds / 60))} min`;
   if (seconds < 48 * 3600) return `${Math.round(seconds / 3600)} h`;
-  return `${Math.round(seconds / 86400)} days`;
+  return plural(Math.round(seconds / 86400), "day");
 }
 
 /**
@@ -271,7 +272,7 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
         )}
       </Panel>
 
-      <Panel title="By API">
+      <Panel title="By resource">
         <Notice kind="error">{resources.error}</Notice>
         {!resources.data ? (
           !resources.error && <Skeleton rows={3} />
@@ -279,7 +280,7 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
           <table>
             <thead>
               <tr>
-                <th>API</th>
+                <th>Resource</th>
                 <th>Version</th>
                 <th className="right">Requests</th>
                 <th className="right">Served</th>
@@ -293,7 +294,7 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
             <tbody>
               {resources.data.items.map((row) => (
                 <tr key={row.resourceId || "none"}>
-                  <td>{row.resourceId ? <Link to={`/apis/${row.resourceId}`}>{row.name}</Link> : row.name}</td>
+                  <td>{row.resourceId ? <Link to={resourceAddress({ id: row.resourceId, kind: row.kind })}>{row.name}</Link> : row.name}</td>
                   <td className="muted">{row.apiVersion ?? "—"}</td>
                   <td className="right">{row.requests.toLocaleString()}</td>
                   <td className="right ok">{row.ok.toLocaleString()}</td>
@@ -407,12 +408,12 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
             </tbody>
           </table>
         )}
+        {/* Two short facts and the coverage figure; the method — interpolation, the percentile of a
+            difference, why streams carry none — was five sentences on every visit, and the
+            telemetry spec holds it (ui-review D5). */}
         <p className="hint">
-          Percentiles are interpolated inside histogram buckets and are approximate; the smallest
-          bucket is 0.25 ms, so a gateway faster than that reads as that floor. <strong>p95 in
-          gateway</strong> is the gateway's own share of each request — its total minus its backend
-          call — so it is the percentile of the difference, not the difference of two percentiles.
-          A stream contributes none of it, because a connection's lifetime is not proxying time.
+          Percentiles are approximate, with a floor of 0.25 ms. <strong>p95 in gateway</strong> is
+          the gateway's own share of each request, excluding its backend call and streams.
           {summary.data && summary.data.totals.gatewayAttributed < summary.data.totals.requests && (
             <>
               {" "}
@@ -426,6 +427,22 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
 
       <ValidationHealth environment={environment} health={health} />
     </>
+  );
+}
+
+/**
+ * How many requests went unchecked, as a count rather than a share.
+ *
+ * It read "X of Y requests due a check went unchecked", with Y summed from refused, warned and
+ * unchecked — but a request that *passed* validation is counted nowhere (`ValidationCounters` has no
+ * such counter), so Y was not the requests due a check and the share overstated the gap
+ * (ui-review, Telemetry). Without that counter there is no honest denominator.
+ */
+export function uncheckedLine(unchecked: number, reporting: number): string {
+  return (
+    `${unchecked.toLocaleString()} request${unchecked === 1 ? "" : "s"} went unchecked — not sampled, ` +
+    `shed at the budget or without a compiled schema — across ${reporting} reporting ` +
+    `replica${reporting === 1 ? "" : "s"}.`
   );
 }
 
@@ -527,11 +544,7 @@ function ValidationHealth({
               <Link to="/fleet">Health Status</Link>.
             </Notice>
           )}
-          <p className="muted small">
-            {unchecked.toLocaleString()} of{" "}
-            {(totals.rejected + totals.observed + unchecked).toLocaleString()} requests due a check
-            went unchecked, across {reporting} reporting replica{reporting === 1 ? "" : "s"}.
-          </p>
+          <p className="muted small">{uncheckedLine(unchecked, reporting)}</p>
         </>
       )}
     </Panel>

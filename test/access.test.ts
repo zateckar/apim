@@ -243,6 +243,20 @@ describe("how an API is wired is its owner's to read", () => {
     expect(asOwner.bindings[0]!.backend.pool[0]!.url).toBe(backend.url);
   });
 
+  test("the read-only reason names the resource by its kind", async () => {
+    // "This API belongs to Platform APIs" was what a non-member was told about an A2A agent
+    // (ui-review, "wrong noun"): the sentence is the server's, so the noun must be too.
+    const api = await wired();
+    const clara = await cp.login("clara");
+    const reason = async () =>
+      ((await (await cp.call("GET", `/api/resources/${api.resourceId}/editor?environment=dev`, { cookie: clara })).json()) as {
+        resource: { editReason: string | null };
+      }).resource.editReason;
+    expect(await reason()).toStartWith("This API belongs to ");
+    cp.app.db.run("UPDATE resource SET kind='a2a' WHERE id=?", [api.resourceId]);
+    expect(await reason()).toStartWith("This A2A agent belongs to ");
+  });
+
   test("the binding and the stored policy are owner reads", async () => {
     const api = await wired();
     const clara = await cp.login("clara");

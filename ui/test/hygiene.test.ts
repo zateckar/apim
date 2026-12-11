@@ -386,6 +386,78 @@ describe("interaction hygiene", () => {
     expect(offenders).toEqual([]);
   });
 
+  test("a resource's workspace address is written by resourceAddress, never by hand", () => {
+    // An A2A agent opened from its product, its activity row, its traffic row or its version select
+    // landed under APIs — the APIs entry lit, the trail back to APIs — because each of those links
+    // was a template that remembered one listing (ui-review, "hand-built addresses"). The workspace
+    // now corrects a wrong section after it has read the resource, which hid the defect rather than
+    // fixing it: the reader still saw the wrong section first. `lib/routes.ts` owns the mapping.
+    const offenders: string[] = [];
+    for (const file of [...sources, ...files(join(SRC, "lib"), ".ts")]) {
+      if (relative(SRC, file) === join("lib", "routes.ts")) continue;
+      const text = withoutComments(readFileSync(file, "utf8"));
+      for (const match of text.matchAll(/\/(?:apis|mcp|a2a)\/\$\{|["'`]\/(?:apis|mcp|a2a)\/["'`]\s*\+/g)) {
+        const line = text.slice(0, match.index!).split("\n").length;
+        offenders.push(`${relative(SRC, file)}:${line} ${match[0]} — use resourceAddress()`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  test("key rotation is never advised in a fixed order", () => {
+    // Subscriptions said "rotate the secondary first, move your callers to it, then rotate the
+    // primary" while the keys panel below it said "rotate the key your callers are not using". For a
+    // consumer whose callers are on the secondary, the first is an outage (ui-review, Subscriptions).
+    // Which key is idle is the consumer's fact, so no sentence may name one.
+    const offenders: string[] = [];
+    for (const file of sources) {
+      const text = withoutComments(readFileSync(file, "utf8"));
+      for (const match of text.matchAll(/rotate the (?:primary|secondary)\b/gi)) {
+        const line = text.slice(0, match.index!).split("\n").length;
+        offenders.push(`${relative(SRC, file)}:${line} "${match[0]}"`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  test("a count of days goes through plural()", () => {
+    // "1 days retention", "1 days' retention", a key "1 days" old, a certificate that "expires in
+    // 1 days": the same hard-coded plural in eight places (ui-review, Kafka and Subscriptions). A
+    // range ("1–30 days") is exempt — it is never one.
+    const offenders: string[] = [];
+    for (const file of sources) {
+      const text = withoutComments(readFileSync(file, "utf8"));
+      for (const match of text.matchAll(/(?<![–$])\$?\{[^{}\n]+\} days\b/g)) {
+        const line = text.slice(0, match.index!).split("\n").length;
+        offenders.push(`${relative(SRC, file)}:${line} "${match[0]}"`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  test("a screen that shows every kind of resource does not call each one an API", () => {
+    // The workspace, its panels and the policy form render REST and SOAP APIs, MCP servers, A2A
+    // agents and Kafka HTTP proxies alike, and said "this API", "for a MCP API" and "API workspace
+    // panels" to all of them (ui-review, "wrong noun"). The noun comes from resourceNoun(kind).
+    const EVERY_KIND = [
+      join("portal", "apis.tsx"),
+      join("portal", "PolicyForm.tsx"),
+      join("views", "LogsPanel.tsx"),
+      join("views", "PlaygroundPanel.tsx"),
+      join("views", "RevisionsPanel.tsx"),
+      "components.tsx",
+    ];
+    const offenders: string[] = [];
+    for (const name of EVERY_KIND) {
+      const text = withoutComments(readFileSync(join(SRC, name), "utf8"));
+      for (const match of text.matchAll(/\b(?:[Tt]his|[Aa]n?|[Oo]ne) API\b(?! key)|\bAPI workspace\b|\b[A-Za-z}]+ API\b(?=["`])|\} API\b/g)) {
+        const line = text.slice(0, match.index!).split("\n").length;
+        offenders.push(`${name}:${line} "${match[0]}" — use resourceNoun(kind)`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
   test("every tone the views use exists in the stylesheet", () => {
     const css = readFileSync(join(SRC, "styles.css"), "utf8");
     const declared = new Set([...css.matchAll(/\.tone-([a-z]+)\b/g)].map((match) => match[1]!));

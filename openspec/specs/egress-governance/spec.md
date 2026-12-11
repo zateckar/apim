@@ -75,6 +75,24 @@ have no portal surface that edits it.
 - AND the reason SHALL be that a name is not a boundary: `metadata.internal` and a hostname an owner
   controls can point at the same address
 
+#### Scenario: The checked address is the one connected to
+
+- GIVEN an owner-supplied URL whose name resolves to addresses that are all outside every denied range
+- WHEN the control plane makes the request
+- THEN it SHALL resolve the name once, judge every answer, and connect to an address it judged
+- AND the name SHALL travel as the `Host` header and, for `https`, as the name the certificate is
+  verified against
+- AND the reason SHALL be that a check followed by a second, independent resolution judges one answer
+  and connects to another whenever the resolver changes its mind between the two (review 2026-12-11 §R5)
+
+#### Scenario: A name that does not resolve is refused
+
+- GIVEN an owner-supplied URL whose name has no address at the time it is checked
+- WHEN it is written or fetched
+- THEN it SHALL be refused, saying that its address cannot be checked against the denied ranges
+- AND the reason SHALL be that "the fetch will fail loudly" let a name pass the write-time check and
+  then resolve to something the check never saw
+
 #### Scenario: The ranges are chosen
 
 - GIVEN a deployment

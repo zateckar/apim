@@ -41,6 +41,11 @@ pub struct Reshape {
     rename: Vec<(String, String)>,
     set: Vec<(String, Value)>,
     truncate: Vec<(String, usize)>,
+    /// The bytes the policy's own names and literals take once they are in the tree: each `set` value is
+    /// cloned into the document at its edit, and nothing else the edits add is bigger than its name. Counted
+    /// before the document is cloned, so a literal is never allocated against a budget that did not hold it
+    /// (review 2026-12-11 §G4).
+    policy_bytes: usize,
 }
 
 fn pointer(raw: &str) -> Result<(), &'static str> {
@@ -99,6 +104,14 @@ impl Reshape {
         if edits == 0 && wire.select.is_none() {
             return Err("empty JSON reshape");
         }
+        let policy_bytes = wire
+            .set
+            .iter()
+            .map(|(name, value)| {
+                name.len() + serde_json::to_vec(value).map_or(0, |bytes| bytes.len())
+            })
+            .chain(wire.rename.values().map(String::len))
+            .fold(0usize, usize::saturating_add);
         Ok(Self {
             on_status: wire.on_status,
             select: wire.select,
@@ -106,7 +119,16 @@ impl Reshape {
             rename: wire.rename.into_iter().collect(),
             set: wire.set.into_iter().collect(),
             truncate: wire.truncate.into_iter().collect(),
+            policy_bytes,
         })
+    }
+
+    /// The bytes to hold while a body of `input` bytes is parsed and edited: the parsed tree (a parsed
+    /// document is several times its text, so eight times) and the policy's own literals in it.
+    pub fn working_bytes(&self, input: usize) -> usize {
+        input
+            .saturating_mul(8)
+            .saturating_add(self.policy_bytes.saturating_mul(8))
     }
 
     pub fn applies(&self, status: StatusCode) -> bool {
@@ -173,6 +195,37 @@ impl Reshape {
         }
         Some(value)
     }
+}
+
+/// The reshaped document as its bytes, or `None` once it would pass `cap`. The writer refuses the byte
+/// that crosses the cap, so an edited body is never serialized in full only to be dropped for its size
+/// (review 2026-12-11 §G4). The buffer is reserved for `cap` up front, so the caller's budget window
+/// covers every byte it can grow into, and it is trimmed to the body it returns.
+pub fn to_capped_vec(value: &Value, cap: usize) -> Option<Vec<u8>> {
+    struct Capped {
+        bytes: Vec<u8>,
+        cap: usize,
+    }
+    impl std::io::Write for Capped {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.bytes.len().saturating_add(buf.len()) > self.cap {
+                return Err(std::io::ErrorKind::FileTooLarge.into());
+            }
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sink = Capped {
+        bytes: Vec::with_capacity(cap),
+        cap,
+    };
+    serde_json::to_writer(&mut sink, value).ok()?;
+    sink.bytes.shrink_to_fit();
+    Some(sink.bytes)
 }
 
 /// An object from its members, for the tests' brevity.
@@ -257,5 +310,28 @@ mod tests {
         ] {
             assert!(Reshape::compile(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// Review 2026-12-11 §G4: a policy literal is charged before the document holding it is cloned, so a
+    /// large `set` value is held against the budget whatever the body it is applied to.
+    #[test]
+    fn a_policy_literal_is_held_before_the_document_is_cloned() {
+        let literal = "x".repeat(1000);
+        let rule = reshape(json!({"set": {"/big": literal}}));
+        assert!(rule.working_bytes(0) >= 8 * 1000);
+        assert!(rule.working_bytes(10) >= 8 * 10 + 8 * 1000);
+        let plain = reshape(json!({"remove": ["/a"]}));
+        assert_eq!(plain.working_bytes(10), 80);
+    }
+
+    /// Review 2026-12-11 §G4: the writer refuses the byte that crosses the cap, so an edited document
+    /// larger than the cap is never returned, and one exactly at the cap is.
+    #[test]
+    fn the_capped_writer_refuses_the_byte_past_the_cap() {
+        let value = json!({"a": "x".repeat(100)});
+        let full = to_capped_vec(&value, 1000).unwrap();
+        assert_eq!(to_capped_vec(&value, full.len()).unwrap(), full);
+        assert!(to_capped_vec(&value, full.len() - 1).is_none());
+        assert!(to_capped_vec(&json!({"set": "x".repeat(2000)}), 1000).is_none());
     }
 }

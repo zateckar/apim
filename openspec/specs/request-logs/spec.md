@@ -210,6 +210,15 @@ every request, and never sample.
 - AND while the first page loads the table SHALL show a skeleton rather than an empty state
 - AND every status SHALL be the shared HTTP status chip, and every environment its display label
 
+#### Scenario: A caller who may not read the resource's logs opens the panel
+
+- GIVEN a workspace opened by somebody outside the owning application who is not an administrator
+- WHEN the Logs panel opens
+- THEN it SHALL say why the lines are not theirs to read — a resource's traffic is its publisher's —
+  rather than the workspace's edit refusal, which answers a different question
+- AND it SHALL offer the Playground, where their own calls are, except on a Kafka topic's proxy,
+  which has none
+
 #### Scenario: A body capture window is opened or closed from the panel
 
 - GIVEN the Logs panel

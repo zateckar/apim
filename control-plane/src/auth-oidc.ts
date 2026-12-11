@@ -21,6 +21,7 @@ import { badGateway, badRequest, HttpError, serviceUnavailable, unauthorized } f
 import { checkEgress } from "./egress.ts";
 import {
   createPrincipal,
+  principalById,
   principalBySubject,
   syncIdpMemberships,
   type PrincipalRow,
@@ -78,6 +79,7 @@ const jwksCache = new JwksCache({ log: (m) => console.warn(`[cp] ${m}`) });
 export function resetOidcCaches(): void {
   discoveryCache.clear();
   discoveryInFlight.clear();
+  jwksCache.clear();
 }
 
 async function fetchJson(app: App, url: string, init: RequestInit, what: string): Promise<Response> {
@@ -348,14 +350,20 @@ export interface VerifiedIdToken {
 /**
  * Signature, issuer, audience, time window and `nonce`. Every failure is the same 401 to the
  * caller — a browser mid-redirect can do nothing with the difference — and the reason is logged.
+ *
+ * `fetchImpl` is the transport the JWKS is read through. Callers pass `trustedFetch(app.db)`, the
+ * same one discovery uses, so an identity provider signed by a portal-registered CA verifies
+ * (review 2026-12-11 §O14). It is a parameter rather than a module default because the trust anchors
+ * live in the database, which this module cannot see.
  */
 export async function verifyIdToken(
   idToken: string,
   oidc: OidcConfig,
   discovery: Discovery,
   expectedNonce: string,
-  nowMs = Date.now(),
+  options: { nowMs?: number; fetchImpl?: typeof fetch } = {},
 ): Promise<VerifiedIdToken> {
+  const nowMs = options.nowMs ?? Date.now();
   const refuse = (why: string): never => {
     console.warn(`[cp] an id_token from ${oidc.issuer} was refused: ${why}`);
     throw unauthorized("the identity provider's response was not accepted", { code: "id_token_rejected" });
@@ -366,7 +374,7 @@ export async function verifyIdToken(
 
   const signed = await verifyJwtSignature(
     decoded,
-    { jwksUrl: discovery.jwks_uri, allowedAlgorithms: ID_TOKEN_ALGORITHMS },
+    { jwksUrl: discovery.jwks_uri, allowedAlgorithms: ID_TOKEN_ALGORITHMS, fetchImpl: options.fetchImpl },
     jwksCache,
   );
   if (!signed) return refuse("the signature did not verify against the issuer's JWKS");
@@ -644,6 +652,66 @@ function refreshDue(row: SessionRow, oidc: OidcConfig, nowMs: number): boolean {
 }
 
 /**
+ * How long claims may go without authoritative confirmation before the session ends, in refresh
+ * intervals. Three: one missed or unverified refresh is a provider hiccup, three in a row is a
+ * session the identity provider has stopped vouching for (review 2026-12-11 §O4).
+ */
+const CLAIMS_MAX_REFRESH_INTERVALS = 3;
+
+interface ClaimTimes {
+  revoked_at: string | null;
+  refresh_token_enc: string | null;
+  created_at: string;
+  claims_refreshed_at: string | null;
+  claims_verified_at: string | null;
+}
+
+function claimTimes(db: DB, sessionId: string): ClaimTimes | null {
+  return (
+    db
+      .query<ClaimTimes, [string]>(
+        `SELECT revoked_at, refresh_token_enc, created_at, claims_refreshed_at, claims_verified_at
+           FROM session WHERE id = ?`,
+      )
+      .get(sessionId) ?? null
+  );
+}
+
+/**
+ * When the claims were last *confirmed*. A session from before the column existed has its sign-in
+ * time, which was verified, so that is the honest fallback.
+ */
+function verifiedAtMs(times: ClaimTimes): number {
+  return Date.parse(times.claims_verified_at ?? times.created_at);
+}
+
+/**
+ * True when the most recent refresh attempt did not confirm the claims: the portal's freshness
+ * indicator, and the state the claims-expiry bound is measured against. A session with no refresh
+ * token is always stale, because nothing can re-read its claims.
+ */
+export function claimsAreStale(db: DB, sessionId: string | null): boolean {
+  if (!sessionId) return false;
+  const times = claimTimes(db, sessionId);
+  if (!times) return false;
+  if (!times.refresh_token_enc) return true;
+  const attempted = Date.parse(times.claims_refreshed_at ?? times.created_at);
+  return verifiedAtMs(times) < attempted;
+}
+
+/**
+ * A floor under the bound. `OIDC_CLAIMS_REFRESH_SEC=0` means "re-read on every request", and at a
+ * bound of zero a claim confirmed by the very request that checks it is already a few milliseconds
+ * old, so every session would end on its own refresh (review 2026-12-11 §O4).
+ */
+const MIN_CLAIMS_BOUND_MS = 60_000;
+
+function claimsExpired(times: ClaimTimes, oidc: OidcConfig, nowMs: number): boolean {
+  const bound = Math.max(CLAIMS_MAX_REFRESH_INTERVALS * oidc.claimsRefreshSec * 1000, MIN_CLAIMS_BOUND_MS);
+  return nowMs - verifiedAtMs(times) > bound;
+}
+
+/**
  * Called from `dispatch` before the directory is read `[P1-13]`. This is how design §9's "a group
  * removal in the identity provider takes effect at the next refresh" actually happens.
  *
@@ -653,20 +721,40 @@ function refreshDue(row: SessionRow, oidc: OidcConfig, nowMs: number): boolean {
  *    `session_expired`, because the user has to sign in again and the SPA knows what to do with
  *    that code;
  *  - a **5xx or a network failure** leaves the session alone and answers 503
- *    `auth_backend_unavailable`. A provider outage must not sign the whole estate out.
+ *    `auth_backend_unavailable`. A provider outage must not sign the whole estate out;
+ *  - a refresh that **succeeds but confirms nothing** (no id_token, and no userinfo to read it from)
+ *    does not move the verified time. Once that time is older than
+ *    `CLAIMS_MAX_REFRESH_INTERVALS` refresh intervals the session is revoked with `session_expired`
+ *    and `reason: "claims_expired"`: a removed admin or group must not stay effective behind a
+ *    portal that reports it current (review 2026-12-11 §O4).
  */
 export async function refreshClaimsIfDue(app: App, sessionId: string | null): Promise<void> {
   const oidc = app.config.oidc;
   if (!oidc || !sessionId) return;
   const row = sessionRow(app.db, sessionId);
-  if (!row || row.revoked_at || !refreshDue(row, oidc, Date.now())) return;
+  // Only a session that holds a refresh token has anything to re-read. One without keeps the
+  // portal's stale indicator and nothing more; ending it at expiry is a separate decision.
+  if (!row || row.revoked_at || row.provider !== "oidc" || !row.refresh_token_enc) return;
 
-  let pending = refreshInFlight.get(sessionId);
-  if (!pending) {
-    pending = doRefresh(app, oidc, row).finally(() => refreshInFlight.delete(sessionId));
-    refreshInFlight.set(sessionId, pending);
+  if (refreshDue(row, oidc, Date.now())) {
+    let pending = refreshInFlight.get(sessionId);
+    if (!pending) {
+      pending = doRefresh(app, oidc, row).finally(() => refreshInFlight.delete(sessionId));
+      refreshInFlight.set(sessionId, pending);
+    }
+    await pending;
   }
-  await pending;
+
+  // Checked after any refresh, not before: the refresh that just ran may be the one that confirmed
+  // nothing, and this request is the first one that can act on that.
+  const times = claimTimes(app.db, sessionId);
+  if (times && !times.revoked_at && claimsExpired(times, oidc, Date.now())) {
+    revokeSession(app.db, sessionId);
+    throw unauthorized(
+      "the identity provider has not confirmed your roles and applications for too long; sign in again",
+      { code: "session_expired", reason: "claims_expired" },
+    );
+  }
 }
 
 async function doRefresh(app: App, oidc: OidcConfig, row: SessionRow): Promise<void> {
@@ -689,38 +777,122 @@ async function doRefresh(app: App, oidc: OidcConfig, row: SessionRow): Promise<v
     });
   }
 
-  // Some providers return no new `id_token` on a refresh. Without one there are no claims to
-  // re-read, so the only honest thing is to note that the attempt happened and carry on — not to
-  // pretend the roles were confirmed.
+  // OIDC Core §12.2 lets a refresh omit the id_token. The claims are then read from the userinfo
+  // endpoint, if there is one; if there is not, or it cannot confirm them, the attempt is recorded
+  // and the verified time is left where it was. Recording the attempt alone is what used to let
+  // stale roles look current.
+  const principal = principalById(app.db, row.user_id);
+  let confirmed: boolean;
   if (tokens.id_token) {
-    const decoded = decodeJwt(tokens.id_token);
-    const nonce = typeof decoded?.claims.nonce === "string" ? decoded.claims.nonce : "";
-    // A refreshed `id_token` carries the nonce of the original authorization request, or none at
-    // all. Either is fine; what matters is the signature, the issuer and the audience, so the
-    // nonce check is fed the token's own value here rather than being skipped by a flag.
-    const verified = await verifyIdToken(tokens.id_token, oidc, discovery, nonce);
-    const existing = principalBySubject(app.db, "oidc", verified.sub);
-    if (!existing || existing.id !== row.user_id) {
-      // The provider answered about a different subject than this session belongs to. Nothing
-      // legitimate produces that, and applying it would move a session between people.
-      revokeSession(app.db, row.id);
-      throw unauthorized("your session no longer matches the identity provider's account", {
-        code: "session_expired",
-      });
-    }
-    applyClaims(app, existing, claimsToIdentity(verified.claims, oidc));
+    confirmed = await applyVerifiedIdToken(app, oidc, discovery, tokens.id_token, row);
+  } else {
+    confirmed = await applyUserinfoClaims(app, oidc, discovery, tokens.access_token, principal);
   }
 
+  const now = nowIso();
   app.db.run(
-    "UPDATE session SET claims_refreshed_at = ?, refresh_token_enc = ? WHERE id = ?",
+    `UPDATE session
+        SET claims_refreshed_at = ?,
+            claims_verified_at = COALESCE(?, claims_verified_at),
+            refresh_token_enc = ?
+      WHERE id = ?`,
     [
-      nowIso(),
+      now,
+      confirmed ? now : null,
       // Rotated on every use by Keycloak; some providers do not rotate, in which case keeping the
       // old one is what lets the next refresh work.
       tokens.refresh_token ? encrypt(tokens.refresh_token, app.kek) : row.refresh_token_enc,
       row.id,
     ],
   );
+}
+
+/** A refreshed `id_token`, verified and applied. Returns `true` once its claims are in force. */
+async function applyVerifiedIdToken(
+  app: App,
+  oidc: OidcConfig,
+  discovery: Discovery,
+  idToken: string,
+  row: SessionRow,
+): Promise<boolean> {
+  const decoded = decodeJwt(idToken);
+  const nonce = typeof decoded?.claims.nonce === "string" ? decoded.claims.nonce : "";
+  // A refreshed `id_token` carries the nonce of the original authorization request, or none at
+  // all. Either is fine; what matters is the signature, the issuer and the audience, so the
+  // nonce check is fed the token's own value here rather than being skipped by a flag.
+  const verified = await verifyIdToken(idToken, oidc, discovery, nonce, { fetchImpl: trustedFetch(app.db) });
+  const existing = principalBySubject(app.db, "oidc", verified.sub);
+  if (!existing || existing.id !== row.user_id) {
+    // The provider answered about a different subject than this session belongs to. Nothing
+    // legitimate produces that, and applying it would move a session between people.
+    revokeSession(app.db, row.id);
+    throw unauthorized("your session no longer matches the identity provider's account", {
+      code: "session_expired",
+    });
+  }
+  applyClaims(app, existing, claimsToIdentity(verified.claims, oidc));
+  return true;
+}
+
+/**
+ * Claims from the userinfo endpoint, when a refresh omitted the id_token. Returns `true` only when
+ * the answer is about this session's subject and carries the configured role or group claim.
+ *
+ * The userinfo response is not signed, so its authority is the TLS connection it came over, using
+ * the access token the refresh just issued. The `sub` check is OIDC Core §5.3.2: a userinfo answer
+ * about a different subject is refused, and so is one that names no role or group claim at all. An
+ * answer with neither could be a provider that does not release the claims to userinfo, and applying
+ * it would strip every role and group from the person, which is worse than not confirming them.
+ */
+async function applyUserinfoClaims(
+  app: App,
+  oidc: OidcConfig,
+  discovery: Discovery,
+  accessToken: string | undefined,
+  principal: PrincipalRow | null,
+): Promise<boolean> {
+  if (!discovery.userinfo_endpoint || !accessToken || !principal || principal.provider !== "oidc") return false;
+  const info = await fetchUserinfo(app, discovery.userinfo_endpoint, accessToken);
+  if (!info) return false;
+  if (info.sub !== principal.subject) {
+    console.warn(`[cp] the userinfo answer for ${principal.username} named a different subject; claims not applied`);
+    return false;
+  }
+  if (claimAt(info, oidc.roleClaim) === undefined && claimAt(info, oidc.groupClaim) === undefined) {
+    console.warn(
+      `[cp] the userinfo answer for ${principal.username} carries neither ${oidc.roleClaim} nor ` +
+        `${oidc.groupClaim}; claims not applied`,
+    );
+    return false;
+  }
+  applyClaims(app, principal, claimsToIdentity(info, oidc));
+  return true;
+}
+
+async function fetchUserinfo(
+  app: App,
+  endpoint: string,
+  accessToken: string,
+): Promise<Record<string, unknown> | null> {
+  try {
+    const response = await fetchJson(
+      app,
+      endpoint,
+      { method: "GET", headers: { authorization: `Bearer ${accessToken}`, accept: "application/json" } },
+      "userinfo endpoint",
+    );
+    if (!response.ok) {
+      console.warn(`[cp] the userinfo endpoint answered ${response.status}; claims not refreshed`);
+      return null;
+    }
+    const body: unknown = await response.json();
+    return typeof body === "object" && body !== null && !Array.isArray(body)
+      ? (body as Record<string, unknown>)
+      : null;
+  } catch (err) {
+    console.warn(`[cp] the userinfo endpoint could not be read; claims not refreshed: ${String(err)}`);
+    return null;
+  }
 }
 
 /** The sign-out redirect, when a deployment has asked for single logout. */

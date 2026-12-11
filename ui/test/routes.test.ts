@@ -6,15 +6,19 @@ import {
   navigable,
   navigation,
   NOT_FOUND,
+  onKafkaStages,
+  resourceAddress,
   ROUTES,
   switchApplication,
+  workspaceAddress,
 } from "../src/lib/routes.ts";
 
 /**
  * The one table, and the properties that hold over all of it.
  *
- * Every screen has a title and a one-line purpose, and the shell renders both from here — so the
- * property can be asserted once over every route instead of hoped for in thirty files.
+ * Every screen has a title and a one-line purpose, declared here: the shell renders the title and
+ * How this works lists the purposes — so the property can be asserted once over every route instead
+ * of hoped for in thirty files.
  *
  * The rest of this file is about the thing that replaced two resolvers with one: that both address
  * shapes reach the same screen, that no address is claimed by two routes, and that the sidebar is
@@ -79,6 +83,41 @@ describe("the route table", () => {
     // contradict the screen. `/catalog/:id` is that listing; nothing hangs off `/discover`.
     expect(matchRoute("/discover/res_1").route).toBe(NOT_FOUND);
     expect(matchRoute("/catalog/res_1").route.id).toBe("listing");
+  });
+
+  test("a resource is addressed under its kind's listing, tab and all", () => {
+    // An A2A agent opened from its product landed under APIs: the link was a bare `/apis/${id}`.
+    expect(resourceAddress({ id: "res_1", kind: "a2a" }, "application_platform")).toBe(
+      "/application_platform/a2a/res_1",
+    );
+    expect(resourceAddress({ id: "res_1", kind: "mcp" })).toBe("/mcp/res_1");
+    for (const kind of ["rest", "soap", undefined, null]) {
+      expect(resourceAddress({ id: "res_1", kind }), String(kind)).toBe("/apis/res_1");
+    }
+    for (const section of ["mcp", "a2a"]) {
+      expect(matchRoute(`/${section}/res_1/policy`).params, section).toEqual({ resourceId: "res_1", tab: "policy" });
+    }
+  });
+
+  test("every Kafka screen with a switcher offers Kafka's stages, and no other screen does", () => {
+    // The proxy's own page offered DEV: the shell named the topic and the proxy list by id and
+    // forgot the third (ui-review, Kafka proxy).
+    const kafka = ROUTES.filter(onKafkaStages).map((route) => route.id).sort();
+    expect(kafka).toEqual(["kafka-proxy", "kafka-proxy-edit", "kafka-topic"]);
+  });
+
+  test("the workspace moves a kind-blind /apis/ link under the right listing, and nothing else", () => {
+    // Trust, Telemetry and attention rows link without knowing the kind; the workspace corrects it.
+    expect(workspaceAddress("/apis/res_1", "res_1", "a2a")).toBe("/a2a/res_1");
+    expect(workspaceAddress("/application_platform/apis/res_1/policy", "res_1", "mcp")).toBe(
+      "/application_platform/mcp/res_1/policy",
+    );
+    expect(workspaceAddress("/application_platform/a2a/res_1", "res_1", "rest")).toBe("/application_platform/apis/res_1");
+    // Already right, or not the workspace of this resource: left alone, so it cannot loop.
+    expect(workspaceAddress("/application_platform/a2a/res_1", "res_1", "a2a")).toBeNull();
+    expect(workspaceAddress("/apis/res_1", "res_1", "rest")).toBeNull();
+    expect(workspaceAddress("/kafka-proxy/res_1", "res_1", "rest")).toBeNull();
+    expect(workspaceAddress("/apis/res_2", "res_1", "a2a")).toBeNull();
   });
 
   test("there is one catalogue, and the address the second one used still resolves to it", () => {

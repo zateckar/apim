@@ -273,11 +273,13 @@ async function serveAgent(
     "auth.subscriptionKey": { in: "header", name: "x-api-key" },
     ...options.policy,
   };
+  // The subscription key's requirement is an administrator's to set (api-publish-flow): an owner's value is refused.
+  const alice = await cp.login("alice");
   for (const [unitKey, value] of Object.entries(units)) {
     const written = await cp.call(
       "PUT",
       `/api/resources/${resourceId}/policy/units/${encodeURIComponent(unitKey)}`,
-      { cookie: pavel, body: { value } },
+      { cookie: unitKey === "auth.subscriptionKey" ? alice : pavel, body: { value } },
     );
     if (!written.ok) throw new Error(`${name} policy ${unitKey}: ${written.status} ${await written.text()}`);
   }

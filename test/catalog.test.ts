@@ -474,6 +474,15 @@ describe("the listing page", () => {
       },
     ]);
 
+    // In promotion order, whatever order the routes were written in: the listing read DEV, PROD,
+    // TEST for an API promoted that way round (ui-review, listing).
+    cp.app.db.run("INSERT INTO route (resource_id, environment, host, base_path) VALUES (?, 'prod', '*', '/p')", [api.resourceId]);
+    cp.app.db.run("INSERT INTO route (resource_id, environment, host, base_path) VALUES (?, 'test', '*', '/t')", [api.resourceId]);
+    const ordered = (await (
+      await cp.call("GET", `/api/catalog/${api.resourceId}`, { cookie: api.clara })
+    ).json()) as { endpoints: Array<{ environment: string }> };
+    expect(ordered.endpoints.map((endpoint) => endpoint.environment)).toEqual(["dev", "test", "prod"]);
+
     // The example carries the header this route actually requires. One that named the wrong
     // header would fail in a way that looks like the platform is broken.
     const example = detail.example as { environment: string; text: string };

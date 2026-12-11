@@ -19,9 +19,9 @@ import { FIXTURE_DIR, FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixture
  * written here (`testdata/quota.json`) and records the reports it sends (`testdata/quota_report_*.json`)
  * for the replays below.
  *
- * Dropped, not ported: "a lost report under-counts". Rust restores the deltas of a refused poll
- * (`subscription_limits.rs` refused_poll_restores_its_deltas_for_the_next_poll), so the case no longer
- * happens; a delta that is handed over is not sent again, which the Rust test checks.
+ * A report carries a sequence, and the control plane counts each `(instance, runId, seq)` once and
+ * acknowledges it on every answer (review 2026-12-11 §Q3). A report whose answer was lost is sent again
+ * unchanged, so a retransmission must neither be counted twice nor be left unacknowledged.
  */
 
 const SPEC = {
@@ -206,15 +206,36 @@ describe("the control-plane aggregate", () => {
 
 // --------------------------------------------------------------------------- what the gateway reports
 
-/** Replays a poll the Rust gateway recorded, with its delta windows moved to the current window. */
-async function replay(name: string) {
+/**
+ * Replays a poll the Rust gateway recorded, with its delta windows moved to the current window.
+ * `seq` and `runId` override the recorded report's, to replay a retransmission or a restart.
+ */
+async function replay(
+  name: string,
+  options: { token?: string; seq?: number | null; runId?: string } = {},
+) {
   const body = JSON.parse(await Bun.file(new URL(`${name}.json`, FIXTURE_DIR)).text());
   for (const delta of body.quota?.deltas ?? []) {
     delta.windowStart = windowStart(RECORDED_DELTA_PERIOD_SEC);
   }
-  const { response, payload } = await poll(cp, { rawBody: JSON.stringify(body) });
+  if (options.seq === null) delete body.quota.seq;
+  else if (options.seq !== undefined) body.quota.seq = options.seq;
+  if (options.runId !== undefined) body.instance.runId = options.runId;
+  const { response, payload } = await poll(cp, {
+    rawBody: JSON.stringify(body),
+    ...(options.token ? { token: options.token } : {}),
+  });
   expect(response.status).toBe(200);
   return payload!;
+}
+
+/** A second gateway replica in DEV, minted the way the fleet screen mints one. */
+async function mintReplica(name: string): Promise<string> {
+  const alice = await cp.login("alice");
+  const minted = await (
+    await cp.call("POST", "/api/targets/dev/instances", { cookie: alice, body: { name } })
+  ).json();
+  return minted.token as string;
 }
 
 describe("what the Rust gateway reports, as the control plane stores it", () => {
@@ -233,11 +254,142 @@ describe("what the Rust gateway reports, as the control plane stores it", () => 
   });
 
   test("two instances' reports sum into one aggregate, which both are told", async () => {
-    await replay("quota_report_shared_a");
-    await replay("quota_report_shared_b");
+    const second = await mintReplica("quota-b");
+    const first = await replay("quota_report_shared_a");
+    const other = await replay("quota_report_shared_b", { token: second });
+    expect(first.quotaAck).toBe(1);
+    expect(other.quotaAck).toBe(1);
     cp.app.quota.flush();
     const { payload } = await poll(cp);
     expect(payload!.quotaAggregates).toHaveLength(1);
     expect(payload!.quotaAggregates![0]!.count).toBe(4);
+  });
+});
+
+describe("a report the gateway sends again (review 2026-12-11 §Q3)", () => {
+  test("a retransmission is acknowledged and counted once", async () => {
+    const first = await replay("quota_report_deltas");
+    expect(first.quotaAck).toBe(1);
+    // The gateway's answer was lost, so it sends the same report again, unchanged.
+    const again = await replay("quota_report_deltas");
+    expect(again.quotaAck).toBe(1);
+    cp.app.quota.flush();
+    const stored = cp.app.db.query<{ count: number }, []>("SELECT count FROM usage_counter").get();
+    expect(stored!.count).toBe(3);
+  });
+
+  test("the next sequence counts again, and an older one is acknowledged without counting", async () => {
+    await replay("quota_report_deltas", { seq: 2 });
+    const older = await replay("quota_report_deltas", { seq: 1 });
+    expect(older.quotaAck).toBe(1);
+    cp.app.quota.flush();
+    const stored = cp.app.db.query<{ count: number }, []>("SELECT count FROM usage_counter").get();
+    expect(stored!.count).toBe(3);
+  });
+
+  test("a new run of the same replica starts its own numbering", async () => {
+    await replay("quota_report_deltas");
+    const restarted = await replay("quota_report_deltas", { runId: "run-after-restart" });
+    expect(restarted.quotaAck).toBe(1);
+    cp.app.quota.flush();
+    const stored = cp.app.db.query<{ count: number }, []>("SELECT count FROM usage_counter").get();
+    expect(stored!.count).toBe(6);
+  });
+
+  test("an older gateway, which sends no sequence, is counted as it always was and gets no acknowledgement", async () => {
+    const legacy = await replay("quota_report_deltas", { seq: null });
+    expect(legacy.quotaAck).toBeUndefined();
+    await replay("quota_report_deltas", { seq: null });
+    cp.app.quota.flush();
+    const stored = cp.app.db.query<{ count: number }, []>("SELECT count FROM usage_counter").get();
+    expect(stored!.count).toBe(6);
+  });
+
+  test("a sequence that is not a positive integer is refused before anything is counted", async () => {
+    const body = JSON.parse(await Bun.file(new URL("quota_report_deltas.json", FIXTURE_DIR)).text());
+    body.quota.seq = 0;
+    const { response } = await poll(cp, { rawBody: JSON.stringify(body) });
+    expect(response.status).toBe(400);
+    expect(cp.app.quota.stats().pending).toBe(0);
+  });
+
+  test("the service counts a (run, sequence) once and acknowledges every copy", () => {
+    const now = Date.parse("2026-09-02T12:30:00Z");
+    const service = new QuotaService(cp.app.db, 2000, () => now);
+    const delta = {
+      subscriptionId: "sub_1",
+      scopeKind: "route" as const,
+      scopeId: "res_1",
+      periodSec: 3600,
+      windowStart: windowStart(3600, now),
+      count: 4,
+    };
+    const report = { instanceId: "gwi_1", runId: "run_a", seq: 1 };
+    expect(service.accept("dev", [delta], report)).toBe(1);
+    expect(service.accept("dev", [delta], report)).toBe(1);
+    expect(service.aggregatesFor("dev")[0]!.count).toBe(4);
+  });
+});
+
+describe("the bound: live windows first, and a pending delta is never a total (review 2026-12-11 §Q2)", () => {
+  /** A stored window, written at `updatedMsAgo` before `now`. */
+  const store = (
+    cp: TestCp,
+    now: number,
+    row: { subscription: string; scope: string; periodSec: number; windowStart: string; count: number; updatedMsAgo: number },
+  ) =>
+    cp.app.db.run(
+      `INSERT INTO usage_counter
+         (subscription_id, environment, scope_kind, scope_id, period_sec, window_start, count, updated_at)
+       VALUES (?, 'dev', 'route', ?, ?, ?, ?, ?)`,
+      [
+        row.subscription,
+        row.scope,
+        row.periodSec,
+        row.windowStart,
+        row.count,
+        new Date(now - row.updatedMsAgo).toISOString(),
+      ],
+    );
+
+  test("a live window is not pushed out of a one-entry bound by a closed one written later", () => {
+    const now = Date.parse("2026-09-02T12:30:00Z");
+    const hour = windowStart(3600, now);
+    // The hourly window is live with 10; a minute window two hours old was written after it.
+    store(cp, now, { subscription: "sub_1", scope: "res_1", periodSec: 3600, windowStart: hour, count: 10, updatedMsAgo: 60_000 });
+    store(cp, now, {
+      subscription: "sub_1",
+      scope: "res_1",
+      periodSec: 60,
+      windowStart: windowStart(60, now - 2 * 3_600_000),
+      count: 1,
+      updatedMsAgo: 1_000,
+    });
+    const service = new QuotaService(cp.app.db, 1, () => now);
+    service.accept("dev", [
+      { subscriptionId: "sub_1", scopeKind: "route", scopeId: "res_1", periodSec: 3600, windowStart: hour, count: 1 },
+    ]);
+
+    // Ten stored plus the one pending: eleven, not the one the pending delta alone would say.
+    expect(service.aggregatesFor("dev")).toEqual([
+      { subscriptionId: "sub_1", scopeKind: "route", scopeId: "res_1", periodSec: 3600, windowStart: hour, count: 11 },
+    ]);
+  });
+
+  test("a pending delta is added to the stored count of its own window, whatever the bound left out", () => {
+    const now = Date.parse("2026-09-02T12:30:00Z");
+    const hour = windowStart(3600, now);
+    // Another subscription's window was written more recently, and fills the one-entry bound.
+    store(cp, now, { subscription: "sub_other", scope: "res_1", periodSec: 3600, windowStart: hour, count: 99, updatedMsAgo: 1_000 });
+    store(cp, now, { subscription: "sub_1", scope: "res_1", periodSec: 3600, windowStart: hour, count: 5, updatedMsAgo: 60_000 });
+    const service = new QuotaService(cp.app.db, 1, () => now);
+    service.accept("dev", [
+      { subscriptionId: "sub_1", scopeKind: "route", scopeId: "res_1", periodSec: 3600, windowStart: hour, count: 1 },
+    ]);
+
+    // This instance's own window is reported with its total; the window it has no traffic for is not.
+    expect(service.aggregatesFor("dev")).toEqual([
+      { subscriptionId: "sub_1", scopeKind: "route", scopeId: "res_1", periodSec: 3600, windowStart: hour, count: 6 },
+    ]);
   });
 });

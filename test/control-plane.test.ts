@@ -583,11 +583,15 @@ describe("input handling", () => {
         rateLimit: { calls: 2, periodSec: 60, per: "instance", by: "subscription", scope: "route" },
       },
     });
-    const response = await cp.call(
-      "DELETE",
-      `/api/resources/${published.resourceId}/policy/units/${encodeURIComponent("auth.subscriptionKey")}`,
-      { cookie: published.pavel },
-    );
+    const path = `/api/resources/${published.resourceId}/policy/units/${encodeURIComponent("auth.subscriptionKey")}`;
+    // The owner may not detach the key at all (api-publish-flow, §P2): refused before the document is judged.
+    const owner = await cp.call("DELETE", path, { cookie: published.pavel });
+    expect(owner.status).toBe(403);
+    expect((await owner.json()).detail).toContain("only an administrator can change whether this API requires");
+
+    // An administrator may, and then the document it would leave is judged: a rate limit counts by subscription.
+    const alice = await cp.login("alice");
+    const response = await cp.call("DELETE", path, { cookie: alice });
     expect(response.status).toBe(409);
     const detail = (await response.json()).detail;
     expect(detail).toContain("detaching auth.subscriptionKey would leave an invalid document");

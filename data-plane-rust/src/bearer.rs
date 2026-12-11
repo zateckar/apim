@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, OnceCell, Semaphore},
     time::{Instant, timeout},
 };
 
@@ -41,9 +41,11 @@ const REQUIRED: Reject = (
     Status::UNAUTHORIZED,
     Cow::Borrowed("a bearer token is required"),
 );
-/// `introspect`: the identity provider could not be asked, or did not answer usefully.
+/// `introspect`: the identity provider could not be asked, or did not answer usefully. A 503, not a
+/// 401: nothing is known about the token, and a 401 tells a client to discard a credential that may
+/// be perfectly valid once the provider answers again (review 2026-12-11 §G3, decided 2026-12-11).
 const UNINTROSPECTED: Reject = (
-    Status::UNAUTHORIZED,
+    Status::SERVICE_UNAVAILABLE,
     Cow::Borrowed("the token could not be introspected"),
 );
 /// `IntrospectionCache.check`: the provider answered that the token is not active, or its own
@@ -671,7 +673,69 @@ impl IntrospectionClaims {
 }
 
 type TokenKey = [u8; 32];
-type Answers = Mutex<HashMap<TokenKey, TokenAnswer>>;
+/// What one lookup at the provider came to, shared by every caller that waited for it.
+type Lookup = Result<TokenAnswer, Reject>;
+
+/// One shard of the introspection cache: the stored verdicts, and the lookup in flight for each token. A std
+/// mutex, held only to read or record an entry. No provider request is made under it, so a slow provider
+/// holds up no other token of the shard (review 2026-12-11 §G3).
+#[derive(Default)]
+struct Shard {
+    answers: HashMap<TokenKey, TokenAnswer>,
+    pending: HashMap<TokenKey, Arc<OnceCell<Lookup>>>,
+}
+
+type Answers = std::sync::Mutex<Shard>;
+
+/// A shard's lock. Its critical sections never await or panic, so a poisoned lock still holds a consistent map.
+fn lock(shard: &Answers) -> std::sync::MutexGuard<'_, Shard> {
+    shard
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A token's lookup, taken out of its shard when the lookup ends: answered, refused, or cancelled with the
+/// task that was asking. Taking it out lets a later caller ask again instead of waiting on a lookup nobody
+/// is running (review 2026-12-11 §G3).
+struct Pending<'a> {
+    shard: &'a Answers,
+    key: TokenKey,
+    cell: &'a Arc<OnceCell<Lookup>>,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        let mut shard = lock(self.shard);
+        if shard
+            .pending
+            .get(&self.key)
+            .is_some_and(|cell| Arc::ptr_eq(cell, self.cell))
+        {
+            shard.pending.remove(&self.key);
+        }
+    }
+}
+
+/// Records a verdict where a later caller reads it: the shard keeps at most 156 verdicts and drops the oldest
+/// to make room, and a usable token's claims are kept only while the claims budget holds them.
+fn record(shard: &mut Shard, key: TokenKey, entry: &TokenAnswer) {
+    if shard.answers.len() >= 156
+        && let Some(oldest) = shard
+            .answers
+            .iter()
+            .min_by_key(|(_, entry)| entry.expires)
+            .map(|(key, _)| *key)
+    {
+        shard.answers.remove(&oldest);
+    }
+    if entry
+        .claims
+        .as_ref()
+        .is_none_or(|claims| claims.reservation.is_some())
+    {
+        shard.answers.insert(key, entry.clone());
+    }
+}
 
 pub struct Introspection {
     endpoint: Uri,
@@ -706,7 +770,7 @@ impl Introspection {
             ttl: Duration::from_secs(wire.cache_ttl_sec.unwrap_or(60).min(3600)),
             required: wire.required_scopes,
             forward: wire.forward_credentials,
-            answers: std::array::from_fn(|_| Mutex::default()),
+            answers: std::array::from_fn(|_| Answers::default()),
         })
     }
 
@@ -718,68 +782,36 @@ impl Introspection {
     ) -> Result<Arc<IntrospectionClaims>, Reject> {
         let token = token(headers, &header::AUTHORIZATION, "Bearer")?;
         let key: TokenKey = Sha256::digest(token.as_bytes()).into();
-        let mut cache = timeout(
-            Duration::from_secs(5),
-            self.answers[usize::from(key[0]) % self.answers.len()].lock(),
-        )
-        .await
-        .map_err(|_| INVALID)?;
-        let now = Instant::now();
-        let entry = if let Some(entry) = cache.get(&key).filter(|entry| entry.expires > now) {
-            entry.clone()
-        } else {
-            let encoded = form_urlencoded::Serializer::new(String::new())
-                .append_pair("token", token)
-                .append_pair("token_type_hint", "access_token")
-                .finish();
-            let mut request = Request::builder()
-                .method(Method::POST)
-                .uri(self.endpoint.clone())
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
-            if let Some(credential) = &self.credential {
-                request = request.header(header::AUTHORIZATION, credential.clone());
-            }
-            let claims = transport
-                .request(
-                    http,
-                    request
-                        .body(full(encoded.into()))
-                        .map_err(|_| UNINTROSPECTED)?,
-                )
+        let shard = &self.answers[usize::from(key[0]) % self.answers.len()];
+        // The shard is locked to read the map or record a verdict, never across the provider's reply. A caller
+        // with no stored verdict starts the one lookup for its token, or waits on the lookup already in flight,
+        // so the provider is asked once per token and a slow lookup delays no other token. A provider failure
+        // reaches every waiter as the refusal the lookup gave, which is not the token's own (review
+        // 2026-12-11 §G3; formal/Formal/RustIdentity.lean, `Slot`).
+        let cached = lock(shard)
+            .answers
+            .get(&key)
+            .filter(|entry| entry.expires > Instant::now())
+            .cloned();
+        let entry = match cached {
+            Some(entry) => entry,
+            None => {
+                let cell = lock(shard).pending.entry(key).or_default().clone();
+                cell.get_or_init(|| async {
+                    let _pending = Pending {
+                        shard,
+                        key,
+                        cell: &cell,
+                    };
+                    let answer = self.lookup(token, transport, http).await;
+                    if let Ok(entry) = &answer {
+                        record(&mut lock(shard), key, entry);
+                    }
+                    answer
+                })
                 .await
-                .map_err(|_| UNINTROSPECTED)?;
-            let active = claims["active"] == true;
-            let validity = validity(&claims);
-            let presented = scopes(&claims);
-            let missing = self
-                .required
-                .iter()
-                .find(|scope| !presented.contains(scope))
-                .cloned();
-            let usable = active && missing.is_none() && validity.is_some();
-            let entry = TokenAnswer {
-                active,
-                validity,
-                missing,
-                expires: Instant::now() + self.ttl,
-                claims: usable.then(|| Arc::new(IntrospectionClaims::new(claims, transport))),
-            };
-            if cache.len() >= 156
-                && let Some(oldest) = cache
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.expires)
-                    .map(|(key, _)| *key)
-            {
-                cache.remove(&oldest);
+                .clone()?
             }
-            if entry
-                .claims
-                .as_ref()
-                .is_none_or(|claims| claims.reservation.is_some())
-            {
-                cache.insert(key, entry.clone());
-            }
-            entry
         };
         if !entry.active || !entry.validity.is_some_and(|dates| in_window(dates, 0.0)) {
             return Err(INACTIVE);
@@ -788,6 +820,52 @@ impl Introspection {
             Some(scope) => Err(missing_scope(&scope)),
             None => entry.claims.ok_or(INVALID),
         }
+    }
+
+    /// One lookup at the identity provider: the token's verdict, or the refusal that says the provider could not
+    /// be asked or did not answer. Holds no lock.
+    async fn lookup(
+        &self,
+        token: &str,
+        transport: &IdentityTransport,
+        http: &Client,
+    ) -> Result<TokenAnswer, Reject> {
+        let encoded = form_urlencoded::Serializer::new(String::new())
+            .append_pair("token", token)
+            .append_pair("token_type_hint", "access_token")
+            .finish();
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(self.endpoint.clone())
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(credential) = &self.credential {
+            request = request.header(header::AUTHORIZATION, credential.clone());
+        }
+        let claims = transport
+            .request(
+                http,
+                request
+                    .body(full(encoded.into()))
+                    .map_err(|_| UNINTROSPECTED)?,
+            )
+            .await
+            .map_err(|_| UNINTROSPECTED)?;
+        let active = claims["active"] == true;
+        let validity = validity(&claims);
+        let presented = scopes(&claims);
+        let missing = self
+            .required
+            .iter()
+            .find(|scope| !presented.contains(scope))
+            .cloned();
+        let usable = active && missing.is_none() && validity.is_some();
+        Ok(TokenAnswer {
+            active,
+            validity,
+            missing,
+            expires: Instant::now() + self.ttl,
+            claims: usable.then(|| Arc::new(IntrospectionClaims::new(claims, transport))),
+        })
     }
 }
 

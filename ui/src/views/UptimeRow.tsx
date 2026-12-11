@@ -9,16 +9,8 @@ import { SyntheticsChart } from "./SyntheticsChart";
  * its one, so the two cannot disagree about what a mark means.
  */
 export function UptimeRow({ monitor, admin }: { monitor: SyntheticsMonitor; admin: boolean }) {
-  const durations = monitor.buckets
-    .map((bucket) => bucket.avgDurationMs)
-    .filter((value): value is number => value !== null);
-  const stats =
-    durations.length === 0
-      ? null
-      : {
-          avg: Math.round(durations.reduce((sum, value) => sum + value, 0) / durations.length),
-          peak: Math.max(...durations),
-        };
+  // Three readings of the series, not four: the availability, the strip and the response-time
+  // chart. An "avg N ms · peak N ms" line restated the chart beneath it (ui-review D5).
   return (
     <div className="uptime-row">
       <div className="uptime-row-head">
@@ -27,11 +19,6 @@ export function UptimeRow({ monitor, admin }: { monitor: SyntheticsMonitor; admi
         </span>
         {monitor.availability !== null && (
           <span className="uptime-stats">{(monitor.availability * 100).toFixed(2)}% up</span>
-        )}
-        {stats && (
-          <span className="uptime-stats">
-            avg {stats.avg} ms · peak {stats.peak} ms
-          </span>
         )}
       </div>
       <div className="uptime-surface">

@@ -145,19 +145,20 @@ describe("resolving a reference", () => {
     await add(pavel, { name: "signer", kind: "hmac", principal: "app-42", secret: "a2V5LTk5" });
 
     const vault = credentialVault(cp.app.db, cp.app.kek, "dev");
-    expect(vault.secret("app:application_platform:pair")).toBe("alice:s3cret");
-    expect(vault.secret("app:application_platform:apikey")).toBe("k-123");
-    expect(vault.hmac("app:application_platform:signer")).toEqual({
+    const platform = "application_platform";
+    expect(vault.secret("app:application_platform:pair", platform)).toBe("alice:s3cret");
+    expect(vault.secret("app:application_platform:apikey", platform)).toBe("k-123");
+    expect(vault.hmac("app:application_platform:signer", platform)).toEqual({
       appId: "app-42",
       appKey: "a2V5LTk5",
     });
     // Presenting a signing key as a bearer value is not what it signs, so it does not answer here.
-    expect(vault.secret("app:application_platform:signer")).toBeNull();
+    expect(vault.secret("app:application_platform:signer", platform)).toBeNull();
     // Nor does a credential in another environment, or a name nothing answers to.
-    expect(vault.secret("app:application_platform:missing")).toBeNull();
-    expect(credentialVault(cp.app.db, cp.app.kek, "prod").secret("app:application_platform:pair")).toBeNull();
+    expect(vault.secret("app:application_platform:missing", platform)).toBeNull();
+    expect(credentialVault(cp.app.db, cp.app.kek, "prod").secret("app:application_platform:pair", platform)).toBeNull();
     // A plain integrations-file name is not this vault's business; it says so rather than guessing.
-    expect(vault.secret("orders-basic")).toBeNull();
+    expect(vault.secret("orders-basic", platform)).toBeNull();
   });
 
   test("two applications may each have a credential called backend, and they do not collide", async () => {
@@ -172,8 +173,12 @@ describe("resolving a reference", () => {
     });
 
     const vault = credentialVault(cp.app.db, cp.app.kek, "dev");
-    expect(vault.secret("app:application_platform:backend")).toBe("platform-secret");
-    expect(vault.secret("app:application_orders:backend")).toBe("orders-secret");
+    expect(vault.secret("app:application_platform:backend", "application_platform")).toBe("platform-secret");
+    expect(vault.secret("app:application_orders:backend", "application_orders")).toBe("orders-secret");
+    // The same reference text asked for by the other application answers nothing: the owner check is
+    // what keeps one application's route from presenting the other's password (review 2026-12-11 §P1).
+    expect(vault.secret("app:application_orders:backend", "application_platform")).toBeNull();
+    expect(vault.secret("app:application_platform:backend", "application_orders")).toBeNull();
   });
 
   test("an hmac key that is not base64 is refused at write, and the same key in base64 is kept", async () => {
@@ -183,7 +188,7 @@ describe("resolving a reference", () => {
     const refused = await add(pavel, { name: "signer-plain", kind: "hmac", principal: "app-42", secret: "key-99" });
     expect(refused.status).toBe(400);
     expect((await refused.json()).detail).toContain("expected the application key in base64");
-    expect(credentialVault(cp.app.db, cp.app.kek, "dev").hmac("app:application_platform:signer-plain")).toBeNull();
+    expect(credentialVault(cp.app.db, cp.app.kek, "dev").hmac("app:application_platform:signer-plain", "application_platform")).toBeNull();
 
     const accepted = await add(pavel, { name: "signer", kind: "hmac", principal: "app-42", secret: "a2V5LTk5" });
     expect(accepted.status).toBe(201);

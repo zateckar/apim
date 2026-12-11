@@ -149,8 +149,9 @@ the test owns. Point it elsewhere with `E2E_BASE_URL`, `E2E_USER` and `E2E_PASSW
   picker in the browser is context, not proof.
 - **One route table and one screen registry.** `ui/src/lib/routes.ts` declares every address, its
   title, its one-line purpose and its sidebar entry; `ui/src/screens.tsx` says which component
-  answers each route id. The shell renders the title and the purpose, so a screen cannot exist
-  without them, and it names no screen itself. A second place that resolves an address or chooses a
+  answers each route id. The shell renders the title, so a screen cannot exist without one, and it
+  names no screen itself. The purpose is required too but is not drawn under the title — How this
+  works lists them — because it repeated itself on every object of a route. A second place that resolves an address or chooses a
   component is the defect this replaced — `ui/test/screens.test.ts` fails when one grows back.
 - **One component vocabulary.** `ui/src/components.tsx` is the only shared component module: the
   banner (`Notice`), the empty state (`EmptyState`), the labelled slot (`Field`) and the labelled

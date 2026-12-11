@@ -24,6 +24,7 @@ import {
 import { ALLOWED } from "../lib/capabilities";
 import { formatDateTime } from "../lib/datetime";
 import { subscribeHref } from "../lib/subscribe";
+import { resourceAddress } from "../lib/routes";
 import {
   integrationEventChip,
   kafkaGrantChip,
@@ -176,8 +177,8 @@ export function Subscriptions({
             <p className="muted small">
               Send the subscription's primary key with every call, in the header the API asks for —{" "}
               <code>X-Api-Key</code> unless its owner chose another. The API's page in the Catalog shows
-              its exact call. Keys work only in {envLabel(s.environment)}; rotate the secondary first,
-              move your callers to it, then rotate the primary.
+              its exact call. Keys work only in {envLabel(s.environment)}. To replace one, rotate the
+              key your callers are not using, move them onto it, then rotate the other.
             </p>
             <pre className="pre">{`curl https://<gateway-host>/<api-base-path>/... \\\n  -H 'X-Api-Key: $SUBSCRIPTION_KEY'`}</pre>
           </details>
@@ -237,16 +238,8 @@ export function Subscriptions({
               <small className="subscription-purpose" title={r.purpose}>
                 {r.purpose}
               </small>
-              {/* What is being waited on, where the buttons for a row that has none would be.
-                  Three of the seven states offer no action and used to render nothing at all,
-                  which read as a row the portal had forgotten about. */}
-              {r.state === "revoking" && (
-                <small>Revoked — waiting for the gateways to stop accepting the keys.</small>
-              )}
-              {r.state === "activating" && (
-                <small>Approved — waiting for the gateways to start accepting the keys.</small>
-              )}
-              {r.state === "pending" && <small>Waiting on the publisher's decision.</small>}
+              {/* What a row with no action is waiting on is its status chip's to say; a sentence
+                  under it said the same thing again (ui-review D4). */}
             </div>
             <div className="native-actions">
               {["revoked", "rejected", "cancelled"].includes(r.state) &&
@@ -413,7 +406,9 @@ export function Approvals({
           <small>
             {s.applicationName(e.payload.consumer)} · asked {formatDateTime(e.created_at)}
           </small>
-          <p>{e.payload.purpose}</p>
+          {/* The purpose once: in the review dialog for a request still waiting, where it is
+              decided on, and on the row for one already decided (ui-review D5). */}
+          {!open && <p>{e.payload.purpose}</p>}
         </div>
         {open && (
           // `btn sm`, not the primary it was: one primary per section, and a queue of five requests
@@ -438,7 +433,8 @@ export function Approvals({
     <Panel
       className="approval-list"
       title="Access requests"
-      hint="Approved access is set up automatically. The approval system is simulated in this deployment."
+      // "Simulated" is the topbar's to say, once, for every screen (ui-review D5).
+      hint="Approved access is set up automatically."
       actions={
         all.length === 0 ? undefined : (
           <Segmented
@@ -907,7 +903,7 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
       />
       <Field
         label="Super-user certificate"
-        hint="The Integration Portal's certificate, admitted by the mTLS front in front of the REST Proxy. The shared proxy produces with it and the control plane manages topics and ACLs with it. Required for an https address."
+        hint="The portal's own certificate, which produces and manages topics and ACLs. Required for an https address."
       >
         <select value={form.certificateId} onChange={(e) => setDraft({ ...form, certificateId: e.target.value })}>
           <option value="">— None (plain HTTP) —</option>
@@ -927,7 +923,7 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
       </p>
       <Field
         label="OAuth issuer"
-        hint="Where a topic's OAuth writers' tokens are checked: a record through a topic's API is produced only for a client holding a WRITE grant on the topic, or for the topic's own certificate when its subject holds one."
+        hint="Checks the tokens of a topic's OAuth writers. Without one, only mTLS writers can produce."
       >
         <select value={form.oauthIssuerRef} onChange={(e) => setDraft({ ...form, oauthIssuerRef: e.target.value })}>
           <option value="">— None (mTLS writers only) —</option>
@@ -943,7 +939,7 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
           {action.label}
         </button>
         {data.sharedResourceId && (
-          <Link className="btn" to={`/${s.application}/apis/${data.sharedResourceId}`}>Open its API</Link>
+          <Link className="btn" to={resourceAddress({ id: data.sharedResourceId }, s.application)}>Open the shared proxy's API</Link>
         )}
       </div>
     </form>
@@ -982,15 +978,9 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
         <Panel
           title={`Shared Kafka proxy in ${envLabel(s.environment)}`}
           hint="The portal's own API in front of the Kafka REST Proxy. Every topic's proxy calls it with the portal's key; no application subscribes to it."
-          actions={
-            <StatusChip
-              chip={
-                busyOperation
-                  ? operationChip(busyOperation.state as OperationState)
-                  : { label: "Not set up", tone: "neutral", title: "no topic here can have an HTTP proxy until an administrator publishes it" }
-              }
-            />
-          }
+          // A chip only while a change is under way. "Not set up" as a chip said what the sentence
+          // in the panel says (ui-review D4).
+          actions={busyOperation ? <StatusChip chip={operationChip(busyOperation.state as OperationState)} /> : undefined}
         >
           {here?.operation?.error && <Notice kind="warn">{here.operation.error}</Notice>}
           {sharedForm || (
@@ -1033,7 +1023,7 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
                         <Link className="di-name" to={`/${s.application}/kafka-proxy/${row.apiResourceId}`}>
                           {topicApiTitle(row.topic)}
                         </Link>
-                        <span className="mono small">{row.topic}</span>
+                        {/* No second line with the topic's name: the title ends with it (ui-review D7). */}
                       </div>
                     </div>
                   </td>

@@ -16,6 +16,8 @@
  * property over every route rather than over every component.
  */
 
+import { aResourceNoun, resourceNoun, resourceSection } from "../../../shared/resource-kind";
+
 /**
  * The sidebar's groups, in the order they are drawn. A group with no title is drawn bare.
  *
@@ -144,9 +146,13 @@ export const ROUTES: RouteDef[] = [
       "/apis/:resourceId",
       "/apis/:resourceId/:tab",
       "/mcp/:resourceId",
+      "/mcp/:resourceId/:tab",
       "/a2a/:resourceId",
+      "/a2a/:resourceId/:tab",
     ],
-    title: "API",
+    // What the head says until the resource has named itself, and for good if it cannot be read.
+    // Not "API": the same workspace holds MCP servers and A2A agents.
+    title: "Resource",
     parent: "apis",
     purpose: "One API: its definition, where it is live, and everything set per environment.",
     scope: "application",
@@ -174,7 +180,7 @@ export const ROUTES: RouteDef[] = [
     environmentScoped: true,
     patterns: ["/subscriptions"],
     title: "Subscriptions",
-    purpose: "The APIs this application may call, in each environment, and their keys.",
+    purpose: "The products this application subscribes to, in each environment, and their keys.",
     scope: "application",
     nav: { group: "API", label: "Subscriptions", icon: "Key" },
   },
@@ -439,7 +445,9 @@ export const ROUTES: RouteDef[] = [
   {
     id: "user",
     patterns: ["/users/:userId"],
-    title: "Account",
+    // "Person", not "Account": "Your account" is the reader's own screen, and two screens called
+    // Account read as one.
+    title: "Person",
     parent: "users",
     purpose: "One account: how they sign in, which applications they are in, and where they are signed in.",
     scope: "global",
@@ -565,6 +573,69 @@ export function addressOf(route: RouteDef, applicationId?: string | null): strin
   return route.scope === "application" && applicationId
     ? `/${applicationId}${canonical === "/" ? "/dashboard" : canonical}`
     : canonical;
+}
+
+/**
+ * The listing a resource of this kind is opened under, and what it is called. Both live in
+ * `shared/` because the control plane writes links and sentences about resources too.
+ *
+ * The section was written out inline wherever somebody remembered it — the wizard after
+ * publishing, the catalogue's chevrons — and as a bare `/apis/${id}` everywhere else, so an A2A
+ * agent opened from its product landed under APIs: the APIs entry lit, the trail back to APIs.
+ * `hygiene.test.ts` now fails on a workspace address written anywhere but here.
+ */
+export { aResourceNoun, resourceNoun, resourceSection };
+
+/**
+ * Whether a screen's environments are Kafka's (TEST and PROD) rather than the API chain's.
+ *
+ * Every screen under the sidebar's Kafka group, decided from that group rather than from a list of
+ * route ids: the shell's list named the topic and the proxy list and forgot a proxy's own page, so
+ * that page offered DEV — which Kafka does not have — and greyed nothing (ui-review, Kafka proxy).
+ */
+export function onKafkaStages(route: RouteDef): boolean {
+  const group = (candidate: RouteDef | undefined): NavGroup | undefined =>
+    candidate?.nav?.group ?? (candidate?.parent ? group(ROUTES.find((r) => r.id === candidate.parent)) : undefined);
+  return route.environmentScoped === true && group(route) === "Kafka";
+}
+
+/**
+ * The publishing wizard, opened on the kind it should publish. The workspace's "Publish an API →"
+ * opened it on REST from an MCP server's page; the shell's head button already passed `?kind=`.
+ */
+export function publishAddress(applicationId: string, kind?: string | null): string {
+  const section = resourceSection(kind);
+  return `/${applicationId}/publish${section === "apis" ? "" : `?kind=${section}`}`;
+}
+
+/** The workspace address of one resource, under its kind's listing and, given one, its owner. */
+export function resourceAddress(
+  resource: { id: string; kind?: string | null },
+  applicationId?: string | null,
+): string {
+  const path = `/${resourceSection(resource.kind)}/${encodeURIComponent(resource.id)}`;
+  return applicationId ? `/${applicationId}${path}` : path;
+}
+
+/**
+ * The same workspace address under the listing the resource's kind belongs to, or `null` when it
+ * already is. For the links that cannot know the kind — an attention row, a Trust or Telemetry row,
+ * an old bookmark — the workspace corrects the address once it has read the resource, the way it
+ * already does for a missing application prefix and a Kafka proxy.
+ */
+export function workspaceAddress(path: string, id: string, kind: string): string | null {
+  const parts = path.split("/");
+  const want = resourceSection(kind);
+  // `/<section>/<id>…` or `/<application>/<section>/<id>…`: the leading "" is parts[0].
+  for (const at of [1, 2]) {
+    const section = parts[at];
+    if ((section === "apis" || section === "mcp" || section === "a2a") && decodeURIComponent(parts[at + 1] ?? "") === id) {
+      if (section === want) return null;
+      parts[at] = want;
+      return parts.join("/");
+    }
+  }
+  return null;
 }
 
 /**

@@ -53,8 +53,12 @@ services:
     # down twice. Pin an exact one per deployment with APIM_VERSION when you want that.
     image: ghcr.io/zateckar/apim/control-plane:${APIM_VERSION:-1.2}
     restart: unless-stopped
+    # Published on loopback only (review 2026-12-11 §R2). The intended public path is the TLS ingress
+    # (NGINX, README.md "Exposure"), which reaches this port from the same host, or from another host
+    # when BIND_ADDRESS names that host's private interface. `0.0.0.0` publishes on every interface,
+    # which this file no longer does by default; it is not a value to set without a front in front.
     ports:
-      - "${CP_PORT:-8080}:8080"
+      - "${BIND_ADDRESS:-127.0.0.1}:${CP_PORT:-8080}:8080"
     environment:
       # ═══════════════════════════════════════════════════════════ required: no default anywhere
       # Both are checked by compose before the container is created, so a missing one is a message

@@ -46,7 +46,8 @@ for (const kind of ["mcp", "a2a"]) test(`${kind} publishing keeps its type fixed
 
 test("product name format and numeric overrides block invalid saves", async ({ page }) => {
   await openPortal(page, "/products");
-  await page.getByRole("button", { name: "+ Create a product", exact: true }).click();
+  // The toolbar offers it once there are products; with none, only the empty state does (ui-review D6).
+  await page.getByRole("button", { name: /^(\+ Create a product|Create the first one)$/ }).first().click();
   await page.locator("#new-product-name").fill("Wrong Name");
   await expect(page.locator("#new-product-name")).toHaveAttribute("aria-invalid", "true");
   await expect(page.getByRole("button", { name: "Create product", exact: true })).toBeDisabled();

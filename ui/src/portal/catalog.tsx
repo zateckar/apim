@@ -19,6 +19,7 @@ import {
 } from "../components";
 import { permit, type Permission } from "../lib/capabilities";
 import { lifecycleChip } from "../lib/status";
+import { resourceAddress } from "../lib/routes";
 import type { Lifecycle } from "../../../shared/types";
 import { command, listAll } from "./client";
 import * as I from "./icons";
@@ -496,7 +497,6 @@ function CatalogRow({
   // Handing the API away is an edit of the whole family, so it follows `update` rather than
   // `delete` — a member who may change it may also decide it is somebody else's to change.
   const canTransfer = permit("edit", version.capabilities, owner);
-  const editorSection = family.kind === "mcp" ? "mcp" : family.kind === "a2a" ? "a2a" : "apis";
   const ours = family.applicationId === s.application;
   const via = ours ? undefined : reach.get(version.id);
   // Health is for the APIs this application publishes: a subscribed API's traffic is its publisher's
@@ -512,9 +512,11 @@ function CatalogRow({
    */
   function open(environment?: string) {
     if (environment) s.setEnvironment(environment);
-    go(ours ? `/${family.applicationId}/${editorSection}/${version.id}` : `/catalog/${version.id}`);
+    go(href);
   }
-  const href = ours ? `/${family.applicationId}/${editorSection}/${version.id}` : `/catalog/${version.id}`;
+  const href = ours
+    ? resourceAddress({ id: version.id, kind: family.kind }, family.applicationId)
+    : `/catalog/${version.id}`;
 
   return (
     // Management actions stay discoverable on touch as well as with a mouse; deletion still
@@ -550,21 +552,25 @@ function CatalogRow({
           </span>
           {via && <span className="di-path">by {s.applicationName(family.applicationId)}</span>}
           <StatusChip chip={lifecycleChip(version.lifecycle as Lifecycle)} />
-          {version.environments.size === 0 && <span className="di-tag">not published</span>}
+          {/* No "not published" tag: every stage greyed in the picker on the right says it
+              (ui-review D4). */}
         </div>
         {/* One sentence, as text rather than as a rendered Markdown box. The box was two sentences
             tall plus its own padding on every row, which is most of the reason four APIs filled a
             screen; and Markdown here would bring a heading or a list into a line that has to stay
             one line. The whole description is on the listing, which is where somebody reads it. */}
-        <div className="di-summary" data-empty={description ? undefined : ""} title={description}>
-          {description ? clampSentences(description, 1) : "No description written."}
-        </div>
+        {/* Absent rather than "No description written." on every row that has none (ui-review D5). */}
+        {description && (
+          <div className="di-summary" title={description}>
+            {clampSentences(description, 1)}
+          </div>
+        )}
       </div>
       {figures && healthSinceMin !== null && (
         <RowHealth
           figures={figures}
           sinceMin={healthSinceMin}
-          href={trafficDrillHref(family.applicationId, version.id, healthSinceMin)}
+          href={trafficDrillHref(family.applicationId, { id: version.id, kind: family.kind }, healthSinceMin)}
         />
       )}
       <VersionEnvPicker
@@ -572,7 +578,8 @@ function CatalogRow({
         versions={family.versions.map((row) => row.apiVersion)}
         chain={s.meta.chain}
         availableEnvironments={version.environments}
-        hideVersion={family.kind === "mcp" || family.kind === "a2a"}
+        // Every kind shows its versions: an MCP server or A2A agent can have a v2 too (the
+        // workspace offers New version), and the list hid it (ui-review D9).
         onSelectVersion={setSelected}
         onSelectEnvironment={(environment) => open(environment)}
         // No owner's actions on somebody else's API. Disabled-with-a-reason is what the rest of

@@ -25,7 +25,7 @@ import {
   useAsync,
 } from "../components";
 import { ALLOWED, permitAdmin } from "../lib/capabilities";
-import { anchorExpiryChip } from "../lib/status";
+import { anchorExpiryChip, plural } from "../lib/status";
 
 /**
  * Certificate authorities, per environment (G4, plan §8).
@@ -255,7 +255,7 @@ function Register({ environment, onRegistered, taken }: { environment: string; o
             <dd>{preview.issuer}</dd>
             <dt>Valid until</dt>
             <dd>
-              {formatDate(preview.notAfter)} ({preview.expiresInDays} days)
+              {formatDate(preview.notAfter)} ({plural(preview.expiresInDays, "day")})
             </dd>
             <dt>Fingerprint</dt>
             <dd className="mono">{preview.thumbprint}</dd>
@@ -409,7 +409,7 @@ function CopyFrom({
                 />
                 <strong>{row.name}</strong>
                 <span className="muted small">
-                  {row.subject} · expires in {row.expiresInDays} days
+                  {row.subject} · expires in {plural(row.expiresInDays, "day")}
                 </span>
               </label>
             </li>

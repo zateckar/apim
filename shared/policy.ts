@@ -14,7 +14,7 @@
  * One definition, used by both planes: the control plane validates on write, the data plane
  * interprets. Unknown unit keys and unknown fields are rejected, so nothing passes through unread.
  */
-import { referencedHeadersDeep, templateErrorsDeep } from "./template.ts";
+import { referencedHeadersDeep, referencedQueriesDeep, templateErrorsDeep } from "./template.ts";
 
 /*
  * The unit lists — `POLICY_UNITS`, `GLOBAL_UNITS`, `OPERATION_OVERRIDABLE`, `AUTH_UNITS`,
@@ -1746,6 +1746,22 @@ export function validateDocument(
     }
   }
 
+  // The same rule for the query (review 2026-12-11 §P-T). A subscription key carried in the query is
+  // taken out of the request before a template reads it, unless its unit forwards it, so
+  // `${query.<key>}` would copy the very value the strip removed. Refused when saved, not left to
+  // render as an empty string at the gateway.
+  const queryKey = doc["auth.subscriptionKey"] as SubscriptionKeyUnit | undefined;
+  if (queryKey?.in === "query" && typeof queryKey.name === "string" && queryKey.forwardCredentials !== true) {
+    for (const [key, value] of Object.entries(doc)) {
+      if (referencedQueriesDeep(value).includes(queryKey.name)) {
+        errors.push(
+          `${key}: \${query.${queryKey.name}} reads the subscription key's query parameter, which is taken ` +
+            "out of the request. Set forwardCredentials on auth.subscriptionKey to pass it on; a template may not copy it",
+        );
+      }
+    }
+  }
+
   if (doc["auth.basic"] !== undefined) {
     if (jwtOnAuthorization(doc)) {
       errors.push(
@@ -1952,6 +1968,15 @@ export function lintDocument(
     warnings.push(
       "This route caches without varying by subscription, so one consumer's response can be served " +
         "to another. Right for public reference data, wrong for anything else.",
+    );
+  }
+
+  // A template that reads a caller's header (`${header.<name>}`) makes the gateway bypass its cache for the
+  // route, because the cache key holds only the declared vary headers (review 2026-12-11 follow-up).
+  if (cache && /\$\{\s*header\./.test(JSON.stringify(doc))) {
+    warnings.push(
+      "A policy template reads a caller's header, so the gateway never answers this route from its " +
+        "cache. Remove the template or the cache unit.",
     );
   }
 

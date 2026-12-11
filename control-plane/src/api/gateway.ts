@@ -176,8 +176,18 @@ export function registerGatewayRoutes(router: Router): void {
     );
 
     // Design section 5.7: the deltas ride the poll that already exists. Taken before the config is
-    // built, so a slow build cannot lose a report that has already arrived.
-    ctx.app.quota.accept(environment, body.quota?.deltas);
+    // built, so a slow build cannot lose a report that has already arrived. A report that carries a
+    // sequence is counted once per `(runId, seq)` (review 2026-12-11 §Q3): the gateway sends it again
+    // when this answer is lost or refused after the count was taken, and that copy must not count twice.
+    const reportSeq = body.quota?.seq;
+    if (reportSeq !== undefined && !(Number.isSafeInteger(reportSeq) && reportSeq > 0)) {
+      throw badRequest("quota.seq: expected a positive integer");
+    }
+    const quotaAck = ctx.app.quota.accept(
+      environment,
+      body.quota?.deltas,
+      reportSeq === undefined ? undefined : { instanceId: instance.id, runId, seq: reportSeq },
+    );
 
     ctx.app.db.run(
       `UPDATE gateway_instance
@@ -231,6 +241,8 @@ export function registerGatewayRoutes(router: Router): void {
       // Sent even when nothing changed: an idle instance still needs the fleet's counts, because
       // the other instances have been counting.
       ...(quotaAggregates.length > 0 ? { quotaAggregates } : {}),
+      // The gateway clears its report only up to this, so it is present exactly when one was sent.
+      ...(quotaAck !== undefined ? { quotaAck } : {}),
     };
     // Canonical body, so the bytes served and the digest inside them always agree.
     const text = pollBody(response);

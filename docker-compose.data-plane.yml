@@ -6,8 +6,12 @@ services:
     image: ghcr.io/zateckar/apim/data-plane-rust:${APIM_VERSION:-main}
     restart: unless-stopped
     stop_grace_period: 255s
+    # Published on loopback only (review 2026-12-11 §R2): a gateway's listener is the data plane, and
+    # the only intended public path to it is the ingress in front. BIND_ADDRESS names another interface
+    # when the ingress is on another host. The container's own bind (DP_BIND_IP below) is not this
+    # setting: it is inside the container's namespace, and the publish above is what reaches the host.
     ports:
-      - "${DP_PORT:-8081}:8081"
+      - "${BIND_ADDRESS:-127.0.0.1}:${DP_PORT:-8081}:8081"
     environment:
       GATEWAY_CP_URL: ${GATEWAY_CP_URL:?required. Use http://control-plane:8080 on the shared network or the portal HTTPS origin}
       GATEWAY_TOKEN_FILE: /run/secrets/gateway-token
@@ -19,7 +23,8 @@ services:
       TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
       TRUSTED_PROXY_CLIENT_CERT_HEADERS: ${TRUSTED_PROXY_CLIENT_CERT_HEADERS:-}
       # 127.0.0.1 when NGINX shares this container's network namespace (the production shape,
-      # data-plane-rust/README.md); 0.0.0.0 when the published port is the only way in.
+      # data-plane-rust/README.md). 0.0.0.0 is the container's own listen address, which the
+      # published port above (BIND_ADDRESS, loopback by default) limits to the host's interfaces.
       DP_BIND_IP: ${DP_BIND_IP:-0.0.0.0}
       # Empty writes the access log to stdout.
       DP_ACCESS_LOG_PATH: ${DP_ACCESS_LOG_PATH:-}

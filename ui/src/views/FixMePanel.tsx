@@ -15,7 +15,7 @@ import {
   useAsync,
 } from "../components";
 import { formatDateTime } from "../lib/datetime";
-import { integrationEventChip } from "../lib/status";
+import { fixMeNoSteps, integrationEventChip } from "../lib/status";
 
 /**
  * FixMe, as a section of Health Status.
@@ -182,7 +182,7 @@ export function FixMePanel({ session: s }: { session: Session }) {
                         ))}
                       </ol>
                     ) : (
-                      <span className="muted">Waiting for FixMe to pick it up.</span>
+                      <span className="muted">{fixMeNoSteps(event.state)}</span>
                     )}
                     {event.result?.summary && <p className="muted small">{event.result.summary}</p>}
                   </td>

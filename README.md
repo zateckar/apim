@@ -215,6 +215,24 @@ To exercise the whole product against something, run the local stack from source
 
 ---
 
+### Exposure
+
+Both compose files publish their ports on the loopback interface only (review 2026-12-11 §R2): the
+portal on `127.0.0.1:8080` and a gateway on `127.0.0.1:8081`. Nothing here is meant to be reached from
+the internet directly. The intended public path is the TLS ingress (NGINX, in front of the gateways;
+see [`data-plane-rust/README.md`](data-plane-rust/README.md)), and it reaches the published port over
+loopback on the same host.
+
+When the ingress is on another host, set `BIND_ADDRESS` in `.env` to the private interface address
+that host can reach. `BIND_ADDRESS=0.0.0.0` publishes on every interface, and is only right when
+something in front has already taken the traffic and the host's firewall says so. `PUBLIC_URL` is the
+origin users see, which is the ingress's, not the portal's port.
+
+Nothing else in the repository relied on the old all-interface publishing. The lifecycle harness binds
+loopback itself, and realworld runs its containers with host networking and binds its own addresses
+(`RW_BIND`, `DP_BIND_IP`), so it is unaffected. A deployment that used to reach `:8080` or `:8081` from
+another host has to set `BIND_ADDRESS` to do so.
+
 ## Configure it
 
 **The full environment contract is in [`openspec/project.md`](openspec/project.md) §
@@ -555,9 +573,57 @@ In the control-plane compose file both live on one volume, which is convenient a
 stated so plainly. In anything longer-lived, the key belongs in a secret store and the database in a
 backup.
 
-**Restore** is: stop the portal, put both back, start it. The gateways need nothing — they will
-poll, be handed the restored configuration, and converge. A control-plane restore is not a fleet
-operation, which is the two-plane split paying for itself again.
+**Take the database copy with the backup script, not with `cp`.** The database runs in WAL mode, so
+committed pages can still be in `apim.sqlite-wal` while the portal is serving. A file copy of
+`apim.sqlite` taken then is a database that is missing them. The script writes a consistent copy with
+`VACUUM INTO` and reads it back:
+
+```bash
+# On a host that runs the portal from source; the paths are DB_PATH and KEK_PATH.
+bun run scripts/backup.ts .data/apim.sqlite .data/kek.key backups/apim-$(date -u +%Y%m%dT%H%M%SZ).sqlite
+
+# In the compose deployment, the image has the same script; the copy lands on the data volume.
+docker compose -f docker-compose.control-plane.yml exec control-plane \
+    bun run scripts/backup.ts /data/apim.sqlite /data/kek.key /data/backup.sqlite
+docker compose -f docker-compose.control-plane.yml cp control-plane:/data/backup.sqlite ./backups/
+docker compose -f docker-compose.control-plane.yml exec control-plane rm /data/backup.sqlite
+```
+
+The script checks the copy before it reports success: the copy's verifier must open under the key
+file it was given. A key that does not open the copy removes the copy and fails, so a backup that
+could not be restored is never left in the backup directory looking like one. It never writes the key.
+Copy `kek.key` to a different store yourself, and keep it there.
+
+**The key is checked against the database at every start.** An installation records a verifier, a
+known value encrypted under its key (migration 31, `kek_verifier`). At startup the portal decrypts it,
+and refuses to start when the key does not open it, naming the file. A missing key file on an
+installation that has encrypted contents is also a refusal: the portal used to generate a new key in
+that case, answer its health check, and fail every gateway poll that needed a subscription key. A
+key is generated only for an empty installation. An installation older than migration 31 gets its
+verifier on the first start under the key that opens its existing secrets, and a key that opens
+none of them is refused.
+
+**Restore** is: stop the portal, put both back, start it. Restore the database and the key from the
+same backup set, not the database from one day and the key from another: the verifier will refuse a
+mismatch, but it cannot tell you which of the two is the older one. Before any real restore, run the
+drill once on another host:
+
+1. Stop the portal. Remove any `apim.sqlite-wal` and `apim.sqlite-shm` beside the database file: they
+   belong to the file they were written with, and a restored file must not inherit them.
+2. Put the backup copy at `DB_PATH` and the key at `KEK_PATH`.
+3. Start the portal. A refusal naming the key file means the pair is wrong; stop there and find the
+   right key rather than letting a new one be generated.
+4. Check `/readyz` answers 200, sign in, and start a fresh gateway with a new instance token
+   (`scripts/mint-instance.ts`). Once it has polled, send one request through it that a subscription
+   key authorises, and confirm the response.
+
+The drill's last step is the one that proves the key and the database are the same installation: a
+portal that starts and a gateway that serves are different answers, and only the second one shows the
+subscription keys decrypt.
+
+The gateways need nothing for a restore — they will poll, be handed the restored configuration, and
+converge. A control-plane restore is not a fleet operation, which is the two-plane split paying for
+itself again.
 
 **Gateways need no backup at all.** Their caches are derived; a gateway with an empty cache and a
 reachable portal is fully converged within one poll.
@@ -567,14 +633,42 @@ reachable portal is fully converged within one poll.
 The database schema is versioned and migrated forward automatically at startup, one version at a
 time, and each step is recorded. There is no separate migration command and no manual step.
 
-The two planes speak a versioned document, so a portal and a gateway of adjacent versions
-interoperate. That is what makes a rolling gateway upgrade possible.
+The two planes speak a versioned document, and the version must match **exactly**. A gateway whose
+wire version is not the portal's is refused on every poll; the portal does not accept the adjacent
+version. That is deliberate (review 2026-12-11 §R3). A version is raised when an older gateway would
+serve a newer document form as a wrong answer rather than a refusal, which is the one case the
+gateway cannot be allowed to make. So there is no window in which mixed versions are both accepted, and
+a release that raises the wire version has a period in which the replicas on the old version are
+refused.
 
-**The order that works: control plane first, then gateways.** The reverse can leave a new gateway
-asking an old portal for a document version it does not know how to produce.
+What a refused replica does is fixed by the data-plane spec. It keeps serving the configuration it
+last activated, so traffic is not interrupted, and it receives nothing newer. Two things follow, and
+both are the reason for the procedure below: it does not learn about changes made since, and that
+includes **revocations** — a revoked subscription or a rotated-out key is still honoured by that replica
+until it is upgraded or taken out of rotation. The portal shows it: the replica's refusal is recorded
+as `activationBlocked`, and it appears on the attention list as a replica that refused the current
+configuration. Use that list to find it, not the absence of traffic.
 
-Roll the gateways one at a time. Stop assigning new work to the old instance at the load balancer
-before stopping its container, and keep enough capacity for the remaining instances. Instance rate
+**Procedure for a release that raises the wire version** (the release notes say when one does):
+
+1. Upgrade the control plane in its window. From that point the replicas still on the old version are
+   refused, so the next steps are not optional.
+2. For each old replica, one at a time: stop assigning it new work at the load balancer, and let its
+   in-flight requests drain. A replica out of rotation serves nothing, so it cannot honour a revoked
+   key, which is what closes the revocation gap. Keep enough capacity in the others for the peak.
+3. Upgrade and start the replica. Confirm on `/healthz` that it has activated a configuration, and that
+   the attention list no longer shows it as having refused one. Only then put it back in rotation.
+4. Roll the next replica.
+
+**Rolling back.** A control plane rolled back to the old wire version refuses every replica on the new
+one, by the same rule. Roll those replicas back too, one at a time, with the same drain. Until a replica
+is back on the portal's version it keeps its last configuration and receives nothing, so a rollback is
+an upgrade of the gateways as well.
+
+Within a release that does not raise the wire version, the order is control plane first, then gateways,
+because the document a gateway asks for is one the portal already produces. Roll the gateways one at a
+time. Stop assigning new work to the old instance at the load balancer before stopping its container,
+and keep enough capacity for the remaining instances. Instance rate
 limits reduce fleet capacity while a replica is out of rotation. The data-plane Compose file sets a
 255-second container stop timeout. Apply at least the same timeout to other deployments, such as
 `docker stop --timeout 255`, so the replica has time to serve in-flight requests and flush its logs.
@@ -794,8 +888,25 @@ before a fix as the proof that the fix was needed. Each one's comment says what 
 [`reports/gateway-capacity.md`](reports/gateway-capacity.md) is the one kept measurement: the
 zero-loss limits of the Rust gateway on four vCPUs, alone and behind NGINX, against a 1,000-route
 estate with blocking validation. The settings to deploy with are in
-[`data-plane-rust/README.md`](data-plane-rust/README.md). The harness that produced it, and the
-was removed when testing moved to the API lifecycle; it is in git history.
+[`data-plane-rust/README.md`](data-plane-rust/README.md). The harness that produced it was removed when
+testing moved to the API lifecycle; it is in git history.
+
+That measurement is of a 1,000-route test estate on four vCPUs. It is not a capacity figure for your
+estate, and no number in this repository stands in for one. Before launch, measure these on your own
+traffic (review 2026-12-11 §R6):
+
+- **Your traffic mix.** Request rate per route and per environment, body sizes, the share that needs
+  blocking validation, streaming and WebSocket routes, and response-cache hit rates. Take these from
+  the access logs your current gateways already write, not from an estimate.
+- **Peak with one replica drained.** Run your peak profile on the replica count you intend to deploy
+  with, then again with one replica out of rotation: that is the rolling-upgrade shape, and a replica
+  out of rotation also takes its share of instance rate limits with it. Latency and error rate must
+  stay inside your targets in the second run as well as the first.
+- **Keep the workload and the results.** Save the workload definition, the commit, the gateway
+  settings in force, and the raw results together, so the next change is compared like-for-like rather
+  than against memory.
+
+Measure again after changing any of the six values above, or the number of routes.
 
 ### Continuous integration
 
@@ -808,6 +919,21 @@ The images workflow builds for the runner's own architecture first and **loads i
 smoke test runs against the image that is about to be published rather than against a rebuild of it.
 Only then does it build for both architectures and push, with provenance, a software bill of
 materials and an attestation.
+
+**Publication is not gated on the lifecycle suite** (review 2026-12-11 §R4). Each image is published
+as soon as its own smoke test passes, and no workflow here runs the two together. The lifecycle suite,
+`bash scripts/lifecycle.sh`, is the one that exercises the pair: it builds the control plane and the
+Rust gateway from the checkout inside its own container, starts them behind NGINX, and runs the API
+lifecycle through the management API. It runs on a Linux host with Docker, not on the Windows
+workstations this repository is also developed on, and it proves the commit it ran from, not the
+digests the workflow pushed. The gate is therefore manual, and a release is not tagged until it is
+done:
+
+1. Run `bash scripts/lifecycle.sh` at the commit the release tag will point to. A failing run, or no
+   run, stops the release.
+2. Check that both pushed images carry that commit. The workflow tags each image `sha-<short>`, and
+   both must have the same one.
+3. Tag the release, and only then deploy the images.
 
 The smoke test is what makes the workflow worth having. Building an image nobody has started proves
 that the `COPY` lines are spelled right and nothing else. What is checked instead is what a
@@ -840,7 +966,7 @@ ui/             React + Vite SPA, served by the control plane
 docker/         one Dockerfile per plane; one docker-compose.<plane>.yml each, at the root
 tools/          the local upstreams (REST/SOAP/SSE/WebSocket, MCP, A2A, Kafka REST), and the
                 Kafka lab's OAuth token server (`tools/kafka-oauth`)
-scripts/        seed · stack · demo · mint-instance · kafka-lab (a real broker, `docker/kafka/`)
+scripts/        seed · stack · demo · mint-instance · backup · kafka-lab (a real broker, `docker/kafka/`)
 test/           bun test — control plane and shared
 ui/test/        bun test — the parts of the interface that are decisions rather than markup
 lifecycle/       bun test in a container — every lifecycle step through the management API, on the

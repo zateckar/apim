@@ -21,6 +21,7 @@ import {
   useLeaveGuard,
 } from "../components";
 import { globalUnitChip, schemaStateChip, validationChip } from "../lib/status";
+import { resourceAddress } from "../lib/routes";
 import { EMPTY_CATALOGUE, summarize, UnitForm, type CredentialCatalogue } from "../portal/PolicyForm";
 
 /**
@@ -86,11 +87,18 @@ export function GlobalPolicyView({
 
       {/* The same linter the per-API screen uses, so the wording is per-route. Said out loud here,
           because on this page the subject is the environment rather than one API. */}
-      {policy.data.warnings.map((warning) => (
-        <Notice key={warning} kind="warn">
-          <strong>Every API in {env}, unless it says otherwise:</strong> {warning}
-        </Notice>
-      ))}
+      {/* Folded: the linter's findings are worth having and too long to read on every visit — a
+          paragraph of limits and timeouts above the units (ui-review D5). */}
+      {policy.data.warnings.length > 0 && (
+        <details className="global-warnings">
+          <summary>
+            What every API in {env} inherits unless it says otherwise ({policy.data.warnings.length})
+          </summary>
+          {policy.data.warnings.map((warning) => (
+            <Notice key={warning} kind="warn">{warning}</Notice>
+          ))}
+        </details>
+      )}
       {!canEdit && (
         <Notice kind="info">
           Only a platform administrator can change the global tier, because one edit here changes
@@ -196,7 +204,7 @@ export function GlobalPolicyView({
                 {downgrades.data.items.map((row) => (
                   <tr key={`${row.resourceId}:${row.environment}`}>
                     <td>
-                      <Link to={`/apis/${row.resourceId}`}>{row.resourceName}</Link>{" "}
+                      <Link to={resourceAddress({ id: row.resourceId, kind: row.kind })}>{row.resourceName}</Link>{" "}
                       <span className="chip">{row.kind.toUpperCase()}</span>
                     </td>
                     <td><StatusChip chip={validationChip(row.request)} /></td>
@@ -232,7 +240,7 @@ export function GlobalPolicyView({
                 <ul className="units">
                   {downgrades.data.unvalidatable.map((row) => (
                     <li key={`${row.resourceId}:${row.operationId}`}>
-                      <Link to={`/apis/${row.resourceId}`}>{row.resourceName}</Link>{" "}
+                      <Link to={resourceAddress({ id: row.resourceId })}>{row.resourceName}</Link>{" "}
                       <span className="mono">{row.operationId}</span>{" "}
                       <StatusChip chip={schemaStateChip(row.schemaState)} />
                     </li>
@@ -422,8 +430,8 @@ function GlobalUnit({
             <span className="muted small">
               {/* The same figure the detach dialog uses: an API that sets its own value does not
                   receive this one, so counting it overstated what Save changes. */}
-              Reaches {attached ? relying : affected} API{(attached ? relying : affected) === 1 ? "" : "s"} in {env} at the next configuration
-              {attached && attached.overriddenBy > 0 ? `; ${attached.overriddenBy} set their own value and keep it` : ""}.
+              {/* The overrides are the chip's to say (ui-review D4). */}
+              Reaches {attached ? relying : affected} API{(attached ? relying : affected) === 1 ? "" : "s"} in {env} at the next configuration.
             </span>
           </div>
         </>

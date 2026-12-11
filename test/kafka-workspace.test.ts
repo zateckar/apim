@@ -79,6 +79,28 @@ describe("Kafka's stages", () => {
       else process.env.KAFKA_ENVIRONMENTS = saved;
     }
   });
+
+  test("a schema registry is named beside a real broker, never without one", () => {
+    const names = ["KAFKA_ENVIRONMENTS", "KAFKA_REST_URL_TEST", "KAFKA_SCHEMA_REGISTRY_URL_TEST"] as const;
+    const saved = names.map((name) => process.env[name]);
+    const load = () => loadConfig({ promotionChain: ["dev", "test", "prod"], authProviders: ["dev"], targets: [] });
+    try {
+      delete process.env.KAFKA_ENVIRONMENTS;
+      delete process.env.KAFKA_REST_URL_TEST;
+      process.env.KAFKA_SCHEMA_REGISTRY_URL_TEST = "http://127.0.0.1:8081";
+      expect(() => load()).toThrow("needs KAFKA_REST_URL_TEST");
+      process.env.KAFKA_REST_URL_TEST = "http://127.0.0.1:8082/";
+      process.env.KAFKA_SCHEMA_REGISTRY_URL_TEST = "http://127.0.0.1:8081/";
+      expect(load().kafka.rest?.test).toEqual({ url: "http://127.0.0.1:8082", clusterId: null, registryUrl: "http://127.0.0.1:8081" });
+      process.env.KAFKA_SCHEMA_REGISTRY_URL_TEST = "registry:8081";
+      expect(() => load()).toThrow("KAFKA_SCHEMA_REGISTRY_URL_TEST: expected an http(s) URL");
+    } finally {
+      names.forEach((name, i) => {
+        if (saved[i] === undefined) delete process.env[name];
+        else process.env[name] = saved[i];
+      });
+    }
+  });
 });
 
 describe("the shared rules", () => {

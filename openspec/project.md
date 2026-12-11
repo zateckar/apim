@@ -1046,12 +1046,13 @@ variable, never a silent downgrade.
 | `KAFKA_BOOTSTRAP_<ENV>` | *(none)* | one Kafka stage's broker host, e.g. `KAFKA_BOOTSTRAP_PROD`; absent means the topic's Connection card says it is not configured rather than inventing an address |
 | `KAFKA_REST_URL_<ENV>` | *(none)* | one Kafka stage's Confluent REST Proxy, behind its mTLS front, e.g. `KAFKA_REST_URL_TEST=https://127.0.0.1:8443`; set, that stage's topics and ACLs are created on a real broker — presenting the super-user certificate an administrator picks for the shared Kafka proxy there (`kafka-rest-proxy`) — and its playground connects to that broker natively; absent, the stage's broker is simulated (`kafka-workspace`) |
 | `KAFKA_CLUSTER_ID_<ENV>` | *(discovered)* | the cluster id behind that REST Proxy; unset, the first of its `/v3/clusters` |
+| `KAFKA_SCHEMA_REGISTRY_URL_<ENV>` | *(none)* | one real Kafka stage's Confluent schema registry, reached with the same trust and super-user certificate as its REST Proxy; set, a topic's schema is registered as its `<name>-value` subject with its compatibility level, an incompatible edit is refused, and the subject is deleted with the topic; absent, the schema is kept on the topic only. Needs that stage's `KAFKA_REST_URL_<ENV>` — set without it, the control plane refuses to start (`kafka-workspace`, "A topic's schema is registered where the stage has a registry") |
 | `KAFKA_MTLS_PORT` | `9400` | the listener an mTLS grant connects to |
 | `KAFKA_OAUTH_PORT` | `9800` | the listener an OAuth grant connects to |
 | `KAFKA_OAUTH_TOKEN_URL_<ENV>` | *(none)* | one Kafka stage's identity provider token endpoint, where the playground exchanges an OAuth client's id and secret for a token (client credentials); absent, OAuth grants cannot be tried in that stage (`kafka-playground`, "OAuth testing is per stage") |
 | `KAFKA_TIMEOUT_MS` | `10000` | the one deadline every connection, lookup and fetch of a playground request shares |
 | `KAFKA_PLAYGROUND_MAX_MESSAGES` | `100` | the most records one playground read returns, at most 500 |
-| `KAFKA_CAPACITY_INDEX` | `metrics-*` | the ELK index pattern holding the brokers' `system.filesystem` readings, read through the logs provider's connection when `LOGS_PROVIDER=elk`; otherwise the free space is unavailable and only size S is allowed (`kafka-workspace`, "Topic size limits and cluster capacity gate") |
+| `KAFKA_CAPACITY_INDEX` | `metrics-*` | the ELK index pattern holding the brokers' `kafka.partition` metrics (which map a broker's address to its metrics host) and `system.filesystem` readings, read through the logs provider's connection when `LOGS_PROVIDER=elk`; otherwise the free space is unavailable and only size S is allowed (`kafka-workspace`, "Topic size limits and cluster capacity gate") |
 
 Refusals checked at boot, before anything serves:
 

@@ -12,10 +12,12 @@ import {
   Notice,
   Panel,
   OperationList,
+  PageActions,
   Segmented,
   StatusChip,
   Skeleton,
   envLabel,
+  go,
   useAction,
   useAsync,
 } from "../components";
@@ -30,7 +32,12 @@ import {
   subscriptionChip,
 } from "../lib/status";
 import { SubscriptionKeys } from "../views/SubscriptionKeys";
+import { PemFields } from "../views/CredentialsView";
 import { command } from "./client";
+import { KindBadge } from "./components/KindBadge";
+import { VersionEnvPicker } from "./components/VersionEnvPicker";
+import { NewHttpProxyDialog } from "./kafka";
+import { PLATFORM_APPLICATION_ID, topicApiTitle } from "../../../shared/kafka-proxy";
 import type { OperationState } from "../../../shared/types";
 
 export function Activity({ items, loading = false }: { items: any[]; loading?: boolean }) {
@@ -485,6 +492,10 @@ interface SharedStage {
   /** An administrator's only: the Kafka REST Proxy the shared proxy calls, and the cluster. */
   backendUrl?: string | null;
   clusterId?: string | null;
+  /** The platform's super-user certificate the shared proxy and the control plane present. */
+  certificateId?: string | null;
+  /** The stage's identity provider, where a topic's OAuth writers' tokens are checked. */
+  oauthIssuerRef?: string | null;
 }
 interface ProxyTopic {
   id: string;
@@ -493,9 +504,11 @@ interface ProxyTopic {
   applicationId: string;
   applicationName: string;
   schemaType: string | null;
+  certificateId: string | null;
   certificateName: string | null;
   canEdit: boolean;
   apiResourceId: string | null;
+  apiVersion: string | null;
   published: boolean;
   blockers: string[];
 }
@@ -503,6 +516,8 @@ interface ProxyStatus {
   sharedResourceId: string | null;
   environments: SharedStage[];
   topics: ProxyTopic[];
+  /** An administrator's only: the issuers the integrations file registers. */
+  issuers?: string[];
 }
 
 /**
@@ -531,42 +546,223 @@ export function sharedProxyAction(
 /**
  * What a topic's row offers on this screen (kafka-rest-proxy, "The Kafka REST Proxy screen"). One
  * decision, named, so the rules are tested rather than read out of JSX: open the API it has, create
- * one, promote the one it has into this stage — or why none of those is possible yet.
+ * one from this stage's topic, carry the one the stage before has into this stage — or why none of
+ * those is possible yet. Each stage's proxy is made from that stage's topic, as the predecessor
+ * portal's are, so PROD needs no TEST proxy first; `apiBefore` says the stage before has one.
  */
 export function topicApiAction(
   topic: Pick<ProxyTopic, "published" | "apiResourceId" | "blockers" | "canEdit">,
-  stage: { published: boolean; first: boolean } | undefined,
+  stage: { published: boolean; apiBefore: boolean } | undefined,
 ): { kind: "open" | "create" | "promote" | "none"; reason: string | null } {
   if (topic.published) return { kind: "open", reason: null };
   if (topic.blockers.length > 0) return { kind: "none", reason: topic.blockers[0]! };
   if (!stage?.published)
     return { kind: "none", reason: "The shared Kafka proxy is not published here yet. An administrator sets it up above." };
   if (!topic.canEdit) return { kind: "none", reason: "Only the topic's owner can give it an API." };
-  if (topic.apiResourceId) return { kind: "promote", reason: null };
-  return stage.first
-    ? { kind: "create", reason: null }
-    : { kind: "none", reason: "A topic's API starts where Kafka's stages do: create it there, then promote it here." };
+  if (!topic.apiResourceId) return { kind: "create", reason: null };
+  return stage.apiBefore
+    ? { kind: "promote", reason: null }
+    : { kind: "none", reason: "This topic's HTTP proxy was created in a later stage first, so it cannot also be made here." };
+}
+
+/** Whether `topic`'s API answers in the Kafka stage before `environment`. */
+export function apiInStageBefore(
+  topics: ReadonlyArray<Pick<ProxyTopic, "name" | "environment" | "published">>,
+  topic: string,
+  environment: string,
+  chain: readonly string[],
+): boolean {
+  const before = chain[chain.indexOf(environment) - 1];
+  return before !== undefined && topics.some((t) => t.name === topic && t.environment === before && t.published);
 }
 
 /**
- * The Kafka REST Proxy screen (kafka-rest-proxy): a topic's records produced over HTTP, through an
- * API generated from the topic's schema.
+ * One row of the Kafka REST Proxy list: a topic's HTTP proxy, with the stages it answers in. One
+ * row per topic, not per stage — the version and stage chevrons say where it is, as the topic list
+ * and the API list do.
+ */
+export interface ProxyRow {
+  topic: string;
+  apiResourceId: string;
+  apiVersion: string;
+  stages: Set<string>;
+  canEdit: boolean;
+}
+
+/** The selected application's proxies, one row per topic that has an API, in name order. */
+export function proxyRows(topics: ReadonlyArray<Pick<ProxyTopic, "name" | "applicationId" | "apiResourceId" | "apiVersion" | "published" | "environment" | "canEdit">>, application: string): ProxyRow[] {
+  const rows = new Map<string, ProxyRow>();
+  for (const t of topics) {
+    if (t.applicationId !== application || !t.apiResourceId) continue;
+    const row = rows.get(t.name) ?? { topic: t.name, apiResourceId: t.apiResourceId, apiVersion: t.apiVersion ?? "v1", stages: new Set<string>(), canEdit: t.canEdit };
+    if (t.published) row.stages.add(t.environment);
+    rows.set(t.name, row);
+  }
+  return [...rows.values()].sort((a, b) => a.topic.localeCompare(b.topic));
+}
+
+/**
+ * What a row's delete removes (kafka-rest-proxy, "The Kafka REST Proxy screen"): the proxy in its
+ * most-promoted stage, as the predecessor's list does. A proxy here is one API across its stages,
+ * and a stage it has been promoted into is not taken back out of the chain one stage at a time; so
+ * a proxy in one stage is deleted, and one in two is refused with the reason, rather than leaving a
+ * PROD that still answers behind a list that says it is gone.
+ */
+export function proxyDeleteTarget(row: Pick<ProxyRow, "stages" | "canEdit">, chain: readonly string[]): { stage: string | null; blocked: string | null } {
+  const stage = [...chain].reverse().find((s) => row.stages.has(s)) ?? null;
+  if (!row.canEdit) return { stage, blocked: "Only the topic's owner can delete its HTTP proxy." };
+  if (row.stages.size > 1)
+    return {
+      stage,
+      blocked: `It answers in ${[...row.stages].map(envLabel).join(" and ")}: one API carried through the stages, which is retired whole on its own page rather than one stage at a time.`,
+    };
+  return { stage, blocked: null };
+}
+
+/**
+ * What still stops the super-user upload (kafka-rest-proxy, "The super-user certificate is uploaded
+ * in place"), or `null`: the certificate store's own name rule, a name the platform already holds
+ * here, and the certificate and key it cannot be used without. The server checks all of it again,
+ * and that the key matches.
+ */
+export function superUserUploadProblem(
+  draft: { name: string; certPem: string; keyPem: string },
+  taken: readonly string[],
+): string | null {
+  const name = draft.name.trim().toLowerCase();
+  if (!name) return "Give it a name.";
+  if (!/^[a-z0-9][a-z0-9-]{1,60}$/.test(name)) return "Name: 2–61 lowercase letters, digits or hyphens.";
+  if (taken.includes(name)) return `The Integration Portal already has a certificate named ${name} here.`;
+  if (!draft.certPem.includes("BEGIN CERTIFICATE")) return "Paste the certificate in PEM.";
+  if (!/BEGIN (RSA |EC |ENCRYPTED )?PRIVATE KEY/.test(draft.keyPem)) return "Paste its private key in PEM.";
+  return null;
+}
+
+/**
+ * The platform's super-user certificate, uploaded where it is needed rather than on another
+ * application's Certificates page (the Integration Portal is nobody's application to select). It
+ * lands as the platform's certificate in this stage, exactly as Certificates would store it, and is
+ * picked for the shared proxy at once.
+ */
+function SuperUserUpload({
+  environment,
+  taken,
+  close,
+  onUploaded,
+}: {
+  environment: string;
+  taken: readonly string[];
+  close: () => void;
+  onUploaded: (id: string) => void;
+}) {
+  const w = useAction();
+  const [draft, setDraft] = useState({ name: "kafka-super-user", certPem: "", chainPem: "", keyPem: "" });
+  const problem = superUserUploadProblem(draft, taken);
+  return (
+    <Modal title={`Upload the super-user certificate for ${envLabel(environment)}`} close={close}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (problem) return;
+          void w.run(async () => {
+            const created = await api.post<{ id: string }>("/api/certificates", {
+              environment,
+              applicationId: PLATFORM_APPLICATION_ID,
+              name: draft.name.trim().toLowerCase(),
+              certPem: draft.certPem,
+              chainPem: draft.chainPem.trim() ? draft.chainPem : null,
+              keyPem: draft.keyPem,
+            });
+            onUploaded(created.id);
+          });
+        }}
+      >
+        <p className="hint">
+          The certificate the mTLS front before the Kafka REST Proxy admits. It is stored as the Integration Portal's, in{" "}
+          {envLabel(environment)} only; its key is encrypted on arrival and never shown again.
+        </p>
+        <Notice kind="error">{w.error}</Notice>
+        <TextField label="Name" value={draft.name} onChange={(name) => setDraft({ ...draft, name })} required maxLength={61} />
+        <PemFields
+          certPem={draft.certPem}
+          chainPem={draft.chainPem}
+          keyPem={draft.keyPem}
+          onCert={(certPem) => setDraft({ ...draft, certPem })}
+          onChain={(chainPem) => setDraft({ ...draft, chainPem })}
+          onKey={(keyPem) => setDraft({ ...draft, keyPem })}
+        />
+        <div className="native-actions">
+          <span className="action">
+            <button className="btn primary" disabled={w.busy || Boolean(problem)}>
+              {w.busy ? "Uploading…" : "Upload and use"}
+            </button>
+            {problem && <span className="action-reason">{problem}</span>}
+          </span>
+          <button type="button" className="btn" onClick={close}>Cancel</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+/** Deleting a topic's HTTP proxy, with the topic's name typed back. */
+function DeleteProxyDialog({ row, chain, close, onDeleted }: { row: ProxyRow; chain: readonly string[]; close: () => void; onDeleted: () => void }) {
+  const w = useAction();
+  const target = proxyDeleteTarget(row, chain);
+  const where = envLabel(target.stage);
+  return (
+    <Modal title={`Delete the HTTP proxy of ${row.topic} in ${where}?`} close={close}>
+      <DangerZone
+        open
+        what={`Delete in ${where}`}
+        name={row.topic}
+        consequence={`Producers calling it in ${where} are refused from the next gateway poll, and its subscriptions go with it. The topic and its messages stay.`}
+        permission={target.blocked ? { enabled: false, reason: target.blocked } : ALLOWED}
+        busy={w.busy}
+        error={w.error ?? target.blocked}
+        onConfirm={() =>
+          void w.run(async () => {
+            await api.del(`/api/resources/${row.apiResourceId}`);
+            onDeleted();
+          })
+        }
+      />
+      <div className="native-actions">
+        <button type="button" className="btn" onClick={close}>Cancel</button>
+      </div>
+    </Modal>
+  );
+}
+
+/**
+ * The Kafka REST Proxy screen (kafka-rest-proxy): the selected application's topics produced to over
+ * HTTP, each through an API generated from the topic's schema.
  *
- * Two things, in the order they depend on each other. The shared proxy — the portal's own API, in
- * front of the Kafka REST Proxy — which an administrator sets up per environment and everybody else
- * can only see the state of. Then this application's topics, each with its API or the first reason
- * it cannot have one. A consumer never comes here: a topic's API is in the Catalog, and is
- * subscribed to like any other.
+ * The predecessor's list — one row per proxy with its version and stages, Refresh and New HTTP Proxy
+ * in the head. Underneath it the one thing every proxy depends on: the shared proxy, the portal's
+ * own API in front of the Kafka REST Proxy, which an administrator sets up per stage. It is said
+ * only when it matters — not set up here, or to an administrator who may change it — because to
+ * everybody else, on a working estate, it is plumbing. A consumer never comes here: a topic's API is
+ * in the Catalog, and is subscribed to like any other.
  */
 export function KafkaProxy({ session: s, tick }: { session: Session; tick: number }) {
   const status = useAsync(() => api.get<ProxyStatus>("/api/kafka/proxy"), [tick]),
     w = useAction();
+  const [creating, setCreating] = useState(false);
+  const [deleting, setDeleting] = useState<ProxyRow | null>(null);
+  const [uploading, setUploading] = useState(false);
   // The administrator's two fields, held apart from the refresh underneath them.
-  const [draft, setDraft] = useState<{ backendUrl: string; clusterId: string } | null>(null);
-  // Which control the shared action last ran for — the shared form or one topic's row — so its
-  // error is drawn beside that control. One topic's failed Create used to appear under the
-  // administrator's proxy form above, or at the foot of the list, nowhere near the row.
-  const [ranFor, setRanFor] = useState<string | null>(null);
+  const [draft, setDraft] = useState<{ backendUrl: string; clusterId: string; certificateId: string; oauthIssuerRef: string } | null>(null);
+  // The platform's certificates here: the super user is one of them (kafka-rest-proxy).
+  const platformCerts = useAsync(
+    () =>
+      s.user.isAdmin
+        ? api.get<{ items: Array<{ id: string; name: string; subject: string; applicationId: string; expired: boolean }> }>(
+            `/api/certificates?environment=${encodeURIComponent(s.environment)}`,
+          )
+        : Promise.resolve({ items: [] }),
+    [s.environment, tick],
+  );
   if (status.error) return <Notice kind="error">{status.error}</Notice>;
   if (!status.data) return <Skeleton rows={4} />;
   const data = status.data;
@@ -587,136 +783,261 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
     );
   const index = data.environments.findIndex((e) => e.environment === s.environment);
   const here = data.environments[index];
-  const form = draft ?? { backendUrl: here?.backendUrl ?? "", clusterId: here?.clusterId ?? "" };
+  const form = draft ?? {
+    backendUrl: here?.backendUrl ?? "",
+    clusterId: here?.clusterId ?? "",
+    certificateId: here?.certificateId ?? "",
+    oauthIssuerRef: here?.oauthIssuerRef ?? "",
+  };
+  const platformOwned = (platformCerts.data?.items ?? []).filter((c) => c.applicationId === PLATFORM_APPLICATION_ID);
+  const superUsers = platformOwned.filter((c) => !c.expired);
   const action = sharedProxyAction(data, s.environment);
   const busyOperation = here?.operation && !["complete", "superseded"].includes(here.operation.state) ? here.operation : null;
-  const topics = data.topics.filter((t) => t.environment === s.environment && t.applicationId === s.application);
-  const kafka = `/${s.application}/kafka`;
-
-  const run = (fn: () => Promise<unknown>, at = "shared") => {
-    setRanFor(at);
-    void w.run(async () => {
-      await fn();
-      setDraft(null);
-      status.reload();
+  const rows = proxyRows(data.topics, s.application);
+  // What New HTTP Proxy offers here: this application's JSON topics in this stage with no proxy yet
+  // that it could create or promote — or that lack only the certificate the dialog asks for.
+  const candidates = data.topics
+    .filter((t) => t.environment === s.environment && t.applicationId === s.application && t.canEdit && !t.published && t.schemaType === "json")
+    .filter((t) => {
+      const blockers = t.blockers.filter((b) => !/certificate/i.test(b));
+      const next = topicApiAction(
+        { ...t, blockers },
+        here ? { published: here.published, apiBefore: apiInStageBefore(data.topics, t.name, s.environment, s.meta.kafkaChain) } : undefined,
+      );
+      return next.kind === "create" || next.kind === "promote";
     });
+  const kafka = `/${s.application}/kafka`;
+  const open = (row: ProxyRow, environment: string) => {
+    s.setEnvironment(environment);
+    go(`/${s.application}/kafka-proxy/${row.apiResourceId}`);
   };
+
+  const sharedFields = s.user.isAdmin && (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        void w.run(async () => {
+          await command("/api/kafka/proxy/shared", {
+            environment: s.environment,
+            ...form,
+            certificateId: form.certificateId || null,
+            oauthIssuerRef: form.oauthIssuerRef || null,
+          });
+          setDraft(null);
+          status.reload();
+        });
+      }}
+    >
+      <TextField
+        label="Kafka REST Proxy URL"
+        type="url"
+        required
+        value={form.backendUrl}
+        onChange={(backendUrl) => setDraft({ ...form, backendUrl })}
+        placeholder="https://kafka-rest.example:8082"
+        hint="The Confluent REST Proxy (v3) this environment produces through."
+      />
+      <TextField
+        label="Cluster id"
+        required
+        pattern="[A-Za-z0-9._\-]{1,255}"
+        value={form.clusterId}
+        onChange={(clusterId) => setDraft({ ...form, clusterId })}
+        hint="The Kafka cluster's id, as GET /v3/clusters on that proxy reports it."
+      />
+      <Field
+        label="Super-user certificate"
+        hint="The Integration Portal's certificate, admitted by the mTLS front in front of the REST Proxy. The shared proxy produces with it and the control plane manages topics and ACLs with it. Required for an https address."
+      >
+        <select value={form.certificateId} onChange={(e) => setDraft({ ...form, certificateId: e.target.value })}>
+          <option value="">— None (plain HTTP) —</option>
+          {superUsers.map((c) => (
+            <option key={c.id} value={c.id}>{c.name} · {c.subject.replace(/\n/g, ", ")}</option>
+          ))}
+        </select>
+      </Field>
+      <Notice kind="warn">{platformCerts.error && `Certificates could not be read: ${platformCerts.error}`}</Notice>
+      <p className="hint">
+        {platformCerts.data && superUsers.length === 0
+          ? `The Integration Portal has no usable certificate in ${envLabel(s.environment)} yet. `
+          : "A new or renewed one? "}
+        <button type="button" className="btn sm" onClick={() => setUploading(true)}>
+          <I.Plus /> Upload a certificate
+        </button>
+      </p>
+      <Field
+        label="OAuth issuer"
+        hint="Where a topic's OAuth writers' tokens are checked: a record through a topic's API is produced only for a client holding a WRITE grant on the topic, or for the topic's own certificate when its subject holds one."
+      >
+        <select value={form.oauthIssuerRef} onChange={(e) => setDraft({ ...form, oauthIssuerRef: e.target.value })}>
+          <option value="">— None (mTLS writers only) —</option>
+          {(data.issuers ?? []).map((issuer) => (
+            <option key={issuer} value={issuer}>{issuer}</option>
+          ))}
+        </select>
+      </Field>
+      {action.blocked && <p className="hint">{action.blocked}</p>}
+      <Notice kind="error">{w.error}</Notice>
+      <div className="native-actions">
+        <button className="btn primary" disabled={w.busy || Boolean(action.blocked) || !form.backendUrl || !form.clusterId || (form.backendUrl.startsWith("https:") && !form.certificateId)}>
+          {action.label}
+        </button>
+        {data.sharedResourceId && (
+          <Link className="btn" to={`/${s.application}/apis/${data.sharedResourceId}`}>Open its API</Link>
+        )}
+      </div>
+    </form>
+  );
+  // Beside the form, not in it: a dialog's submit still bubbles through React to an enclosing form,
+  // even out of a portal, and would publish the shared proxy with the upload.
+  const sharedForm = sharedFields && (
+    <>
+      {sharedFields}
+      {uploading && (
+        <SuperUserUpload
+          environment={s.environment}
+          taken={platformOwned.map((c) => c.name)}
+          close={() => setUploading(false)}
+          onUploaded={(certificateId) => {
+            setUploading(false);
+            setDraft({ ...form, certificateId });
+            platformCerts.reload();
+          }}
+        />
+      )}
+    </>
+  );
 
   return (
     <>
-      <Panel
-        title={`Shared Kafka proxy in ${envLabel(s.environment)}`}
-        hint="The portal's own API in front of the Kafka REST Proxy. Every topic's API calls it with the portal's key; no application subscribes to it."
-        actions={
-          <StatusChip
-            chip={
-              busyOperation
-                ? operationChip(busyOperation.state as OperationState)
-                : here?.published
-                  ? { label: "Published", tone: "live", title: "the shared proxy answers in this environment" }
-                  : { label: "Not set up", tone: "neutral", title: "no topic here can have an HTTP API until an administrator publishes it" }
+      <PageActions>
+        <button type="button" className="btn" onClick={() => status.reload()} disabled={status.loading}>
+          <I.Refresh /> Refresh
+        </button>
+        <button type="button" className="btn primary" onClick={() => setCreating(true)}>
+          <I.Plus /> New HTTP Proxy
+        </button>
+      </PageActions>
+      {!here?.published && (
+        <Panel
+          title={`Shared Kafka proxy in ${envLabel(s.environment)}`}
+          hint="The portal's own API in front of the Kafka REST Proxy. Every topic's proxy calls it with the portal's key; no application subscribes to it."
+          actions={
+            <StatusChip
+              chip={
+                busyOperation
+                  ? operationChip(busyOperation.state as OperationState)
+                  : { label: "Not set up", tone: "neutral", title: "no topic here can have an HTTP proxy until an administrator publishes it" }
+              }
+            />
+          }
+        >
+          {here?.operation?.error && <Notice kind="warn">{here.operation.error}</Notice>}
+          {sharedForm || (
+            <p className="muted">
+              Not set up in {envLabel(s.environment)} yet. An administrator sets it up here; until then no topic can have an HTTP proxy.
+            </p>
+          )}
+        </Panel>
+      )}
+      <Panel className="kafka-topic-list" flush>
+        {rows.length === 0 ? (
+          <EmptyState
+            title={`${s.applicationName(s.application)} has no HTTP proxies yet`}
+            detail="A proxy is made from a JSON topic: consumers POST JSON to it instead of speaking the Kafka protocol."
+            action={
+              candidates.length > 0 ? (
+                <button type="button" className="btn sm" onClick={() => setCreating(true)}>New HTTP Proxy</button>
+              ) : (
+                <Link className="btn sm" to={kafka}>Open Kafka Topics</Link>
+              )
             }
           />
-        }
-      >
-        {here?.operation?.error && <Notice kind="warn">{here.operation.error}</Notice>}
-        {s.user.isAdmin ? (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              run(() => command("/api/kafka/proxy/shared", { environment: s.environment, ...form }));
-            }}
-          >
-            <TextField
-              label="Kafka REST Proxy URL"
-              type="url"
-              required
-              value={form.backendUrl}
-              onChange={(backendUrl) => setDraft({ ...form, backendUrl })}
-              placeholder="https://kafka-rest.example:8082"
-              hint="The Confluent REST Proxy (v3) this environment produces through."
-            />
-            <TextField
-              label="Cluster id"
-              required
-              pattern="[A-Za-z0-9._\-]{1,255}"
-              value={form.clusterId}
-              onChange={(clusterId) => setDraft({ ...form, clusterId })}
-              hint="The Kafka cluster's id, as GET /v3/clusters on that proxy reports it."
-            />
-            {action.blocked && <p className="hint">{action.blocked}</p>}
-            <Notice kind="error">{ranFor === "shared" ? w.error : null}</Notice>
-            <div className="native-actions">
-              <button className="btn primary" disabled={w.busy || Boolean(action.blocked) || !form.backendUrl || !form.clusterId}>
-                {action.label}
-              </button>
-              {data.sharedResourceId && (
-                <Link className="btn" to={`/${s.application}/apis/${data.sharedResourceId}`}>Open its API</Link>
-              )}
-            </div>
-          </form>
         ) : (
-          <p className="muted">
-            {here?.published
-              ? `Answering on ${here.urls.length} gateway address${here.urls.length === 1 ? "" : "es"} in ${envLabel(s.environment)}.`
-              : `Not set up in ${envLabel(s.environment)} yet. An administrator sets it up here; until then no topic can have an HTTP API.`}
-          </p>
+          <table className="tbl kafka-topic-table">
+            <thead>
+              <tr>
+                <th>Proxy</th>
+                <th className="kafka-topic-where">
+                  <span className="sr-only">Version and stages</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr className="workspace-row" key={row.topic}>
+                  <td>
+                    <div className="api-name-cell">
+                      <KindBadge kind="kproxy" />
+                      <div className="kafka-topic-name">
+                        <Link className="di-name" to={`/${s.application}/kafka-proxy/${row.apiResourceId}`}>
+                          {topicApiTitle(row.topic)}
+                        </Link>
+                        <span className="mono small">{row.topic}</span>
+                      </div>
+                    </div>
+                  </td>
+                  <td className="kafka-topic-where">
+                    <VersionEnvPicker
+                      selectedVersion={row.apiVersion}
+                      versions={[row.apiVersion]}
+                      chain={s.meta.kafkaChain}
+                      availableEnvironments={row.stages}
+                      onSelectVersion={() => {}}
+                      onSelectEnvironment={(environment) => open(row, environment)}
+                      trailing={
+                        row.canEdit ? (
+                          <button
+                            type="button"
+                            className="icon-btn danger workspace-row-delete"
+                            aria-label={`Delete the HTTP proxy of ${row.topic}`}
+                            title={`Delete the HTTP proxy of ${row.topic}`}
+                            onClick={() => setDeleting(row)}
+                          >
+                            <I.Trash size={14} />
+                          </button>
+                        ) : null
+                      }
+                    />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         )}
       </Panel>
-      <Panel
-        className="kafka-proxy"
-        title={`Topics owned by ${s.applicationName(s.application)} in ${envLabel(s.environment)}`}
-        hint="A JSON topic with a schema and a client certificate can have an HTTP API, generated from its schema and owned by this application."
-      >
-        {topics.length === 0 ? (
-          <EmptyState
-            title={`${s.applicationName(s.application)} owns no topics in ${envLabel(s.environment)}`}
-            detail="A topic's HTTP API is made from the topic, so the topic comes first."
-            action={<Link className="btn sm" to={kafka}>Open Kafka Topics</Link>}
-          />
-        ) : (
-          topics.map((t) => {
-            const next = topicApiAction(t, here ? { published: here.published, first: index === 0 } : undefined);
-            return (
-              <div className="native-row" key={t.id}>
-                <div>
-                  <div className="approval-head">
-                    <strong>{t.name}</strong>
-                    <StatusChip chip={topicApiChip(t.published, t.blockers[0])} />
-                  </div>
-                  <small>
-                    {t.schemaType ? `${t.schemaType.toUpperCase()} schema` : "No schema recorded"}
-                    {" · "}
-                    {t.certificateName ? `certificate ${t.certificateName}` : "no client certificate"}
-                  </small>
-                  {next.reason && <small>{next.reason}</small>}
-                  <Notice kind="error">{ranFor === t.id ? w.error : null}</Notice>
-                </div>
-                <div className="native-actions">
-                  {next.kind === "open" && (
-                    <Link className="btn sm" to={`/${t.applicationId}/apis/${t.apiResourceId}`}>Open API <I.ChevRight /></Link>
-                  )}
-                  {(next.kind === "create" || next.kind === "promote") && (
-                    <button
-                      className="btn sm primary"
-                      disabled={w.busy}
-                      onClick={() => run(() => command(`/api/kafka/topics/${t.id}/proxy`, {}), t.id)}
-                    >
-                      {next.kind === "create" ? "Create HTTP API" : `Promote its API to ${envLabel(s.environment)}`}
-                    </button>
-                  )}
-                  {next.kind === "none" && t.canEdit && t.blockers.length > 0 && (
-                    <Link className="btn sm" to={kafka}>Edit topic</Link>
-                  )}
-                </div>
-              </div>
-            );
-          })
-        )}
-        <p className="muted small">
-          Other applications' topic APIs are in the <Link to="/catalog">Catalog</Link>, where they are subscribed to like any API.
-        </p>
-      </Panel>
+      {here?.published && s.user.isAdmin && (
+        <details className="kafka-shared-proxy">
+          <summary className="muted small">Shared Kafka proxy in {envLabel(s.environment)} — published, answering on {here.urls.length} gateway address{here.urls.length === 1 ? "" : "es"}</summary>
+          <Panel title={`Shared Kafka proxy in ${envLabel(s.environment)}`} hint="Every topic's proxy calls it with the portal's key. Only an administrator changes where it produces to.">
+            {here.operation?.error && <Notice kind="warn">{here.operation.error}</Notice>}
+            {sharedForm}
+          </Panel>
+        </details>
+      )}
+      <p className="muted small">
+        Other applications' proxies are in the <Link to="/catalog">Catalog</Link>, where they are subscribed to like any API.
+      </p>
+      {deleting && (
+        <DeleteProxyDialog
+          row={deleting}
+          chain={s.meta.kafkaChain}
+          close={() => setDeleting(null)}
+          onDeleted={() => {
+            setDeleting(null);
+            status.reload();
+          }}
+        />
+      )}
+      {creating && (
+        <NewHttpProxyDialog
+          environment={s.environment}
+          topics={candidates}
+          session={s}
+          close={() => setCreating(false)}
+          onCreated={() => status.reload()}
+        />
+      )}
     </>
   );
 }

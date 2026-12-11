@@ -442,8 +442,11 @@ function HeldRow({
   );
 }
 
-/** The PEM fields, shared by the add and the rotate form because a renewal needs the same three. */
-function PemFields({
+/**
+ * The PEM fields, shared by the add and the rotate form because a renewal needs the same three — and
+ * by the shared Kafka proxy's form, which uploads the platform's super-user certificate in place.
+ */
+export function PemFields({
   certPem,
   chainPem,
   keyPem,

@@ -217,6 +217,10 @@ async fn a_template_substitutes_the_closed_set_of_variables() {
     )])
     .await;
     let route = snapshot.route("example.test", "/x/y").unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("grant_type", HeaderValue::from_static("client_credentials"));
+    headers.append("x-many", HeaderValue::from_static("a"));
+    headers.append("x-many", HeaderValue::from_static("b"));
     let context = template::Context {
         route,
         environment: "dev",
@@ -226,6 +230,7 @@ async fn a_template_substitutes_the_closed_set_of_variables() {
         trace_id: None,
         client_ip: "10.0.0.1".parse().unwrap(),
         query: Some("a=1&a=2"),
+        headers: Some(&headers),
         claims: None,
         jwt: false,
         certificate: None,
@@ -238,6 +243,26 @@ async fn a_template_substitutes_the_closed_set_of_variables() {
         ),
         "hi dev at /x for req-1 1"
     );
+    // A header is read case-insensitively, repeated values joined as the preconditions join them, and
+    // an absent one is empty.
+    assert_eq!(
+        template::render(
+            "${header.Grant_Type}|${header.x-many}|${header.absent}",
+            &context
+        ),
+        "client_credentials|a, b|"
+    );
+}
+
+#[test]
+fn the_headers_a_policy_reads_are_found_in_every_string() {
+    let mut found = Vec::new();
+    template::referenced_headers(
+        &json!({"set": {"a": "${header.X-One} and ${ header.two }"}, "list": ["${header.}", "${query.x}"]}),
+        &mut found,
+    );
+    found.sort();
+    assert_eq!(found, ["two", "x-one"]);
 }
 
 /// The client address a socket peer and its `X-Forwarded-For` resolve to, behind the trusted proxies.

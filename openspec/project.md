@@ -97,8 +97,9 @@ ui/             React + Vite SPA, served by the control plane
                 ui/src/views/         the plainer screens the shell embeds
                 ui/src/lib/           routes · glossary · status · capabilities · attention · datetime
 docker/         one Dockerfile per plane; one docker-compose.<plane>.yml each, at the root
-tools/          the local upstreams (REST/SOAP/SSE/WebSocket, MCP, A2A, Kafka REST)
-scripts/        seed · stack · demo · mint-instance
+tools/          the local upstreams (REST/SOAP/SSE/WebSocket, MCP, A2A, Kafka REST), and the
+                Kafka lab's OAuth token server (`tools/kafka-oauth`)
+scripts/        seed · stack · demo · mint-instance · kafka-lab (a real broker, `docker/kafka/`)
 test/           bun test — control plane, data plane, shared
 ui/test/        bun test — the parts of the interface that are decisions rather than markup
 lifecycle/       bun test in a container — every lifecycle step through the management API, on the
@@ -227,6 +228,7 @@ already has, kept because losing one costs a working link.
 | `kafka-create` | `/kafka/new` | Create Kafka Topic | application | — |
 | `kafka-topic` | `/kafka/:topic` · `/kafka/:topic/:tab` | Kafka Topic *(the topic's display name once loaded)* | application | — |
 | `kafka-proxy` | `/kafka-proxy` | Kafka REST Proxy | application | Kafka |
+| `kafka-proxy-edit` | `/kafka-proxy/:resourceId` · `/kafka-proxy/:resourceId/:tab` | Kafka HTTP Proxy | application | — |
 | `credentials` | `/credentials` · `/certificates` | Credentials | application | API |
 | `mail` | `/mail` | Mail | application | Overview |
 | `activity` | `/activity` | Activity | application | Overview |
@@ -424,6 +426,7 @@ defines — see *Policy Vocabulary* and `api-policy-controls`.
 | GET · POST | `/api/kafka/topics` | ses |
 | PATCH · DELETE | `/api/kafka/topics/:id` | ses |
 | POST | `/api/kafka/topics/:id/stage` | ses |
+| GET | `/api/kafka/limits` | ses |
 | GET | `/api/kafka/connection` | ses |
 | POST | `/api/kafka/topics/:id/subscribe` | ses |
 | POST | `/api/kafka/topics/:id/playground` | ses |
@@ -488,7 +491,8 @@ Tables, by the capability that owns them:
   `schema_json` and `certificate_id` (schema-016); schema-019 dropped `proxy_enabled`. Schema-017
   gives a topic its `display_name`, `replication`, `retention_days`, `min_insync_replicas`,
   `compatibility`, `schema_text` (an Avro or Protobuf definition; JSON stays in `schema_json`),
-  `schema_version` and `wiki_link`; gives a grant its `principal`, `auth_type`, `operation`,
+  `schema_version` and `wiki_link` (schema-026 adds `retention_bytes`, the cap per partition —
+  `segment.bytes` is half of it); gives a grant its `principal`, `auth_type`, `operation`,
   `group_id` and `request_id` — one row per operation, the rows of one request sharing its id — and
   gives a playground record its `partition_no`, `msg_offset`, `msg_key` and `headers_json`
   (`kafka-workspace`, `kafka-playground`). A resource
@@ -611,11 +615,14 @@ they say the same sentence:
   `domain _ sub-domain _ application _ name _ version`, each part slugified, the sub-domain omitted
   when there is none. `TOPIC_NAME_PATTERN` is looser, because a name written before the convention
   still has to be addressable. A version is `v<n>`; a new version is a new topic.
-- Sizes: `S` 8 partitions · 2 replicas · 1 day, `M` 16 · 2 · 3, `L` 32 · 2 · 5 (`TOPIC_SIZES`).
+- Sizes: `S` 8 partitions · 2 replicas · 1 day, `M` 16 · 2 · 3, `L` 32 · 2 · 5 (`TOPIC_SIZES`),
+  each with at most 250 MiB per partition; the budget is `TOPIC_SIZE_RULES` — a partition's
+  `retention.bytes` at most min(250 MiB, 16 000 MiB / (partitions × replication)), at least 16 MiB,
+  `segment.bytes` half of it; size S (8 partitions, replication 2) while the cluster's free space
+  cannot be read.
 - Operations `read · write · describe · delete`; authentication `mtls · oauth`; compatibility
   `BACKWARD · FORWARD · FULL · NONE` or the registry's default.
-- A READ grant's consumer group is `groupIdFor(topic, application, random)` — the topic, the
-  application's slug in upper case and a six-character random suffix.
+- A READ grant's consumer group is `groupIdFor(topic, random)` — `<topic>-cg-<8 hex>`.
 - The playground returns at most `PLAYGROUND_MAX_MESSAGES` (100) records and writes a value of at
   most `PLAYGROUND_MAX_VALUE` (32768) characters with at most `PLAYGROUND_MAX_HEADERS` (20) headers.
 
@@ -673,10 +680,11 @@ POLICY_UNITS = auth.subscriptionKey · auth.basic · auth.jwt · auth.introspect
   `rewrite`, `transform`, `kafkaProduce`, `backendAuth` and `cache` describe one backend and one
   contract; `passthrough` changes what a route *is*.
 - `kafkaProduce` — `{ clusterId }`, `rest` only: turns `POST <base>/topics/{topic}` into a
-  Confluent REST Proxy v3 produce call, and excludes `rewrite` and `transform` on the same
-  document. See `api-policy-controls`.
-- `OPERATION_OVERRIDABLE` — `validate`, `cache`, `rateLimit`, `quota`, `timeoutMs`
-  (`UNITS[key].overridable`). A per-operation key is written `operations["getPet"].rateLimit`, and
+  Confluent REST Proxy v3 produce call, and excludes `rewrite` (an operation's own included) and
+  `transform` on the same document. See `api-policy-controls`.
+- `OPERATION_OVERRIDABLE` — `validate`, `rewrite`, `cache`, `rateLimit`, `quota`, `timeoutMs`
+  (`UNITS[key].overridable`). An operation's `rewrite` replaces the route's whole rather than merging
+  into it, because the migrated estate gave each operation its own backend path and query. A per-operation key is written `operations["getPet"].rateLimit`, and
   no per-operation unit is globally attachable, because an operation id means nothing outside the
   API that declares it. The data plane's `operationPolicy` reads this same list rather than
   restating it.
@@ -708,9 +716,12 @@ control plane validates on write; the data plane interprets.
 
 ### The Configuration Document
 
-`shared/config-doc.ts` is the only contract between the planes. `CONFIG_VERSION = 7`, raised for
-`mcp-from-rest`: a route may carry `mcp.generated`, and an older gateway that ignored it would serve the
-generated server as a passthrough, a wrong answer rather than a refusal. The control
+`shared/config-doc.ts` is the only contract between the planes. `CONFIG_VERSION = 8`, raised for the
+policy forms that replace the predecessor's expressions (`api-policy-controls`, "Carry a migrated
+policy without code"): an older gateway would render `${header.<name>}` as an empty string, read a
+Bearer subscription key as the whole header, and ignore `transform.reshape` and an operation's own
+`rewrite` — each a wrong answer rather than a refusal. Version 7 was raised for `mcp-from-rest`, whose
+`mcp.generated` an older gateway would have served as a passthrough. The control
 plane owns desired state; the document is the projection the data plane serves from.
 
 ```
@@ -1033,8 +1044,14 @@ variable, never a silent downgrade.
 | `LOGS_MAX_RANGE_HOURS` | `720` | |
 | `KAFKA_ENVIRONMENTS` | `test,prod` | the stages with a Kafka cluster, a part of `PROMOTION_CHAIN` in its order; there is no DEV cluster, so topics, the shared Kafka proxy and topic APIs start in TEST (`kafka-workspace`, `kafka-rest-proxy`) |
 | `KAFKA_BOOTSTRAP_<ENV>` | *(none)* | one Kafka stage's broker host, e.g. `KAFKA_BOOTSTRAP_PROD`; absent means the topic's Connection card says it is not configured rather than inventing an address |
+| `KAFKA_REST_URL_<ENV>` | *(none)* | one Kafka stage's Confluent REST Proxy, behind its mTLS front, e.g. `KAFKA_REST_URL_TEST=https://127.0.0.1:8443`; set, that stage's topics and ACLs are created on a real broker — presenting the super-user certificate an administrator picks for the shared Kafka proxy there (`kafka-rest-proxy`) — and its playground connects to that broker natively; absent, the stage's broker is simulated (`kafka-workspace`) |
+| `KAFKA_CLUSTER_ID_<ENV>` | *(discovered)* | the cluster id behind that REST Proxy; unset, the first of its `/v3/clusters` |
 | `KAFKA_MTLS_PORT` | `9400` | the listener an mTLS grant connects to |
 | `KAFKA_OAUTH_PORT` | `9800` | the listener an OAuth grant connects to |
+| `KAFKA_OAUTH_TOKEN_URL_<ENV>` | *(none)* | one Kafka stage's identity provider token endpoint, where the playground exchanges an OAuth client's id and secret for a token (client credentials); absent, OAuth grants cannot be tried in that stage (`kafka-playground`, "OAuth testing is per stage") |
+| `KAFKA_TIMEOUT_MS` | `10000` | the one deadline every connection, lookup and fetch of a playground request shares |
+| `KAFKA_PLAYGROUND_MAX_MESSAGES` | `100` | the most records one playground read returns, at most 500 |
+| `KAFKA_CAPACITY_INDEX` | `metrics-*` | the ELK index pattern holding the brokers' `system.filesystem` readings, read through the logs provider's connection when `LOGS_PROVIDER=elk`; otherwise the free space is unavailable and only size S is allowed (`kafka-workspace`, "Topic size limits and cluster capacity gate") |
 
 Refusals checked at boot, before anything serves:
 

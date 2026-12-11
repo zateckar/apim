@@ -13,7 +13,7 @@ import {
   type SessionCtx,
 } from "./router.ts";
 import { can } from "./auth.ts";
-import { newId, nowIso } from "./db.ts";
+import { newId, nowIso, type DB } from "./db.ts";
 import { emitIntegration, requestApproval } from "./integrations.ts";
 import { writeAudit } from "./audit.ts";
 import { domainError } from "../../shared/domains.ts";
@@ -28,7 +28,15 @@ import {
   TOPIC_NAME_PATTERN,
   TOPIC_OPERATIONS,
   TOPIC_SIZES,
+  TOPIC_SIZE_RULES,
+  MIB,
   buildTopicName,
+  capacityError,
+  footprintBytes,
+  retentionLimitBytes,
+  segmentBytesFor,
+  sizeLimitError,
+  type TopicShape,
   displayNameError,
   dnMatches,
   groupIdFor,
@@ -43,6 +51,21 @@ import {
 import { certificateUsable, parseSchema, topicApiOf, topicFacts, type TopicRow } from "./kafka-proxy.ts";
 import { configureResource, currentSnapshot } from "./operations.ts";
 import { getResource } from "./api/common.ts";
+import { HttpError } from "./errors.ts";
+import { BrokerError, kafkaAnySimulated, kafkaSimulated } from "./kafka-broker.ts";
+import { kafkaCapacity } from "./kafka-capacity.ts";
+import {
+  KafkaWireError,
+  classifySocketError,
+  oauthToken,
+  produceMessage,
+  readMessages,
+  withWireSlot,
+  type WireAuth,
+  type WireTarget,
+} from "./kafka-wire.ts";
+import { decrypt } from "./crypto.ts";
+import { caBundleFor } from "./trust-store.ts";
 
 type Topic = TopicRow;
 
@@ -173,6 +196,28 @@ function intIn(value: unknown, field: keyof typeof TOPIC_LIMITS, label: string):
   return value as number;
 }
 
+/**
+ * The size budget and the cluster's room for it (kafka-workspace, "Topic size limits and cluster
+ * capacity gate"): a shape outside the budget is `400 kafka-limit`, and `added` bytes the cluster
+ * has no room for — or anything bigger than size S while its free space cannot be read — is
+ * `400 kafka-capacity`. A simulated stage has no disks, so only the budget applies there.
+ */
+async function assertSize(ctx: Ctx, environment: string, shape: TopicShape, added: number): Promise<void> {
+  const limit = sizeLimitError(shape);
+  if (limit) throw badRequest(limit, { code: "kafka-limit" });
+  if (added <= 0 || kafkaSimulated(ctx.app, environment)) return;
+  const { capacity } = await kafkaCapacity(ctx.app, environment);
+  const problem = capacityError(shape, added, capacity);
+  if (problem) throw badRequest(problem, { code: "kafka-capacity" });
+}
+
+/** A `retentionBytes` from a body: a whole number of bytes, or absent. */
+function retentionBytesOf(value: unknown): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Number.isInteger(value)) throw badRequest("retentionBytes: a whole number of bytes", { code: "kafka-limit" });
+  return value as number;
+}
+
 function applicationNames(ctx: Ctx): Map<string, string> {
   return new Map(
     ctx.app.db
@@ -209,6 +254,9 @@ function topicView(ctx: Ctx, t: Topic, names: Map<string, string>, consumers: Ma
     replication: t.replication,
     retentionDays: t.retention_days,
     minInsyncReplicas: t.min_insync_replicas,
+    // The cap and its segment; `null` for a topic from before the rule, which keeps the broker's.
+    retentionBytes: t.retention_bytes,
+    segmentBytes: t.retention_bytes === null ? null : segmentBytesFor(t.retention_bytes),
     schemaType: t.schema_type,
     schema: parseSchema(t.schema_json),
     schemaDefinition: definitionOf(t),
@@ -223,6 +271,8 @@ function topicView(ctx: Ctx, t: Topic, names: Map<string, string>, consumers: Ma
     apiResourceId: api?.id ?? null,
     apiPublished: api ? currentSnapshot(ctx, api.id, t.environment) !== null : false,
     apiBlockers: topicApiBlockers(topicFacts(ctx.app.db, t)),
+    // Per row: one stage can be pointed at a real cluster while the other is still simulated.
+    simulated: kafkaSimulated(ctx.app, t.environment),
   };
 }
 
@@ -256,15 +306,47 @@ async function oneAtATime<T>(topicId: string, work: () => Promise<T>): Promise<T
   }
 }
 
+/** The operations that come with READ and WRITE rather than being asked for on their own. */
+const COMPANIONS = ["describe", "delete"];
+
+/**
+ * The companions that go when this parent grant is revoked: DESCRIBE with the principal's last
+ * READ or WRITE on the topic, DELETE with its last WRITE — the application's own rows for that
+ * principal, as the predecessor revokes them. A parent still pending is still a parent: its
+ * request brought its own companions, and cancelling it takes those.
+ */
+function companionsLeaving(
+  db: DB,
+  row: { id: string; topic_id: string; application_id: string; principal: string | null; operation: string },
+): string[] {
+  if (COMPANIONS.includes(row.operation)) return [];
+  const remaining = db
+    .query<{ operation: string }, [string, string, string | null, string]>(
+      `SELECT operation FROM kafka_access
+        WHERE topic_id=? AND application_id=? AND principal IS ? AND id<>?
+          AND operation IN ('read','write') AND state IN ('pending','activating','active')`,
+    )
+    .all(row.topic_id, row.application_id, row.principal ?? null, row.id)
+    .map((r) => r.operation);
+  const leaving = [
+    ...(remaining.length === 0 ? ["describe"] : []),
+    ...(row.operation === "write" && !remaining.includes("write") ? ["delete"] : []),
+  ];
+  if (leaving.length === 0) return [];
+  return db
+    .query<{ id: string; operation: string }, [string, string, string | null]>(
+      `SELECT id, operation FROM kafka_access
+        WHERE topic_id=? AND application_id=? AND principal IS ? AND state IN ('activating','active')`,
+    )
+    .all(row.topic_id, row.application_id, row.principal ?? null)
+    .filter((r) => leaving.includes(r.operation))
+    .map((r) => r.id);
+}
+
 function label(environment: string): string {
   return environment.toUpperCase();
 }
 
-/** Six characters that make one grant's consumer group its own. */
-function groupSuffix(): string {
-  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  return [...randomBytes(6)].map((byte) => alphabet[byte % alphabet.length]).join("");
-}
 
 /**
  * The partition a keyed record lands on: a stable hash of the key, so one key's records stay in
@@ -275,6 +357,20 @@ function partitionFor(key: string, partitions: number): number {
   let hash = 0;
   for (const character of key) hash = (Math.imul(hash, 31) + character.codePointAt(0)!) | 0;
   return Math.abs(hash) % partitions;
+}
+
+/**
+ * A broker call from a request: the broker's refusal said as the broker said it, with 502 — the
+ * request was fine and the system behind the portal answered badly — rather than a 500 that reads
+ * like the portal's own fault.
+ */
+async function viaBroker<T>(call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (error) {
+    if (error instanceof BrokerError) throw new HttpError(502, "Bad Gateway", `Kafka: ${error.message}`);
+    throw error;
+  }
 }
 
 function readHeaders(raw: unknown): Array<{ key: string; value: string }> {
@@ -305,7 +401,7 @@ export function registerKafkaRoutes(router: Router) {
     const stages = new Set(ctx.app.config.kafka.environments);
     const rows = all.filter((t) => stages.has(t.environment));
     return json({
-      simulated: true,
+      simulated: kafkaAnySimulated(ctx.app),
       // Kafka's stages, not the API chain's: the list and the topic page draw one chevron per stage
       // a cluster exists in (kafka-workspace, "Kafka has its own stages").
       chain: ctx.app.config.kafka.environments,
@@ -318,6 +414,31 @@ export function registerKafkaRoutes(router: Router) {
    * bootstrap host and one listener per way of authenticating. Unset is said as unset, with the
    * variable that sets it — an invented address would be copied into somebody's client config.
    */
+  /**
+   * What a topic may be in one stage (kafka-workspace, "Topic size limits and cluster capacity
+   * gate"): the fixed limits, and the cluster's free space or why it cannot be read — the wizard
+   * offers only size S while `capacity` is `null`, and the server refuses the rest the same way.
+   */
+  router.add("GET", "/api/kafka/limits", READ, async (ctx) => {
+    const environment = ctx.url.searchParams.get("environment") ?? "";
+    if (!ctx.app.config.kafka.environments.includes(environment))
+      throw badRequest("environment: one of " + ctx.app.config.kafka.environments.join(", "));
+    const simulated = kafkaSimulated(ctx.app, environment);
+    const { capacity, reason } = simulated
+      ? { capacity: null, reason: "simulated — no disks to fill" }
+      : await kafkaCapacity(ctx.app, environment);
+    return json({
+      environment,
+      limits: TOPIC_LIMITS,
+      sizes: TOPIC_SIZES,
+      rules: TOPIC_SIZE_RULES,
+      // A simulated stage applies the budget only, so it is not held to size S either.
+      capacityChecked: !simulated,
+      capacity,
+      capacityReason: reason,
+    });
+  });
+
   router.add("GET", "/api/kafka/connection", READ, (ctx) => {
     const environment = ctx.url.searchParams.get("environment") ?? "";
     if (!ctx.app.config.kafka.environments.includes(environment))
@@ -326,9 +447,12 @@ export function registerKafkaRoutes(router: Router) {
     const { mtlsPort, oauthPort } = ctx.app.config.kafka;
     return json({
       environment,
-      simulated: true,
+      simulated: kafkaSimulated(ctx.app, environment),
       bootstrap: host,
       variable: `KAFKA_BOOTSTRAP_${environment.toUpperCase()}`,
+      // Whether the playground can try an OAuth grant here: it needs the identity provider to
+      // exchange the client's credentials at (kafka-playground, "OAuth testing is per stage").
+      oauthTesting: Boolean(ctx.app.config.kafka.oauthTokenUrl?.[environment]),
       listeners: [
         { authType: "mtls", port: mtlsPort, address: host ? `${host}:${mtlsPort}` : null },
         { authType: "oauth", port: oauthPort, address: host ? `${host}:${oauthPort}` : null },
@@ -369,6 +493,7 @@ export function registerKafkaRoutes(router: Router) {
         partitions?: number;
         replication?: number;
         retentionDays?: number | null;
+        retentionBytes?: number | null;
         minInsyncReplicas?: number | null;
         description?: string;
         wikiLink?: string | null;
@@ -429,8 +554,11 @@ export function registerKafkaRoutes(router: Router) {
       body.minInsyncReplicas === undefined || body.minInsyncReplicas === null
         ? null
         : intIn(body.minInsyncReplicas, "minInsyncReplicas", "min.insync.replicas");
-    if (minInsync !== null && minInsync > replication)
-      throw badRequest("min.insync.replicas: at most the replication factor, or no write could ever succeed");
+    // The cap defaults to the largest the shape allows, never above the size's own 250 MiB.
+    const retentionBytes =
+      retentionBytesOf(body.retentionBytes) ?? Math.min(size.retentionBytes, retentionLimitBytes(partitions, replication));
+    const shape: TopicShape = { partitions, replication, retentionBytes, minInsyncReplicas: minInsync };
+    await assertSize(ctx, environment, shape, footprintBytes(retentionBytes, partitions, replication));
     const wikiProblem = wikiLinkError(body.wikiLink);
     if (wikiProblem) throw badRequest(wikiProblem);
     const description = body.description ?? "";
@@ -457,8 +585,8 @@ export function registerKafkaRoutes(router: Router) {
       ctx.app.db.run(
         `INSERT INTO kafka_topic(id,application_id,environment,name,partitions,description,domain,subdomain,created_at,
            schema_type,schema_json,schema_text,compatibility,certificate_id,display_name,replication,retention_days,
-           min_insync_replicas,schema_version,wiki_link)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+           min_insync_replicas,schema_version,wiki_link,retention_bytes)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         [
           id,
           body.applicationId!,
@@ -480,6 +608,7 @@ export function registerKafkaRoutes(router: Router) {
           minInsync,
           hasSchema ? 1 : 0,
           body.wikiLink?.trim() || null,
+          retentionBytes,
         ],
       );
       emitIntegration(ctx.app, body.applicationId!, "kafka", "topic.create", id, {});
@@ -488,10 +617,10 @@ export function registerKafkaRoutes(router: Router) {
         action: "kafka.publish",
         subject: id,
         outcome: "ok",
-        detail: { applicationId: body.applicationId, name, environment, simulated: true },
+        detail: { applicationId: body.applicationId, name, environment, simulated: kafkaSimulated(ctx.app, environment) },
       });
     })();
-    return json({ id, name, environment, state: "provisioning", simulated: true }, { status: 202 });
+    return json({ id, name, environment, state: "provisioning", simulated: kafkaSimulated(ctx.app, environment) }, { status: 202 });
     },
   );
 
@@ -509,6 +638,7 @@ export function registerKafkaRoutes(router: Router) {
       wikiLink?: string | null;
       partitions?: number;
       retentionDays?: number | null;
+      retentionBytes?: number | null;
       minInsyncReplicas?: number | null;
       replication?: number;
       domain?: string;
@@ -524,7 +654,8 @@ export function registerKafkaRoutes(router: Router) {
       if (body.partitions !== undefined) {
         intIn(body.partitions, "partitions", "partitions");
         // A broker adds partitions and never takes one away: a record's partition is its order.
-        if (body.partitions < t.partitions) throw badRequest("partitions may only increase, up to 100");
+        if (body.partitions < t.partitions)
+          throw badRequest(`partitions may only increase, up to ${TOPIC_LIMITS.partitions.max}`);
       }
       if (body.replication !== undefined && body.replication !== t.replication)
         throw badRequest("replication: fixed when the topic is created — changing it is a reassignment, not a setting");
@@ -547,8 +678,28 @@ export function registerKafkaRoutes(router: Router) {
           : body.minInsyncReplicas === null
             ? null
             : intIn(body.minInsyncReplicas, "minInsyncReplicas", "min.insync.replicas");
-      if (minInsync !== null && minInsync > t.replication)
-        throw badRequest("min.insync.replicas: at most the replication factor, or no write could ever succeed");
+      const partitions = body.partitions ?? t.partitions;
+      // More partitions share the same budget, so an unchanged cap shrinks to what the new count
+      // allows; a topic from before the rule gets one the first time it is resized.
+      const retentionBytes =
+        retentionBytesOf(body.retentionBytes) ??
+        (partitions === t.partitions
+          ? t.retention_bytes
+          : Math.min(t.retention_bytes ?? Infinity, retentionLimitBytes(partitions, t.replication)));
+      if (
+        partitions !== t.partitions ||
+        retentionBytes !== t.retention_bytes ||
+        minInsync !== t.min_insync_replicas
+      ) {
+        const before = t.retention_bytes === null ? 0 : footprintBytes(t.retention_bytes, t.partitions, t.replication);
+        const after = retentionBytes === null ? 0 : footprintBytes(retentionBytes, partitions, t.replication);
+        await assertSize(
+          ctx,
+          t.environment,
+          { partitions, replication: t.replication, retentionBytes, minInsyncReplicas: minInsync },
+          after - before,
+        );
+      }
       const displayName = body.displayName === undefined ? t.display_name : body.displayName.trim();
       if (body.displayName !== undefined) {
         const problem = displayNameError(displayName ?? "");
@@ -608,13 +759,19 @@ export function registerKafkaRoutes(router: Router) {
       const schemaVersion = definitionChanged && hasSchema ? t.schema_version + 1 : t.schema_version;
       // The lock keeps other edits out; `state` guards against the one writer it does not hold —
       // a delete, which is synchronous and refused while the topic has an API anyway.
-      const { changes } = ctx.app.db.run(
+      const sized =
+        (body.partitions ?? t.partitions) !== t.partitions ||
+        retentionDays !== t.retention_days ||
+        retentionBytes !== t.retention_bytes ||
+        minInsync !== t.min_insync_replicas;
+      const { changes } = ctx.app.db.transaction(() => {
+        const written = ctx.app.db.run(
         `UPDATE kafka_topic SET description=?,partitions=?,retention_days=?,min_insync_replicas=?,display_name=?,wiki_link=?,
-           schema_type=?,schema_json=?,schema_text=?,compatibility=?,certificate_id=?,schema_version=?
+           schema_type=?,schema_json=?,schema_text=?,compatibility=?,certificate_id=?,schema_version=?,retention_bytes=?
          WHERE id=? AND state<>'deleted'`,
         [
           body.description ?? t.description,
-          body.partitions ?? t.partitions,
+          partitions,
           retentionDays,
           minInsync,
           displayName,
@@ -625,9 +782,17 @@ export function registerKafkaRoutes(router: Router) {
           next.compatibility,
           next.certificate_id,
           schemaVersion,
+          retentionBytes,
           t.id,
         ],
-      );
+        );
+        // The broker is told the new size with the row, in one transaction: the outbox is what makes
+        // the two agree. Each change is its own event — the outbox keys on the subject — and the
+        // handler applies the row as it is when it runs, so two quick edits end at the second.
+        if (written.changes > 0 && sized)
+          emitIntegration(ctx.app, t.application_id, "kafka", "topic.configure", newId("kcfg"), { topicId: t.id });
+        return written;
+      })();
       if (changes === 0) throw conflict("topic was deleted");
       // The schema itself is not audited — it can be a quarter of a megabyte — only that it changed.
       const { schema: _schema, schemaDefinition: _definition, description: _description, ...audited } = body;
@@ -641,10 +806,10 @@ export function registerKafkaRoutes(router: Router) {
           ...audited,
           ...(body.description !== undefined ? { descriptionChanged: body.description !== t.description } : {}),
           ...(definitionChanged ? { schemaVersion } : {}),
-          simulated: true,
+          simulated: kafkaSimulated(ctx.app, t.environment),
         },
       });
-      return json({ id: t.id, schemaVersion, simulated: true, operation });
+      return json({ id: t.id, schemaVersion, simulated: kafkaSimulated(ctx.app, t.environment), operation });
     });
     },
   );
@@ -655,7 +820,7 @@ export function registerKafkaRoutes(router: Router) {
    * there by the broker integration like any topic. The certificate is not carried — a certificate
    * belongs to one stage — so an HTTP proxy there is its own decision.
    */
-  router.add("POST", "/api/kafka/topics/:id/stage", owner("stage topic", topicOwner), (ctx) => {
+  router.add("POST", "/api/kafka/topics/:id/stage", owner("stage topic", topicOwner), async (ctx) => {
     const t = topic(ctx);
     const u = ctx.user;
     if (t.state !== "ready") throw conflict(`${t.name} is ${t.state} in ${label(t.environment)}; stage it once it is ready`);
@@ -673,13 +838,30 @@ export function registerKafkaRoutes(router: Router) {
           ? `${t.name} was deleted in ${label(next)}; a topic name is not reused there — create a new version instead`
           : `${t.name} is already in ${label(next)}`,
       );
+    // The next stage's cluster is its own: the same budget, checked against its own free space. A
+    // topic from before the rule is given the largest cap its shape allows on the way.
+    const retentionBytes = t.retention_bytes ?? retentionLimitBytes(t.partitions, t.replication);
+    await assertSize(
+      ctx,
+      next,
+      { partitions: t.partitions, replication: t.replication, retentionBytes, minInsyncReplicas: t.min_insync_replicas },
+      footprintBytes(retentionBytes, t.partitions, t.replication),
+    );
+    // Re-read after the capacity read: the topic may have been deleted, or staged by another
+    // request, while this one waited on ELK.
+    const now = ctx.app.db
+      .query<{ state: string }, [string]>("SELECT state FROM kafka_topic WHERE id = ?")
+      .get(t.id);
+    if (now?.state !== "ready") throw conflict(`${t.name} changed in ${label(t.environment)} while it was being staged`);
+    if (ctx.app.db.query("SELECT 1 FROM kafka_topic WHERE environment = ? AND name = ?").get(next, t.name))
+      throw conflict(`${t.name} is already in ${label(next)}`);
     const id = newId("topic");
     ctx.app.db.transaction(() => {
       ctx.app.db.run(
         `INSERT INTO kafka_topic(id,application_id,environment,name,partitions,description,domain,subdomain,created_at,
            schema_type,schema_json,schema_text,compatibility,certificate_id,display_name,replication,retention_days,
-           min_insync_replicas,schema_version,wiki_link)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?)`,
+           min_insync_replicas,schema_version,wiki_link,retention_bytes)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?)`,
         [
           id,
           t.application_id,
@@ -700,6 +882,7 @@ export function registerKafkaRoutes(router: Router) {
           t.min_insync_replicas,
           t.schema_json || t.schema_text ? 1 : 0,
           t.wiki_link,
+          retentionBytes,
         ],
       );
       emitIntegration(ctx.app, t.application_id, "kafka", "topic.create", id, { stagedFrom: t.id });
@@ -708,10 +891,10 @@ export function registerKafkaRoutes(router: Router) {
         action: "kafka.stage",
         subject: id,
         outcome: "ok",
-        detail: { applicationId: t.application_id, name: t.name, from: t.environment, to: next, simulated: true },
+        detail: { applicationId: t.application_id, name: t.name, from: t.environment, to: next, simulated: kafkaSimulated(ctx.app, next) },
       });
     })();
-    return json({ id, name: t.name, environment: next, state: "provisioning", simulated: true }, { status: 202 });
+    return json({ id, name: t.name, environment: next, state: "provisioning", simulated: kafkaSimulated(ctx.app, next) }, { status: 202 });
   });
 
   router.add("DELETE", "/api/kafka/topics/:id", owner("delete topic", topicOwner), (ctx) => {
@@ -723,15 +906,21 @@ export function registerKafkaRoutes(router: Router) {
     const api = topicApiOf(ctx.app.db, t);
     if (api && currentSnapshot(ctx, api.id, t.environment))
       throw conflict(`${t.name} has an API in ${label(t.environment)}; retire the API first`);
-    ctx.app.db.run("UPDATE kafka_topic SET state='deleted' WHERE id=?", [t.id]);
+    const simulated = kafkaSimulated(ctx.app, t.environment);
+    ctx.app.db.transaction(() => {
+      ctx.app.db.run("UPDATE kafka_topic SET state='deleted' WHERE id=?", [t.id]);
+      // The row is kept, marked; the broker's topic is deleted by the outbox. A topic still being
+      // created has a create queued too, which finds the row deleted and does nothing.
+      emitIntegration(ctx.app, t.application_id, "kafka", "topic.delete", t.id, {});
+    })();
     writeAudit(ctx.app.db, {
       actor: ctx.user.id,
       action: "kafka.delete",
       subject: t.id,
       outcome: "ok",
-      detail: { applicationId: t.application_id, simulated: true },
+      detail: { applicationId: t.application_id, simulated },
     });
-    return json({ id: t.id, state: "deleted", simulated: true });
+    return json({ id: t.id, state: "deleted", simulated });
   });
 
   router.add("GET", "/api/kafka/access", READ, (ctx) => {
@@ -748,9 +937,12 @@ export function registerKafkaRoutes(router: Router) {
       )
       .all();
     return json({
-      simulated: true,
+      simulated: kafkaAnySimulated(ctx.app),
       items: rows
-        .filter((r) => (!topicId || r.topic_id === topicId) && (can(user, r.application_id) || can(user, r.publisher)))
+        // One topic's grants are everybody's to read — who consumes a topic is what its page is for
+        // ("Other apps' subscriptions"), and reading is the one authorization rule's open half. The
+        // estate-wide list stays the caller's own: it is the "subscribed" side of the Kafka list.
+        .filter((r) => (topicId ? r.topic_id === topicId : can(user, r.application_id) || can(user, r.publisher)))
         .map((r) => ({
           ...r,
           topicId: r.topic_id,
@@ -826,7 +1018,7 @@ export function registerKafkaRoutes(router: Router) {
       id: newId("acl"),
       operation,
       state,
-      groupId: operation === "read" ? groupIdFor(t.name, application?.name ?? body.applicationId!, groupSuffix()) : null,
+      groupId: operation === "read" ? groupIdFor(t.name, randomBytes(4).toString("hex")) : null,
     }));
     const requestId = items[0]!.id;
     ctx.app.db.transaction(() => {
@@ -845,17 +1037,17 @@ export function registerKafkaRoutes(router: Router) {
         action: "kafka.subscribe",
         subject: requestId,
         outcome: "ok",
-        detail: { applicationId: body.applicationId, topicId: t.id, principal, authType, operations: ordered, simulated: true },
+        detail: { applicationId: body.applicationId, topicId: t.id, principal, authType, operations: ordered, simulated: kafkaSimulated(ctx.app, t.environment) },
       });
     })();
-    return json({ id: requestId, requestId, state, items, simulated: true }, { status: 201 });
+    return json({ id: requestId, requestId, state, items, simulated: kafkaSimulated(ctx.app, t.environment) }, { status: 201 });
     },
   );
 
-  function accessOr404(ctx: Ctx, id: string): AccessRow & { publisher: string } {
+  function accessOr404(ctx: Ctx, id: string): AccessRow & { publisher: string; environment: string } {
     const row = ctx.app.db
-      .query<AccessRow & { publisher: string }, [string]>(
-        "SELECT ka.*,kt.application_id AS publisher FROM kafka_access ka JOIN kafka_topic kt ON kt.id=ka.topic_id WHERE ka.id=?",
+      .query<AccessRow & { publisher: string; environment: string }, [string]>(
+        "SELECT ka.*,kt.application_id AS publisher,kt.environment FROM kafka_access ka JOIN kafka_topic kt ON kt.id=ka.topic_id WHERE ka.id=?",
       )
       .get(id);
     if (!row) throw notFound("access request not found");
@@ -881,13 +1073,22 @@ export function registerKafkaRoutes(router: Router) {
         : row.state === "active" || row.state === "activating"
           ? "revoking"
           : row.state;
+    // A companion rides its parent (kafka-workspace, "Companions follow their parent"): it is not
+    // revoked on its own, because DESCRIBE alone is no access anybody asked for, and a producer
+    // without DELETE is still a producer.
+    if (state === "revoking" && COMPANIONS.includes(row.operation))
+      throw conflict(
+        `${row.operation.toUpperCase()} comes with READ or WRITE and goes with the last of them; revoke those instead`,
+      );
     const affected =
       state === "cancelled"
         ? ctx.app.db
             .query<{ id: string }, [string]>("SELECT id FROM kafka_access WHERE request_id=? AND state='pending'")
             .all(row.request_id ?? row.id)
             .map((r) => r.id)
-        : [row.id];
+        : state === "revoking"
+          ? [row.id, ...companionsLeaving(ctx.app.db, row)]
+          : [row.id];
     ctx.app.db.transaction(() => {
       for (const id of affected) {
         ctx.app.db.run("UPDATE kafka_access SET state=? WHERE id=?", [state, id]);
@@ -899,9 +1100,9 @@ export function registerKafkaRoutes(router: Router) {
       action: "kafka.revoke",
       subject: row.id,
       outcome: "ok",
-      detail: { applicationId: row.application_id, affected, simulated: true },
+      detail: { applicationId: row.application_id, affected, simulated: kafkaSimulated(ctx.app, row.environment) },
     });
-    return json({ id: row.id, state, affected, simulated: true });
+    return json({ id: row.id, state, affected, simulated: kafkaSimulated(ctx.app, row.environment) });
     },
   );
 
@@ -926,6 +1127,8 @@ export function registerKafkaRoutes(router: Router) {
       key?: string | null;
       headers?: unknown;
       value?: string;
+      clientId?: string;
+      clientSecret?: string;
     }>("use this application playground", (body) => body.applicationId, { maxBytes: () => 65536 }),
     async (ctx) => {
     const u = ctx.user,
@@ -940,6 +1143,8 @@ export function registerKafkaRoutes(router: Router) {
         key?: string | null;
         headers?: unknown;
         value?: string;
+        clientId?: string;
+        clientSecret?: string;
       }>(ctx, 65536);
     // After the body, so what is validated below is the topic as it is now.
     const t = topic(ctx);
@@ -959,12 +1164,18 @@ export function registerKafkaRoutes(router: Router) {
       throw conflict(
         `this grant allows ${grant.operation.toUpperCase()}; ${body.action === "produce" ? "a write" : "a read"} needs ${needed.toUpperCase()}`,
       );
+    // Every check below runs before anything connects, and before a wire slot is taken: a refused
+    // request never holds one (kafka-playground, "Authorization-gate errors don't consume a wire slot").
+    const real = !kafkaSimulated(ctx.app, t.environment);
+    let auth: WireAuth | null = null;
+    let oauthClient: { tokenUrl: string; clientId: string; clientSecret: string } | null = null;
     if (grant.auth_type === "mtls") {
       const cert = body.certificateId
         ? ctx.app.db
-            .query<{ application_id: string; environment: string; not_after: string; subject: string }, [string]>(
-              "SELECT application_id, environment, not_after, subject FROM certificate WHERE id=?",
-            )
+            .query<
+              { application_id: string; environment: string; not_after: string; subject: string; cert_pem: string; chain_pem: string | null; key_enc: string },
+              [string]
+            >("SELECT application_id, environment, not_after, subject, cert_pem, chain_pem, key_enc FROM certificate WHERE id=?")
             .get(body.certificateId)
         : null;
       if (!cert) throw conflict("an mTLS grant is tested with a client certificate; choose one");
@@ -973,12 +1184,66 @@ export function registerKafkaRoutes(router: Router) {
       if (Date.parse(cert.not_after) <= Date.now()) throw conflict("the certificate has expired");
       if (!dnMatches(cert.subject, grant.principal ?? ""))
         throw conflict(`the certificate's subject ${cert.subject} is not the grant's principal ${grant.principal}`);
+      // The key is decrypted for this one request and held nowhere else: not cached, not logged,
+      // never written to disk, gone with the connections in `finally` (kafka-playground, "Private
+      // key material is used per request and never cached").
+      if (real)
+        auth = {
+          kind: "mtls",
+          keyPem: decrypt(cert.key_enc, ctx.app.kek),
+          certPem: [cert.cert_pem.trim(), cert.chain_pem?.trim()].filter(Boolean).join("\n"),
+        };
+    } else if (real) {
+      // OAuth: the client id and secret the reader typed, exchanged at the stage's identity provider
+      // for the token the broker checks. Off where no identity provider is configured.
+      const tokenUrl = ctx.app.config.kafka.oauthTokenUrl?.[t.environment];
+      if (!tokenUrl)
+        throw new HttpError(409, "Conflict", `OAuth testing isn't enabled for ${label(t.environment)} yet (KAFKA_OAUTH_TOKEN_URL_${t.environment.toUpperCase()}).`, { code: "oauth_disabled" });
+      const clientId = typeof body.clientId === "string" ? body.clientId.trim() : "";
+      const clientSecret = typeof body.clientSecret === "string" ? body.clientSecret : "";
+      if (!clientId || !clientSecret) throw badRequest("clientId, clientSecret: the OAuth client this grant names, and its secret");
+      if (clientId !== grant.principal)
+        throw conflict(`the client id ${clientId} is not the grant's principal ${grant.principal}`);
+      auth = { kind: "oauth", token: "" };
+      oauthClient = { tokenUrl, clientId, clientSecret };
     }
 
     const partition = body.partition ?? null;
     if (partition !== null && (!Number.isInteger(partition) || partition < 0 || partition >= t.partitions))
       throw badRequest(`partition: 0–${t.partitions - 1}, or empty`);
-    const detail = { applicationId: body.applicationId, accessId: grant.id, partition, simulated: true };
+    const detail = { applicationId: body.applicationId, accessId: grant.id, partition, simulated: !real };
+    const maxMessages = ctx.app.config.kafka.playgroundMaxMessages ?? PLAYGROUND_MAX_MESSAGES;
+
+    /**
+     * A stage with a real broker is read and written with the grant's own credential, over the
+     * Kafka protocol (`kafka-wire.ts`), so the broker — not the portal — decides what this principal
+     * may do. The checks above stand in front of it; they are not a substitute for it.
+     */
+    const onWire = async <T,>(run: (target: WireTarget) => Promise<T>): Promise<T> => {
+      const host = ctx.app.config.kafka.bootstrap[t.environment];
+      if (!host)
+        throw conflict(`${label(t.environment)}'s Kafka bootstrap host is not configured (KAFKA_BOOTSTRAP_${t.environment.toUpperCase()})`);
+      const deadline = Date.now() + (ctx.app.config.kafka.timeoutMs ?? 10_000);
+      const ca = caBundleFor(ctx.app.db, t.environment) ?? undefined;
+      const outcome = await withWireSlot(async () => {
+        try {
+          let credential = auth!;
+          if (credential.kind === "oauth")
+            credential = { kind: "oauth", token: await oauthToken(oauthClient!.tokenUrl, oauthClient!.clientId, oauthClient!.clientSecret, { ca, deadline }) };
+          // The same address the Connection card shows a consumer: the stage's host, on the port of
+          // the listener this grant's authentication uses.
+          const port = credential.kind === "mtls" ? ctx.app.config.kafka.mtlsPort : ctx.app.config.kafka.oauthPort;
+          return await run({ host, port, ca, auth: credential, deadline });
+        } catch (error) {
+          const wire = error instanceof KafkaWireError ? error : classifySocketError(error);
+          writeAudit(ctx.app.db, { actor: u.id, action: `kafka.${body.action}`, subject: t.id, outcome: "failed", detail: { ...detail, stage: wire.stage } });
+          throw new HttpError(502, "Bad Gateway", wire.message, { code: "kafka_error", stage: wire.stage });
+        }
+      });
+      if (outcome === "busy")
+        throw new HttpError(429, "Too Many Requests", "Too many playground requests in flight right now — try again in a moment.", { code: "too_many_requests" });
+      return outcome;
+    };
 
     if (body.action === "produce") {
       if (typeof body.value !== "string" || body.value.length > PLAYGROUND_MAX_VALUE)
@@ -986,6 +1251,19 @@ export function registerKafkaRoutes(router: Router) {
       const key = body.key ? String(body.key) : null;
       if (key && key.length > 1024) throw badRequest("key: at most 1024 characters");
       const headers = readHeaders(body.headers);
+      if (real) {
+        const written = await onWire((target) =>
+          produceMessage(target, t.name, { key, headers: Object.fromEntries(headers.map((h) => [h.key, h.value])), value: body.value!, partition }),
+        );
+        writeAudit(ctx.app.db, { actor: u.id, action: "kafka.produce", subject: t.id, outcome: "ok", detail });
+        return json({
+          simulated: false,
+          action: "produce",
+          environment: t.environment,
+          record: { partition: written.partition, offset: written.offset, key, headers, value: body.value, timestamp: null },
+          durationMs: written.durationMs,
+        });
+      }
       let record: Record<string, unknown> = {};
       ctx.app.db.transaction(() => {
         const produced = ctx.app.db
@@ -1016,8 +1294,8 @@ export function registerKafkaRoutes(router: Router) {
     }
 
     const max = Math.min(
-      PLAYGROUND_MAX_MESSAGES,
-      Number.isInteger(body.maxMessages) && body.maxMessages! > 0 ? body.maxMessages! : PLAYGROUND_MAX_MESSAGES,
+      maxMessages,
+      Number.isInteger(body.maxMessages) && body.maxMessages! > 0 ? body.maxMessages! : maxMessages,
     );
     const position = body.position ?? { kind: "latest", count: 20 };
     const where = ["topic_id = ?"];
@@ -1028,10 +1306,10 @@ export function registerKafkaRoutes(router: Router) {
     }
     let order = "id DESC";
     let limit = max;
+    let at = 0;
     if (position.kind === "latest") {
       const count = position.count ?? 20;
-      if (!Number.isInteger(count) || count < 1 || count > PLAYGROUND_MAX_MESSAGES)
-        throw badRequest(`position: the latest 1–${PLAYGROUND_MAX_MESSAGES}`);
+      if (!Number.isInteger(count) || count < 1 || count > 500) throw badRequest("position: the latest 1–500");
       limit = Math.min(max, count);
     } else if (position.kind === "earliest") {
       order = "id ASC";
@@ -1042,13 +1320,48 @@ export function registerKafkaRoutes(router: Router) {
       params.push(position.offset!);
       order = "id ASC";
     } else if (position.kind === "timestamp") {
-      const at = Date.parse(position.at ?? "");
+      at = Date.parse(position.at ?? "");
       if (Number.isNaN(at)) throw badRequest("position: a timestamp to read from");
       where.push("created_at >= ?");
       params.push(new Date(at).toISOString());
       order = "id ASC";
     } else throw badRequest("position: latest, earliest, offset or timestamp");
-    const items = ctx.app.db
+    if (real) {
+      const read = await onWire((target) =>
+        readMessages(target, t.name, {
+          partition,
+          position:
+            position.kind === "latest"
+              ? { kind: "latest", count: limit }
+              : position.kind === "offset"
+                ? { kind: "offset", offset: position.offset! }
+                : position.kind === "timestamp"
+                  ? { kind: "timestamp", at }
+                  : { kind: "earliest" },
+          maxMessages: max,
+        }),
+      );
+      writeAudit(ctx.app.db, { actor: u.id, action: "kafka.consume", subject: t.id, outcome: "ok", detail });
+      // Newest first for the latest N, as the simulated broker answers; in written order otherwise.
+      const ordered = position.kind === "latest" ? [...read.messages].reverse() : read.messages;
+      return json({
+        simulated: false,
+        action: "consume",
+        environment: t.environment,
+        groupId: grant.group_id,
+        partitionsRead: read.partitionsRead,
+        items: ordered.map((m) => ({
+          partition: m.partition,
+          offset: m.offset,
+          key: m.key,
+          headers: Object.entries(m.headers).map(([key, value]) => ({ key, value })),
+          value: m.value,
+          valueEncoding: m.valueEncoding,
+          valueTruncated: m.valueTruncated,
+          timestamp: new Date(m.timestamp).toISOString(),
+        })),
+      });
+    }    const items = ctx.app.db
       .query<
         { partition: number; offset: number; key: string | null; headers_json: string | null; value: string; timestamp: string },
         Array<string | number>

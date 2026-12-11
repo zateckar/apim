@@ -1,5 +1,6 @@
 import { runOperations } from "./operations.ts";
 import { runIntegrationEvents } from "./integrations.ts";
+import { runKafkaBroker } from "./kafka-broker.ts";
 import { runKeyExpiry } from "./key-expiry.ts";
 import type { App } from "./router.ts";
 import { newId, nowIso, retryAt, type DB } from "./db.ts";
@@ -356,6 +357,9 @@ function reconcile(app: App, payload: ReconcilePayload): string {
 /** Runs every queued job once. Returns how many ran. */
 export function runDueJobs(app: App): number {
   runIntegrationEvents(app);
+  // The real broker's events, where a stage has one. Not awaited: a broker call takes a network
+  // round trip and the rest of this pass does not depend on it; the runner keeps one pass at a time.
+  void runKafkaBroker(app);
   // Before the operations pass reads the fleet's digests, not after: retiring a key changes the
   // environment's configuration document, and running it afterwards would leave one whole cycle in
   // which the control plane had decided a key was dead and the gateways had not been told.

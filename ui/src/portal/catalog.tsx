@@ -76,6 +76,8 @@ interface ResourceRow {
   capabilities: string[];
   liveIn: string[];
   etag: string;
+  /** Set on a topic's HTTP proxy, which this list leaves out. */
+  kafkaTopic?: string | null;
 }
 
 /** Only the three fields this screen reads; the subscriptions screen owns the rest. */
@@ -301,7 +303,9 @@ export function Catalog({
       if (row.applicationId !== s.application && !reach.has(row.id)) return false;
       if (section === "mcp") return row.kind === "mcp";
       if (section === "a2a") return row.kind === "a2a";
-      if (section === "apis") return row.kind === "rest" || row.kind === "soap";
+      // A topic's HTTP proxy is listed on Kafka REST Proxy, never here, as the predecessor's owned
+      // list leaves it out (kafka-rest-proxy, "Proxies are kept out of the catalog unless asked for").
+      if (section === "apis") return (row.kind === "rest" || row.kind === "soap") && !row.kafkaTopic;
       return true;
     });
     return toFamilies(rows);

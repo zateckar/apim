@@ -84,6 +84,11 @@ impl CertificateHeaders {
         })
     }
 
+    /// The subject DN of a certificate the proxy (or the gateway's own handshake) verified, for a
+    /// check that compares it rather than constrains it: the shared Kafka proxy's writers.
+    pub fn verified_subject_dn<'a>(&self, request: &'a HeaderMap) -> Option<&'a str> {
+        self.verified_subject(request).ok()
+    }
     fn verified_subject<'a>(&self, request: &'a HeaderMap) -> Result<&'a str, &'static str> {
         let subject = self
             .get(request, 0)

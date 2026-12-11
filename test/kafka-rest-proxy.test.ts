@@ -6,13 +6,15 @@ import { runKeyExpiry } from "../control-plane/src/key-expiry.ts";
 import { platformKafkaKey, rotatePlatformKeys } from "../control-plane/src/kafka-proxy.ts";
 import {
   PLATFORM_KAFKA_KEY_REF,
+  topicApiBasePath,
   topicApiBlockers,
   topicApiDefinition,
   topicApiName,
   topicSchemaError,
+  topicUrlCode,
 } from "../shared/kafka-proxy.ts";
 import { activeSubscription, makeCp, poll, type TestCp } from "./helpers.ts";
-import { FIXTURE_TLS_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
+import { FIXTURE_ORIGIN, FIXTURE_TLS_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
 import { generateCertificate } from "./x509.ts";
 
 /**
@@ -69,6 +71,45 @@ Umw8KDq/QOS8fVYASntSZDwZ+bJTIDplZAxrQH5UQetOPcSJbdv7vSvo
 -----END PRIVATE KEY-----`,
 };
 
+/**
+ * The platform's super-user certificate, kept for the same reason: the shared proxy presents it to
+ * the REST Proxy's mTLS front, so it is in the fixture's document too (kafka-rest-proxy, "The control
+ * plane reaches the REST Proxy as the platform's super-user").
+ */
+const FIXTURE_SUPER_USER = {
+  certPem: `-----BEGIN CERTIFICATE-----
+MIIBTTCB9aADAgECAgEBMAoGCCqGSM49BAMCMDExEjAQBgNVBAoMCWFwaW0tdGVz
+dDEbMBkGA1UEAwwSaW50ZWdyYXRpb24tcG9ydGFsMB4XDTI2MTIxMDE0MjgyNVoX
+DTQ2MTIwNTE1MjgyNVowMTESMBAGA1UECgwJYXBpbS10ZXN0MRswGQYDVQQDDBJp
+bnRlZ3JhdGlvbi1wb3J0YWwwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATwrG/o
+WgI7tUXPVKeplCKNlzOlL1H3/Avzy+dwl1XAlJxZ+LESqN/kZAK3pyIlw32xo4RR
+5dQ38Gk9Uo0IItD6MAoGCCqGSM49BAMCA0cAMEQCIGpiaNVB9o2HZGO3syTiKsxC
+1izTcYrnFuyw+z96pMPCAiB9AqhXrdeMKd+E7gg1IYasoFKFAGy2Jr1pvH8bnfm2
+0g==
+-----END CERTIFICATE-----`,
+  keyPem: `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQge+vSIekK0qgUZnfO
+t6KBsyz7Xs2bL5RnhuIY6DpfP/2hRANCAATwrG/oWgI7tUXPVKeplCKNlzOlL1H3
+/Avzy+dwl1XAlJxZ+LESqN/kZAK3pyIlw32xo4RR5dQ38Gk9Uo0IItD6
+-----END PRIVATE KEY-----`,
+};
+
+/** The platform's super-user certificate in a stage, uploaded by an administrator. */
+async function superUser(alice: string, environment = "test") {
+  const response = await cp.call("POST", "/api/certificates", {
+    cookie: alice,
+    body: {
+      environment,
+      applicationId: "platform",
+      name: `kafka-super-user-${environment}`,
+      certPem: FIXTURE_SUPER_USER.certPem,
+      keyPem: FIXTURE_SUPER_USER.keyPem,
+    },
+  });
+  if (response.status !== 201) throw new Error(`${response.status} ${await response.text()}`);
+  return (await response.json()).id as string;
+}
+
 async function certificate(
   cookie: string,
   environment = "test",
@@ -122,11 +163,12 @@ function startProxyTls() {
   return { url: `https://127.0.0.1:${server.port}`, stop: () => server.stop(true) };
 }
 
-async function sharedProxy(alice: string, backendUrl: string, environment = "test") {
+async function sharedProxy(alice: string, backendUrl: string, environment = "test", oauthIssuerRef?: string) {
+  const certificateId = await superUser(alice, environment);
   const response = await cp.call("POST", "/api/kafka/proxy/shared", {
     cookie: alice,
     headers: idem(),
-    body: { environment, backendUrl, clusterId: "local-cluster" },
+    body: { environment, backendUrl, clusterId: "local-cluster", certificateId, oauthIssuerRef },
   });
   expect(response.status).toBe(202);
   runDueJobs(cp.app);
@@ -156,6 +198,28 @@ describe("the generated contract", () => {
     expect(body.properties.amount.$ref).toBe("#/components/schemas/money");
     expect(doc.components.schemas.money).toEqual({ type: "number", minimum: 0 });
     expect(topicSchemaError(TOPIC, SCHEMA)).toBeNull();
+  });
+
+  test("the batch operation takes 1 to 500 of the same records, as the predecessor portal's proxies do", () => {
+    const doc = topicApiDefinition(TOPIC, SCHEMA) as {
+      paths: Record<string, { post: { operationId: string; requestBody: { content: Record<string, { schema: any }> } } }>;
+    };
+    const single = doc.paths[`/topics/${TOPIC}`]!.post;
+    const batch = doc.paths[`/topics/${TOPIC}/batch`]!.post;
+    expect([single.operationId, batch.operationId]).toEqual(["produceKafkaMessage", "produceKafkaMessages"]);
+    const array = batch.requestBody.content["application/json"]!.schema;
+    expect(array).toMatchObject({ type: "array", minItems: 1, maxItems: 500 });
+    expect(array.items).toEqual(single.requestBody.content["application/json"]!.schema);
+  });
+
+  test("an API's address ends in the topic's own hash, or a six-digit code of its name", () => {
+    // The predecessor portal's `topicUrlCode`, so one topic has the same address in both.
+    expect(topicUrlCode("sales_orders_created_v1-259119")).toBe("259119");
+    expect(topicUrlCode("sales_orders_created_v1-AbC9x")).toBe("AbC9x");
+    // A tail with an underscore is part of the name, not a hash.
+    expect(topicUrlCode("sales_orders-created_v1")).toMatch(/^\d{6}$/);
+    expect(topicUrlCode("orders.created")).toBe("154655");
+    expect(topicApiBasePath("Platform APIs", "orders.created")).toBe("/kafka-proxy/platform-apis/v1/154655");
   });
 
   test("a schema the gateway could not enforce is refused on the topic, not accepted silently", () => {
@@ -216,6 +280,14 @@ describe("a record through two hops: the platform's half", () => {
       });
       expect(inDev.status).toBe(400);
       expect((await inDev.json()).detail).toContain("TEST and PROD only");
+      // The REST Proxy sits behind an mTLS front: an HTTPS address with no super-user certificate to
+      // present there is refused, not saved to fail on the first record.
+      const noIdentity = await cp.call("POST", "/api/kafka/proxy/shared", {
+        cookie: alice,
+        headers: idem(),
+        body: { environment: "test", backendUrl: proxy.url, clusterId: "local-cluster" },
+      });
+      expect(noIdentity.status).toBe(400);
 
       await sharedProxy(alice, proxy.url);
       expect(platformKafkaKey(cp.app.db, cp.app.kek, "test")).toMatch(/^sk_test_/);
@@ -245,7 +317,10 @@ describe("a record through two hops: the platform's half", () => {
       const basePath = cp.app.db
         .query<{ base_path: string }, [string]>("SELECT base_path FROM route WHERE resource_id = ? AND environment = 'test'")
         .get(resourceId)!.base_path;
-      expect(basePath).toBe("/sales/orders/kafka-orders-created/v1");
+      // In the platform's Kafka proxy space, not under its domain: POST
+      // /kafka-proxy/<application>/v1/<id>/topics/<topic> (kafka-rest-proxy).
+      expect(basePath).toBe(topicApiBasePath("Platform APIs", "orders.created"));
+      expect(basePath).toMatch(/^\/kafka-proxy\/platform-apis\/v1\/\d{6}$/);
 
       // The topic's API presents the topic's certificate to the proxy, and only over HTTPS: the control
       // plane refuses to write that identity over any other origin (assertIdentityOverHttps), and the
@@ -363,7 +438,7 @@ describe("what only the platform writes", () => {
           policy: { "auth.subscriptionKey": { in: "header", name: "X-Api-Key" }, rateLimit: RATE_LIMIT },
         },
       });
-      expect(saved.status).toBe(202);
+      if (saved.status !== 202) throw new Error(await saved.text());
       runDueJobs(cp.app);
       const after = await w.etag();
       expect(after.settings.policy.backendAuth.credentialRef).toBe(PLATFORM_KAFKA_KEY_REF);
@@ -414,6 +489,58 @@ describe("what only the platform writes", () => {
     }
   });
 
+  test("PROD's proxy is made from the PROD topic, with no TEST proxy first; the catalog lists it only when asked", async () => {
+    const proxy = startProxyTls();
+    cp.app.db.run("UPDATE target SET public_url = 'https://127.0.0.1:18081', intranet_url = NULL");
+    try {
+      const alice = await cp.login("alice");
+      const pavel = await cp.login("pavel");
+      await sharedProxy(alice, proxy.url);
+      // PROD's shared proxy is promoted from TEST's once TEST's gateways have it.
+      const converge = async (environment: string) => {
+        const token = cp.instances.find((i) => i.environment === environment)!.token;
+        const { config } = await poll(cp, { token, name: `${environment}-1` });
+        await poll(cp, { token, name: `${environment}-1`, activeDigest: config!.digest });
+        runDueJobs(cp.app);
+      };
+      await converge("test");
+      await sharedProxy(alice, proxy.url, "prod");
+      await converge("prod");
+      const topicId = await topic(pavel, { certificateId: await certificate(pavel) });
+      const staged = await cp.call("POST", `/api/kafka/topics/${topicId}/stage`, { cookie: pavel });
+      expect(staged.status).toBe(202);
+      const prodTopic = (await staged.json()).id as string;
+      runDueJobs(cp.app);
+      const patched = await cp.call("PATCH", `/api/kafka/topics/${prodTopic}`, {
+        cookie: pavel,
+        body: { certificateId: await certificate(pavel, "prod") },
+      });
+      expect(patched.status).toBeLessThan(300);
+      runDueJobs(cp.app);
+
+      // The predecessor portal's proxies are per stage: PROD's comes from the PROD topic directly.
+      const resourceId = await topicApi(pavel, prodTopic);
+      const editor = async (environment: string) =>
+        (await cp.call("GET", `/api/resources/${resourceId}/editor?environment=${environment}`, { cookie: pavel })).json();
+      const prod = await editor("prod");
+      expect(prod.stages).toEqual(["prod"]);
+      expect(prod.kafka).toMatchObject({ topic: TOPIC, topicId: prodTopic, certificateValid: true });
+      // The chain only carries an API forward, so TEST cannot be made from it afterwards.
+      const late = await cp.call("POST", `/api/kafka/topics/${topicId}/proxy`, { cookie: pavel, headers: idem() });
+      expect(late.status).toBe(409);
+      expect((await late.json()).detail).toContain("later stage first");
+
+      // Out of the catalog unless asked for, and flagged as a proxy when it is.
+      const titles = async (query: string) =>
+        ((await (await cp.call("GET", `/api/catalog?q=orders${query}`, { cookie: pavel })).json()).items as Array<{ id: string; kafkaProxy?: boolean }>)
+          .filter((item) => item.id === resourceId);
+      expect(await titles("")).toEqual([]);
+      expect((await titles("&includeKafkaProxies=true"))[0]?.kafkaProxy).toBe(true);
+    } finally {
+      proxy.stop();
+    }
+  });
+
   test("the platform's key is rotated at the warning age rather than retired", async () => {
     const w = await world();
     try {
@@ -440,9 +567,29 @@ describe("the fixtures the Rust gateway loads", () => {
     // origin, so both hops land on that origin, which answers as the REST Proxy does; the topic API's
     // hop is checked there (data-plane-rust/src/tests/kafka.rs).
     cp.app.db.run("UPDATE target SET public_url = ?, intranet_url = NULL WHERE environment = 'test'", [FIXTURE_TLS_ORIGIN]);
-    await sharedProxy(alice, FIXTURE_TLS_ORIGIN, "test");
+    // The stage's identity provider, for the topic's OAuth writers: the Rust test serves its JWKS at the
+    // fixture's plain-HTTP origin, as the policy fixtures' issuers are served.
+    cp.app.config.integrations.issuers = {
+      ...cp.app.config.integrations.issuers,
+      kafkaidp: { issuer: "https://idp.test", jwksUrl: `${FIXTURE_ORIGIN}/idp/jwks`, algorithms: ["ES256"] },
+    };
+    await sharedProxy(alice, FIXTURE_TLS_ORIGIN, "test", "kafkaidp");
     const certificateId = await certificate(pavel, "test", FIXTURE_CERT);
     const topicId = await topic(pavel, { certificateId });
+    // The topic's writers, which the shared proxy admits and nobody else (kafka-rest-proxy, "The
+    // shared proxy produces only for a topic's writers"): the identity the topic's API presents,
+    // and an OAuth client the Rust test sends a token for.
+    for (const [authType, principal] of [
+      ["mtls", "CN=orders-producer,O=apim-test"],
+      ["oauth", "orders-writer"],
+    ] as const) {
+      const granted = await cp.call("POST", `/api/kafka/topics/${topicId}/subscribe`, {
+        cookie: pavel,
+        body: { applicationId: "application_platform", purpose: "The fixture's writer", authType, principal, operations: ["write"] },
+      });
+      if (!granted.ok) throw new Error(`${granted.status} ${await granted.text()}`);
+    }
+    runDueJobs(cp.app);
     const resourceId = await topicApi(pavel, topicId);
     const product = cp.app.db
       .query<{ product_id: string }, [string]>("SELECT product_id FROM product_member WHERE resource_id = ?")
@@ -459,6 +606,9 @@ describe("the fixtures the Rust gateway loads", () => {
     norm.key(platformKey, "sk_test_fixture_kafka_platform");
     // Before `norm.document`, which computes the digest: the digest must be over the fixture's text.
     const raw = JSON.parse(JSON.stringify(config).replaceAll(platformKey, "sk_test_fixture_kafka_platform"));
+    // The document lists certificates by id, and ids are random: two of them (the topic's and the
+    // super user's) would trade places between runs. By name, so the normalised aliases do not.
+    (raw.certificates as Array<{ name: string }>).sort((a, b) => a.name.localeCompare(b.name));
     await writeFixture("kafka", norm.document(raw as Record<string, unknown>));
 
     // The compiled schema the topic's API references, as the control plane stores it: the gateway

@@ -23,7 +23,7 @@ import {
 
 /**
  * How a topic's API authenticates to the shared proxy: the platform's own subscription key, in the
- * header the shared proxy's `auth.subscriptionKey` reads. The only unit on it the platform manages.
+ * header the shared proxy's `auth.subscriptionKey` reads.
  */
 export const TOPIC_BACKEND_AUTH = {
   type: "api-key",
@@ -32,9 +32,20 @@ export const TOPIC_BACKEND_AUTH = {
   name: "X-Api-Key",
 } as const;
 
+/**
+ * How a consumer authenticates to a topic's API: its subscription key in `X-Api-Key`, with its other
+ * credentials forwarded. A topic whose writers authenticate with OAuth needs the consumer's bearer
+ * token at the shared proxy, which decides (kafka-rest-proxy, "The shared proxy produces only for a
+ * topic's writers"); a subscription key that does not forward strips `Authorization` on the way. The
+ * consumer's own key does not travel: `backendAuth` writes the platform's into the same header.
+ */
+export const TOPIC_SUBSCRIPTION_KEY = { in: "header", name: "X-Api-Key", forwardCredentials: true } as const;
+
 /** The units the platform forces on this resource, or nothing for an ordinary API. */
 export function managedUnitsFor(row: { kafka_topic: string | null }): Record<string, unknown> | undefined {
-  return row.kafka_topic ? { backendAuth: { ...TOPIC_BACKEND_AUTH } } : undefined;
+  return row.kafka_topic
+    ? { "auth.subscriptionKey": { ...TOPIC_SUBSCRIPTION_KEY }, backendAuth: { ...TOPIC_BACKEND_AUTH } }
+    : undefined;
 }
 
 export interface TopicRow {
@@ -60,6 +71,8 @@ export interface TopicRow {
   schema_text: string | null;
   schema_version: number;
   wiki_link: string | null;
+  // schema-026: the size cap per partition; `segment.bytes` is half of it.
+  retention_bytes: number | null;
 }
 
 /** The shared proxy's resource, if an administrator has published it. */
@@ -77,11 +90,11 @@ export function sharedProxy(db: DB): { id: string; application_id: string } | nu
 export function topicApiOf(
   db: DB,
   topic: { application_id: string; name: string },
-): { id: string } | null {
+): { id: string; api_version: string } | null {
   return (
     db
-      .query<{ id: string }, [string, string]>(
-        "SELECT id FROM resource WHERE application_id = ? AND kafka_topic = ? AND lifecycle <> 'retired' ORDER BY created_at LIMIT 1",
+      .query<{ id: string; api_version: string }, [string, string]>(
+        "SELECT id, api_version FROM resource WHERE application_id = ? AND kafka_topic = ? AND lifecycle <> 'retired' ORDER BY created_at LIMIT 1",
       )
       .get(topic.application_id, topic.name) ?? null
   );

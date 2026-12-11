@@ -282,12 +282,15 @@ async fn an_unreachable_backend_names_the_transport_message_and_not_its_cause() 
 /// The validation stage reads a non-empty JSON body before anything else, so a malformed record is
 /// refused with that reader's words, `path: message`. Only an empty body reaches the upstream stage
 /// and gets "the request body is not acceptable JSON". `test/policies.test.ts:500-505` pins the same split.
+/// The caller is one of the topic's writers — its certificate, verified by a trusted proxy — because
+/// the shared proxy refuses anybody else before it reads a body (kafka-rest-proxy).
 #[tokio::test]
 async fn a_malformed_produce_body_is_refused_by_the_reader_and_an_empty_one_as_not_acceptable_json()
 {
     let backend = Backend::echo().await;
     let mut plane = Plane::start_configured(&[KAFKA], backend.addr, |gateway| {
         gateway.body_buffers = Some(Arc::new(body_buffer::Pool::default()));
+        gateway.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
     })
     .await;
     plane.fake.serve_artifacts(&artifacts(KAFKA_ARTIFACTS));
@@ -299,6 +302,8 @@ async fn a_malformed_produce_body_is_refused_by_the_reader_and_an_empty_one_as_n
     let headers = [
         ("content-type", "application/json"),
         ("x-api-key", PLATFORM_KEY),
+        ("x-client-cert-subject-dn", "CN=orders-producer,O=apim-test"),
+        ("x-client-cert-verify", "SUCCESS"),
     ];
 
     let malformed = call(plane.address, "POST", &path, &headers, r#"{"id":"#).await;

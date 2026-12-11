@@ -28,3 +28,4 @@ reports/*
 # Agent worktrees are checkouts of their own branches, never content of this one.
 .claude/worktrees/
 Claude.md
+policy_examples.txt

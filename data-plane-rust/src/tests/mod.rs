@@ -12,6 +12,7 @@ mod harness;
 mod incremental;
 mod kafka;
 mod mcp;
+mod migrated;
 mod migration;
 mod observability;
 mod policies;
@@ -377,7 +378,7 @@ async fn control_requires_verified_artifacts_and_reuses_them_after_activation() 
     let artifact = json!({"kind":"json-schema","defs":{"schema":{"type":["string"]}},
         "operations":{"write":{"state":"ok","request":{"required":true,"content":{"application/json":"schema"}}}}}).to_string();
     let hash = format!("sha256:{:x}", Sha256::digest(artifact.as_bytes()));
-    let config = sealed(json!({"configVersion":7,
+    let config = sealed(json!({"configVersion":8,
         "settings":{"maxBodyBytes":1024,"blockingBufferBudgetBytes":2048,"maxConcurrentRequests":16},
         "limits":{"xml":{"maxBytes":1024,"maxElements":16,"maxDepth":8},"validation":{"maxBodyBytes":1024}},
         "routes":[{"kind":"rest","host":"*","basePath":"/test","lifecycle":"active",
@@ -388,7 +389,7 @@ async fn control_requires_verified_artifacts_and_reuses_them_after_activation() 
             "operations":[{"id":"write","method":"POST","template":"/write"}],
             "artifacts":[{"kind":"json-schema","digest":hash}]}]}));
     let sealed_digest = config["digest"].as_str().unwrap().to_owned();
-    let document = json!({"wireVersion":7,"config": config}).to_string();
+    let document = json!({"wireVersion":8,"config": config}).to_string();
     let socket = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .unwrap();
@@ -420,7 +421,7 @@ async fn control_requires_verified_artifacts_and_reuses_them_after_activation() 
                                 let raw =
                                     collect(&mut request.into_body(), 4096, true).await.unwrap();
                                 let poll: Value = serde_json::from_slice(&raw).unwrap();
-                                assert_eq!(poll["wireVersion"], 7);
+                                assert_eq!(poll["wireVersion"], 8);
                                 match state {
                                     3 => {
                                         response(Status::FORBIDDEN, "application/json", "{}".into())
@@ -433,7 +434,7 @@ async fn control_requires_verified_artifacts_and_reuses_them_after_activation() 
                                         response(
                                             Status::OK,
                                             "application/json",
-                                            r#"{"wireVersion":7,"unchanged":true}"#.into(),
+                                            r#"{"wireVersion":8,"unchanged":true}"#.into(),
                                         )
                                     }
                                     _ => response(
@@ -550,7 +551,7 @@ async fn check_rejected_upload(snapshot: Snapshot) {
 
 /// A document holding the given routes, sealed as a control plane would serve it.
 fn config_with(routes: Vec<Value>) -> Value {
-    sealed(json!({"configVersion":7,
+    sealed(json!({"configVersion":8,
         "settings":{"maxBodyBytes":1024,"blockingBufferBudgetBytes":4096,"maxConcurrentRequests":16},
         "limits":{"xml":{"maxBytes":1024,"maxElements":16,"maxDepth":8},"validation":{"maxBodyBytes":1024}},
         "routes":routes}))
@@ -593,7 +594,7 @@ fn route_with_operations(
 /// Compiles the routes through a real control poll, as a gateway does at activation.
 async fn compile(routes: Vec<Value>) -> Snapshot {
     // The poll answers with an envelope whose `config` is the document, as the control plane does.
-    let document = json!({"wireVersion":7,"config": config_with(routes)}).to_string();
+    let document = json!({"wireVersion":8,"config": config_with(routes)}).to_string();
     let (control, server) = local_http(move |_, _| {
         let document = document.clone();
         async move { response(Status::OK, "application/json", document.into()) }
@@ -1261,7 +1262,7 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
     }).to_string();
     let hash = format!("sha256:{:x}", Sha256::digest(artifact.as_bytes()));
     let json_key = |key: &str| format!("sha256:{:x}", Sha256::digest(key.as_bytes()));
-    let document = json!({"configVersion":7,
+    let document = json!({"configVersion":8,
         "settings":{"maxBodyBytes":1024,"blockingBufferBudgetBytes":4096,"maxConcurrentRequests":16},
         "limits":{"xml":{"maxBytes":1024,"maxElements":16,"maxDepth":8},"validation":{"maxBodyBytes":1024}},
         "subscriptions":[{"productId":"allowed","keyHashes":[json_key("good+key")]},
@@ -1359,13 +1360,13 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
                     return response(
                         Status::OK,
                         "application/json",
-                        r#"{"wireVersion":7,"unchanged":true}"#.into(),
+                        r#"{"wireVersion":8,"unchanged":true}"#.into(),
                     );
                 }
                 response(
                     Status::OK,
                     "application/json",
-                    json!({"wireVersion":7,"config":document})
+                    json!({"wireVersion":8,"config":document})
                         .to_string()
                         .into(),
                 )
@@ -1655,7 +1656,7 @@ async fn gateway_serving(settings: Value, mut route: Value) -> SocketAddr {
     let artifact = json!({"kind":"json-schema","defs":{},"operations":states}).to_string();
     let hash = format!("sha256:{:x}", Sha256::digest(artifact.as_bytes()));
     route["artifacts"] = json!([{"kind":"json-schema","digest":hash}]);
-    let document = sealed(json!({"configVersion":7,"settings":settings,
+    let document = sealed(json!({"configVersion":8,"settings":settings,
         "limits":{"xml":{"maxBytes":1024,"maxElements":16,"maxDepth":8},"validation":{"maxBodyBytes":1024}},
         "subscriptions":[],"routes":[route]}));
     let digest = document["digest"].as_str().unwrap().to_owned();
@@ -1673,13 +1674,13 @@ async fn gateway_serving(settings: Value, mut route: Value) -> SocketAddr {
                     return response(
                         Status::OK,
                         "application/json",
-                        r#"{"wireVersion":7,"unchanged":true}"#.into(),
+                        r#"{"wireVersion":8,"unchanged":true}"#.into(),
                     );
                 }
                 response(
                     Status::OK,
                     "application/json",
-                    json!({"wireVersion":7,"config":document})
+                    json!({"wireVersion":8,"config":document})
                         .to_string()
                         .into(),
                 )

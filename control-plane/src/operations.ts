@@ -57,8 +57,8 @@ import { writeAudit } from "./audit.ts";
 import { reindexResource } from "./search.ts";
 import { emitIntegration } from "./integrations.ts";
 import { digestOf } from "../../shared/canonical.ts";
-import { isPlatformRef, KAFKA_PROXY_ROLE } from "../../shared/kafka-proxy.ts";
-import { ensurePlatformSubscription, managedUnitsFor, topicApiBinding } from "./kafka-proxy.ts";
+import { isKafkaProxyPath, isPlatformRef, KAFKA_PROXY_PATH_PREFIX, KAFKA_PROXY_ROLE } from "../../shared/kafka-proxy.ts";
+import { certificateUsable, ensurePlatformSubscription, managedUnitsFor, topicApiBinding } from "./kafka-proxy.ts";
 import { mergePromotedPolicy, sourceUnits, unitsWithOrigin } from "./promotion.ts";
 
 interface Snapshot {
@@ -311,6 +311,8 @@ async function settings(
   defaults?: Snapshot,
   managed?: Record<string, unknown>,
   operations: PolicyOperation[] = [],
+  /** The topic a generated API produces to (`resource.kafka_topic`), which decides where it may live. */
+  kafkaTopic: string | null = null,
 ): Promise<Omit<Snapshot, "revisionId">> {
   const h = normalizeHost(body.host ?? defaults?.host ?? "*");
   // The domain is the first segment of the address, not a label filed beside it, so the default
@@ -329,7 +331,15 @@ async function settings(
   const p = normalizeBasePath(body.basePath ?? defaults?.basePath ?? fallback);
   if (h.errors.length || p.errors.length)
     throw badRequest([...h.errors, ...p.errors].join("; "));
-  if (prefix && p.basePath !== prefix && !p.basePath.startsWith(`${prefix}/`)) {
+  // A topic's API lives in the platform's Kafka proxy space, not under its domain — its address is
+  // derived from the topic, not chosen (kafka-rest-proxy, "A topic's owner creates its API"). Nobody
+  // else publishes there, so a `/kafka-proxy/…` address always means a Kafka proxy.
+  if (kafkaTopic) {
+    if (!isKafkaProxyPath(p.basePath) && !defaults)
+      throw badRequest(`basePath: a topic's API is published under ${KAFKA_PROXY_PATH_PREFIX}`);
+  } else if (isKafkaProxyPath(p.basePath)) {
+    throw badRequest(`basePath: ${KAFKA_PROXY_PATH_PREFIX} is where the portal publishes each Kafka topic's HTTP proxy`);
+  } else if (prefix && p.basePath !== prefix && !p.basePath.startsWith(`${prefix}/`)) {
     throw badRequest(
       `basePath: "${p.basePath}" is not under "${prefix}", which is where ${taxonomy.domain}` +
         `${taxonomy.subdomain ? ` / ${taxonomy.subdomain}` : ""} publishes`,
@@ -380,7 +390,9 @@ async function settings(
   // blast radius is the whole internet, and the owner is exactly the person with a reason to want
   // it. So a non-admin's document keeps whatever the unit was — including the default — and the
   // control says so rather than the save failing later.
-  if (!ctx.user?.isAdmin) {
+  // A unit the platform manages is forced below whatever was sent, so it is no owner's change to make
+  // and none to refuse (a topic's API, kafka-rest-proxy).
+  if (!ctx.user?.isAdmin && managed?.["auth.subscriptionKey"] === undefined) {
     const before = defaults?.policy?.["auth.subscriptionKey"] ?? DEFAULT_POLICY["auth.subscriptionKey"];
     // Only a document that actually carries the unit can be trying to change it. The unit is
     // stored explicitly once somebody has set it and not before, so reading its *absence* as an
@@ -696,6 +708,7 @@ export async function publishResource(
     undefined,
     options?.managed,
     operationsOfModel(source.model),
+    options?.columns?.kafka_topic ?? null,
   );
   return ctx.app.db.transaction(() => {
     const duplicate = repeated(ctx, requestDigest, options);
@@ -808,6 +821,10 @@ export async function configureResource(
         `This API is generated from the Kafka topic ${row.kafka_topic}. Change the topic's schema ` +
           "on Kafka topics and the definition follows.",
       );
+    if (body.basePath !== undefined && body.basePath !== currentSnapshot(ctx, row.id, environment)?.basePath)
+      throw conflict(
+        `This API's address is derived from the Kafka topic ${row.kafka_topic}; it stays where the portal put it.`,
+      );
     if (body.backendUrl !== undefined || body.pool !== undefined || body.urls !== undefined || body.clientCertRef !== undefined)
       throw conflict(
         `This API's backend is the shared Kafka proxy and its certificate is the topic's. Change ` +
@@ -845,6 +862,7 @@ export async function configureResource(
     previous,
     options?.managed ?? managedUnitsFor(row),
     source ? operationsOfModel(source.model) : operationsFromIndex(revisionIndexOf(ctx.app.db, previous.revisionId)),
+    row.kafka_topic,
   );
   return ctx.app.db.transaction(() => {
     if (!options?.generated) assertIfMatch(ctx, getResource(ctx, row.id));
@@ -963,6 +981,7 @@ export async function promoteResource(
     defaults,
     options?.managed ?? managedUnitsFor(row),
     operationsFromIndex(revisionIndexOf(ctx.app.db, source.revisionId)),
+    row.kafka_topic,
   );
   return ctx.app.db.transaction(() => {
     assertRouteFree(ctx, row.id, environment, config.host, config.basePath);
@@ -1149,6 +1168,27 @@ export function registerOperationRoutes(router: Router) {
       /** Where it actually answers here: one entry per address of every gateway it is on. */
       urls: publishedUrlsFor(ctx.app.db, row.id, environment),
       published: Boolean(snapshot),
+      /** Every stage it answers in, so a Kafka proxy's page can offer only those (kafka-rest-proxy). */
+      stages: ctx.app.config.promotionChain.filter((stage) => stage === environment ? Boolean(snapshot) : Boolean(currentSnapshot(ctx, row.id, stage))),
+      /**
+       * A topic's API's topic in this stage, and whether the certificate it produces with is still
+       * usable — without one it cannot reach the shared proxy at all, which the proxy page says
+       * before anything else (kafka-rest-proxy, "The proxy's own page").
+       */
+      kafka: row.kafka_topic
+        ? (() => {
+            const topic = ctx.app.db
+              .query<{ id: string; certificate_id: string | null; application_id: string; environment: string }, [string, string, string]>(
+                "SELECT id, certificate_id, application_id, environment FROM kafka_topic WHERE application_id = ? AND name = ? AND environment = ? AND state <> 'deleted'",
+              )
+              .get(row.application_id, row.kafka_topic, environment);
+            return {
+              topic: row.kafka_topic,
+              topicId: topic?.id ?? null,
+              certificateValid: topic ? certificateUsable(ctx.app.db, topic.certificate_id, topic) === true : false,
+            };
+          })()
+        : null,
       /**
        * Which of the units in `settings.policy` are the environment's rather than this API's.
        *

@@ -179,7 +179,9 @@ export function composeCall(app: App, user: User, request: PlaygroundRequest): C
 
   const safeHeaders = { ...headers };
   if (keyValue !== null) {
-    if (keyHeader) headers[keyHeader] = keyValue;
+    // A `scheme` key travels as `Bearer <key>`, the way the route reads it (auth.subscriptionKey.scheme).
+    const scheme = route.policy["auth.subscriptionKey"]?.scheme;
+    if (keyHeader) headers[keyHeader] = scheme ? `${scheme} ${keyValue}` : keyValue;
     else search.set(route.policy["auth.subscriptionKey"]!.name, keyValue);
   }
 

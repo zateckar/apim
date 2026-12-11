@@ -192,8 +192,32 @@ export interface CpConfig {
    * starts in DEV. The bootstrap is the public host — never a broker's internal name — per stage,
    * and the two listener ports, one per way of authenticating. A stage with no host shows "not
    * configured" rather than an address that would not answer.
+   *
+   * `rest` is the real broker, per stage: the Confluent REST Proxy the control plane creates topics
+   * and ACLs through and the playground reads and writes through (`kafka-broker.ts`). A stage with
+   * none is simulated, which is the default — the integration is one of the six external systems,
+   * and only a stage somebody pointed at a cluster talks to one (integrations-and-mocks).
    */
-  kafka: { environments: string[]; bootstrap: Record<string, string>; mtlsPort: number; oauthPort: number };
+  kafka: {
+    environments: string[];
+    bootstrap: Record<string, string>;
+    mtlsPort: number;
+    oauthPort: number;
+    rest?: Record<string, { url: string; clusterId: string | null }>;
+    /**
+     * The playground's own client (kafka-playground, `kafka-wire.ts`): the identity provider an
+     * OAuth grant's client id and secret are exchanged at, per stage — absent, OAuth testing is off
+     * there — the one deadline a read or write shares, and the most records a read returns.
+     */
+    oauthTokenUrl?: Record<string, string>;
+    timeoutMs?: number;
+    playgroundMaxMessages?: number;
+    /**
+     * The ELK index pattern the brokers' filesystem metrics are in (`KAFKA_CAPACITY_INDEX`), read
+     * through the logs provider's connection for the capacity gate (kafka-workspace).
+     */
+    capacityIndex: string;
+  };
   maxSpecBytes: number;
   integrations: Integrations;
   targets: TargetDef[];
@@ -576,6 +600,33 @@ export function loadConfig(overrides: Partial<CpConfig> = {}): CpConfig {
       ),
       mtlsPort: intFromEnv("KAFKA_MTLS_PORT", 9400),
       oauthPort: intFromEnv("KAFKA_OAUTH_PORT", 9800),
+      // `KAFKA_REST_URL_TEST=http://127.0.0.1:8082`, and optionally `KAFKA_CLUSTER_ID_TEST` when the
+      // REST Proxy fronts more than one cluster; without it the first cluster it lists is the one.
+      rest: Object.fromEntries(
+        kafkaEnvironments.flatMap((environment) => {
+          const upper = environment.toUpperCase();
+          const url = (process.env[`KAFKA_REST_URL_${upper}`] ?? "").trim().replace(/\/+$/, "");
+          if (!url) return [];
+          if (!/^https?:\/\/[^/]+/.test(url)) throw new Error(`KAFKA_REST_URL_${upper}: expected an http(s) URL`);
+          const clusterId = (process.env[`KAFKA_CLUSTER_ID_${upper}`] ?? "").trim() || null;
+          return [[environment, { url, clusterId }]];
+        }),
+      ),
+      // `KAFKA_OAUTH_TOKEN_URL_TEST=https://idp.example/oauth2/token`: where the playground exchanges
+      // an OAuth grant's client credentials for the token the broker's OAUTHBEARER listener checks.
+      oauthTokenUrl: Object.fromEntries(
+        kafkaEnvironments.flatMap((environment) => {
+          const upper = environment.toUpperCase();
+          const url = (process.env[`KAFKA_OAUTH_TOKEN_URL_${upper}`] ?? "").trim();
+          if (!url) return [];
+          if (!/^https?:\/\/[^/]+/.test(url)) throw new Error(`KAFKA_OAUTH_TOKEN_URL_${upper}: expected an http(s) URL`);
+          return [[environment, url]];
+        }),
+      ),
+      timeoutMs: intFromEnv("KAFKA_TIMEOUT_MS", 10_000),
+      // Clamped to 500 whatever is set: a read is a console's look at a topic, not an export.
+      playgroundMaxMessages: Math.min(500, Math.max(1, intFromEnv("KAFKA_PLAYGROUND_MAX_MESSAGES", 100))),
+      capacityIndex: (process.env.KAFKA_CAPACITY_INDEX ?? "metrics-*").trim() || "metrics-*",
     },
     maxSpecBytes: intFromEnv("MAX_SPEC_BYTES", 5 * 1024 * 1024),
     integrations: readIntegrations(integrationsFile),

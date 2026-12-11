@@ -13,6 +13,7 @@ import {
 import { assertCan, assertEnvironment } from "./api/common.ts";
 import { newId, nowIso, retryAt } from "./db.ts";
 import { writeAudit } from "./audit.ts";
+import { brokerTarget, kafkaAnySimulated, kafkaEventEnvironment } from "./kafka-broker.ts";
 
 export const MOCK_INTEGRATIONS = [
   "kafka",
@@ -80,6 +81,9 @@ export function runIntegrationEvents(app: App): void {
     )
     .all(nowIso());
   for (const event of events) {
+    // A Kafka event of a stage with a real broker is `runKafkaBroker`'s: it needs the network, and
+    // marking it delivered here would say the topic exists when no broker was asked.
+    if (event.integration === "kafka" && brokerTarget(app, kafkaEventEnvironment(app, event))) continue;
     app.db.transaction(() => {
       const payload = JSON.parse(event.payload_json);
       const attempts = event.attempts + 1;
@@ -275,12 +279,22 @@ export function registerIntegrationRoutes(router: Router): void {
       // be able to say so rather than labelling everything with one word.
       mode: "mock",
       items: [
-        ...MOCK_INTEGRATIONS.map((name) => ({
-          name,
-          mode: "mock" as const,
-          simulated: true,
-          direction: "outbound" as const,
-        })),
+        ...MOCK_INTEGRATIONS.map((name) => {
+          // Kafka is real in the stages that name a REST Proxy (kafka-workspace); it is reported
+          // as simulated while any stage still is, with the real ones named.
+          if (name === "kafka") {
+            const real = ctx.app.config.kafka.environments.filter((e) => brokerTarget(ctx.app, e));
+            if (real.length > 0)
+              return {
+                name,
+                mode: (kafkaAnySimulated(ctx.app) ? "mock" : "rest-proxy") as "mock" | "rest-proxy",
+                simulated: kafkaAnySimulated(ctx.app),
+                direction: "outbound" as const,
+                detail: `real broker in ${real.map((e) => e.toUpperCase()).join(" and ")} through its Kafka REST Proxy`,
+              };
+          }
+          return { name, mode: "mock" as const, simulated: true, direction: "outbound" as const };
+        }),
         {
           name: "elk" as const,
           mode: ctx.app.config.logs.provider,

@@ -5,13 +5,27 @@
  * playground's request history.
  */
 
-import { dnMatches } from "../../../shared/kafka";
+import {
+  MIB,
+  TOPIC_OPERATIONS,
+  TOPIC_SIZE_RULES,
+  capacityError,
+  dnMatches,
+  footprintBytes,
+  retentionLimitBytes,
+  segmentBytesFor,
+  sizeLimitError,
+  type KafkaCapacity,
+  type TopicShape,
+} from "../../../shared/kafka";
 
 export interface TopicRow {
   id: string;
   name: string;
   environment: string;
   state: string;
+  /** Whether this stage's broker is simulated; `false` where the stage names a real one (kafka-workspace). */
+  simulated?: boolean;
   applicationId: string;
   applicationName: string;
   canEdit: boolean;
@@ -21,6 +35,9 @@ export interface TopicRow {
   partitions: number;
   replication: number;
   retentionDays: number | null;
+  /** The cap per partition, or `null` for a topic from before the rule (kafka-workspace). */
+  retentionBytes: number | null;
+  segmentBytes: number | null;
   minInsyncReplicas: number | null;
   schemaType: string | null;
   schemaDefinition: string | null;
@@ -167,6 +184,42 @@ export function grantSections(grants: readonly GrantRow[]): { read: GrantRow[]; 
   };
 }
 
+/** One principal's companion grants, folded into one row: they carry no state of their own. */
+export interface CompanionRow {
+  key: string;
+  applicationId: string;
+  applicationName: string | null;
+  principal: string | null;
+  authType: string | null;
+  operations: string[];
+}
+
+/**
+ * The Delete / Describe section (kafka-workspace, "Companions follow their parent"): one row per
+ * application and principal, its companion operations as a list in a fixed order. No state and no
+ * action — a companion goes with the parent grant it came with.
+ */
+export function companionRows(other: readonly GrantRow[]): CompanionRow[] {
+  const rows = new Map<string, CompanionRow>();
+  for (const g of other) {
+    const key = `${g.applicationId}|${g.principal ?? ""}`;
+    const row = rows.get(key) ?? {
+      key,
+      applicationId: g.applicationId,
+      applicationName: g.applicationName,
+      principal: g.principal,
+      authType: g.authType,
+      operations: [],
+    };
+    if (!row.operations.includes(g.operation)) row.operations.push(g.operation);
+    rows.set(key, row);
+  }
+  return [...rows.values()].map((row) => ({
+    ...row,
+    operations: TOPIC_OPERATIONS.filter((op) => row.operations.includes(op)),
+  }));
+}
+
 /**
  * What "Stage to …" does on a topic in one stage, or why it cannot: the next stage along the chain,
  * refused while the topic is still being created here and once the next stage already has it.
@@ -182,6 +235,70 @@ export function stageAction(
   if (!topic.canEdit) return { next, reason: "Only the topic's owner can stage it." };
   if (topic.state !== "ready") return { next, reason: "The topic is still being created here." };
   return { next, reason: null };
+}
+
+/** `GET /api/kafka/limits`: the stage's budget, and its free space or why that cannot be read. */
+export interface KafkaLimits {
+  environment: string;
+  /** `false` for a simulated stage, which has no disks and is held to the budget only. */
+  capacityChecked: boolean;
+  capacity: KafkaCapacity | null;
+  capacityReason: string | null;
+}
+
+/**
+ * What a topic of this shape would be, and why it cannot (kafka-workspace, "Topic size limits and
+ * cluster capacity gate"): the same two checks the server makes, so the wizard and the edit page
+ * say it before the request does. `added` is what the change puts on the cluster's disks — the
+ * whole footprint for a new topic, the growth for an edit — and nothing is asked of the cluster
+ * while the limits have not loaded or the change frees space.
+ */
+export function topicSizeCheck(
+  shape: TopicShape,
+  added: number,
+  limits: KafkaLimits | null | undefined,
+): { limit: number; segment: number | null; footprint: number | null; problem: string | null } {
+  const limit = retentionLimitBytes(shape.partitions, shape.replication);
+  const bytes = shape.retentionBytes;
+  const problem =
+    sizeLimitError(shape) ??
+    (limits && limits.capacityChecked && added > 0 ? capacityError(shape, added, limits.capacity) : null);
+  return {
+    limit,
+    segment: bytes === null ? null : segmentBytesFor(bytes),
+    footprint: bytes === null ? null : footprintBytes(bytes, shape.partitions, shape.replication),
+    problem,
+  };
+}
+
+/** Whether a preset is beyond what the stage allows while its free space cannot be read. */
+export function sizeFallbackReason(
+  size: { partitions: number; replication: number },
+  limits: KafkaLimits | null | undefined,
+): string | null {
+  if (!limits || !limits.capacityChecked || limits.capacity) return null;
+  const { partitions, replication } = TOPIC_SIZE_RULES.fallback;
+  return size.partitions > partitions || size.replication > replication
+    ? `Only size S while the cluster's free space cannot be read.`
+    : null;
+}
+
+/** MiB typed into a field, as the whole bytes the server takes; `null` for anything not a positive number. */
+export function mibToBytes(text: string): number | null {
+  const mib = Number(text);
+  return text.trim() && Number.isFinite(mib) && mib > 0 ? Math.floor(mib * MIB) : null;
+}
+
+/**
+ * What a request from the Subscribe To Topic modal asks for: the operations chosen — Read and
+ * Write — and the ones that come with them, Describe with either and Delete with Write
+ * (kafka-workspace, "Access is asked for in the portal").
+ */
+export function withAutomatic(chosen: readonly string[]): string[] {
+  const out = new Set<string>(chosen.filter((op) => op === "read" || op === "write"));
+  if (out.size > 0) out.add("describe");
+  if (out.has("write")) out.add("delete");
+  return TOPIC_OPERATIONS.filter((op) => out.has(op));
 }
 
 /** The certificates that prove an mTLS principal: the application's own, here, unexpired, with that subject. */

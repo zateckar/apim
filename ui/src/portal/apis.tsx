@@ -36,6 +36,8 @@ import {
 import { ALLOWED, type Permission } from "../lib/capabilities";
 import { lifecycleChip, localityChip } from "../lib/status";
 import { KindBadge } from "./components/KindBadge";
+import { VersionEnvPicker } from "./components/VersionEnvPicker";
+import * as I from "./icons";
 import { parse } from "yaml";
 import CodeMirror from "@uiw/react-codemirror";
 import { yaml } from "@codemirror/lang-yaml";
@@ -665,6 +667,13 @@ export function Editor({
     if (!(s.user.isAdmin || s.user.applications.includes(owner))) return;
     replaceAddress(`/${owner}${location.pathname}${location.search}`);
   }, [unprefixed, owner]);
+  // A Kafka topic's HTTP proxy has one page, its own (kafka-rest-proxy, "The proxy's own page"): a
+  // link to it as an API — from the catalog, an attention row, an old bookmark — lands there.
+  const kafkaTopic: string | null = data.data?.resource.kafkaTopic ?? null;
+  useEffect(() => {
+    if (!kafkaTopic || !owner || location.pathname.includes("/kafka-proxy/")) return;
+    replaceAddress(`/${owner}/kafka-proxy/${id}${tab ? `/${tab}` : ""}${location.search}`);
+  }, [kafkaTopic, owner]);
   return (
     <>
       <Notice kind="error">{data.error}</Notice>
@@ -730,11 +739,42 @@ const ASKED_FOR: Record<string, string> = {
   try: "playground",
 };
 
-/** The panel an address asks for, or `definition`. A tab nobody has is ignored, never left blank. */
-export function editorTab(asked: string | null | undefined): string {
-  if (!asked) return "definition";
+/**
+ * A Kafka topic's HTTP proxy's panels, as the predecessor portal's proxy page has them (kafka-rest-
+ * proxy, "The proxy's own page"): Definition, Overview, Logs, Policies, Subscriptions — Overview
+ * first. No playground, revisions or history: a proxy is unversioned and has no release flow of its
+ * own. Overview is `properties` underneath, so a stored `/apis/:id/routing` still lands on it.
+ */
+const PROXY_TABS = ["definition", "properties", "logs", "policies", "subscriptions"];
+
+/**
+ * The policy units a proxy's Add picker offers: the predecessor's curated proxy set, in our
+ * vocabulary — certificate validation, JWT validation, rate limit, IP filter, request headers and
+ * CORS. Its seventh, the backend client certificate, is the topic's here and is changed on the
+ * topic. Units already in the document, or set for the whole environment, are kept on the page as
+ * cards whatever they are, so nothing a proxy carries is ever shown as unrecognised.
+ */
+export const KAFKA_PROXY_UNITS = ["auth.mtls", "auth.jwt", "rateLimit", "ipAllow", "headers.request", "cors"];
+
+export function proxyUnitOffer<T extends { key: string }>(units: readonly T[], policy: string, globalUnits: readonly string[]): T[] {
+  let present: string[] = [];
+  try {
+    present = Object.keys(JSON.parse(policy) as Record<string, unknown>);
+  } catch {}
+  const keep = new Set([...KAFKA_PROXY_UNITS, ...present, ...globalUnits]);
+  return units.filter((unit) => keep.has(unit.key));
+}
+
+/**
+ * The panel an address asks for, or the first one. A tab nobody has is ignored, never left blank. A
+ * proxy opens on Overview, as the predecessor's proxy page does.
+ */
+export function editorTab(asked: string | null | undefined, proxy = false): string {
+  const tabs = proxy ? PROXY_TABS : EDITOR_TABS;
+  const fallback = proxy ? "properties" : "definition";
+  if (!asked) return fallback;
   const named = ASKED_FOR[asked] ?? asked;
-  return EDITOR_TABS.includes(named) ? named : "definition";
+  return tabs.includes(named) ? named : fallback;
 }
 
 /**
@@ -986,12 +1026,21 @@ function EditorForm({
   );
   const localities = environmentMeta?.localities ?? [];
   const [stored] = useState(() => storedEdits(d, localities));
+  /**
+   * A Kafka topic's HTTP proxy gets the predecessor's proxy page (kafka-rest-proxy, "The proxy's own
+   * page"): its own panels, no version or promotion, the Kafka stages to switch between, and — when
+   * the topic's certificate is gone — nothing but the reason it cannot produce.
+   */
+  const proxy = Boolean(d.resource.kafkaTopic);
+  const certificateLock = proxy && d.published && d.kafka && !d.kafka.certificateValid;
+  const tabs = certificateLock ? ["properties"] : proxy ? PROXY_TABS : EDITOR_TABS;
+  const tabLabel = (t: string) => (proxy && t === "properties" ? "Overview" : TAB_LABEL[t]!);
   const w = useAction(),
     // How a link lands on the right panel: the dashboard's traffic table opens the Logs tab, an
     // attention row opens Policies. The address may name it as a segment — `/apis/:id/policy`,
     // which is what the control plane writes — or as `?tab=`, which is what the screens here write.
-    [tab, setTab] = useState(() =>
-      editorTab(asked ?? new URLSearchParams(location.search).get("tab")),
+    [chosenTab, setTab] = useState(() =>
+      editorTab(asked ?? new URLSearchParams(location.search).get("tab"), proxy),
     ),
     [description, setDescription] = useState(stored.description),
     [docsUrl, setDocsUrl] = useState(stored.docsUrl),
@@ -1007,6 +1056,8 @@ function EditorForm({
     [version, setVersion] = useState(false),
     [certificate, setCertificate] = useState(stored.certificate),
     [gateways, setGateways] = useState<string[]>(() => [...stored.gateways]);
+  // While the certificate lock holds, Overview is the only panel, whatever was asked for.
+  const tab = tabs.includes(chosenTab) ? chosenTab : tabs[0]!;
   // The shell's heading names the object, not the kind of screen: two workspaces open in two tabs
   // were both "API workspace", and the version is half of which API it is.
   usePageTitle(`${d.resource.name} ${d.resource.apiVersion}`);
@@ -1050,7 +1101,10 @@ function EditorForm({
    * the same shape every other API has, so a consumer reading the URL knows which contract they
    * are on.
    */
-  const basePath = domain
+  // A proxy's address is derived from its topic, not its domain, and stays where the portal put it.
+  const basePath = proxy
+    ? (d.settings?.basePath ?? "")
+    : domain
     ? publishedPath({
         domain,
         subdomain,
@@ -1058,7 +1112,7 @@ function EditorForm({
         apiVersion: d.resource.apiVersion,
       })
     : (d.settings?.basePath ?? "");
-  const move = domain ? addressMove(d.settings?.basePath, basePath) : null;
+  const move = domain && !proxy ? addressMove(d.settings?.basePath, basePath) : null;
   /** Changes this API has made that have not reached every gateway yet. */
   const inFlight = operations.filter(
     (operation) => !["complete", "superseded", "failed"].includes(operation.state),
@@ -1178,6 +1232,41 @@ function EditorForm({
           versions. It is not a card: the shell's heading already names the API, and the panel
           that used to carry the name again held every tab's own panels inside it — a box around
           boxes, which the consistency pass removed. */}
+      {proxy ? (
+        <div className="workspace-head">
+          <div className="workspace-identity">
+            <p className="workspace-summary">
+              {s.applicationName(d.resource.applicationId)} · <KindBadge kind="kproxy" /> ·{" "}
+              {d.published ? <StatusChip chip={{ label: "Published", tone: "live", title: `published in ${ENV}` }} /> : `Not in ${ENV}`}
+            </p>
+            {storedPath && (
+              <div className="copy-row workspace-url">
+                <code>POST {publicUrl ?? storedPath}/topics/{d.resource.kafkaTopic}</code>
+                <CopyButton value={`${publicUrl ?? storedPath}/topics/${d.resource.kafkaTopic}`} what="the address" />
+              </div>
+            )}
+          </div>
+          {/* Where a normal API's version and Promote sit: the Kafka stages, each one the proxy is
+              in, and Refresh. A proxy is unversioned and is made per stage from that stage's topic,
+              so there is nothing to promote from here (kafka-rest-proxy, "The proxy's own page"). */}
+          <div className="native-actions">
+            <VersionEnvPicker
+              selectedVersion={d.resource.apiVersion}
+              versions={[d.resource.apiVersion]}
+              chain={s.meta.kafkaChain}
+              availableEnvironments={new Set<string>(d.stages ?? [])}
+              hideVersion
+              onSelectVersion={() => {}}
+              onSelectEnvironment={(stage) => {
+                if (stage !== s.environment) whenLeaving(() => s.setEnvironment(stage));
+              }}
+            />
+            <button type="button" className="btn" onClick={refresh}>
+              <I.Refresh /> Refresh
+            </button>
+          </div>
+        </div>
+      ) : (
       <div className="workspace-head">
         <div className="workspace-identity">
           <p className="workspace-summary">
@@ -1254,9 +1343,20 @@ function EditorForm({
           )}
         </div>
       </div>
+      )}
       {d.resource.editReason && <Notice kind="warn">{d.resource.editReason}</Notice>}
+      {certificateLock && (
+        <Notice kind="error">
+          This proxy needs a valid client certificate to produce — without it it cannot reach the shared
+          Kafka proxy and is unusable. The certificate is the topic's:{" "}
+          <Link to={`/${d.resource.applicationId}/kafka/${encodeURIComponent(d.resource.kafkaTopic)}`}>
+            choose one on the topic
+          </Link>
+          .
+        </Notice>
+      )}
       <div className="workspace-tabs" role="tablist" aria-label="API workspace panels">
-        {EDITOR_TABS.map((t) => (
+        {tabs.map((t) => (
           <button
             className={tab === t ? "active" : ""}
             type="button"
@@ -1268,17 +1368,17 @@ function EditorForm({
             key={t}
             onClick={() => setTab(t)}
             onKeyDown={(event) => {
-              const index = EDITOR_TABS.indexOf(t);
-              const target = event.key === "ArrowRight" ? (index + 1) % EDITOR_TABS.length
-                : event.key === "ArrowLeft" ? (index + EDITOR_TABS.length - 1) % EDITOR_TABS.length
-                : event.key === "Home" ? 0 : event.key === "End" ? EDITOR_TABS.length - 1 : null;
+              const index = tabs.indexOf(t);
+              const target = event.key === "ArrowRight" ? (index + 1) % tabs.length
+                : event.key === "ArrowLeft" ? (index + tabs.length - 1) % tabs.length
+                : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : null;
               if (target === null) return;
               event.preventDefault();
-              setTab(EDITOR_TABS[target]!);
+              setTab(tabs[target]!);
               (event.currentTarget.parentElement?.children[target] as HTMLElement)?.focus();
             }}
           >
-            {TAB_LABEL[t]}
+            {tabLabel(t)}
             {/* Which tabs Save would write. One Save serves three tabs, and an edit on a tab you
                 are not looking at is otherwise invisible until it is deployed or lost. */}
             {dirty.includes(t) && (
@@ -1362,7 +1462,38 @@ function EditorForm({
           ) : (
             definitionPanel
           ))}
-        {tab === "properties" && (
+        {tab === "properties" && proxy && (
+          /* A proxy's Overview is the predecessor's: the topic it produces to, and the gateways it
+             is published on — nothing else. Its name and address are the topic's and are in the
+             head; its backend is the shared Kafka proxy (kafka-rest-proxy, "The proxy's own page"). */
+          <div className="workspace-properties">
+            <Panel title="Overview">
+              <div className="kv-list">
+                <div className="kv">
+                  <span className="k">Produces to topic</span>
+                  <span className="v">
+                    <Link to={`/${d.resource.applicationId}/kafka/${encodeURIComponent(generatedFrom!)}`}>{generatedFrom}</Link>
+                  </span>
+                </div>
+              </div>
+            </Panel>
+            {d.published && !certificateLock && (
+              <Panel title={`Gateway publication · ${ENV}`}>
+                <div className="field-group">
+                  <GatewayPicker
+                    localities={localities}
+                    selected={gateways}
+                    path={basePath}
+                    environment={s.environment}
+                    disabled={!d.resource.canEdit}
+                    onChange={setGateways}
+                  />
+                </div>
+              </Panel>
+            )}
+          </div>
+        )}
+        {tab === "properties" && !proxy && (
           /* Three panels, one per question: what the catalog says about it, where calls go, and
              where it answers. Each is a topic of its own, so each is its own boundary — and none
              sits inside another, which is what the workspace's old outer card made of them. */
@@ -1565,7 +1696,7 @@ function EditorForm({
               value={policy}
               onChange={setPolicy}
               disabled={!d.resource.canEdit || !d.published}
-              units={s.meta.policyUnits as any}
+              units={(proxy ? proxyUnitOffer(s.meta.policyUnits as any[], policy, d.globalUnits ?? []) : s.meta.policyUnits) as any}
               kind={d.resource.kind}
               isAdmin={s.user.isAdmin}
               instances={environmentMeta?.liveInstances ?? 1}

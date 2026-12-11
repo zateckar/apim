@@ -4,9 +4,10 @@
 
 Define Kafka topics as published things owned by an application: named by the estate's convention,
 sized, carrying a schema of their type, created in TEST and staged to PROD, and consumed through
-grants bound to a principal one operation at a time. The broker itself is simulated in this phase,
-and every response says so. Trying a grant is `kafka-playground`'s; producing to a topic over HTTP
-is `kafka-rest-proxy`'s.
+grants bound to a principal one operation at a time. A stage that names a Kafka REST Proxy has a
+real broker, where topics and ACLs are created; any other stage's broker is simulated, and every
+response says which. Trying a grant is `kafka-playground`'s; producing to a topic over HTTP is
+`kafka-rest-proxy`'s.
 
 ## Requirements
 
@@ -77,9 +78,11 @@ is `kafka-rest-proxy`'s.
 - GIVEN a ready topic in one stage, and its owner
 - WHEN `POST /api/kafka/topics/:id/stage` is called
 - THEN a row SHALL be written in Kafka's next stage with the same name, display name,
-  domain, partitions, replication, retention, min.insync.replicas, compatibility, schema,
-  description and wiki link, in `provisioning`, created there by the broker integration like any
-  topic
+  domain, partitions, replication, retention, retention size, min.insync.replicas, compatibility,
+  schema, description and wiki link, in `provisioning`, created there by the broker integration like
+  any topic
+- AND it SHALL be checked against the size budget and the next stage's own free space first, a topic
+  from before the rule being given the largest cap its shape allows
 - AND its schema SHALL start as that stage's version 1
 - AND the certificate SHALL NOT be carried, because a certificate belongs to one stage, and grants
   SHALL NOT be carried, because each stage's access is asked for and approved on its own
@@ -94,11 +97,12 @@ is `kafka-rest-proxy`'s.
 - GIVEN a topic being created
 - WHEN its size is chosen
 - THEN it SHALL be one of S (8 partitions, 2 replicas, 1 day), M (16, 2, 3 days) or L (32, 2, 5
-  days), defaulting to S, or custom numbers
-- AND partitions SHALL be 1–100, replication 1–3, retention 1–7 days or the broker's default, and
-  min.insync.replicas 1–3 or the broker's default
-- AND min.insync.replicas SHALL NOT exceed the replication factor, refused with the reason that no
-  write could ever succeed
+  days), defaulting to S, or custom numbers with a retention size
+- AND partitions SHALL be 1–60, replication 1–3, retention 1–7 days or the broker's default, and
+  min.insync.replicas the broker's default or 1 to max(1, replication − 1), so one replica can be
+  down and writes still succeed
+- AND the topic SHALL be held to the size budget and the cluster's free space (Requirement: Topic
+  size limits and cluster capacity gate)
 
 #### Scenario: A topic's size is changed
 
@@ -108,7 +112,12 @@ is `kafka-rest-proxy`'s.
 - AND replication SHALL be refused as fixed at creation, because changing it is a reassignment, not a
   setting
 - AND retention and min.insync.replicas MAY change within their limits, or return to the broker's
-  default
+  default; the retention size MAY change within the budget
+- AND more partitions with an unchanged retention size SHALL shrink the cap to what the new count
+  allows, and a topic from before the rule SHALL be given the largest cap the first time it is resized
+- AND a change to partitions, retention, retention size or min.insync.replicas SHALL queue a `topic.configure`
+  event in the same transaction as the write, so a real broker is told about every change that was
+  saved and about none that was not
 
 #### Scenario: Two edits of one topic overlap
 
@@ -121,6 +130,50 @@ is `kafka-rest-proxy`'s.
   topic and writing it there is the configure of its API, which cannot be dropped: refusing the
   second edit at the write would leave its API configure queued with the topic unchanged
   (`formal/Formal/StaleWrite.lean`)
+
+### Requirement: Topic size limits and cluster capacity gate
+
+A topic's disk use is bounded the way the predecessor portal bounds it, as agreed with the Kafka
+infra group; a bigger topic is an exception the infra group makes on the cluster, never the portal.
+
+#### Scenario: The size budget
+
+- GIVEN a topic of P partitions and replication R
+- WHEN its retention size (`retention.bytes`, per partition) is chosen
+- THEN it SHALL be at least 16 MiB and at most min(250 MiB, 16 000 MiB / (P × R)), defaulting to that
+  limit — a preset never above 250 MiB
+- AND `segment.bytes` SHALL be half of it, because Kafka deletes only closed segments
+- AND a shape outside the budget, or a min.insync.replicas above max(1, R − 1), SHALL be refused
+  with `400` and `code: "kafka-limit"`, the message naming the limit in MiB rounded down to 0.1, so
+  the figure shown typed back in is accepted, and naming Kafka Advanced Support SKODA for a bigger
+  topic
+- AND the broker SHALL be given both settings on create, and on a change the shrinking one first,
+  so between the two writes a segment is never more than half its cap
+
+#### Scenario: The cluster's free space
+
+- GIVEN a create, a stage, or a change that adds bytes — footprint (cap + segment) × P × R, the
+  growth for a change — in a stage whose broker is real
+- WHEN the request is checked
+- THEN the free space SHALL be the newest `system.filesystem` reading in ELK (index
+  `KAFKA_CAPACITY_INDEX`, default `metrics-*`) of the filesystem holding each broker's `log.dirs`
+  (the longest mount point that holds it), summed over the brokers the REST Proxy lists
+- AND a change needing more than that SHALL be refused with `400` and `code: "kafka-capacity"`
+- AND while the free space cannot be read — the logs provider is not ELK, ELK fails or takes over
+  five seconds, a broker has no reading or one older than thirty minutes, two brokers name one host
+  — only size S SHALL be allowed: at most 8 partitions and replication 2
+- AND an available reading SHALL be kept five minutes per stage and an unavailable one not at all
+- AND a simulated stage has no disks: only the budget SHALL apply there
+
+#### Scenario: The wizard and the topic's page say it first
+
+- GIVEN `GET /api/kafka/limits?environment=` — the limits, the presets, the rules, and the stage's
+  free space or `null` with the reason
+- WHEN the create wizard or a topic's Properties is shown
+- THEN a retention size in MiB SHALL be offered beside the other numbers, with the limit for the
+  shape, the segment size and the footprint on disk
+- AND while the free space cannot be read M and L SHALL be disabled with the reason, and a warning
+  SHALL say only size S can be created
 
 ### Requirement: A topic carries a schema of its type
 
@@ -258,11 +311,35 @@ is `kafka-rest-proxy`'s.
 - AND it SHALL name one or more operations of `read`, `write`, `describe` and `delete`, and a
   purpose of 3 to 500 characters
 - AND one grant row SHALL be written per operation, sharing one request id, and a READ SHALL get a
-  consumer group of its own, `<topic>_<APPLICATION>_<six characters>`
+  consumer group of its own, `<topic>-cg-<8 random hex>` — the estate's convention, random so two
+  grants are two groups even for one application
 - AND the rows SHALL be `activating` for the owner's own request and `pending` otherwise, with one
   approval raised with the owner for the whole request
 - AND the reason SHALL be that a broker binds an ACL to a principal and grants READ and WRITE
   separately, so one row per application said nothing a broker would enforce
+- AND a principal SHALL be written as the broker sees it: an mTLS DN in RFC 2253 form, the order
+  `openssl x509 -noout -subject -nameopt RFC2253` prints, because the broker's default principal
+  mapping compares the DN as a string
+
+#### Scenario: Access is asked for in the portal
+
+- GIVEN a topic page, or the list's *Subscribe to Topic*
+- WHEN the *Subscribe To Topic* modal opens
+- THEN it SHALL say whether the access is the application's own — granted at once — or another
+  application's, which the owner approves
+- AND it SHALL show the topic (display name, version, built name, owner) and the stage read-only,
+  offering a stage only when none was chosen and Kafka has several
+- AND it SHALL ask how the application authenticates — *mTLS (client certificate)* or *OAuth
+  (client credentials)* — and take a certificate DN, offering the application's certificates'
+  subjects and the `openssl` command that prints one in RFC 2253 form, or an OAuth client id
+- AND it SHALL offer the access as four tiles: Read and Write chosen by the reader, Describe and
+  Delete marked AUTO and locked — Describe added with Read or Write, Delete with Write — because a
+  consumer that cannot describe its topic cannot find its partitions, and the estate's convention
+  pairs the producer's Write with Delete
+- AND a purpose SHALL be asked for only from another application; the owner's request SHALL send one
+  naming it as the application's own access, because nobody reads it
+- AND the server SHALL still accept any set of operations, because an API client asks for what it
+  needs
 
 #### Scenario: Access is requested twice
 
@@ -284,9 +361,21 @@ is `kafka-rest-proxy`'s.
 - GIVEN a grant
 - WHEN `DELETE /api/kafka/access/:id` is called by either side
 - THEN a pending request SHALL be cancelled whole, every operation asked for with it
-- AND a granted operation SHALL be revoked on its own, so a consumer can drop WRITE and keep READ
+- AND a granted READ or WRITE SHALL be revoked on its own, so a consumer can drop WRITE and keep READ
 - AND in the portal it SHALL sit behind the typed confirmation, and a request pending on the owner's
   topic SHALL link to Approvals instead
+
+#### Scenario: Companions follow their parent
+
+- GIVEN a principal's DESCRIBE and DELETE grants on a topic — the companions that come with READ and
+  WRITE
+- WHEN the principal's last live (`pending`, `activating` or `active`) READ or WRITE of that
+  application on the topic is revoked
+- THEN its DESCRIBE SHALL be revoked in the same transaction; and with its last WRITE, its DELETE
+- AND a companion SHALL NOT be revoked on its own: `DELETE /api/kafka/access/:id` on an active
+  DESCRIBE or DELETE SHALL answer `409` naming the parent to revoke instead
+- AND the reason SHALL be the predecessor's: DESCRIBE alone is access nobody asked for, and left
+  behind it would outlive every grant it came with
 
 #### Scenario: A grant written before principals existed
 
@@ -304,11 +393,16 @@ is `kafka-rest-proxy`'s.
 - THEN it SHALL head with how many grants the selected application holds here and a *New
   subscription* control
 - AND it SHALL list them in three sections: Read (principal, consumer group with a copy control,
-  authentication, state), Write (principal, authentication, state), and Delete / Describe
-  (principal, authentication, permission, state) — the last saying, when empty, that these are
-  added with new Read and Write subscriptions
-- AND the owner SHALL also see every other application's grants on the topic, because a topic
-  cannot be deleted while anybody holds it
+  authentication, state), Write (principal, authentication, state), and Delete / Describe — one
+  row per principal with its companion permissions and no state or action of its own, because a
+  companion goes with its parent — the last saying, when empty, that they come with Read and Write
+  and go with the last of them
+- AND an *Other apps' subscriptions* section SHALL list every other application's grants on the
+  topic in the same three sections with an Application column, to anybody — one topic's grants are
+  everybody's to read (`GET /api/kafka/access?topicId=`); the estate-wide list stays the caller's own
+- AND the topic's owner SHALL be able to revoke those grants, or open Approvals for a pending one,
+  because a topic cannot be deleted while anybody holds it; to anybody else the section SHALL say it
+  is read-only and offer no action
 
 #### Scenario: The connection is shown
 
@@ -348,21 +442,75 @@ is `kafka-rest-proxy`'s.
 - GIVEN a topic nothing is consuming, in one stage
 - WHEN it is deleted
 - THEN that stage's row SHALL be marked deleted rather than removed, and the deletion SHALL be audited
+- AND a `topic.delete` event SHALL be queued in the same transaction, so a real broker drops the
+  topic and the ACLs left on it
 - AND the control SHALL sit behind the typed confirmation and name the stage
 
-### Requirement: Say that Kafka is simulated
+### Requirement: The broker is real where a stage names one
+
+#### Scenario: A stage names a Kafka REST Proxy
+
+- GIVEN `KAFKA_REST_URL_<ENV>` set to an http(s) address for a Kafka stage, and optionally
+  `KAFKA_CLUSTER_ID_<ENV>` (discovered from the proxy's `/v3/clusters` when unset)
+- WHEN that stage's Kafka events are delivered
+- THEN they SHALL be delivered to the broker through the Confluent REST Proxy's v3 API by
+  `control-plane/src/kafka-broker.ts`, and the simulated integration SHALL leave them alone
+- AND `topic.create` SHALL create the topic with its partitions, its replication — capped at the
+  broker's broker count, the asked figure kept in the event's result — and its retention, retention
+  size, segment size and min.insync.replicas, a topic that already exists being configured instead; then write
+  `UPDATE kafka_topic SET state='ready' WHERE id=? AND state='provisioning'`
+- AND `topic.configure` SHALL set the retention size before it raises partitions (never lowering
+  them), and set or delete retention and min.insync.replicas
+- AND `topic.delete` SHALL delete the topic, a topic already gone being success, and then every ACL
+  left on it and on its grants' consumer groups, whoever holds it — Kafka keeps a deleted topic's
+  ACLs, and the next topic of that name would inherit them
+- AND `access.grant` SHALL create, per grant, `User:<principal>` ALLOW on the topic for its operation,
+  for a READ also READ on its consumer group, and DESCRIBE on the cluster (`kafka-cluster`) — which
+  SHALL never be revoked, because it is read-only metadata shared by every grant the principal holds
+  on every topic, and the topic ACLs stay the gate; then write
+  `UPDATE kafka_access SET state='active' WHERE id=? AND state='activating'`
+- AND `access.revoke` SHALL delete the grant's bindings, except one another `activating` or
+  `active` grant on the topic still needs; then write
+  `UPDATE kafka_access SET state='revoked' WHERE id=? AND state='revoking'`
+- AND a grant written before principals SHALL get no binding, because there is nobody to bind it to
+- AND every handler SHALL re-read its row first and do nothing when it is no longer in the state the
+  event was queued for, so an event retried after its row moved on cannot undo the later decision
+- AND a broker that refuses or does not answer SHALL leave the event `retrying` with its error, on the
+  outbox's back-off
+
+#### Scenario: Two events of one grant cross
+
+- GIVEN a grant whose `access.grant` is waiting on the broker
+- WHEN its owner revokes it
+- THEN the revoke SHALL NOT start until the grant's handler has written its row, because the broker
+  runner delivers one event at a time and one pass at a time per control plane
+- AND once nothing is queued, the broker SHALL hold a grant's binding exactly when its row is
+  `active` (`formal/Formal/KafkaAcl.lean`)
+
+#### Scenario: The broker identity and the principals
+
+- GIVEN a real broker
+- WHEN anything reaches it
+- THEN the control plane SHALL reach it only through the REST Proxy, which authenticates to the broker
+  as a super user; consumers and producers SHALL connect to the broker directly, on the mTLS or
+  OAuth listener, where the ACLs above are enforced with `allow.everyone.if.no.acl.found=false`
+
+### Requirement: Say whether Kafka is simulated
 
 #### Scenario: Any Kafka response is returned
 
 - GIVEN any Kafka endpoint
 - WHEN it answers
-- THEN the response SHALL be marked simulated
-- AND the shell SHALL say, on every screen, that the external systems are simulated
+- THEN the response SHALL carry `simulated` — `false` for a stage with a real broker, `true`
+  otherwise, and for a list across stages `true` unless every Kafka stage is real
+- AND each topic row SHALL carry its own stage's `simulated`
+- AND the shell SHALL say, on every screen, that the external systems are simulated while any of them
+  is
 
 #### Scenario: A Kafka action is audited
 
 - GIVEN a topic created, changed, staged or deleted, or a grant requested or revoked
 - WHEN it is audited
-- THEN the audit detail SHALL record that it was simulated
+- THEN the audit detail SHALL record whether it was simulated in that stage
 - AND the reason SHALL be that an audit trail that cannot distinguish a simulated action from a real
   one is an audit trail nobody can use afterwards

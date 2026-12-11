@@ -17,7 +17,7 @@ import {
 import { endpointChip, lifecycleChip, listingAccessChip, unpublishedChip } from "../lib/status";
 import { formatDateTime } from "../lib/datetime";
 import { PlaygroundPanel } from "./PlaygroundPanel";
-import { CallExample, callExample, type KeyUnit } from "./SubscriptionView";
+import { CallExample, callExample, keyHeaderValue, type KeyUnit } from "./SubscriptionView";
 import { DescriptionMarkdown } from "../portal/components/DescriptionMarkdown";
 import { KindBadge, type Kind } from "../portal/components/KindBadge";
 
@@ -531,7 +531,7 @@ function GettingStarted({ item }: { item: MarketListingDetail }) {
                   {key === null ? (
                     <>It asks for no subscription key in {envLabel(endpoint.environment)}.</>
                   ) : key.in === "header" ? (
-                    <>In {envLabel(endpoint.environment)} the key goes in the <code>{key.name}</code> header.</>
+                    <>In {envLabel(endpoint.environment)} the key goes in the <code>{key.name}</code> header{key.scheme && <>, as <code>{keyHeaderValue(key, "<key>")}</code></>}.</>
                   ) : (
                     <>In {envLabel(endpoint.environment)} the key goes in the <code>{key.name}</code> query parameter.</>
                   )}

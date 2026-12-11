@@ -37,7 +37,7 @@ async fn a_poll_answer_must_state_this_builds_wire_version() {
     fake.refuse(
         200,
         "application/json",
-        r#"{"wireVersion":7,"unchanged":true}"#,
+        r#"{"wireVersion":8,"unchanged":true}"#,
     );
     let mut control = fake.control("data-plane");
     assert!(control.poll("sha256:0", 0, None).await.unwrap().is_none());
@@ -93,7 +93,7 @@ async fn a_control_plane_under_a_path_prefix_gets_every_request_under_it() {
                 response(
                     Status::OK,
                     "application/json",
-                    r#"{"wireVersion":7,"unchanged":true}"#.into(),
+                    r#"{"wireVersion":8,"unchanged":true}"#.into(),
                 )
             }
         }

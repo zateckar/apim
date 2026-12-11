@@ -44,8 +44,14 @@ export interface ConfigTool {
  * answers `initialize` and `tools/list` from. An instance that spoke 6 would serve such a route as a
  * passthrough — forwarding the JSON-RPC call to the REST backend — which is a wrong answer rather than
  * a refusal, so the change cannot be made compatibly and the version has to move.
+ *
+ * v8 adds the policy forms the migrated estate's expressions became: the `${header.<name>}` template
+ * family, `auth.subscriptionKey.scheme`, `operations["<id>"].rewrite` and `transform.reshape`. Three of
+ * them an instance speaking 7 would refuse by name, which is safe; the template it would render as an
+ * empty string and send on — a backend called with `grant_type=` instead of the caller's grant — which
+ * is a wrong answer rather than a refusal, and so the version moves.
  */
-export const CONFIG_VERSION = 7;
+export const CONFIG_VERSION = 8;
 
 /**
  * The most of any one body that reaches an access-log line, while `logBodiesUntil` is open.

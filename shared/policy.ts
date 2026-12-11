@@ -14,7 +14,7 @@
  * One definition, used by both planes: the control plane validates on write, the data plane
  * interprets. Unknown unit keys and unknown fields are rejected, so nothing passes through unread.
  */
-import { templateErrorsDeep } from "./template.ts";
+import { referencedHeadersDeep, templateErrorsDeep } from "./template.ts";
 
 /*
  * The unit lists — `POLICY_UNITS`, `GLOBAL_UNITS`, `OPERATION_OVERRIDABLE`, `AUTH_UNITS`,
@@ -86,6 +86,12 @@ export function activeDocument<T extends Record<string, unknown>>(doc: T): T {
 export interface SubscriptionKeyUnit {
   in: "header" | "query";
   name: string;
+  /**
+   * The header value is `<scheme> <key>` rather than the bare key — `Authorization: Bearer <key>`,
+   * the form OpenAI-style clients send and the predecessor estate translated by hand into a key
+   * header with a policy expression. Only `Bearer`, only on a header; matched case-insensitively.
+   */
+  scheme?: "Bearer";
   /** Design section 5: defaults to false — the key never reaches the backend unless opted in. */
   forwardCredentials?: boolean;
 }
@@ -233,7 +239,33 @@ export interface TransformUnit {
   /** Deviation D21: only `none`. Generating XML from an XSD is a writer, not a reader. */
   request?: "none";
   response?: "none" | "soap-to-json";
+  /** Declarative edits of a JSON answer, after `response` — see `ReshapeRule`. */
+  reshape?: ReshapeRule;
 }
+
+/**
+ * A JSON answer edited without a language (api-policy-controls, "Reshape a JSON response"). It is
+ * what the predecessor's `set-body` expressions did with response code — pick one element out of an
+ * envelope, stamp constants into it, shorten a field, rename another — as data.
+ *
+ * Every target is an RFC 6901 JSON Pointer. They run in a fixed order — `select`, then `remove`,
+ * `rename`, `set`, `truncate` — and every pointer after `select` is relative to what it chose. An
+ * edit whose target is absent changes nothing; a body that is not JSON, or whose `select` names
+ * nothing, is sent as it was read. `onStatus` defaults to every 2xx, because an error body is the
+ * backend's account of a failure rather than the contract this reshapes.
+ */
+export interface ReshapeRule {
+  onStatus?: number[];
+  select?: string;
+  remove?: string[];
+  rename?: Record<string, string>;
+  set?: Record<string, unknown>;
+  /** Pointer → most characters the string keeps (Unicode scalar values, not bytes). */
+  truncate?: Record<string, number>;
+}
+
+/** The most edits one reshape may carry; the gateway refuses more (json_reshape.rs). */
+export const MAX_RESHAPE_EDITS = 64;
 
 /**
  * Turns `POST <base>/topics/{topic}` into a Confluent REST Proxy v3 produce call (api-policy-controls,
@@ -247,6 +279,19 @@ export interface TransformUnit {
  */
 export interface KafkaProduceUnit {
   clusterId: string;
+  /**
+   * The stage's identity provider, for a topic whose writers authenticate with OAuth: a bearer
+   * token the caller sends is checked against it as `auth.jwt` checks one, and its principal claim
+   * (`sub` unless named, as Kafka's own) has to be one of the topic's WRITE grants' client ids. An
+   * administrator's reference, like any `issuerRef`.
+   */
+  oauth?: { issuerRef: string; audience?: string[]; principalClaim?: string };
+  /**
+   * Per topic, its active WRITE grants' principals — DNs and client ids. Written by the
+   * configuration build from the grants (kafka-rest-proxy, "The shared proxy produces only for a
+   * topic's writers"), never by anybody: refused in a stored document.
+   */
+  writers?: Record<string, { subjects: string[]; clients: string[] }>;
 }
 
 /** A REST Proxy cluster id: what the v3 API puts in `/v3/clusters/<id>/…`. */
@@ -707,9 +752,13 @@ function cidrError(value: string): string | null {
 function validateSubscriptionKey(value: unknown): string[] {
   const errors: string[] = [];
   if (!isPlainObject(value)) return ["auth.subscriptionKey: expected an object"];
-  errors.push(...unknownKeys(value, ["in", "name", "forwardCredentials"], "auth.subscriptionKey"));
+  errors.push(...unknownKeys(value, ["in", "name", "scheme", "forwardCredentials"], "auth.subscriptionKey"));
   if (value.in !== "header" && value.in !== "query") {
     errors.push('auth.subscriptionKey.in: expected "header" or "query"');
+  }
+  if (value.scheme !== undefined) {
+    if (value.scheme !== "Bearer") errors.push('auth.subscriptionKey.scheme: only "Bearer" is implemented');
+    else if (value.in !== "header") errors.push("auth.subscriptionKey.scheme: only applies to a key sent in a header");
   }
   if (typeof value.name !== "string" || value.name.length === 0) {
     errors.push("auth.subscriptionKey.name: expected a non-empty string");
@@ -1182,7 +1231,7 @@ function validateHeaderRules(value: unknown, unit: string): string[] {
 function validateTransform(value: unknown): string[] {
   const errors: string[] = [];
   if (!isPlainObject(value)) return ["transform: expected an object"];
-  errors.push(...unknownKeys(value, ["request", "response"], "transform"));
+  errors.push(...unknownKeys(value, ["request", "response", "reshape"], "transform"));
   if (value.request !== undefined && value.request !== "none") {
     errors.push(
       'transform.request: only "none" is implemented. Turning JSON into a SOAP ' + // deviation D21
@@ -1192,13 +1241,81 @@ function validateTransform(value: unknown): string[] {
   if (value.response !== undefined && value.response !== "none" && value.response !== "soap-to-json") {
     errors.push('transform.response: expected "none" or "soap-to-json"');
   }
+  if (value.reshape !== undefined) validateReshape(value.reshape, "transform.reshape", errors);
   return errors;
+}
+
+function jsonPointerProblem(pointer: string, member: boolean): string | null {
+  if (pointer === "") return member ? "names the whole body, which has no parent to hold a member" : null;
+  if (!pointer.startsWith("/")) return 'expected a JSON Pointer starting with "/" (RFC 6901)';
+  if (/~[^01]|~$/.test(pointer)) return 'a "~" must be written "~0", and a "/" inside a name "~1"';
+  return null;
+}
+
+function validateReshape(value: unknown, where: string, errors: string[]): void {
+  if (!isPlainObject(value)) {
+    errors.push(`${where}: expected an object`);
+    return;
+  }
+  errors.push(...unknownKeys(value, ["onStatus", "select", "remove", "rename", "set", "truncate"], where));
+  if (value.onStatus !== undefined) {
+    if (!Array.isArray(value.onStatus) || value.onStatus.length === 0) {
+      errors.push(`${where}.onStatus: expected a non-empty array of status codes`);
+    } else {
+      value.onStatus.forEach((status, index) => {
+        if (!isInt(status) || status < 100 || status > 599) {
+          errors.push(`${where}.onStatus[${index}]: expected an HTTP status between 100 and 599`);
+        }
+      });
+    }
+  }
+  if (value.select !== undefined) {
+    const problem = typeof value.select === "string" ? jsonPointerProblem(value.select, false) : "expected a string";
+    if (problem) errors.push(`${where}.select: ${problem}`);
+  }
+  stringArrayField(value.remove, `${where}.remove`, errors, (item) => jsonPointerProblem(item, true));
+  let edits = Array.isArray(value.remove) ? value.remove.length : 0;
+  for (const field of ["rename", "set", "truncate"] as const) {
+    const map = value[field];
+    if (map === undefined) continue;
+    if (!isPlainObject(map)) {
+      errors.push(`${where}.${field}: expected an object keyed by JSON Pointer`);
+      continue;
+    }
+    for (const [pointer, entry] of Object.entries(map)) {
+      edits++;
+      const problem = jsonPointerProblem(pointer, true);
+      if (problem) errors.push(`${where}.${field}["${pointer}"]: ${problem}`);
+      if (field === "rename" && (typeof entry !== "string" || entry.length === 0)) {
+        errors.push(`${where}.rename["${pointer}"]: expected the member's new name`);
+      }
+      if (field === "truncate" && (!isInt(entry) || entry < 0 || entry > 1_000_000)) {
+        errors.push(`${where}.truncate["${pointer}"]: expected the most characters to keep, 0-1000000`);
+      }
+    }
+  }
+  if (edits > MAX_RESHAPE_EDITS) errors.push(`${where}: at most ${MAX_RESHAPE_EDITS} edits`);
+  if (edits === 0 && value.select === undefined) {
+    errors.push(`${where}: expected select or at least one edit — an empty reshape changes nothing and reads as if it did`);
+  }
 }
 
 function validateKafkaProduce(value: unknown): string[] {
   const errors: string[] = [];
   if (!isPlainObject(value)) return ["kafkaProduce: expected an object"];
-  errors.push(...unknownKeys(value, ["clusterId"], "kafkaProduce"));
+  errors.push(...unknownKeys(value, ["clusterId", "oauth"], "kafkaProduce"));
+  if (value.oauth !== undefined) {
+    const oauth = value.oauth;
+    if (!isPlainObject(oauth)) errors.push("kafkaProduce.oauth: expected an object");
+    else {
+      errors.push(...unknownKeys(oauth, ["issuerRef", "audience", "principalClaim"], "kafkaProduce.oauth"));
+      refField(oauth.issuerRef, "kafkaProduce.oauth.issuerRef", errors);
+      if (oauth.audience !== undefined && (!Array.isArray(oauth.audience) || oauth.audience.some((a) => typeof a !== "string" || !a)))
+        errors.push("kafkaProduce.oauth.audience: expected a list of audiences");
+      if (oauth.principalClaim !== undefined && (typeof oauth.principalClaim !== "string" || !oauth.principalClaim))
+        errors.push("kafkaProduce.oauth.principalClaim: expected a claim name");
+    }
+  }
   const id = value.clusterId;
   if (typeof id !== "string" || id.length < 1 || id.length > 255 || !KAFKA_CLUSTER_ID.test(id)) {
     errors.push("kafkaProduce.clusterId: expected the REST Proxy's cluster id (1-255 characters, letters, digits, . _ -)");
@@ -1594,6 +1711,41 @@ export function validateDocument(
   // auth.introspection, and auth.jwt on its default header, want Bearer. Beside each other no request
   // can satisfy both, and the route refuses every caller while looking configured. The real-world
   // combination run published both and got a 401 for every call (realworld/combos.ts, 2026-12-09).
+  // The same one-header rule for a subscription key read from Authorization — the migrated
+  // "`Authorization: Bearer <key>`" form. Beside another Authorization reader no request satisfies both.
+  const keyUnit = doc["auth.subscriptionKey"] as SubscriptionKeyUnit | undefined;
+  if (keyUnit?.in === "header" && keyUnit.name.toLowerCase() === "authorization") {
+    const others = [
+      doc["auth.basic"] !== undefined ? "auth.basic" : null,
+      jwtOnAuthorization(doc) ? "auth.jwt" : null,
+      doc["auth.introspection"] !== undefined ? "auth.introspection" : null,
+    ].filter((unit): unit is string => unit !== null);
+    for (const other of others) {
+      errors.push(
+        `auth.subscriptionKey and ${other} both read the Authorization header, and a request carries ` +
+          `only one, so no caller could pass both: attach only one of them`,
+      );
+    }
+  }
+
+  // `${header.<name>}` reads the caller's header as sent. A header an authentication unit consumes is
+  // stripped before the backend sees it unless that unit forwards it, and a template copying it
+  // elsewhere would undo the strip without saying so — `forwardCredentials` is the one switch for
+  // that. A framing header is no more readable than writable (`FRAMING_HEADERS`).
+  const credentials = credentialHeaders(doc);
+  for (const [key, value] of Object.entries(doc)) {
+    for (const name of new Set(referencedHeadersDeep(value))) {
+      if (FRAMING_HEADERS.includes(name)) {
+        errors.push(`${key}: \${header.${name}} names a framing or encoding header, which no policy may read`);
+      } else if (credentials.has(name)) {
+        errors.push(
+          `${key}: \${header.${name}} reads the credential ${credentials.get(name)} consumes. Set ` +
+            `forwardCredentials on that unit to pass it on; a template may not copy it`,
+        );
+      }
+    }
+  }
+
   if (doc["auth.basic"] !== undefined) {
     if (jwtOnAuthorization(doc)) {
       errors.push(
@@ -1665,6 +1817,17 @@ export function validateDocument(
     if (cached) errors.push("passthrough.sse: cache cannot be attached");
   }
 
+  // A reshape buffers the answer, so it cannot sit on a stream; and an RPC answer is the protocol's
+  // envelope, which an edit would break. The gateway refuses both (config.rs `transform_unit`).
+  if (transform?.reshape !== undefined) {
+    if (passthrough?.websocket || passthrough?.sse) {
+      errors.push("transform.reshape: a streamed answer is never read whole, so it cannot be reshaped");
+    }
+    if (opts.kind !== undefined && opts.kind !== "rest" && opts.kind !== "soap") {
+      errors.push(`transform.reshape: only a rest or soap API's answer can be reshaped (this one is "${opts.kind}")`);
+    }
+  }
+
   if (transform?.response === "soap-to-json" && opts.kind !== undefined && opts.kind !== "soap") {
     errors.push(`transform.response: soap-to-json is only valid on a soap API (this one is "${opts.kind}")`);
   }
@@ -1679,6 +1842,11 @@ export function validateDocument(
           `kafkaProduce and ${other} cannot both be attached: kafkaProduce owns the upstream path ` +
             `and body (the REST Proxy's produce call), so a ${other} on the same route would never apply`,
         );
+      }
+    }
+    for (const key of Object.keys(doc)) {
+      if (parseOperationUnitKey(key)?.unit === "rewrite") {
+        errors.push(`kafkaProduce and ${key} cannot both be attached: kafkaProduce owns the upstream path`);
       }
     }
     if (opts.kind !== undefined && opts.kind !== "rest") {
@@ -1718,6 +1886,26 @@ export function validateDocument(
 function jwtOnAuthorization(doc: Record<string, unknown>): boolean {
   const jwt = doc["auth.jwt"] as JwtAuthUnit | undefined;
   return jwt !== undefined && (jwt.headerName ?? "Authorization").toLowerCase() === "authorization";
+}
+
+/**
+ * Lowercased header name → the unit that reads a credential from it and strips it, on this
+ * document. A unit that forwards its credential has already decided the backend may see it, so its
+ * header is not listed.
+ */
+function credentialHeaders(doc: Record<string, unknown>): Map<string, string> {
+  const found = new Map<string, string>();
+  const strips = (unit: unknown) =>
+    isPlainObject(unit) && unit.forwardCredentials !== true;
+  const key = doc["auth.subscriptionKey"] as SubscriptionKeyUnit | undefined;
+  if (key?.in === "header" && typeof key.name === "string" && strips(key)) {
+    found.set(key.name.toLowerCase(), "auth.subscriptionKey");
+  }
+  if (strips(doc["auth.basic"])) found.set("authorization", "auth.basic");
+  if (strips(doc["auth.introspection"])) found.set("authorization", "auth.introspection");
+  const jwt = doc["auth.jwt"] as JwtAuthUnit | undefined;
+  if (jwt !== undefined && strips(jwt)) found.set((jwt.headerName ?? "Authorization").toLowerCase(), "auth.jwt");
+  return found;
 }
 
 /**
@@ -1772,8 +1960,12 @@ export function lintDocument(
   // private handling…"). Beside a unit that demands one of those on every accepted request, the
   // cache never answers — silently, which is how the combination run found it (2026-12-09).
   if (cache) {
-    const subscriptionKey = doc["auth.subscriptionKey"] as { forwardCredentials?: boolean } | undefined;
-    const why = doc["auth.basic"] !== undefined
+    const subscriptionKey = doc["auth.subscriptionKey"] as SubscriptionKeyUnit | undefined;
+    const keyInAuthorization =
+      subscriptionKey?.in === "header" && subscriptionKey.name.toLowerCase() === "authorization";
+    const why = keyInAuthorization
+      ? "auth.subscriptionKey reads the key from Authorization, so every accepted request carries it"
+      : doc["auth.basic"] !== undefined
       ? "auth.basic makes every accepted request carry Authorization"
       : doc["auth.introspection"] !== undefined
         ? "auth.introspection makes every accepted request carry Authorization"
@@ -1925,7 +2117,8 @@ const UNITS = {
     phase: "inbound",
     order: 10,
     description:
-      "Attached means a subscription key is required on this route. Absent means the route is open.",
+      "Attached means a subscription key is required on this route. Absent means the route is open. " +
+      'With scheme "Bearer" the key is read from a header sent as "Bearer <key>", such as Authorization.',
     defaultValue: { in: "header", name: "X-Api-Key", forwardCredentials: false },
     global: true,
     auth: true,
@@ -2054,9 +2247,14 @@ const UNITS = {
     order: 140,
     description:
       "Strip the base path, rewrite the path from the matched operation's parameters, and set or " +
-      "remove query parameters.",
+      "remove query parameters. An operation may carry its own, which replaces the route's whole.",
     defaultValue: { stripBasePath: true },
     global: false,
+    // Per operation because a migrated token service sends each of its operations to a different
+    // backend path with a different query (`choose` on `context.Operation.UrlTemplate` around one
+    // `rewrite-uri` each). The upstream URL is built after the operation is matched, so nothing
+    // already decided has to be undone — unlike authentication (see `validateUnit`).
+    overridable: true,
     validate: validateRewrite,
   },
   "headers.request": {
@@ -2093,10 +2291,11 @@ const UNITS = {
     order: 170,
     description:
       // Deviation D21.
-      "Convert a SOAP response body to JSON. A JSON request is not turned into SOAP: that would mean " +
-      "writing XML from the XSD, which the gateway does not do.",
-    defaultValue: { request: "none", response: "soap-to-json" },
-    appliesToKinds: ["soap"],
+      "Convert a SOAP response body to JSON, and reshape a JSON answer: select part of it, then " +
+      "remove, rename, set and shorten members by JSON Pointer. A JSON request is not turned into " +
+      "SOAP: that would mean writing XML from the XSD, which the gateway does not do.",
+    defaultValue: { reshape: { select: "/data/0" } },
+    appliesToKinds: ["rest", "soap"],
     global: false,
     validate: validateTransform,
   },

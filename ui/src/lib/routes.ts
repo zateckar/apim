@@ -237,6 +237,18 @@ export const ROUTES: RouteDef[] = [
     nav: { group: "Kafka", label: "Kafka REST Proxy", icon: "Globe" },
   },
   {
+    id: "kafka-proxy-edit",
+    environmentScoped: true,
+    // A proxy's own page, as the predecessor portal has it (kafka-rest-proxy, "The proxy's own
+    // page"): the API workspace in its proxy mode, under the Kafka REST Proxy list. The generic
+    // `/apis/:id` address of a proxy is replaced by this one when it opens.
+    patterns: ["/kafka-proxy/:resourceId", "/kafka-proxy/:resourceId/:tab"],
+    title: "Kafka HTTP Proxy",
+    parent: "kafka-proxy",
+    purpose: "One topic's HTTP proxy in one stage: the topic it produces to, its gateways, its policies and who subscribes.",
+    scope: "application",
+  },
+  {
     id: "credentials",
     environmentScoped: true,
     // `/certificates` was its own screen until certificates joined the rest of what an application

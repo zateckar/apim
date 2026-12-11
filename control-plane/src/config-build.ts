@@ -24,6 +24,7 @@ import {
   VALIDATE_DEFAULTS,
   type BackendAuthUnit,
   type ErrorFormatUnit,
+  type KafkaProduceUnit,
   type PolicyDocument,
   type PreconditionsUnit,
   type ValidateSample,
@@ -43,7 +44,7 @@ import { credentialVault, EMPTY_VAULT, type CredentialVault } from "./credential
 import { effectiveDocument } from "./globals.ts";
 import { settingsFor } from "./settings.ts";
 import { liveAnchorsFor } from "./trust-store.ts";
-import { isPlatformRef } from "../../shared/kafka-proxy.ts";
+import { isPlatformRef, KAFKA_PROXY_ROLE } from "../../shared/kafka-proxy.ts";
 
 interface RouteRow {
   resource_id: string;
@@ -62,6 +63,7 @@ interface RouteRow {
   base_path: string;
   backend_json: string;
   generated_from: string | null;
+  platform_role: string | null;
 }
 
 interface SubscriptionRow {
@@ -78,6 +80,34 @@ interface SubscriptionRow {
 
 export function policyFor(db: DB, resourceId: string, environment: string): PolicyDocument {
   return effectiveDocument(db, resourceId, environment);
+}
+
+/**
+ * Who may produce to each of a stage's topics through the shared Kafka proxy: the principals of its
+ * active WRITE grants, by how they authenticate (kafka-rest-proxy, "The shared proxy produces only
+ * for a topic's writers"). A topic with none is absent, and its records are refused. A grant from
+ * before principals stands for nothing (kafka-broker.ts, `aclBindingsFor`), so it admits nobody.
+ *
+ * Read live on every render of the shared proxy's route; schema-025 marks that route whenever a
+ * grant changes, so the incremental build renders it again.
+ */
+export function kafkaWriters(db: DB, environment: string): Record<string, { subjects: string[]; clients: string[] }> {
+  const rows = db
+    .query<{ topic: string; auth_type: string; principal: string }, [string]>(
+      `SELECT t.name AS topic, a.auth_type, a.principal
+         FROM kafka_access a JOIN kafka_topic t ON t.id = a.topic_id
+        WHERE t.environment = ? AND t.state <> 'deleted' AND a.state = 'active' AND a.operation = 'write'
+          AND a.principal IS NOT NULL AND a.auth_type IN ('mtls', 'oauth')
+        ORDER BY t.name, a.principal`,
+    )
+    .all(environment);
+  const writers: Record<string, { subjects: string[]; clients: string[] }> = {};
+  for (const row of rows) {
+    const entry = (writers[row.topic] ??= { subjects: [], clients: [] });
+    const list = row.auth_type === "mtls" ? entry.subjects : entry.clients;
+    if (!list.includes(row.principal)) list.push(row.principal);
+  }
+  return writers;
 }
 
 export function productIdsFor(db: DB, resourceId: string): string[] {
@@ -354,7 +384,8 @@ function routeRowsSql(columns: "all" | "ids", targetId: boolean, resourceIds: bo
               rt.host,
               rt.base_path,
               b.backend_json,
-              r.generated_from`;
+              r.generated_from,
+              r.platform_role`;
   return `SELECT ${selected}
          FROM release rel
          JOIN resource r   ON r.id   = rel.resource_id
@@ -505,6 +536,9 @@ function renderRow(
       },
       policy: {
         ...policy,
+        ...(row.platform_role === KAFKA_PROXY_ROLE && policy.kafkaProduce
+          ? { kafkaProduce: { ...policy.kafkaProduce, writers: kafkaWriters(db, environment) } }
+          : {}),
         errorFormat: errorFormatFor(row.kind, model, policy),
         validate: validateFor(row.kind, policy, limits.validation, limits.xml),
       },
@@ -698,6 +732,11 @@ export function buildReferences(
         case "auth.basic":
           if (typeof value.credentialRef === "string") named(hashRefs, value.credentialRef);
           break;
+        case "kafkaProduce": {
+          const oauth = (raw as KafkaProduceUnit).oauth;
+          if (oauth) named(issuerRefs, oauth.issuerRef);
+          break;
+        }
         case "preconditions":
           for (const rule of (raw as PreconditionsUnit) ?? []) {
             const ref = rule.requireHeader?.credentialRef;

@@ -1,0 +1,1009 @@
+import { connect as tlsConnect, type TLSSocket } from "node:tls";
+import * as zlib from "node:zlib";
+
+/**
+ * The playground's own Kafka client (kafka-playground, "Read is group-less and server-bounded",
+ * "Write sends exactly one message"): the Kafka protocol over TLS, written here because the control
+ * plane takes no runtime dependencies (CLAUDE.md, house rules) and the playground has to reach the
+ * broker as the grant's own principal — its certificate, or its OAuth client — rather than as the
+ * REST Proxy's super user, so a test proves what the consumer's own client would be allowed to do.
+ *
+ * Request-scoped by contract: every call connects, does one operation, and closes every connection
+ * in `finally`. A read never joins a group: it asks the partition leaders for their offsets and
+ * fetches from them directly, so it needs only the topic's READ ACL and moves no consumer group's
+ * position. The predecessor did the same with librdkafka's `assign()`; this needs no group id at all.
+ *
+ * The protocol subset, all non-flexible versions every broker from 2.x to 4.x answers:
+ *   Metadata v5 · ListOffsets v2 · Fetch v4 · Produce v3 · SaslHandshake v1 · SaslAuthenticate v0
+ * and record batches of magic 2, read compressed with gzip, snappy, lz4 or zstd, written plain.
+ */
+
+// ------------------------------------------------------------------------------------- errors
+
+export type WireStage = "tls" | "auth" | "authorization" | "timeout" | "network" | "unknown";
+
+/** A failure, attributed to the stage it happened in — what the console's pill says. */
+export class KafkaWireError extends Error {
+  constructor(
+    readonly stage: WireStage,
+    message: string,
+    readonly code: number | null = null,
+  ) {
+    super(message);
+  }
+}
+
+/** Kafka's error codes a playground meets, in the words it shows. */
+const KAFKA_ERRORS: Record<number, string> = {
+  1: "OFFSET_OUT_OF_RANGE",
+  2: "CORRUPT_MESSAGE",
+  3: "UNKNOWN_TOPIC_OR_PARTITION",
+  5: "LEADER_NOT_AVAILABLE",
+  6: "NOT_LEADER_OR_FOLLOWER",
+  7: "REQUEST_TIMED_OUT",
+  10: "MESSAGE_TOO_LARGE",
+  19: "NOT_ENOUGH_REPLICAS",
+  29: "TOPIC_AUTHORIZATION_FAILED",
+  30: "GROUP_AUTHORIZATION_FAILED",
+  31: "CLUSTER_AUTHORIZATION_FAILED",
+  33: "UNSUPPORTED_SASL_MECHANISM",
+  34: "ILLEGAL_SASL_STATE",
+  35: "UNSUPPORTED_VERSION",
+  58: "SASL_AUTHENTICATION_FAILED",
+  87: "INVALID_RECORD",
+};
+
+function brokerError(code: number, where: string): KafkaWireError {
+  const name = KAFKA_ERRORS[code] ?? `error ${code}`;
+  if (code === 29 || code === 30 || code === 31)
+    return new KafkaWireError("authorization", `Broker denied the operation (ACL): ${name} on ${where}`, code);
+  if (code === 58 || code === 33 || code === 34)
+    return new KafkaWireError("auth", `Authentication failed: ${name}`, code);
+  if (code === 7) return new KafkaWireError("timeout", `Timed out: ${name} on ${where}`, code);
+  return new KafkaWireError("unknown", `${name} on ${where}`, code);
+}
+
+/**
+ * A socket-level failure, by what it says rather than where it came from: `tls` needs an actual
+ * handshake, certificate or verify word, so a plain connection refusal on a TLS port is `network`
+ * (the predecessor's "endpoint prefixes don't misroute classification").
+ */
+export function classifySocketError(error: unknown): KafkaWireError {
+  if (error instanceof KafkaWireError) return error;
+  const e = error as { code?: string; message?: string };
+  const message = e?.message ?? String(error);
+  const code = e?.code ?? "";
+  if (/CERT|SSL|TLS|ERR_TLS|SELF_SIGNED|UNABLE_TO_VERIFY|HOSTNAME/i.test(code) || /handshake|certificate|verify|alert/i.test(message))
+    return new KafkaWireError("tls", `TLS failed: ${message}`);
+  if (/ETIMEDOUT|timed? ?out/i.test(code + message)) return new KafkaWireError("timeout", `Timed out: ${message}`);
+  if (/ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EPIPE|closed/i.test(code + message))
+    return new KafkaWireError("network", `Could not reach the broker: ${message}`);
+  return new KafkaWireError("unknown", message);
+}
+
+// ------------------------------------------------------------------------------- encoding
+
+class Writer {
+  private chunks: Buffer[] = [];
+  int8(v: number) {
+    const b = Buffer.alloc(1);
+    b.writeInt8(v);
+    return this.push(b);
+  }
+  int16(v: number) {
+    const b = Buffer.alloc(2);
+    b.writeInt16BE(v);
+    return this.push(b);
+  }
+  int32(v: number) {
+    const b = Buffer.alloc(4);
+    b.writeInt32BE(v);
+    return this.push(b);
+  }
+  uint32(v: number) {
+    const b = Buffer.alloc(4);
+    b.writeUInt32BE(v >>> 0);
+    return this.push(b);
+  }
+  int64(v: bigint | number) {
+    const b = Buffer.alloc(8);
+    b.writeBigInt64BE(BigInt(v));
+    return this.push(b);
+  }
+  string(v: string | null) {
+    if (v === null) return this.int16(-1);
+    const b = Buffer.from(v, "utf8");
+    return this.int16(b.length).push(b);
+  }
+  bytes(v: Buffer | null) {
+    if (v === null) return this.int32(-1);
+    return this.int32(v.length).push(v);
+  }
+  array<T>(items: readonly T[] | null, each: (w: Writer, item: T) => void) {
+    if (items === null) return this.int32(-1);
+    this.int32(items.length);
+    for (const item of items) each(this, item);
+    return this;
+  }
+  varint(v: number) {
+    return this.varlong(BigInt(v));
+  }
+  varlong(v: bigint) {
+    // Zigzag, then base-128 little-endian groups.
+    let z = (v << 1n) ^ (v >> 63n);
+    z = BigInt.asUintN(64, z);
+    const out: number[] = [];
+    while (z >= 0x80n) {
+      out.push(Number(z & 0x7fn) | 0x80);
+      z >>= 7n;
+    }
+    out.push(Number(z));
+    return this.push(Buffer.from(out));
+  }
+  raw(b: Buffer) {
+    return this.push(b);
+  }
+  private push(b: Buffer) {
+    this.chunks.push(b);
+    return this;
+  }
+  done(): Buffer {
+    return Buffer.concat(this.chunks);
+  }
+}
+
+class Reader {
+  offset = 0;
+  constructor(readonly buf: Buffer) {}
+  get remaining() {
+    return this.buf.length - this.offset;
+  }
+  private need(n: number) {
+    if (this.offset + n > this.buf.length) throw new KafkaWireError("unknown", "the broker's answer ended early");
+  }
+  int8() {
+    this.need(1);
+    return this.buf.readInt8(this.offset++);
+  }
+  int16() {
+    this.need(2);
+    const v = this.buf.readInt16BE(this.offset);
+    this.offset += 2;
+    return v;
+  }
+  int32() {
+    this.need(4);
+    const v = this.buf.readInt32BE(this.offset);
+    this.offset += 4;
+    return v;
+  }
+  uint32() {
+    this.need(4);
+    const v = this.buf.readUInt32BE(this.offset);
+    this.offset += 4;
+    return v;
+  }
+  int64(): number {
+    this.need(8);
+    const v = this.buf.readBigInt64BE(this.offset);
+    this.offset += 8;
+    return Number(v);
+  }
+  bool() {
+    return this.int8() !== 0;
+  }
+  string(): string | null {
+    const n = this.int16();
+    if (n < 0) return null;
+    this.need(n);
+    const v = this.buf.toString("utf8", this.offset, this.offset + n);
+    this.offset += n;
+    return v;
+  }
+  bytes(): Buffer | null {
+    const n = this.int32();
+    if (n < 0) return null;
+    this.need(n);
+    const v = this.buf.subarray(this.offset, this.offset + n);
+    this.offset += n;
+    return v;
+  }
+  array<T>(each: (r: Reader) => T): T[] {
+    const n = this.int32();
+    const out: T[] = [];
+    for (let i = 0; i < n; i++) out.push(each(this));
+    return out;
+  }
+  varlong(): bigint {
+    let shift = 0n;
+    let z = 0n;
+    for (;;) {
+      this.need(1);
+      const b = this.buf[this.offset++]!;
+      z |= BigInt(b & 0x7f) << shift;
+      if ((b & 0x80) === 0) break;
+      shift += 7n;
+      if (shift > 63n) throw new KafkaWireError("unknown", "a varint longer than 64 bits");
+    }
+    return (z >> 1n) ^ -(z & 1n);
+  }
+  varint(): number {
+    return Number(this.varlong());
+  }
+  take(n: number): Buffer {
+    this.need(n);
+    const v = this.buf.subarray(this.offset, this.offset + n);
+    this.offset += n;
+    return v;
+  }
+}
+
+// ------------------------------------------------------------------------------ CRC-32C
+
+const CRC32C_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0x82f63b78 ^ (c >>> 1) : c >>> 1;
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+export function crc32c(data: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < data.length; i++) crc = CRC32C_TABLE[(crc ^ data[i]!) & 0xff]! ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+// --------------------------------------------------------------------------- compression
+
+/** Raw snappy (the block format), as Kafka's producers write it inside or outside xerial framing. */
+export function snappyDecompress(input: Buffer): Buffer {
+  const r = new Reader(input);
+  let length = 0;
+  for (let shift = 0; ; shift += 7) {
+    const b = input[r.offset++]!;
+    length |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) break;
+  }
+  const out = Buffer.alloc(length);
+  let o = 0;
+  while (r.offset < input.length) {
+    const tag = input[r.offset++]!;
+    const kind = tag & 3;
+    if (kind === 0) {
+      let len = tag >> 2;
+      if (len >= 60) {
+        const bytes = len - 59;
+        len = input.readUIntLE(r.offset, bytes);
+        r.offset += bytes;
+      }
+      len += 1;
+      input.copy(out, o, r.offset, r.offset + len);
+      r.offset += len;
+      o += len;
+      continue;
+    }
+    let len: number;
+    let back: number;
+    if (kind === 1) {
+      len = ((tag >> 2) & 7) + 4;
+      back = ((tag >> 5) << 8) | input[r.offset++]!;
+    } else if (kind === 2) {
+      len = (tag >> 2) + 1;
+      back = input.readUInt16LE(r.offset);
+      r.offset += 2;
+    } else {
+      len = (tag >> 2) + 1;
+      back = input.readUInt32LE(r.offset);
+      r.offset += 4;
+    }
+    if (back === 0 || back > o) throw new KafkaWireError("unknown", "a snappy block that points before its start");
+    for (let i = 0; i < len; i++, o++) out[o] = out[o - back]!;
+  }
+  return out.subarray(0, o);
+}
+
+const XERIAL = Buffer.from([0x82, 0x53, 0x4e, 0x41, 0x50, 0x50, 0x59, 0x00]);
+
+function snappy(input: Buffer): Buffer {
+  if (input.length < 16 || !input.subarray(0, 8).equals(XERIAL)) return snappyDecompress(input);
+  const parts: Buffer[] = [];
+  let offset = 16; // magic, version, compatible version
+  while (offset + 4 <= input.length) {
+    const n = input.readInt32BE(offset);
+    offset += 4;
+    parts.push(snappyDecompress(input.subarray(offset, offset + n)));
+    offset += n;
+  }
+  return Buffer.concat(parts);
+}
+
+/** The LZ4 frame format, its blocks linked or independent. */
+export function lz4Decompress(input: Buffer): Buffer {
+  if (input.readUInt32LE(0) !== 0x184d2204) throw new KafkaWireError("unknown", "not an LZ4 frame");
+  const flg = input[4]!;
+  let offset = 6 + (flg & 0x08 ? 8 : 0) + (flg & 0x01 ? 4 : 0) + 1;
+  const blockChecksum = Boolean(flg & 0x10);
+  const out: number[] = [];
+  for (;;) {
+    const size = input.readUInt32LE(offset);
+    offset += 4;
+    if (size === 0) break;
+    const raw = (size & 0x80000000) !== 0;
+    const n = size & 0x7fffffff;
+    const block = input.subarray(offset, offset + n);
+    offset += n + (blockChecksum ? 4 : 0);
+    if (raw) {
+      for (const b of block) out.push(b);
+      continue;
+    }
+    let i = 0;
+    while (i < block.length) {
+      const token = block[i++]!;
+      let literal = token >> 4;
+      if (literal === 15) {
+        let b: number;
+        do literal += b = block[i++]!;
+        while (b === 255);
+      }
+      for (let k = 0; k < literal; k++) out.push(block[i++]!);
+      if (i >= block.length) break;
+      const back = block[i]! | (block[i + 1]! << 8);
+      i += 2;
+      let match = token & 15;
+      if (match === 15) {
+        let b: number;
+        do match += b = block[i++]!;
+        while (b === 255);
+      }
+      match += 4;
+      if (back === 0 || back > out.length) throw new KafkaWireError("unknown", "an LZ4 block that points before its start");
+      const from = out.length - back;
+      for (let k = 0; k < match; k++) out.push(out[from + k]!);
+    }
+  }
+  return Buffer.from(out);
+}
+
+function decompress(codec: number, data: Buffer): Buffer {
+  switch (codec) {
+    case 0:
+      return data;
+    case 1:
+      return zlib.gunzipSync(data);
+    case 2:
+      return snappy(data);
+    case 3:
+      return lz4Decompress(data);
+    case 4: {
+      const zstd = (zlib as unknown as { zstdDecompressSync?: (b: Buffer) => Buffer }).zstdDecompressSync;
+      if (!zstd) throw new KafkaWireError("unknown", "this topic's records are zstd-compressed, which this runtime cannot read");
+      return zstd(data);
+    }
+    default:
+      throw new KafkaWireError("unknown", `unknown compression codec ${codec}`);
+  }
+}
+
+// ------------------------------------------------------------------------------ records
+
+export interface WireRecord {
+  partition: number;
+  offset: number;
+  timestamp: number;
+  key: Buffer | null;
+  value: Buffer | null;
+  headers: Array<{ key: string; value: Buffer | null }>;
+}
+
+/**
+ * The records in a fetched partition's record set: magic-2 batches, a partial batch at the end
+ * (the broker cuts at the size asked for) left out, control batches skipped, every batch's CRC
+ * checked — a corrupt record shown as data would be worse than an error.
+ */
+export function decodeRecordSet(partition: number, data: Buffer): WireRecord[] {
+  const out: WireRecord[] = [];
+  let offset = 0;
+  while (offset + 12 <= data.length) {
+    const baseOffset = Number(data.readBigInt64BE(offset));
+    const batchLength = data.readInt32BE(offset + 8);
+    if (offset + 12 + batchLength > data.length) break; // partial
+    const batch = new Reader(data.subarray(offset + 12, offset + 12 + batchLength));
+    offset += 12 + batchLength;
+    batch.int32(); // partition leader epoch
+    const magic = batch.int8();
+    if (magic !== 2) throw new KafkaWireError("unknown", `a record batch of magic ${magic}; only magic 2 is read`);
+    const crc = batch.uint32();
+    if (crc32c(batch.buf.subarray(batch.offset)) !== crc) throw new KafkaWireError("unknown", "a record batch failed its CRC check");
+    const attributes = batch.int16();
+    batch.int32(); // last offset delta
+    const baseTimestamp = batch.int64();
+    batch.int64(); // max timestamp
+    batch.int64(); // producer id
+    batch.int16(); // producer epoch
+    batch.int32(); // base sequence
+    const count = batch.int32();
+    if (attributes & 0x20) continue; // a control batch: a transaction marker, not a record
+    const records = new Reader(decompress(attributes & 7, batch.take(batch.remaining)));
+    for (let i = 0; i < count && records.remaining > 0; i++) {
+      const length = records.varint();
+      const record = new Reader(records.take(length));
+      record.int8(); // attributes
+      const timestampDelta = Number(record.varlong());
+      const offsetDelta = record.varint();
+      const keyLength = record.varint();
+      const key = keyLength < 0 ? null : record.take(keyLength);
+      const valueLength = record.varint();
+      const value = valueLength < 0 ? null : record.take(valueLength);
+      const headerCount = record.varint();
+      const headers: WireRecord["headers"] = [];
+      for (let h = 0; h < headerCount; h++) {
+        const k = record.take(record.varint()).toString("utf8");
+        const vl = record.varint();
+        headers.push({ key: k, value: vl < 0 ? null : record.take(vl) });
+      }
+      out.push({ partition, offset: baseOffset + offsetDelta, timestamp: baseTimestamp + timestampDelta, key, value, headers });
+    }
+  }
+  return out;
+}
+
+/** One uncompressed magic-2 batch of one record — what a produce sends. */
+export function encodeRecordBatch(record: { key: Buffer | null; value: Buffer; headers: Array<{ key: string; value: Buffer }> }, now = Date.now()): Buffer {
+  const body = new Writer().int8(0).varlong(0n).varint(0);
+  if (record.key === null) body.varint(-1);
+  else body.varint(record.key.length).raw(record.key);
+  body.varint(record.value.length).raw(record.value).varint(record.headers.length);
+  for (const h of record.headers) {
+    const k = Buffer.from(h.key, "utf8");
+    body.varint(k.length).raw(k).varint(h.value.length).raw(h.value);
+  }
+  const encoded = body.done();
+  const records = new Writer().varint(encoded.length).raw(encoded).done();
+  const afterCrc = new Writer()
+    .int16(0) // attributes: no compression, create time, not transactional
+    .int32(0) // last offset delta
+    .int64(now)
+    .int64(now)
+    .int64(-1) // producer id
+    .int16(-1)
+    .int32(-1)
+    .int32(1)
+    .raw(records)
+    .done();
+  const tail = new Writer().int32(0).int8(2).uint32(crc32c(afterCrc)).raw(afterCrc).done();
+  return new Writer().int64(0).int32(tail.length).raw(tail).done();
+}
+
+/** Java's default partitioner for a keyed record: murmur2 of the key, made positive, modulo. */
+export function murmur2Partition(key: Buffer, partitions: number): number {
+  const m = 0x5bd1e995;
+  let h = (0x9747b28c ^ key.length) | 0;
+  let i = 0;
+  const length4 = key.length & ~3;
+  for (; i < length4; i += 4) {
+    let k = (key[i]! & 0xff) | ((key[i + 1]! & 0xff) << 8) | ((key[i + 2]! & 0xff) << 16) | ((key[i + 3]! & 0xff) << 24);
+    k = Math.imul(k, m);
+    k ^= k >>> 24;
+    k = Math.imul(k, m);
+    h = Math.imul(h, m) ^ k;
+  }
+  const tail = key.length & 3;
+  if (tail >= 3) h ^= (key[i + 2]! & 0xff) << 16;
+  if (tail >= 2) h ^= (key[i + 1]! & 0xff) << 8;
+  if (tail >= 1) {
+    h ^= key[i]! & 0xff;
+    h = Math.imul(h, m);
+  }
+  h ^= h >>> 13;
+  h = Math.imul(h, m);
+  h ^= h >>> 15;
+  return (h & 0x7fffffff) % partitions;
+}
+
+// ---------------------------------------------------------------------------- connection
+
+export type WireAuth =
+  | { kind: "mtls"; keyPem: string; certPem: string }
+  | { kind: "oauth"; token: string };
+
+export interface WireTarget {
+  host: string;
+  port: number;
+  /** The CA bundle the broker's certificate is checked against; the system roots when absent. */
+  ca?: string;
+  auth: WireAuth;
+  deadline: number;
+}
+
+const API = { produce: 0, fetch: 1, listOffsets: 2, metadata: 3, saslHandshake: 17, saslAuthenticate: 36 } as const;
+const CLIENT_ID = "integration-portal-playground";
+
+/** One broker connection: framed requests, answers matched by correlation id. */
+class Connection {
+  private socket!: TLSSocket;
+  private buffered: Buffer = Buffer.alloc(0);
+  private correlation = 0;
+  private waiting = new Map<number, { resolve: (r: Reader) => void; reject: (e: unknown) => void }>();
+  private failure: unknown = null;
+
+  constructor(private readonly target: WireTarget) {}
+
+  async open(): Promise<void> {
+    const { host, port, ca, auth } = this.target;
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new KafkaWireError("timeout", `Timed out connecting to ${host}:${port}`)), this.left());
+      this.socket = tlsConnect({
+        host,
+        port,
+        servername: /^[\d.]+$|:/.test(host) ? undefined : host,
+        ...(ca ? { ca } : {}),
+        ...(auth.kind === "mtls" ? { key: auth.keyPem, cert: auth.certPem } : {}),
+      });
+      this.socket.once("secureConnect", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      this.socket.once("error", (error) => {
+        clearTimeout(timer);
+        reject(classifySocketError(error));
+      });
+    });
+    this.socket.on("data", (chunk: Buffer) => this.receive(chunk));
+    this.socket.on("error", (error) => this.fail(classifySocketError(error)));
+    this.socket.on("close", () => this.fail(new KafkaWireError("network", `the broker at ${host}:${port} closed the connection`)));
+    if (auth.kind === "oauth") await this.authenticate(auth.token);
+  }
+
+  private left(): number {
+    return Math.max(1, this.target.deadline - Date.now());
+  }
+
+  private fail(error: unknown) {
+    if (!this.failure) this.failure = error;
+    for (const w of this.waiting.values()) w.reject(this.failure);
+    this.waiting.clear();
+  }
+
+  private receive(chunk: Buffer) {
+    this.buffered = this.buffered.length ? Buffer.concat([this.buffered, chunk]) : chunk;
+    while (this.buffered.length >= 4) {
+      const size = this.buffered.readInt32BE(0);
+      if (this.buffered.length < 4 + size) return;
+      const frame = this.buffered.subarray(4, 4 + size);
+      this.buffered = this.buffered.subarray(4 + size);
+      const r = new Reader(frame);
+      const id = r.int32();
+      const w = this.waiting.get(id);
+      if (w) {
+        this.waiting.delete(id);
+        w.resolve(r);
+      }
+    }
+  }
+
+  request(apiKey: number, version: number, body: Buffer): Promise<Reader> {
+    if (this.failure) return Promise.reject(this.failure);
+    const id = ++this.correlation;
+    const header = new Writer().int16(apiKey).int16(version).int32(id).string(CLIENT_ID).done();
+    const frame = Buffer.concat([Buffer.alloc(4), header, body]);
+    frame.writeInt32BE(frame.length - 4, 0);
+    return new Promise<Reader>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.waiting.delete(id);
+        reject(new KafkaWireError("timeout", "Timed out waiting for the broker"));
+      }, this.left());
+      this.waiting.set(id, {
+        resolve: (r) => {
+          clearTimeout(timer);
+          resolve(r);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
+      this.socket.write(frame);
+    });
+  }
+
+  /** SASL OAUTHBEARER: the token the identity provider issued, never the client's secret. */
+  private async authenticate(token: string) {
+    const hs = await this.request(API.saslHandshake, 1, new Writer().string("OAUTHBEARER").done());
+    const code = hs.int16();
+    const mechanisms = hs.array((r) => r.string());
+    if (code !== 0)
+      throw new KafkaWireError("auth", `Authentication failed: the broker offers ${mechanisms.join(", ") || "no mechanism"}, not OAUTHBEARER`, code);
+    const initial = Buffer.from(`n,,\x01auth=Bearer ${token}\x01\x01`, "utf8");
+    const answer = await this.request(API.saslAuthenticate, 0, new Writer().bytes(initial).done());
+    const error = answer.int16();
+    const message = answer.string();
+    if (error !== 0) throw new KafkaWireError("auth", `Authentication failed: ${message ?? KAFKA_ERRORS[error] ?? error}`, error);
+  }
+
+  close() {
+    try {
+      this.socket?.destroy();
+    } catch {
+      // already gone
+    }
+  }
+}
+
+// -------------------------------------------------------------------------------- client
+
+interface PartitionMeta {
+  partition: number;
+  leader: number;
+}
+
+/** A request-scoped client: one bootstrap, a connection per partition leader, all closed at the end. */
+export class WireClient {
+  private connections = new Map<string, Connection>();
+  private brokers = new Map<number, { host: string; port: number }>();
+
+  constructor(private readonly target: WireTarget) {}
+
+  private async connection(host: string, port: number): Promise<Connection> {
+    const key = `${host}:${port}`;
+    const existing = this.connections.get(key);
+    if (existing) return existing;
+    const c = new Connection({ ...this.target, host, port });
+    this.connections.set(key, c);
+    await c.open();
+    return c;
+  }
+
+  private bootstrap() {
+    return this.connection(this.target.host, this.target.port);
+  }
+
+  private async leader(id: number): Promise<Connection> {
+    const b = this.brokers.get(id);
+    if (!b) throw new KafkaWireError("unknown", `no broker ${id} in the cluster's metadata`);
+    return this.connection(b.host, b.port);
+  }
+
+  /** The topic's partitions and their leaders; a topic is never created by asking (auto-create off). */
+  async metadata(topic: string): Promise<PartitionMeta[]> {
+    const c = await this.bootstrap();
+    const r = await c.request(API.metadata, 5, new Writer().array([topic], (w, t) => w.string(t)).int8(0).done());
+    r.int32(); // throttle
+    for (const b of r.array((x) => ({ id: x.int32(), host: x.string()!, port: x.int32(), rack: x.string() })))
+      this.brokers.set(b.id, { host: b.host, port: b.port });
+    r.string(); // cluster id
+    r.int32(); // controller
+    const topics = r.array((x) => ({
+      error: x.int16(),
+      name: x.string(),
+      internal: x.bool(),
+      partitions: x.array((p) => {
+        const meta = { error: p.int16(), partition: p.int32(), leader: p.int32() };
+        p.array((q) => q.int32());
+        p.array((q) => q.int32());
+        p.array((q) => q.int32());
+        return meta;
+      }),
+    }));
+    const found = topics.find((t) => t.name === topic);
+    if (!found) throw new KafkaWireError("unknown", `${topic} is not in the cluster's metadata`, 3);
+    if (found.error !== 0) throw brokerError(found.error, topic);
+    return found.partitions.map((p) => ({ partition: p.partition, leader: p.leader })).sort((a, b) => a.partition - b.partition);
+  }
+
+  /** Per partition, the offset for a timestamp — or -1 latest / -2 earliest — grouped by leader. */
+  async listOffsets(topic: string, partitions: PartitionMeta[], timestamp: number): Promise<Map<number, number>> {
+    const out = new Map<number, number>();
+    for (const [leaderId, group] of byLeader(partitions)) {
+      const c = await this.leader(leaderId);
+      const body = new Writer()
+        .int32(-1)
+        .int8(1) // read committed
+        .array([topic], (w, t) => w.string(t).array(group, (x, p) => x.int32(p.partition).int64(timestamp)))
+        .done();
+      const r = await c.request(API.listOffsets, 2, body);
+      r.int32();
+      for (const t of r.array((x) => ({
+        name: x.string(),
+        partitions: x.array((p) => ({ partition: p.int32(), error: p.int16(), timestamp: p.int64(), offset: p.int64() })),
+      })))
+        for (const p of t.partitions) {
+          if (p.error !== 0) throw brokerError(p.error, `${topic}[${p.partition}]`);
+          out.set(p.partition, p.offset);
+        }
+    }
+    return out;
+  }
+
+  /** One fetch round from each leader, from the offsets given; records per partition. */
+  async fetch(topic: string, partitions: PartitionMeta[], from: Map<number, number>, maxWaitMs: number): Promise<Map<number, WireRecord[]>> {
+    const out = new Map<number, WireRecord[]>();
+    for (const [leaderId, group] of byLeader(partitions)) {
+      const c = await this.leader(leaderId);
+      const body = new Writer()
+        .int32(-1)
+        .int32(Math.max(0, Math.min(maxWaitMs, this.target.deadline - Date.now() - 50)))
+        .int32(1)
+        .int32(4 * 1024 * 1024)
+        .int8(1)
+        .array([topic], (w, t) => w.string(t).array(group, (x, p) => x.int32(p.partition).int64(from.get(p.partition) ?? 0).int32(1024 * 1024)))
+        .done();
+      const r = await c.request(API.fetch, 4, body);
+      r.int32();
+      for (const t of r.array((x) => ({
+        name: x.string(),
+        partitions: x.array((p) => {
+          const partition = p.int32();
+          const error = p.int16();
+          p.int64(); // high watermark
+          p.int64(); // last stable offset
+          const aborted = p.int32();
+          for (let i = 0; i < aborted; i++) {
+            p.int64();
+            p.int64();
+          }
+          return { partition, error, records: p.bytes() };
+        }),
+      })))
+        for (const p of t.partitions) {
+          if (p.error !== 0 && p.error !== 1) throw brokerError(p.error, `${topic}[${p.partition}]`);
+          out.set(p.partition, p.records ? decodeRecordSet(p.partition, p.records) : []);
+        }
+    }
+    return out;
+  }
+
+  async produce(topic: string, partition: number, leaderId: number, batch: Buffer, timeoutMs: number): Promise<number> {
+    const c = await this.leader(leaderId);
+    const body = new Writer()
+      .string(null)
+      .int16(-1) // acks: all in-sync replicas
+      .int32(timeoutMs)
+      .array([topic], (w, t) => w.string(t).array([partition], (x, p) => x.int32(p).bytes(batch)))
+      .done();
+    const r = await c.request(API.produce, 3, body);
+    let offset = -1;
+    for (const t of r.array((x) => ({
+      name: x.string(),
+      partitions: x.array((p) => ({ partition: p.int32(), error: p.int16(), offset: p.int64(), logAppendTime: p.int64() })),
+    })))
+      for (const p of t.partitions) {
+        if (p.error !== 0) throw brokerError(p.error, `${topic}[${p.partition}]`);
+        offset = p.offset;
+      }
+    return offset;
+  }
+
+  close() {
+    for (const c of this.connections.values()) c.close();
+    this.connections.clear();
+  }
+}
+
+function byLeader(partitions: PartitionMeta[]): Map<number, PartitionMeta[]> {
+  const out = new Map<number, PartitionMeta[]>();
+  for (const p of partitions) out.set(p.leader, [...(out.get(p.leader) ?? []), p]);
+  return out;
+}
+
+// ------------------------------------------------------------------------- the two calls
+
+export type ReadPosition =
+  | { kind: "latest"; count: number }
+  | { kind: "earliest" }
+  | { kind: "offset"; offset: number }
+  | { kind: "timestamp"; at: number };
+
+export interface WireMessage {
+  partition: number;
+  offset: number;
+  timestamp: number;
+  key: string | null;
+  headers: Record<string, string>;
+  value: string;
+  valueEncoding: "utf8" | "base64";
+  valueTruncated: boolean;
+}
+
+export const VALUE_PREVIEW_BYTES = 64 * 1024;
+
+/**
+ * A value as the console shows it: text when it is text, base64 when it is not — a schema-registry
+ * framed record starts with the magic byte 0, and anything with a NUL in it is not text.
+ */
+export function previewValue(raw: Buffer | null): Pick<WireMessage, "value" | "valueEncoding" | "valueTruncated"> {
+  const bytes = raw ?? Buffer.alloc(0);
+  const slice = bytes.subarray(0, VALUE_PREVIEW_BYTES);
+  const binary = bytes.length > 0 && (bytes[0] === 0 || slice.includes(0));
+  return {
+    value: binary ? slice.toString("base64") : slice.toString("utf8"),
+    valueEncoding: binary ? "base64" : "utf8",
+    valueTruncated: bytes.length > VALUE_PREVIEW_BYTES,
+  };
+}
+
+/** Where a partition's read starts and how much of it there is, between its two watermarks. */
+export function startOffset(low: number, high: number, position: ReadPosition | { kind: "resolved"; offset: number }): { start: number; count: number } {
+  if (position.kind === "latest") {
+    const start = Math.max(low, high - position.count);
+    return { start, count: high - start };
+  }
+  const wanted = position.kind === "earliest" ? low : position.kind === "offset" || position.kind === "resolved" ? position.offset : high;
+  const start = Math.min(Math.max(low, wanted), high);
+  return { start, count: high - start };
+}
+
+/**
+ * Read up to `maxMessages`, never joining a group. Every lookup and every fetch shares one deadline
+ * computed once — a topic with forty partitions does not take forty timeouts — and whatever was
+ * assembled when it passes is what comes back. Latest-N across several partitions takes each
+ * partition's newest records up to a share of the cap, so it is approximate, as the predecessor's was.
+ */
+export async function readMessages(
+  target: WireTarget,
+  topic: string,
+  opts: { partition: number | null; position: ReadPosition; maxMessages: number },
+): Promise<{ messages: WireMessage[]; partitionsRead: number[] }> {
+  const client = new WireClient(target);
+  try {
+    const all = await client.metadata(topic);
+    const partitions = opts.partition === null ? all : all.filter((p) => p.partition === opts.partition);
+    if (partitions.length === 0) throw new KafkaWireError("unknown", `${topic} has no partition ${opts.partition}`, 3);
+    const low = await client.listOffsets(topic, partitions, -2);
+    const high = await client.listOffsets(topic, partitions, -1);
+    const at = opts.position.kind === "timestamp" ? await client.listOffsets(topic, partitions, opts.position.at) : null;
+    const perPartition = Math.max(1, Math.floor(opts.maxMessages / partitions.length));
+    const next = new Map<number, number>();
+    const want = new Map<number, number>();
+    for (const p of partitions) {
+      const lo = low.get(p.partition) ?? 0;
+      const hi = high.get(p.partition) ?? 0;
+      let position: Parameters<typeof startOffset>[2] = opts.position;
+      if (at) {
+        const o = at.get(p.partition) ?? -1;
+        position = { kind: "resolved", offset: o < 0 ? Number.MAX_SAFE_INTEGER : o };
+      } else if (opts.position.kind === "latest") position = { kind: "latest", count: Math.min(opts.position.count, perPartition) };
+      const { start, count } = startOffset(lo, hi, position);
+      const take = Math.min(count, perPartition);
+      if (take > 0) {
+        next.set(p.partition, start);
+        want.set(p.partition, take);
+      }
+    }
+    const collected: WireRecord[] = [];
+    const ends = new Map<number, number>(partitions.map((p) => [p.partition, high.get(p.partition) ?? 0]));
+    while (next.size > 0 && Date.now() < target.deadline && collected.length < opts.maxMessages) {
+      const active = partitions.filter((p) => next.has(p.partition));
+      const batch = await client.fetch(topic, active, next, 500);
+      let progressed = false;
+      for (const p of active) {
+        const from = next.get(p.partition)!;
+        const end = ends.get(p.partition)!;
+        const records = (batch.get(p.partition) ?? []).filter((r) => r.offset >= from && r.offset < end);
+        const left = want.get(p.partition)!;
+        const taken = records.slice(0, left);
+        collected.push(...taken);
+        const last = records.length ? records[records.length - 1]!.offset + 1 : from;
+        if (last > from) progressed = true;
+        const remaining = left - taken.length;
+        if (remaining <= 0 || last >= end) {
+          next.delete(p.partition);
+          want.delete(p.partition);
+        } else {
+          next.set(p.partition, last);
+          want.set(p.partition, remaining);
+        }
+      }
+      // A compacted or transactional stretch can hold offsets with no record; nothing new twice is the end.
+      if (!progressed) break;
+    }
+    collected.sort((a, b) => a.timestamp - b.timestamp || a.offset - b.offset);
+    const windowed =
+      collected.length <= opts.maxMessages
+        ? collected
+        : opts.position.kind === "latest"
+          ? collected.slice(collected.length - opts.maxMessages)
+          : collected.slice(0, opts.maxMessages);
+    return {
+      messages: windowed.map((r) => ({
+        partition: r.partition,
+        offset: r.offset,
+        timestamp: r.timestamp,
+        key: r.key ? r.key.toString("utf8") : null,
+        headers: Object.fromEntries(r.headers.map((h) => [h.key, h.value ? h.value.toString("utf8") : ""])),
+        ...previewValue(r.value),
+      })),
+      partitionsRead: [...want.keys(), ...partitions.map((p) => p.partition)].filter((v, i, a) => a.indexOf(v) === i).sort((a, b) => a - b),
+    };
+  } finally {
+    client.close();
+  }
+}
+
+/** Produce exactly one record and wait for every in-sync replica, inside the same deadline. */
+export async function produceMessage(
+  target: WireTarget,
+  topic: string,
+  opts: { key: string | null; headers: Record<string, string>; value: string; partition: number | null },
+): Promise<{ partition: number; offset: number; durationMs: number }> {
+  const started = Date.now();
+  const client = new WireClient(target);
+  try {
+    const partitions = await client.metadata(topic);
+    const key = opts.key === null ? null : Buffer.from(opts.key, "utf8");
+    const index =
+      opts.partition ?? (key ? murmur2Partition(key, partitions.length) : Math.floor(Math.random() * partitions.length));
+    const meta = partitions.find((p) => p.partition === index);
+    if (!meta) throw new KafkaWireError("unknown", `${topic} has no partition ${index}`, 3);
+    if (meta.leader < 0) throw brokerError(5, `${topic}[${index}]`);
+    const batch = encodeRecordBatch({
+      key,
+      value: Buffer.from(opts.value, "utf8"),
+      headers: Object.entries(opts.headers).map(([k, v]) => ({ key: k, value: Buffer.from(v, "utf8") })),
+    });
+    const offset = await client.produce(topic, index, meta.leader, batch, Math.max(1, target.deadline - Date.now()));
+    return { partition: index, offset, durationMs: Date.now() - started };
+  } finally {
+    client.close();
+  }
+}
+
+// ------------------------------------------------------------------------- OAuth exchange
+
+/**
+ * The client-credentials exchange at the stage's identity provider. The secret goes there and
+ * nowhere else — the broker is given the token. An identity provider that refuses is an `auth`
+ * failure naming its answer, distinct from an ACL denial.
+ */
+export async function oauthToken(
+  tokenUrl: string,
+  clientId: string,
+  clientSecret: string,
+  opts: { ca?: string; deadline: number },
+): Promise<string> {
+  let response: Response;
+  try {
+    response = await fetch(tokenUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        authorization: `Basic ${Buffer.from(`${encodeURIComponent(clientId)}:${encodeURIComponent(clientSecret)}`).toString("base64")}`,
+      },
+      body: "grant_type=client_credentials",
+      signal: AbortSignal.timeout(Math.max(1, opts.deadline - Date.now())),
+      ...(opts.ca ? { tls: { ca: opts.ca } } : {}),
+    } as RequestInit);
+  } catch (error) {
+    throw new KafkaWireError("auth", `Authentication failed: the identity provider did not answer (${(error as Error).message})`);
+  }
+  const body = (await response.json().catch(() => null)) as { access_token?: string; error?: string; error_description?: string } | null;
+  if (!response.ok || !body?.access_token)
+    throw new KafkaWireError(
+      "auth",
+      `Authentication failed: the identity provider answered ${response.status}${body?.error ? ` ${body.error}` : ""}${body?.error_description ? ` — ${body.error_description}` : ""}`,
+    );
+  return body.access_token;
+}
+
+// --------------------------------------------------------------------------- concurrency
+
+const MAX_IN_FLIGHT = 4;
+let inFlight = 0;
+
+/**
+ * At most four playground wire operations at once, process-wide: each holds TLS connections to the
+ * broker, and a console must not be able to queue up a burst of them. Past the cap the caller is
+ * answered at once, before anything connects. Taken only after every authorization check passed,
+ * so a refused request never holds a slot.
+ */
+export async function withWireSlot<T>(run: () => Promise<T>): Promise<T | "busy"> {
+  if (inFlight >= MAX_IN_FLIGHT) return "busy";
+  inFlight++;
+  try {
+    return await run();
+  } finally {
+    inFlight--;
+  }
+}

@@ -267,6 +267,12 @@ interface Filters {
   /** A domain label, or the literal `other` for everything the taxonomy does not yet cover. */
   domain: string | null;
   sort: Sort;
+  /**
+   * Whether topics' HTTP proxies are listed. Off unless asked for, as the predecessor's catalog has
+   * it (kafka-rest-proxy, "Proxies are kept out of the catalog unless asked for"); the Catalog
+   * screen asks, and draws them as Kafka proxies.
+   */
+  kafkaProxies: boolean;
 }
 
 /** The bucket unclassified rows fall into, on both the filter and the facet. */
@@ -295,6 +301,7 @@ function readFilters(ctx: Ctx): Filters {
     environment,
     domain,
     sort,
+    kafkaProxies: ctx.url.searchParams.get("includeKafkaProxies") === "true",
   };
 }
 
@@ -333,6 +340,7 @@ function rank(ctx: Ctx, filters: Filters): Ranked {
   const ceilingHit = candidates.length >= RANK_CEILING;
 
   candidates = candidates.filter((candidate) => isVisible(ctx, candidate.row));
+  if (!filters.kafkaProxies) candidates = candidates.filter((c) => !c.row.kafka_topic);
   if (filters.kind) candidates = candidates.filter((c) => c.row.kind === filters.kind);
   if (filters.application) candidates = candidates.filter((c) => c.row.application_id === filters.application);
   if (filters.environment) {
@@ -452,7 +460,12 @@ function visibleResources(ctx: Ctx): { rows: ResourceRow[]; ceilingHit: boolean 
   const all = ctx.app.db
     .query<ResourceRow, [number]>("SELECT * FROM resource ORDER BY name LIMIT ?")
     .all(RANK_CEILING);
-  return { rows: all.filter((row) => isVisible(ctx, row)), ceilingHit: all.length >= RANK_CEILING };
+  // The same opt-in as the list, so a facet never counts a proxy the list it drives leaves out.
+  const proxies = ctx.url.searchParams.get("includeKafkaProxies") === "true";
+  return {
+    rows: all.filter((row) => isVisible(ctx, row) && (proxies || !row.kafka_topic)),
+    ceilingHit: all.length >= RANK_CEILING,
+  };
 }
 
 /**
@@ -545,6 +558,8 @@ function cardFor(ctx: Ctx, row: ResourceRow) {
     visibility: row.visibility,
     /** The Kafka topic a generated API produces to (kafka-rest-proxy), so the card can say so. */
     kafkaTopic: row.kafka_topic ?? null,
+    /** Present only on a topic's HTTP proxy, which is listed only when asked for. */
+    ...(row.kafka_topic ? { kafkaProxy: true } : {}),
     environments,
     /** True when the caller can see this only because they own it. The card badges it. */
     unpublished: environments.length === 0,

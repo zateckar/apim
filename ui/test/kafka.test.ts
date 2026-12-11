@@ -5,18 +5,96 @@ import {
   HISTORY_LIMIT,
   appendHistory,
   certificatesFor,
+  companionRows,
   grantSections,
   matchesSearch,
+  mibToBytes,
   openingStage,
   readHistory,
+  sizeFallbackReason,
   splitPublishedSubscribed,
   stageAction,
   topicListRows,
+  topicSizeCheck,
+  withAutomatic,
   type GrantRow,
   type HistoryEntry,
+  type KafkaLimits,
   type TopicRow,
 } from "../src/lib/kafka.ts";
-import { schemaCheck } from "../../shared/kafka.ts";
+import { MIB, TOPIC_SIZES, schemaCheck } from "../../shared/kafka.ts";
+
+describe("companions (kafka-workspace, Companions follow their parent)", () => {
+  test("fold into one row per application and principal, in the operations' order", () => {
+    const rows = companionRows([
+      grant({ id: "1", operation: "delete", principal: "CN=A" }),
+      grant({ id: "2", operation: "describe", principal: "CN=A" }),
+      grant({ id: "3", operation: "describe", principal: "CN=B" }),
+      grant({ id: "4", operation: "describe", principal: "CN=A", applicationId: "application_platform" }),
+    ]);
+    expect(rows.map((r) => [r.applicationId, r.principal, r.operations.join(",")])).toEqual([
+      ["application_orders", "CN=A", "describe,delete"],
+      ["application_orders", "CN=B", "describe"],
+      ["application_platform", "CN=A", "describe"],
+    ]);
+  });
+});
+
+describe("topic size (kafka-workspace, Topic size limits and cluster capacity gate)", () => {
+  const unreadable: KafkaLimits = {
+    environment: "test",
+    capacityChecked: true,
+    capacity: null,
+    capacityReason: "The cluster's free space cannot be read right now.",
+  };
+  const roomy = (available: number): KafkaLimits => ({
+    ...unreadable,
+    capacity: { available, total: available * 2, asOf: "2026-12-11T00:00:00Z" },
+    capacityReason: null,
+  });
+
+  test("the cap is 250 MiB, or 16 000 MiB shared by every partition replica, and segments are half", () => {
+    const l = topicSizeCheck({ partitions: 32, replication: 2, retentionBytes: 250 * MIB, minInsyncReplicas: null }, 0, null);
+    expect(l.limit).toBe(250 * MIB);
+    expect(l.segment).toBe(125 * MIB);
+    expect(l.footprint).toBe(375 * MIB * 64);
+    expect(l.problem).toBeNull();
+    const big = topicSizeCheck({ partitions: 60, replication: 3, retentionBytes: 250 * MIB, minInsyncReplicas: null }, 0, null);
+    expect(big.limit).toBe(Math.floor((16_000 / 180) * MIB));
+    expect(big.problem).toContain("at most 88.8 MiB per partition");
+    // The shown limit, typed back in, is accepted.
+    expect(topicSizeCheck({ partitions: 60, replication: 3, retentionBytes: mibToBytes("88.8"), minInsyncReplicas: null }, 0, null).problem).toBeNull();
+    expect(topicSizeCheck({ partitions: 1, replication: 1, retentionBytes: 15 * MIB, minInsyncReplicas: null }, 0, null).problem).toContain("at least 16 MiB");
+  });
+
+  test("min.insync.replicas leaves one replica that may be down", () => {
+    expect(topicSizeCheck({ partitions: 8, replication: 3, retentionBytes: null, minInsyncReplicas: 3 }, 0, null).problem).toContain("1–2");
+    expect(topicSizeCheck({ partitions: 8, replication: 1, retentionBytes: null, minInsyncReplicas: 1 }, 0, null).problem).toBeNull();
+  });
+
+  test("the cluster's room is asked only when the change adds bytes, and only of a checked stage", () => {
+    const shape = { partitions: 8, replication: 2, retentionBytes: 250 * MIB, minInsyncReplicas: null };
+    expect(topicSizeCheck(shape, 6_000 * MIB, roomy(5_000 * MIB)).problem).toContain("has 5000 MiB free and this needs 6000 MiB");
+    expect(topicSizeCheck(shape, 6_000 * MIB, roomy(7_000 * MIB)).problem).toBeNull();
+    expect(topicSizeCheck(shape, -1, roomy(0)).problem).toBeNull();
+    expect(topicSizeCheck(shape, 6_000 * MIB, { ...roomy(0), capacityChecked: false }).problem).toBeNull();
+  });
+
+  test("while free space cannot be read only S is offered", () => {
+    expect(sizeFallbackReason(TOPIC_SIZES.S, unreadable)).toBeNull();
+    expect(sizeFallbackReason(TOPIC_SIZES.M, unreadable)).toContain("Only size S");
+    expect(sizeFallbackReason(TOPIC_SIZES.L, roomy(1))).toBeNull();
+    expect(sizeFallbackReason(TOPIC_SIZES.L, null)).toBeNull();
+    expect(topicSizeCheck({ ...TOPIC_SIZES.M, minInsyncReplicas: null }, 1, unreadable).problem).toContain("only size S");
+  });
+
+  test("MiB typed into a field", () => {
+    expect(mibToBytes("250")).toBe(250 * MIB);
+    expect(mibToBytes("")).toBeNull();
+    expect(mibToBytes("-1")).toBeNull();
+    expect(mibToBytes("x")).toBeNull();
+  });
+});
 
 /**
  * The Kafka workspace's decisions (kafka-workspace, kafka-playground) — the parts that are rules
@@ -42,6 +120,8 @@ function topic(over: Partial<TopicRow>): TopicRow {
     partitions: 8,
     replication: 2,
     retentionDays: 1,
+    retentionBytes: 250 * MIB,
+    segmentBytes: 125 * MIB,
     minInsyncReplicas: null,
     schemaType: "json",
     schemaDefinition: "{}",
@@ -142,6 +222,14 @@ describe("grants and stages", () => {
     expect(sections.other.map((g) => g.id)).toEqual(["d"]);
   });
 
+  test("Describe comes with Read or Write, Delete with Write, and nothing comes alone", () => {
+    expect(withAutomatic(["read"])).toEqual(["read", "describe"]);
+    expect(withAutomatic(["write"])).toEqual(["write", "describe", "delete"]);
+    expect(withAutomatic(["write", "read"])).toEqual(["read", "write", "describe", "delete"]);
+    expect(withAutomatic([])).toEqual([]);
+    expect(withAutomatic(["describe", "delete"])).toEqual([]);
+  });
+
   test("Stage names the next stage, and says why it cannot when it cannot", () => {
     const here = topic({});
     expect(stageAction(here, CHAIN, new Set(["dev"]))).toEqual({ next: "test", reason: null });
@@ -201,7 +289,15 @@ describe("the playground's history", () => {
   test("never holds a credential: the request names the certificate, not its material", () => {
     const text = source("portal", "kafka-playground.tsx");
     expect(text).toContain("certificate: chosenCertificate.name");
-    expect(text).not.toMatch(/keyPem|certPem|clientSecret/);
+    expect(text).not.toMatch(/keyPem|certPem/);
+    // An OAuth client's secret goes with the one request that needs it (kafka-playground, "An OAuth
+    // grant is used") — into the body posted, never into what the history keeps.
+    const request = text.split("const request: Record<string, unknown> =")[1]!.split("void w.run")[0]!;
+    const entry = text.split("const entry: HistoryEntry = {")[1]!.split("};")[0]!;
+    expect(request).not.toContain("clientSecret");
+    expect(entry).not.toContain("clientSecret");
+    expect(text).not.toMatch(/(localStorage|sessionStorage)\.setItem\([^)]*clientSecret/);
+    expect(text.match(/clientSecret/g)!.length).toBeLessThanOrEqual(4);
   });
 });
 

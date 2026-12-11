@@ -61,7 +61,7 @@ export function curlFor(call: {
   query: Array<{ name: string; value: string; enabled: boolean }>;
   headers: Array<{ name: string; value: string; enabled: boolean }>;
   body: string | null;
-  key: { in: string; name: string } | null;
+  key: { in: string; name: string; scheme?: string } | null;
 }): string {
   const path = call.url.replace(/\{([^}]+)\}/g, (whole, name: string) =>
     call.pathParams[name] ? encodeURIComponent(call.pathParams[name]!) : whole,
@@ -74,7 +74,10 @@ export function curlFor(call: {
   for (const row of call.headers.filter((entry) => entry.enabled && entry.name.trim())) {
     parts.push(`-H ${quote(`${row.name}: ${row.value}`)}`);
   }
-  if (call.key?.in === "header") parts.push(`-H ${quote(`${call.key.name}: <subscription-key>`)}`);
+  if (call.key?.in === "header") {
+    const value = call.key.scheme ? `${call.key.scheme} <subscription-key>` : "<subscription-key>";
+    parts.push(`-H ${quote(`${call.key.name}: ${value}`)}`);
+  }
   if (call.body) parts.push(`--data-raw ${quote(call.body)}`);
   return parts.join(" ");
 }

@@ -71,10 +71,12 @@ const EXPECTED_GLOBAL_UNITS: PolicyUnitKey[] = [
   "concurrency",
 ];
 
-// The same five as before the registry, in the registry's order: the old literal put `cache` last,
-// and only error messages ever read the order.
+// The five from before the registry, in the registry's order (the old literal put `cache` last, and
+// only error messages ever read the order), and `rewrite`, added for the migrated token services
+// whose operations each call a different backend path (api-policy-controls).
 const EXPECTED_OPERATION_OVERRIDABLE: PolicyUnitKey[] = [
   "validate",
+  "rewrite",
   "cache",
   "rateLimit",
   "quota",
@@ -98,7 +100,7 @@ describe("the derived unit lists equal their pre-registry values", () => {
     expect([...GLOBAL_UNITS]).toEqual(EXPECTED_GLOBAL_UNITS);
   });
 
-  test("OPERATION_OVERRIDABLE: the same five", () => {
+  test("OPERATION_OVERRIDABLE: the same five, and rewrite", () => {
     expect([...OPERATION_OVERRIDABLE]).toEqual(EXPECTED_OPERATION_OVERRIDABLE);
   });
 
@@ -126,7 +128,8 @@ describe("the derived unit lists equal their pre-registry values", () => {
         title: "Subscription key",
         group: "identity",
         description:
-          "Attached means a subscription key is required on this route. Absent means the route is open.",
+          "Attached means a subscription key is required on this route. Absent means the route is open. " +
+          'With scheme "Bearer" the key is read from a header sent as "Bearer <key>", such as Authorization.',
         defaultValue: { in: "header", name: "X-Api-Key", forwardCredentials: false },
       },
       "auth.basic": {
@@ -210,7 +213,7 @@ describe("the derived unit lists equal their pre-registry values", () => {
         group: "shape",
         description:
           "Strip the base path, rewrite the path from the matched operation's parameters, and set or " +
-          "remove query parameters.",
+          "remove query parameters. An operation may carry its own, which replaces the route's whole.",
         defaultValue: { stripBasePath: true },
       },
       "headers.request": {
@@ -233,10 +236,11 @@ describe("the derived unit lists equal their pre-registry values", () => {
         title: "Transform",
         group: "shape",
         description:
-          "Convert a SOAP response body to JSON. A JSON request is not turned into SOAP: that would mean " +
-          "writing XML from the XSD, which the gateway does not do.",
-        defaultValue: { request: "none", response: "soap-to-json" },
-        appliesToKinds: ["soap"],
+          "Convert a SOAP response body to JSON, and reshape a JSON answer: select part of it, then " +
+          "remove, rename, set and shorten members by JSON Pointer. A JSON request is not turned into " +
+          "SOAP: that would mean writing XML from the XSD, which the gateway does not do.",
+        defaultValue: { reshape: { select: "/data/0" } },
+        appliesToKinds: ["rest", "soap"],
       },
       cache: {
         title: "Response cache",

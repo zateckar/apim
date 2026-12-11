@@ -3,10 +3,17 @@
  * function calls, no user-defined variables. An unknown `${...}` is a write-time validation
  * error, never an empty render.
  *
- * Three families are *prefixed* rather than enumerated, because their tail is data the contract
+ * Four families are *prefixed* rather than enumerated, because their tail is data the contract
  * supplies rather than something this list can know: `path.<name>` comes from the matched
- * operation's template, `query.<name>` from the request, and `jwt.claim.<name>` from the token.
- * The prefix is still closed — `${anything.else}` is rejected at write time.
+ * operation's template, `query.<name>` and `header.<name>` from the request, and `jwt.claim.<name>`
+ * from the token. The prefix is still closed — `${anything.else}` is rejected at write time.
+ *
+ * `header.<name>` is the inbound request's header as the caller sent it, before any header rule ran,
+ * with repeated values joined by ", " as the preconditions read them; absent is empty. It exists for the migrated policies that built a backend query or header out of
+ * a caller's header (the token endpoints' `String.Format(…, Headers.GetValueOrDefault(…))`), which
+ * otherwise needed code. It is data, never a credential: a header an authentication unit consumes
+ * may not be named, because copying it would forward what that unit deliberately strips
+ * (`validateDocument`), and a framing header is no more readable than writable.
  */
 export const TEMPLATE_VARS = [
   "subscription.id",
@@ -35,14 +42,32 @@ export const TEMPLATE_VARS = [
 ] as const;
 
 /** Families whose tail is contract- or request-supplied. */
-export const TEMPLATE_PREFIXES = ["path.", "query.", "jwt.claim."] as const;
+export const TEMPLATE_PREFIXES = ["path.", "query.", "header.", "jwt.claim."] as const;
 
 const PLACEHOLDER = /\$\{([^}]*)\}/g;
 const KNOWN = new Set<string>(TEMPLATE_VARS);
+/** RFC 9110's token, the same set `HEADER_NAME` in policy.ts accepts. */
+const HEADER_TOKEN = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
 
 function isKnown(name: string): boolean {
   if (KNOWN.has(name)) return true;
+  if (name.startsWith("header.")) return HEADER_TOKEN.test(name.slice("header.".length));
   return TEMPLATE_PREFIXES.some((prefix) => name.startsWith(prefix) && name.length > prefix.length);
+}
+
+/**
+ * Every request header a value reads through `${header.<name>}`, lowercased — header names are
+ * case-insensitive, so `${header.Grant_Type}` and `${header.grant_type}` are one header.
+ */
+export function referencedHeadersDeep(value: unknown): string[] {
+  if (typeof value === "string") {
+    return referencedVars(value)
+      .filter((name) => name.startsWith("header.") && name.length > "header.".length)
+      .map((name) => name.slice("header.".length).toLowerCase());
+  }
+  if (Array.isArray(value)) return value.flatMap(referencedHeadersDeep);
+  if (value && typeof value === "object") return Object.values(value).flatMap(referencedHeadersDeep);
+  return [];
 }
 
 /** Every `${...}` used in a string, in order of appearance. */

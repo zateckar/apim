@@ -18,7 +18,7 @@ const LABEL: Record<Kind, string> = {
   mcp: "MCP",
   a2a: "A2A",
   kafka: "KAFKA",
-  kproxy: "PROXY",
+  kproxy: "KAFKA PROXY",
 };
 
 const TITLE: Record<Kind, string> = {
@@ -33,6 +33,7 @@ const TITLE: Record<Kind, string> = {
 export function KindBadge({ kind }: { kind: Kind }) {
   return (
     <span className={`api-kind-badge ${kind}`} title={TITLE[kind]}>
+      {kind === "kproxy" && <I.Globe size={12} />}
       {LABEL[kind]}
     </span>
   );

@@ -118,11 +118,24 @@ durable outbox. Plus the rule that a simulated result is always labelled as one.
 
 #### Scenario: Kafka provisioning completes
 
-- GIVEN a `kafka` event of kind `topic.create`, `access.grant` or `access.revoke`
+- GIVEN a `kafka` event of kind `topic.create`, `access.grant` or `access.revoke`, in a stage with
+  no real broker
 - WHEN it is processed
 - THEN the corresponding topic or access row SHALL move out of its transitional state
 - AND the transition SHALL be guarded on the state it is moving **from**, so a repeated delivery
   changes nothing
+- AND `topic.configure` and `topic.delete` SHALL be delivered with nothing to do
+
+#### Scenario: Kafka is real where a stage names a broker
+
+- GIVEN `KAFKA_REST_URL_<ENV>` set for a Kafka stage
+- WHEN that stage's `kafka` events are swept
+- THEN the simulated runner SHALL leave them to the broker runner (`kafka-workspace`, "The broker is
+  real where a stage names one"), which delivers them through the same outbox — its back-off, its
+  results, its `retrying` — with `simulated: false` on each result
+- AND `GET /api/integrations` SHALL report Kafka as simulated unless every Kafka stage is real
+- AND the reason SHALL be that one estate can have a real TEST cluster while PROD is still to come,
+  and the local stack keeps the simulated one
 
 #### Scenario: A record reaches the simulated Kafka REST Proxy
 

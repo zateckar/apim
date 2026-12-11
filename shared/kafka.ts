@@ -31,20 +31,109 @@ export const TOPIC_AUTH_TYPES = ["mtls", "oauth"] as const;
  * replication is fixed at creation because changing it is a reassignment, not a setting.
  */
 export const TOPIC_LIMITS = {
-  partitions: { min: 1, max: 100 },
+  partitions: { min: 1, max: 60 },
   replication: { min: 1, max: 3 },
   retentionDays: { min: 1, max: 7 },
   minInsyncReplicas: { min: 1, max: 3 },
 } as const;
 
 /**
+ * The size budget agreed with the Kafka infra group, as the predecessor portal enforces it
+ * (kafka-workspace, "Topic size limits and cluster capacity gate"): at most 16 000 MiB of a topic on
+ * the cluster — the L preset, 32 partitions × 250 MiB × replication 2 — so a partition's cap is
+ * min(250 MiB, 16 000 MiB / (partitions × replication)), at least 16 MiB. A bigger topic is an
+ * exception the infra group makes on the cluster; the portal never grants one.
+ */
+export const MIB = 1024 * 1024;
+export const TOPIC_SIZE_RULES = {
+  maxRetentionMib: 250,
+  budgetMib: 16_000,
+  minRetentionMib: 16,
+  /** What is allowed while the cluster's free space cannot be read: size S at most. */
+  fallback: { partitions: 8, replication: 2 },
+  contact: "Kafka Advanced Support SKODA",
+} as const;
+
+/** A partition's largest `retention.bytes` for this shape, in whole bytes. */
+export function retentionLimitBytes(partitions: number, replication: number): number {
+  const mib = Math.min(TOPIC_SIZE_RULES.maxRetentionMib, TOPIC_SIZE_RULES.budgetMib / (partitions * replication));
+  return Math.floor(mib * MIB);
+}
+
+/** `segment.bytes` is always half the cap: Kafka deletes only closed segments. */
+export function segmentBytesFor(retentionBytes: number): number {
+  return Math.floor(retentionBytes / 2);
+}
+
+/** What the topic can take on the cluster's disks: cap and one open segment, per replica. */
+export function footprintBytes(retentionBytes: number, partitions: number, replication: number): number {
+  return (retentionBytes + segmentBytesFor(retentionBytes)) * partitions * replication;
+}
+
+/** The highest `min.insync.replicas`: one replica may be down and writes still succeed. */
+export function minInsyncMax(replication: number): number {
+  return Math.max(1, replication - 1);
+}
+
+/** Bytes as MiB rounded *down* to 0.1, so a shown limit typed back in is always accepted. */
+export function mibLabel(bytes: number): string {
+  return `${(Math.floor((bytes / MIB) * 10) / 10).toFixed(1).replace(/\.0$/, "")} MiB`;
+}
+
+export interface TopicShape {
+  partitions: number;
+  replication: number;
+  retentionBytes: number | null;
+  minInsyncReplicas: number | null;
+}
+
+/** Why a shape is outside the budget (`kafka-limit`), or `null`. */
+export function sizeLimitError(t: TopicShape): string | null {
+  const limit = retentionLimitBytes(t.partitions, t.replication);
+  if (t.minInsyncReplicas !== null && t.minInsyncReplicas > minInsyncMax(t.replication))
+    return `min.insync.replicas: 1–${minInsyncMax(t.replication)} with replication ${t.replication}, so one replica can be down and writes still succeed`;
+  if (t.retentionBytes === null) return null;
+  if (!Number.isInteger(t.retentionBytes) || t.retentionBytes < TOPIC_SIZE_RULES.minRetentionMib * MIB)
+    return `retention size: at least ${TOPIC_SIZE_RULES.minRetentionMib} MiB per partition`;
+  if (t.retentionBytes > limit)
+    return (
+      `retention size: at most ${mibLabel(limit)} per partition with ${t.partitions} partitions and replication ` +
+      `${t.replication} — ${TOPIC_SIZE_RULES.budgetMib} MiB per topic on the cluster. A bigger topic is set up by ${TOPIC_SIZE_RULES.contact}.`
+    );
+  return null;
+}
+
+/** The cluster's free space, or `null` when it cannot be read. */
+export interface KafkaCapacity {
+  available: number;
+  total: number;
+  asOf: string;
+}
+
+/**
+ * Why the cluster cannot take `added` more bytes (`kafka-capacity`), or `null`. While the free space
+ * cannot be read only size S is allowed — the predecessor's fallback.
+ */
+export function capacityError(t: TopicShape, added: number, capacity: KafkaCapacity | null): string | null {
+  if (!capacity) {
+    const { partitions, replication } = TOPIC_SIZE_RULES.fallback;
+    return t.partitions > partitions || t.replication > replication
+      ? `The cluster's free space cannot be read right now, so only size S is allowed: at most ${partitions} partitions and replication ${replication}.`
+      : null;
+  }
+  return added > capacity.available
+    ? `The cluster has ${mibLabel(capacity.available)} free and this needs ${mibLabel(added)}. Ask ${TOPIC_SIZE_RULES.contact} for room.`
+    : null;
+}
+
+/**
  * The three sizes the legacy portal offered, kept because people ask for "a medium topic" rather
  * than for sixteen partitions. Custom unlocks the numbers within `TOPIC_LIMITS`.
  */
 export const TOPIC_SIZES = {
-  S: { partitions: 8, replication: 2, retentionDays: 1 },
-  M: { partitions: 16, replication: 2, retentionDays: 3 },
-  L: { partitions: 32, replication: 2, retentionDays: 5 },
+  S: { partitions: 8, replication: 2, retentionDays: 1, retentionBytes: 250 * MIB },
+  M: { partitions: 16, replication: 2, retentionDays: 3, retentionBytes: 250 * MIB },
+  L: { partitions: 32, replication: 2, retentionDays: 5, retentionBytes: 250 * MIB },
 } as const;
 export type TopicSize = keyof typeof TOPIC_SIZES;
 
@@ -313,10 +402,11 @@ export function wikiLinkError(link: string | null | undefined): string | null {
 }
 
 /**
- * The consumer group a READ grant is bound to: the topic, the consuming application and six
- * random characters, so two grants to one application are two groups and neither can move the
+ * The consumer group a READ grant is bound to: `<topic>-cg-<8 hex>`, the estate's convention and
+ * the predecessor's, so a group is found on the broker by its topic's prefix. Random rather than
+ * derived, so two grants — even to one application — are two groups and neither can move the
  * other's offsets.
  */
-export function groupIdFor(topic: string, application: string, random: string): string {
-  return `${topic}_${slugify(application).toUpperCase()}_${random}`;
+export function groupIdFor(topic: string, randomHex: string): string {
+  return `${topic}-cg-${randomHex}`;
 }

@@ -470,6 +470,8 @@ authentication, per-route concurrency and static header API keys for backends.
 - **AND** rewritten path parameters SHALL be encoded as components and query edits SHALL be applied after stripping subscription credentials
 - **AND** validation and templates SHALL use decoded parameter values from matched segments without changing the route boundaries
 - **AND** a template reading a repeated query key SHALL use its first occurrence, the one validation and preconditions read
+- **AND** `${header.<name>}` SHALL read the caller's header as it arrived, before credentials are stripped, and a route naming a framing header or a credential its authentication strips SHALL be refused at activation (`unsupported request header template`, `request header template reads a credential`)
+- **AND** a matched operation carrying its own rewrite SHALL use it in place of the route's, and the pinning tests are `migrated::an_operation_rewrites_its_own_path_and_reads_the_callers_headers` and `migrated::a_template_may_not_read_a_stripped_credential_or_a_framing_header`
 
 #### Scenario: A slow backend fills its route budget
 
@@ -820,6 +822,28 @@ when the body fits the inspection budget.
 - **THEN** the gateway SHALL send the body as the origin wrote it, under the origin's content type, and SHALL NOT answer a failure
 - **AND** a coded body that was decoded for the transform SHALL go out decoded, with its `Content-Encoding` and `Content-Length` corrected, as `data-plane-gateway` describes for a decoded body (`reference: transform.ts, converted.ok`)
 - **AND** the pinning test is `policies::a_response_the_transform_cannot_read_is_passed_through_unconverted`
+
+### Requirement: Reshape bounded JSON responses
+
+The gateway SHALL apply `transform.reshape` to a complete JSON answer that fits the inspection
+budget, after any SOAP-to-JSON conversion, as `api-policy-controls` ("Reshape a JSON response")
+describes.
+
+#### Scenario: An origin answers JSON on a reshaped route
+
+- **WHEN** the status is one the reshape applies to and the decoded body is JSON whose `select` names a value
+- **THEN** the gateway SHALL send the reshaped body with its `Content-Length` corrected and the backend's `Content-Encoding`, `ETag`, `Content-MD5` and `Content-Digest` removed
+- **AND** a body that is not JSON, exceeds the budget, or whose `select` names nothing SHALL be sent as it was read
+- **AND** a reshape on a streamed route SHALL be refused as `unsupported stream policy combination`, and an empty one as `empty JSON reshape`
+- **AND** the pinning test is `migrated::a_json_answer_is_selected_stamped_shortened_and_renamed`
+
+#### Scenario: A subscription key arrives as a Bearer token
+
+- **GIVEN** a header subscription key with `scheme: "Bearer"`
+- **WHEN** `Authorization: Bearer <key>` arrives, the scheme in any case
+- **THEN** the gateway SHALL check the text after the scheme as the key, and SHALL answer 401 for a header without that scheme
+- **AND** a query key carrying a scheme SHALL be refused as `unsupported subscription key scheme`
+- **AND** the pinning test is `migrated::a_subscription_key_is_read_from_a_bearer_authorization_header`
 
 ### Requirement: Produce validated Kafka REST Proxy records
 

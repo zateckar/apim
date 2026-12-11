@@ -73,6 +73,54 @@ export function topicPath(topic: string): string {
   return `/topics/${topic}`;
 }
 
+/**
+ * Where every topic's API is published: outside the domain paths, under one prefix only the
+ * platform publishes to, so a producer can tell a Kafka proxy from an API by its address alone.
+ */
+export const KAFKA_PROXY_PATH_PREFIX = "/kafka-proxy";
+
+/**
+ * A topic's API's base path: `/kafka-proxy/<application>/v1/<code>`, so a record is posted to
+ * `…/<code>/topics/<topic>` (kafka-rest-proxy, "A topic's owner creates its API"). The application
+ * is its name folded to `[a-z0-9-]`; the code is the predecessor portal's (`topicUrlCode`), so one
+ * topic has the same address in both: the topic's own trailing `-<hash>` when it ends in one, which
+ * keeps the address traceable to the topic, and otherwise a six-digit code derived from the name.
+ */
+export function topicApiBasePath(applicationName: string, topic: string): string {
+  const application =
+    applicationName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "application";
+  return `${KAFKA_PROXY_PATH_PREFIX}/${application}/v1/${topicUrlCode(topic)}`;
+}
+
+/**
+ * The tail segment of a topic's API's address. The text after the topic's last hyphen is accepted
+ * only when it looks like a pure hash — 4 to 12 letters or digits — which a convention-built name's
+ * body (underscores between its parts) never does.
+ */
+export function topicUrlCode(topic: string): string {
+  const dash = topic.lastIndexOf("-");
+  if (dash !== -1) {
+    const tail = topic.slice(dash + 1);
+    if (/^[a-z0-9]{4,12}$/i.test(tail)) return tail;
+  }
+  let hash = 0;
+  for (let i = 0; i < topic.length; i++) hash = (Math.imul(hash, 31) + topic.charCodeAt(i)) >>> 0;
+  return (hash % 1_000_000).toString().padStart(6, "0");
+}
+
+/** Whether a base path is in the platform's Kafka proxy space. */
+export function isKafkaProxyPath(basePath: string): boolean {
+  return basePath === KAFKA_PROXY_PATH_PREFIX || basePath.startsWith(`${KAFKA_PROXY_PATH_PREFIX}/`);
+}
+
+/** The title a topic's API is listed under, here and in the predecessor portal. */
+export function topicApiTitle(topic: string): string {
+  return `(Kafka Proxy) ${topic}`;
+}
+
 /** What the Confluent REST Proxy answers a produce with, as the contract states it to consumers. */
 const PRODUCE_RESPONSE = {
   type: "object",
@@ -84,10 +132,23 @@ const PRODUCE_RESPONSE = {
   },
 };
 
+/** The most records one batch carries, as the predecessor portal's proxies declare it. */
+export const KAFKA_BATCH_MAX_ITEMS = 500;
+
+/** A batch produce answers one result per record, in order; each carries its own `error_code`. */
+const BATCH_RESPONSE = {
+  type: "array",
+  items: {
+    type: "object",
+    properties: { ...PRODUCE_RESPONSE.properties, error_code: { type: "integer" }, message: { type: "string" } },
+  },
+};
+
 /**
- * The OpenAPI document of a topic's API: one operation, `POST /topics/<topic>`, whose request body
- * is the topic's JSON schema — so the gateway refuses a record the topic would not accept, before it
- * reaches Kafka.
+ * The OpenAPI document of a topic's API: two operations, as the predecessor portal's proxies carry
+ * them — `POST /topics/<topic>`, whose request body is the topic's JSON schema, and
+ * `POST /topics/<topic>/batch`, an array of 1–500 of them, one record each — so the gateway refuses
+ * a record the topic would not accept, before it reaches Kafka.
  *
  * A JSON Schema's own `$defs` (or draft-07 `definitions`) are moved to `components.schemas` and
  * every `$ref` into them rewritten, because inside an OpenAPI document a `#/…` pointer resolves
@@ -99,22 +160,45 @@ export function topicApiDefinition(topic: string, schema: Record<string, unknown
   return {
     openapi: "3.1.0",
     info: {
-      title: `Kafka topic ${topic}`,
+      title: topicApiTitle(topic),
       version: "v1",
       description:
         description?.trim() ||
-        `Produce JSON records to the Kafka topic ${topic}. Each request is one record, checked against the topic's schema.`,
+        `HTTP proxy that produces JSON messages to the Kafka topic \`${topic}\`. POST one message as JSON matching the topic schema, or POST a JSON array of such messages to \`/batch\` (up to ${KAFKA_BATCH_MAX_ITEMS} per request, one Kafka record each).`,
     },
     paths: {
       [topicPath(topic)]: {
         post: {
-          operationId: "produce",
-          summary: `Produce one record to ${topic}`,
+          operationId: "produceKafkaMessage",
+          summary: `Produce a JSON message to ${topic}`,
+          description: `Produce a JSON message to ${topic}`,
           requestBody: { required: true, content: { "application/json": { schema: body } } },
           responses: {
             "200": {
               description: "The record was written to the topic.",
               content: { "application/json": { schema: PRODUCE_RESPONSE } },
+            },
+          },
+        },
+      },
+      [`${topicPath(topic)}/batch`]: {
+        post: {
+          operationId: "produceKafkaMessages",
+          summary: `Produce a batch of JSON messages to ${topic}`,
+          description:
+            "Each array element is produced as one Kafka record, in array order. The response lists one result (offset or error) per record — a 200 can still carry failed records.",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: { type: "array", minItems: 1, maxItems: KAFKA_BATCH_MAX_ITEMS, items: body },
+              },
+            },
+          },
+          responses: {
+            "200": {
+              description: "Batch accepted; one result per record.",
+              content: { "application/json": { schema: BATCH_RESPONSE } },
             },
           },
         },
@@ -149,6 +233,25 @@ export function sharedProxyDefinition() {
             "200": {
               description: "The record was written.",
               content: { "application/json": { schema: PRODUCE_RESPONSE } },
+            },
+          },
+        },
+      },
+      // The gateway turns the array into a streamed produce and the REST Proxy's one line per
+      // record back into one array (kafka-rest-proxy, "A batch is one record per element").
+      "/topics/{topic}/batch": {
+        post: {
+          operationId: "produceBatch",
+          summary: "Produce one record per array element to a topic",
+          parameters: [{ name: "topic", in: "path", required: true, schema: { type: "string" } }],
+          requestBody: {
+            required: true,
+            content: { "application/json": { schema: { type: "array", minItems: 1, maxItems: KAFKA_BATCH_MAX_ITEMS } } },
+          },
+          responses: {
+            "200": {
+              description: "One result per record.",
+              content: { "application/json": { schema: BATCH_RESPONSE } },
             },
           },
         },

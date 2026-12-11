@@ -15,3 +15,4 @@ import Formal.RustQuota
 import Formal.RustSnapshotCache
 import Formal.RustBackendTokens
 import Formal.RustWarningSampler
+import Formal.KafkaAcl

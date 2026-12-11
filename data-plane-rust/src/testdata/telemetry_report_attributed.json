@@ -1,5 +1,5 @@
 {
-  "wireVersion": 7,
+  "wireVersion": 8,
   "instance": {
     "name": "data-plane",
     "runId": "fixture-run",

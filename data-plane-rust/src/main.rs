@@ -12,7 +12,9 @@ mod config;
 mod config_delta;
 mod edge_tls;
 mod exchange;
+mod json_reshape;
 mod json_schema;
+mod kafka_writers;
 mod key_exchange;
 mod mcp_rest;
 mod origin_pool;
@@ -90,6 +92,9 @@ type Client = HyperClient<HttpConnector, Body>;
 const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const KAFKA_RECORD: &[u8] = b"{\"value\":{\"type\":\"JSON\",\"data\":";
 const KAFKA_END: &[u8] = b"}}";
+/// The most records one batch produce carries (kafka-rest-proxy, "A batch is one record per element"),
+/// as the topic API's contract declares in `maxItems`.
+const KAFKA_BATCH_MAX: usize = 500;
 
 /// The gateway's policy headers (rate, lifecycle,
 /// CORS, deprecation) are written first and the route's `headers.response` rules after them, so a rule's `set`
@@ -1415,6 +1420,9 @@ impl Gateway {
         let claims = jwt_identity
             .as_ref()
             .filter(|_| admission.mtls.is_none() && admission.introspection.is_none());
+        // `${header.<name>}` reads the caller's headers as they arrived, and the request itself is changed and
+        // consumed long before the response's templates render, so a route that names one keeps a copy.
+        let inbound_headers = rules.reads_headers.then(|| request.headers().clone());
         let mut template_context = template::Context {
             route,
             environment: &config.environment,
@@ -1424,6 +1432,7 @@ impl Gateway {
             trace_id,
             client_ip,
             query: ingress_uri.query(),
+            headers: inbound_headers.as_ref(),
             claims: if admission.mtls.is_some() {
                 None
             } else {
@@ -1765,16 +1774,19 @@ impl Gateway {
             }
         }
         let filtered_query;
-        let inbound_query = rules.copy_query.then(|| ingress_uri.query()).flatten();
+        // The matched operation's own rewrite replaces the route's whole (api-policy-controls).
+        let rewrite = op.rewrite.as_ref().unwrap_or(&rules.rewrite);
+        let inbound_query = rewrite.copy_query.then(|| ingress_uri.query()).flatten();
         let query = if let Some(key) = &rules.subscription_key {
             filtered_query = key.upstream_query(inbound_query);
             filtered_query.as_deref()
         } else {
             inbound_query
         };
-        let rewritten_query = rules.rewrite_query.render(query, &template_context);
+        let rewritten_query = rewrite.query.render(query, &template_context);
         let query = rewritten_query.as_deref();
         let kafka_path;
+        let mut kafka_topic = None;
         let rewritten_path;
         let kafka = rules.kafka_cluster.as_deref();
         let upstream_path = if let Some(cluster) = kafka {
@@ -1805,17 +1817,18 @@ impl Gateway {
                     ),
                 );
             }
+            kafka_topic = Some(topic);
             kafka_path = format!("/v3/clusters/{cluster}/topics/{topic}/records");
             &kafka_path
-        } else if let Some(rewrite) = rules.rewrite_path.as_deref() {
-            let rendered = template::render_path(rewrite, suffix, op);
-            rewritten_path = if rules.strip_base || route.base == "/" {
+        } else if let Some(pattern) = rewrite.path.as_deref() {
+            let rendered = template::render_path(pattern, suffix, op);
+            rewritten_path = if rewrite.strip_base || route.base == "/" {
                 rendered
             } else {
                 format!("{}{}", route.base, rendered).into()
             };
             rewritten_path.as_ref()
-        } else if rules.strip_base {
+        } else if rewrite.strip_base {
             suffix
         } else {
             path
@@ -1828,6 +1841,24 @@ impl Gateway {
                 Status::BAD_REQUEST,
                 "the request body is not acceptable JSON: unexpected end of input",
             );
+        }
+        // Only a topic's writers produce to it (kafka-rest-proxy, "The shared proxy produces only for
+        // a topic's writers"): before its body is read, as an authentication unit runs before validation.
+        if let (Some(topic), Some(writers)) = (kafka_topic, &rules.kafka_writers)
+            && let Err((status, detail)) = writers
+                .authorize(
+                    topic,
+                    request.headers(),
+                    &self.cert_headers,
+                    certificate_trusted,
+                    &self.identity,
+                    &self.client,
+                )
+                .await
+        {
+            // Not a writer is the credential failing, as an `auth.mtls` or `auth.jwt` refusal is.
+            observed.outcome("bad-credential");
+            return errors.detail(status, &detail);
         }
         let cache = operation
             .cache
@@ -2122,8 +2153,31 @@ impl Gateway {
                 observation.submit(body.clone());
             }
             if kafka.is_some() {
-                let Some(length) = body.len().checked_add(KAFKA_RECORD.len() + KAFKA_END.len())
-                else {
+                // One record, or — on a batch operation — one per element of the array, in order, as
+                // the REST Proxy's streamed produce takes them: records one after another in one body.
+                let elements: Vec<&serde_json::value::RawValue> = if op.kafka_batch {
+                    match serde_json::from_slice::<Vec<&serde_json::value::RawValue>>(&body) {
+                        Ok(items) if (1..=KAFKA_BATCH_MAX).contains(&items.len()) => items,
+                        _ => {
+                            return errors.problem(
+                                Status::BAD_REQUEST,
+                                &format!(
+                                    "a batch is a JSON array of 1 to {KAFKA_BATCH_MAX} records"
+                                ),
+                            );
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+                let envelope = KAFKA_RECORD.len() + KAFKA_END.len() + 1;
+                let Some(length) = (if op.kafka_batch {
+                    elements.iter().try_fold(0usize, |sum, item| {
+                        sum.checked_add(item.get().len())?.checked_add(envelope)
+                    })
+                } else {
+                    body.len().checked_add(envelope - 1)
+                }) else {
                     return errors.problem(Status::PAYLOAD_TOO_LARGE, "Kafka record is too large");
                 };
                 let Some(charge) = self.bytes.try_charge(length, budget) else {
@@ -2131,9 +2185,19 @@ impl Gateway {
                     return body_budget_shed(&errors, observed);
                 };
                 let mut record = BytesMut::with_capacity(length);
-                record.extend_from_slice(KAFKA_RECORD);
-                record.extend_from_slice(&body);
-                record.extend_from_slice(KAFKA_END);
+                if op.kafka_batch {
+                    for item in &elements {
+                        record.extend_from_slice(KAFKA_RECORD);
+                        record.extend_from_slice(item.get().as_bytes());
+                        record.extend_from_slice(KAFKA_END);
+                        record.extend_from_slice(b"\n");
+                    }
+                } else {
+                    record.extend_from_slice(KAFKA_RECORD);
+                    record.extend_from_slice(&body);
+                    record.extend_from_slice(KAFKA_END);
+                }
+                drop(elements);
                 body = Bytes::from_owner(ChargedBytes {
                     bytes: record.freeze(),
                     _charge: charge,
@@ -2280,6 +2344,7 @@ impl Gateway {
             && !(cacheable_here
                 || operation.response.is_some()
                 || rules.transform.is_some()
+                || rules.reshape.is_some()
                 || rules.rpc.is_some()
                 || rules.streams.is_some_and(|streams| streams.sse)
                 || observed.capturing());
@@ -2476,9 +2541,20 @@ impl Gateway {
             if let Some(id) = &mcp_id {
                 response = self.mcp_result(response, id, rules.cap, budget).await?;
             }
+            if kafka.is_some() && op.kafka_batch {
+                response = self
+                    .kafka_batch_response(response, rules.cap, budget)
+                    .await?;
+            }
             if let Some(transform) = rules.transform {
                 response = self
                     .transform_response(response, transform, rules.cap, budget)
+                    .await?;
+            }
+            // After soap-to-json, so a SOAP answer is reshaped as the JSON its caller receives.
+            if let Some(reshape) = &rules.reshape {
+                response = self
+                    .reshape_response(response, reshape.clone(), rules.cap, budget)
                     .await?;
             }
             if let Some((rule, key)) = cache {
@@ -3134,6 +3210,161 @@ impl Gateway {
                 .headers
                 .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
             parts.headers.remove(header::CONTENT_ENCODING);
+        }
+        Ok(Response::from_parts(parts, full(bytes)))
+    }
+
+    /// `transform.reshape` (json_reshape.rs): a JSON answer whose status the unit names is read whole,
+    /// edited and sent with its new length. Anything else — another media type, a body over the cap or
+    /// the budget, one that is not JSON, or one whose `select` names nothing — goes as it was read,
+    /// decoded when it had to be decoded to be read, as `transform_response` sends a body it cannot convert.
+    /// A streamed produce answers one JSON object per record, a line each; the batch's caller gets
+    /// them as one JSON array, in record order (kafka-rest-proxy, "A batch is one record per
+    /// element"). Each element keeps its own `error_code`, so a 200 can carry a record that failed.
+    /// Anything else — a refusal of the whole request, an encoded body, one too large to hold — is
+    /// passed on as the REST Proxy sent it.
+    async fn kafka_batch_response(
+        &self,
+        response: Response<Body>,
+        cap: usize,
+        budget: usize,
+    ) -> Result<Response<Body>, Failure> {
+        if response.status() != Status::OK
+            || response.body().is_end_stream()
+            || encoding(response.headers()) != Some(ContentEncoding::Identity)
+        {
+            return Ok(response);
+        }
+        let (mut parts, original) = match self.inspect_response(response, cap, budget).await? {
+            Inspection::Complete(parts, bytes) => (parts, bytes),
+            Inspection::Passthrough(response) => {
+                self.warning.dropped.fetch_add(1, Relaxed);
+                return Ok(response);
+            }
+        };
+        let lines: Vec<&[u8]> = original
+            .split(|byte| *byte == b'\n')
+            .map(<[u8]>::trim_ascii)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if lines
+            .iter()
+            .any(|line| serde_json::from_slice::<serde::de::IgnoredAny>(line).is_err())
+        {
+            return Ok(Response::from_parts(parts, full(original)));
+        }
+        let length = lines.iter().map(|line| line.len() + 1).sum::<usize>() + 1;
+        let Some(charge) = self.bytes.try_charge(length, budget) else {
+            return Ok(Response::from_parts(parts, full(original)));
+        };
+        let mut array = BytesMut::with_capacity(length);
+        array.extend_from_slice(b"[");
+        for (index, line) in lines.iter().enumerate() {
+            if index > 0 {
+                array.extend_from_slice(b",");
+            }
+            array.extend_from_slice(line);
+        }
+        array.extend_from_slice(b"]");
+        drop(lines);
+        let bytes = Bytes::from_owner(ChargedBytes {
+            bytes: array.freeze(),
+            _charge: charge,
+        });
+        parts.headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        parts
+            .headers
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+        for name in ["etag", "content-md5", "content-digest"] {
+            parts.headers.remove(name);
+        }
+        Ok(Response::from_parts(parts, full(bytes)))
+    }
+
+    async fn reshape_response(
+        &self,
+        response: Response<Body>,
+        reshape: Arc<json_reshape::Reshape>,
+        cap: usize,
+        budget: usize,
+    ) -> Result<Response<Body>, Failure> {
+        if !reshape.applies(response.status())
+            || !matches_media(
+                response.headers(),
+                &["application/json", "application/*+json"],
+            )
+            || response.body().is_end_stream()
+        {
+            return Ok(response);
+        }
+        let Some(coding) = encoding(response.headers()) else {
+            return Ok(response);
+        };
+        let (mut parts, original) = match self.inspect_response(response, cap, budget).await? {
+            Inspection::Complete(parts, bytes) => (parts, bytes),
+            Inspection::Passthrough(response) => {
+                self.warning.dropped.fetch_add(1, Relaxed);
+                return Ok(response);
+            }
+        };
+        let pool = self.bytes.clone();
+        let coded = coding != ContentEncoding::Identity;
+        // (bytes, reshaped, decoded), as in `transform_response`.
+        let (bytes, reshaped, decoded_body) = tokio::task::spawn_blocking(move || {
+            let decoded = if coding == ContentEncoding::Identity {
+                original.clone()
+            } else {
+                let Some(charge) = pool.try_charge(cap, budget) else {
+                    return (original, false, false);
+                };
+                let Some(_scratch) = pool.try_charge(coding.scratch(), budget) else {
+                    return (original, false, false);
+                };
+                let Ok(bytes) = coding.decompress(&original, cap) else {
+                    return (original, false, false);
+                };
+                Bytes::from_owner(ChargedBytes {
+                    bytes,
+                    _charge: charge,
+                })
+            };
+            // A parsed document is several times its text; the same reserve the SOAP conversion takes.
+            let Some(charge) = pool.try_charge(decoded.len().saturating_mul(8), budget) else {
+                return (decoded, false, coded);
+            };
+            let Some(edited) = serde_json::from_slice::<serde_json::Value>(&decoded)
+                .ok()
+                .and_then(|value| reshape.apply(value))
+                .and_then(|value| serde_json::to_vec(&value).ok())
+                .filter(|bytes| bytes.len() <= cap)
+            else {
+                return (decoded, false, coded);
+            };
+            (
+                Bytes::from_owner(ChargedBytes {
+                    bytes: edited.into(),
+                    _charge: charge,
+                }),
+                true,
+                coded,
+            )
+        })
+        .await
+        .map_err(|_| Failure::Body)?;
+        if reshaped || decoded_body {
+            parts
+                .headers
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+            parts.headers.remove(header::CONTENT_ENCODING);
+        }
+        if reshaped {
+            // The backend's validators described the body it sent, not this one.
+            for name in ["etag", "content-md5", "content-digest"] {
+                parts.headers.remove(name);
+            }
         }
         Ok(Response::from_parts(parts, full(bytes)))
     }

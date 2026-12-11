@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { Session } from "../App";
-import { api } from "../api";
+import { ApiError, api } from "../api";
 import { EmptyState, Field, Link, Notice, Panel, Segmented, StatusChip, envLabel, useAction, useAsync } from "../components";
 import { formatDateTime } from "../lib/datetime";
 import {
@@ -17,13 +17,16 @@ import { PLAYGROUND_MAX_HEADERS, PLAYGROUND_MAX_MESSAGES, PLAYGROUND_MAX_VALUE }
 import * as I from "./icons";
 
 /**
- * The Kafka playground (kafka-playground): one read or one write against the simulated broker, as
- * one of this application's own grants on the topic.
+ * The Kafka playground (kafka-playground): one read or one write, as one of this application's own
+ * grants on the topic — against the stage's real broker over the Kafka protocol where the stage
+ * has one, against the simulated broker elsewhere.
  *
- * The grant is who is asking. It is chosen on the left, and the credential the broker would check
- * for it is chosen on the right — an mTLS grant is tried with one of the application's certificates
- * whose subject *is* that grant's DN, and an OAuth grant by its client id. A test that could read as
- * anybody would say nothing about whether the consumer it stands for can.
+ * The grant is who is asking. It is chosen on the left, and the credential the broker checks for it
+ * is chosen on the right — an mTLS grant is tried with one of the application's certificates whose
+ * subject *is* that grant's DN, and an OAuth grant with its client id and secret, exchanged at the
+ * stage's identity provider. The secret lives in this component's state only: never in the history,
+ * never in storage. A test that could read as anybody would say nothing about whether the consumer
+ * it stands for can.
  *
  * Reads are group-less on purpose: joining the grant's consumer group from here would move the
  * offsets of the real client reading through it.
@@ -43,8 +46,22 @@ interface KafkaRecord {
   key: string | null;
   headers: Array<{ key: string; value: string }>;
   value: string;
-  timestamp: string;
+  /** base64 when the bytes are not UTF-8 — an Avro or Protobuf value with its schema-id frame. */
+  valueEncoding?: "utf8" | "base64";
+  /** The value is longer than the preview the control plane returns. */
+  valueTruncated?: boolean;
+  timestamp: string | null;
 }
+
+/** The pill in front of a failure: the stage the control plane attributed it to. */
+const STAGE_LABEL: Record<string, string> = {
+  tls: "TLS",
+  auth: "AUTH",
+  authorization: "ACL",
+  timeout: "TIMEOUT",
+  network: "NETWORK",
+  unknown: "KAFKA",
+};
 
 type Position = "latest" | "earliest" | "offset" | "timestamp";
 
@@ -66,6 +83,18 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
   const matching = grant?.authType === "mtls" && grant.principal ? certificatesFor(certificates.data?.items ?? [], s.application, grant.principal) : [];
   const [certificateId, setCertificateId] = useState("");
   const chosenCertificate = matching.find((c) => c.id === certificateId) ?? matching[0] ?? null;
+  // OAuth against a real broker: whether this stage has an identity provider to exchange the
+  // client's credentials at, and the secret itself — for this page only.
+  const real = topic.simulated === false;
+  const connection = useAsync(
+    () =>
+      real && mine.some((g) => g.authType === "oauth")
+        ? api.get<{ oauthTesting?: boolean }>(`/api/kafka/connection?environment=${encodeURIComponent(topic.environment)}`)
+        : Promise.resolve({ oauthTesting: true }),
+    [topic.environment, real],
+  );
+  const oauthOff = real && connection.data?.oauthTesting === false;
+  const [clientSecret, setClientSecret] = useState("");
 
   const [partition, setPartition] = useState("");
   const [position, setPosition] = useState<Position>("latest");
@@ -96,7 +125,11 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
     ? "Choose one of your active grants on the left."
     : grant.authType === "mtls" && !chosenCertificate
       ? "An mTLS grant is tested with a certificate whose subject is its principal."
-      : operation === "write" && value.length > PLAYGROUND_MAX_VALUE
+      : grant.authType === "oauth" && oauthOff
+        ? `OAuth testing isn't enabled for ${envLabel(topic.environment)} yet.`
+        : grant.authType === "oauth" && real && !clientSecret
+          ? "The OAuth client's secret."
+          : operation === "write" && value.length > PLAYGROUND_MAX_VALUE
         ? `The value is over ${PLAYGROUND_MAX_VALUE} characters.`
         : operation === "write" && lastStage && !prodConfirmed
           ? `Confirm the write to ${envLabel(topic.environment)} below.`
@@ -151,6 +184,8 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
             accessId: grant.id,
             action: entry.action,
             certificateId: grant.authType === "mtls" ? chosenCertificate?.id : undefined,
+            // Sent with this request and kept nowhere else: not in `entry`, not in storage.
+            ...(grant.authType === "oauth" && real ? { clientId: grant.principal, clientSecret } : {}),
             ...request,
           },
         );
@@ -161,7 +196,11 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
           : `${response.items?.length ?? 0} message${response.items?.length === 1 ? "" : "s"}`;
         if (operation === "write") setProdConfirmed(false);
       } catch (error) {
-        entry.summary = error instanceof Error ? error.message : String(error);
+        const stage = error instanceof ApiError ? error.problem.stage : undefined;
+        entry.summary =
+          error instanceof ApiError && error.status === 429
+            ? "Too many playground requests in flight right now — try again in a moment."
+            : `${typeof stage === "string" ? `[${STAGE_LABEL[stage] ?? STAGE_LABEL.unknown}] ` : ""}${error instanceof Error ? error.message : String(error)}`;
         throw error;
       } finally {
         setHistory(appendHistory(localStorage, storageKey, entry));
@@ -231,11 +270,23 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
                   </Field>
                 )}
               </>
-            ) : grant.authType === "oauth" ? (
+            ) : grant.authType === "oauth" && !real ? (
               <p className="muted">
-                OAuth client <span className="mono">{grant.principal}</span>. The simulated broker checks the grant by client id; no secret is
-                sent from here.
+                OAuth client <span className="mono">{grant.principal}</span>. The simulated broker checks the grant by client id; no
+                secret is asked for.
               </p>
+            ) : grant.authType === "oauth" && oauthOff ? (
+              <Notice kind="info">OAuth testing isn't enabled for this environment yet.</Notice>
+            ) : grant.authType === "oauth" ? (
+              <>
+                <Notice kind="error">{connection.error}</Notice>
+                <Field label="Client id" hint="The grant's principal: the broker checks the token's subject against it.">
+                  <input className="mono" value={grant.principal ?? ""} readOnly />
+                </Field>
+                <Field label="Client secret" hint="Exchanged at the identity provider for a token. Kept on this page only, never in the history.">
+                  <input type="password" autoComplete="off" value={clientSecret} onChange={(e) => setClientSecret(e.target.value)} />
+                </Field>
+              </>
             ) : (
               <p className="muted">Granted before principals existed: nothing is checked but the grant itself.</p>
             )}
@@ -346,7 +397,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
               <button type="button" className="btn primary" disabled={w.busy || Boolean(problem)} onClick={send}>
                 {operation === "read" ? <><I.Download /> Read</> : <><I.Upload /> {lastStage ? `Write to ${envLabel(topic.environment)}` : "Write"}</>}
               </button>
-              <span className="muted small">Simulated broker.</span>
+              <span className="muted small">{real ? `${envLabel(topic.environment)}'s broker, over the Kafka protocol as this grant's principal.` : "Simulated broker."}</span>
             </div>
           </Panel>
           <Panel title="Result">
@@ -433,9 +484,10 @@ function PlaygroundResult({ entry }: { entry: HistoryEntry }) {
                 <td className="num">{record.partition}</td>
                 <td className="num">{record.offset}</td>
                 <td className="mono small">{record.key ?? "—"}</td>
-                <td>{formatDateTime(record.timestamp)}</td>
+                <td>{record.timestamp ? formatDateTime(record.timestamp) : "—"}</td>
                 <td className="mono small kafka-record-value">
-                  {record.value}
+                  {record.valueEncoding === "base64" && <span className="chip neutral">base64</span>} {record.value}
+                  {record.valueTruncated && <span className="muted small"> … first 64 KiB only</span>}
                   {record.headers.length > 0 && (
                     <span className="muted small"> · {record.headers.map((h) => `${h.key}=${h.value}`).join(", ")}</span>
                   )}

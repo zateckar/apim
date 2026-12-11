@@ -292,14 +292,15 @@ fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
-/// An ES256 signer, and the JWKS that publishes its public half under a key id.
-struct Signer {
+/// An ES256 signer, and the JWKS that publishes its public half under a key id. Shared with the Kafka
+/// tests, whose shared proxy checks a writer's token the same way.
+pub(super) struct Signer {
     key: EcdsaKeyPair,
     random: SystemRandom,
 }
 
 impl Signer {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let random = SystemRandom::new();
         let pkcs8 =
             EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &random).unwrap();
@@ -309,7 +310,7 @@ impl Signer {
         Self { key, random }
     }
 
-    fn jwks(&self, kid: &str) -> String {
+    pub(super) fn jwks(&self, kid: &str) -> String {
         let point = self.key.public_key().as_ref();
         json!({"keys": [{"kid": kid, "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig",
             "x": URL_SAFE_NO_PAD.encode(&point[1..33]), "y": URL_SAFE_NO_PAD.encode(&point[33..])}]})
@@ -317,7 +318,7 @@ impl Signer {
     }
 
     /// A compact JWT. `alg: none` carries no signature, as the attack it tests does.
-    fn token(&self, kid: &str, alg: &str, claims: Value) -> String {
+    pub(super) fn token(&self, kid: &str, alg: &str, claims: Value) -> String {
         let protected = json!({"alg": alg, "kid": kid, "typ": "JWT"}).to_string();
         let input = format!(
             "{}.{}",

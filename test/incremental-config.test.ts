@@ -390,7 +390,7 @@ function rustFixture() {
     return JSON.parse(canonicalJson({ ...body, digest, generatedAt })) as GatewayConfig;
   };
   const baseBody = {
-    configVersion: 7,
+    configVersion: 8,
     environment: "dev",
     limits: { xml: { maxDepth: 64 } },
     settings: { maxBodyBytes: 1048576 },

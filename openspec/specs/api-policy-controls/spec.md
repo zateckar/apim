@@ -191,7 +191,7 @@ and the raw-document editor beside the cards has no locks at all.
 
 - GIVEN a per-operation key
 - WHEN it is validated
-- THEN its unit SHALL be one of `validate`, `rateLimit`, `quota`, `timeoutMs`, `cache`
+- THEN its unit SHALL be one of `validate`, `rewrite`, `rateLimit`, `quota`, `timeoutMs`, `cache`
 - AND the named operation SHALL exist in the resource's current operation index
 
 ### Requirement: Turning a policy off is not deleting it
@@ -258,22 +258,29 @@ has never served.
 Proxy. Per-topic APIs call that one route at `POST <base path>/topics/<topic>` with a JSON body,
 and the gateway — not every caller — speaks the proxy's v3 produce contract: `POST
 /v3/clusters/<clusterId>/topics/<topic>/records` with the record envelope
-`{"value":{"type":"JSON","data":…}}`. Its value is `{ clusterId }` and nothing else: the path, the
-method and the envelope are the proxy's contract rather than choices, the topic comes from the
-called path, and no URL is written into the unit. It applies to `rest` APIs only, and it is neither
-globally attachable nor overridable per operation.
+`{"value":{"type":"JSON","data":…}}`. Its value is `{ clusterId }`, and the stage's OAuth issuer
+for topics whose writers authenticate with OAuth (`oauth: { issuerRef, audience?, principalClaim? }`):
+the path, the method and the envelope are the proxy's contract rather than choices, the topic comes
+from the called path, and no URL is written into the unit. It applies to `rest` APIs only, and it is
+neither globally attachable nor overridable per operation. On the shared Kafka proxy's route the
+configuration build adds the topics' writers (`writers`, kafka-rest-proxy, "The shared proxy
+produces only for a topic's writers"), which nobody writes.
 
 #### Scenario: The unit is validated
 
 - GIVEN a `kafkaProduce` value
 - WHEN it is validated
 - THEN `clusterId` SHALL be required, 1–255 characters of letters, digits, `.`, `_` and `-`
-- AND any other field SHALL be refused, as in every unit
+- AND `oauth`, when present, SHALL name an issuer reference (an administrator's, as `auth.jwt`'s),
+  with an optional list of audiences and an optional principal claim name
+- AND any other field SHALL be refused, as in every unit — `writers` included, which only the
+  configuration build writes
 - AND on an API whose kind is not `rest` the document SHALL be refused, naming the unit and the kind
 
 #### Scenario: It is attached beside `rewrite` or `transform`
 
-- GIVEN a document carrying `kafkaProduce` and `rewrite`, or `kafkaProduce` and `transform`
+- GIVEN a document carrying `kafkaProduce` and `rewrite`, `kafkaProduce` and an operation's own
+  `operations["<id>"].rewrite`, or `kafkaProduce` and `transform`
 - WHEN it is validated
 - THEN it SHALL be refused, with a sentence saying that `kafkaProduce` owns the upstream path and body
 - AND the reason SHALL be that two units writing the same upstream request cannot both apply, and
@@ -625,10 +632,10 @@ never serves a hit.
 
 ### Requirement: Accept a transform that changes nothing
 
-A `transform` unit whose `request` and `response` are each absent or `none` SHALL be accepted on every
-kind of API, and changes nothing: `{}` and `{"response":"none"}` are as valid as the explicit form. The
-gateway reads only the response side, and only `soap-to-json` does anything, so a no-op value never
-reaches it as a transform. `soap-to-json` on the response SHALL be accepted only on a `soap` API, and
+A `transform` unit whose `request` and `response` are each absent or `none`, and which carries no
+`reshape`, SHALL be accepted on every kind of API, and changes nothing: `{}` and `{"response":"none"}`
+are as valid as the explicit form. The gateway reads only the response side, and only `soap-to-json`
+and `reshape` do anything, so a no-op value never reaches it as a transform. `soap-to-json` on the response SHALL be accepted only on a `soap` API, and
 any request-side value other than `none` SHALL be refused.
 
 #### Scenario: A transform with no effect is published
@@ -637,6 +644,98 @@ any request-side value other than `none` SHALL be refused.
 - WHEN the document is validated
 - THEN it SHALL be accepted
 - AND the gateway SHALL serve the route with no transform
+
+### Requirement: Carry a migrated policy without code
+
+The predecessor estate wrote policy as code over the request and response. What that code did in the
+estate brought across is a short list, and each item SHALL have a declarative form in the closed
+vocabulary rather than an expression language: a value read from a caller's header, a subscription
+key sent as `Authorization: Bearer <key>`, an operation that calls its own backend path and query,
+and a JSON answer cut down and stamped (the next requirement). A path parameter checked against a
+pattern is not one of them: the OpenAPI `pattern` on the parameter is already enforced by request
+validation, and answers 400 where the predecessor's code threw and answered 500.
+
+#### Scenario: A policy value reads a caller's header
+
+- GIVEN a policy string that renders templates — a `rewrite` query value, a `headers.request` or
+  `headers.response` rule — containing `${header.<name>}`
+- WHEN a request arrives
+- THEN it SHALL render as the caller's header as it arrived, a repeated header's values joined with
+  `", "`, and an absent header as the empty string
+- AND `<name>` SHALL be an HTTP token, matched case-insensitively, or the document SHALL be refused
+- AND a name in `FRAMING_HEADERS` (`content-length`, `content-encoding`, `connection`, `host` and
+  the rest) SHALL be refused, because no policy may name a framing header and reading one is no
+  different from writing it
+- AND a name that is the credential an authentication unit consumes and strips (the subscription
+  key's header, `Authorization` under `auth.basic`, `auth.jwt` or introspection) SHALL be refused
+  with a sentence pointing at `forwardCredentials`, because copying a stripped credential to the
+  backend under another name undoes the strip; with `forwardCredentials` it SHALL be accepted
+- AND a gateway SHALL refuse the route the same way at activation, and copy the caller's headers
+  only on a route whose policy names one
+
+#### Scenario: The subscription key is a Bearer token
+
+- GIVEN `auth.subscriptionKey` with `in: "header"`, `name: "Authorization"` and `scheme: "Bearer"`
+- WHEN a request carries `Authorization: Bearer <key>`, the scheme in any case
+- THEN the key SHALL be what follows the scheme, and SHALL be checked as any subscription key is
+- AND a header without the scheme, under another scheme, or with nothing after it SHALL be no key
+  at all, and the 401 SHALL say the key goes in the header as `"Bearer <key>"`
+- AND `scheme` SHALL be refused on a query-parameter key and SHALL accept no value but `Bearer`
+- AND a document SHALL be refused when the subscription key and `auth.basic`, `auth.jwt` on
+  `Authorization`, or introspection would all read `Authorization`
+- AND `cache` beside it SHALL be warned about, because every accepted request carries the header
+- AND the playground, the subscription's example and the marketplace listing SHALL show the header
+  as `Bearer <key>`
+
+#### Scenario: An operation calls its own backend path
+
+- GIVEN a route `rewrite` and an `operations["token"].rewrite` with its own `path`,
+  `copyUnmatchedParams: false` and `query.set` built from `${header.<name>}`
+- WHEN a request matches `token`
+- THEN the operation's `rewrite` SHALL replace the route's whole, not merge into it, so a field the
+  operation omits takes the unit's default rather than the route's value
+- AND an operation without its own SHALL keep the route's
+- AND a per-operation `rewrite` beside `kafkaProduce` SHALL be refused, as the route's is
+
+### Requirement: Reshape a JSON response
+
+`transform.reshape` edits a JSON answer by JSON Pointer (RFC 6901), in place of the predecessor's
+code that picked one element out of an envelope, stamped constants into it, shortened a field and
+renamed another. It is `{ onStatus?, select?, remove?, rename?, set?, truncate? }`, and its edits
+SHALL run in that fixed order — `select`, `remove`, `rename`, `set`, `truncate` — every pointer after
+`select` relative to what `select` chose. On a `soap` API it SHALL run after `soap-to-json`, so a
+converted body can be reshaped.
+
+#### Scenario: A vehicle lookup is cut down
+
+- GIVEN `{"select":"/data/0","set":{"/brandId":"C"},"truncate":{"/country":2},"rename":{"/motorNumber":"motorNr"}}`
+- WHEN a 2xx JSON answer `{"data":[{"vin":"TMB1","country":"CZE","motorNumber":"M-1"}, …]}` returns
+- THEN the caller SHALL receive `{"vin":"TMB1","country":"CZ","motorNr":"M-1","brandId":"C"}`
+- AND `truncate` SHALL count characters, not bytes
+- AND the response's `Content-Length` SHALL be the new body's, and `Content-Encoding`, `ETag`,
+  `Content-MD5` and `Content-Digest` SHALL be dropped, because they described the backend's body
+
+#### Scenario: A reshape does not apply
+
+- GIVEN a route with a reshape
+- WHEN the status is not in `onStatus` (every 2xx when `onStatus` is absent), the body is not JSON,
+  the body exceeds the inspection budget, or `select` names nothing
+- THEN the answer SHALL go as it was read, and the gateway SHALL NOT answer a failure
+- AND an edit whose target is absent SHALL change nothing
+- AND the reason for the 2xx default SHALL be that an error body is the backend's account of a
+  failure, not the contract being reshaped
+
+#### Scenario: A reshape that cannot work is written
+
+- GIVEN a reshape with neither `select` nor an edit, a pointer that is not empty and does not start
+  with `/`, an edit naming the root, an empty new name, an `onStatus` outside 100–599, a truncation
+  outside 0–1000000, or more than 64 edits
+- WHEN the document is validated, or a gateway activates it
+- THEN it SHALL be refused
+- AND a reshape on a route that streams (`passthrough.websocket` or `passthrough.sse`) SHALL be
+  refused, because a streamed answer is never read whole
+- AND a reshape on a kind other than `rest` or `soap` SHALL be refused, because an RPC answer is the
+  protocol's own envelope
 
 ### Requirement: The validate vocabulary holds only keys a gateway applies
 

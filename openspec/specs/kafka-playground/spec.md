@@ -4,7 +4,9 @@
 
 Define the Kafka playground: one read or one write against a topic, from inside the portal, as one
 of the application's own grants on it and with the credential the broker would check for that
-grant. The broker is simulated in this phase, and every response says so.
+grant. In a stage with a real broker (`kafka-workspace`, "The broker is real where a stage names
+one") the control plane speaks the Kafka protocol to it itself, as that grant's principal; elsewhere
+the broker is simulated. Every response says which.
 
 ## Requirements
 
@@ -47,7 +49,49 @@ grant. The broker is simulated in this phase, and every response says so.
 
 - GIVEN a grant whose authentication is `oauth`
 - WHEN the playground is used
-- THEN the simulated broker SHALL check the grant by client id, and the portal SHALL ask for no secret
+- THEN against a simulated broker the portal SHALL check the grant by client id and SHALL ask for no
+  secret
+- AND against a real broker the request SHALL carry `clientId`, which SHALL be the grant's principal
+  (`409` otherwise), and `clientSecret` (`400` without one); the control plane SHALL exchange them for
+  a token at the stage's identity provider (`KAFKA_OAUTH_TOKEN_URL_<ENV>`, client credentials) and
+  SHALL keep neither the secret nor the token past the request — not in the audit, not in a log
+- AND the portal SHALL hold the secret in the page's state only, masked, never in the history or in
+  browser storage
+
+#### Scenario: OAuth testing is per stage
+
+- GIVEN a stage with a real broker and no `KAFKA_OAUTH_TOKEN_URL_<ENV>`
+- WHEN an OAuth grant is used there
+- THEN it SHALL be refused with `409` and `code: "oauth_disabled"`, before any connection
+- AND `GET /api/kafka/connection` SHALL say so (`oauthTesting: false`), and the tab SHALL say that
+  OAuth testing isn't enabled for this environment yet rather than ask for a secret
+
+#### Scenario: Whose identity reaches a real broker
+
+- GIVEN a stage with a real broker
+- WHEN the playground reads or writes there, after every check above
+- THEN the control plane SHALL connect to the stage's bootstrap host (`KAFKA_BOOTSTRAP_<ENV>`) as the
+  grant's own principal: over TLS presenting the chosen certificate and its private key on the mTLS
+  listener (`KAFKA_MTLS_PORT`), or with SASL OAUTHBEARER and the client's token on the OAuth listener
+  (`KAFKA_OAUTH_PORT`), trusting the stage's trust anchors
+- AND the private key SHALL be decrypted for that request only and never cached
+- AND the reason SHALL be that the broker's own ACLs then decide, so a refusal here is the refusal the
+  consumer would get; a super user's success would say nothing about the grant
+- AND no bootstrap host SHALL be refused with `409` naming the variable
+
+#### Scenario: A real broker refuses or fails
+
+- GIVEN a stage with a real broker
+- WHEN a read or a write fails there
+- THEN it SHALL be answered with `502`, `code: "kafka_error"` and the `stage` it failed at — `tls`,
+  `auth`, `authorization`, `timeout`, `network` or `unknown` — attributed by what the failure says, so
+  a refused connection on a TLS port is `network`, not `tls`
+- AND the tab SHALL show that stage beside the message
+- AND every connection, lookup and fetch of one request SHALL share one deadline (`KAFKA_TIMEOUT_MS`,
+  default 10000), and a read SHALL answer with what it assembled when the deadline passes
+- AND at most four playground requests SHALL talk to brokers at once across the control plane; past
+  that the request SHALL be refused at once with `429` and `code: "too_many_requests"`, taken only
+  after every check above so a refused request never holds a place
 
 ### Requirement: Write one record, bounded
 
@@ -64,9 +108,19 @@ grant. The broker is simulated in this phase, and every response says so.
 - AND the portal SHALL ask for an explicit confirmation before a write to Kafka's last stage, PROD,
   where real consumers read
 
+#### Scenario: A record is written to a real broker
+
+- GIVEN a stage with a real broker
+- WHEN a record is written
+- THEN it SHALL be produced as one uncompressed record batch (magic 2) with `acks=all` to the
+  partition's leader, the key's partition chosen as Kafka's Java producer chooses it (murmur2), so a
+  key's records land where a real producer's would
+- AND the response SHALL carry the partition and offset the broker answered with, the time it took,
+  and `simulated: false`
+
 #### Scenario: The topic's stored records accumulate
 
-- GIVEN repeated writes
+- GIVEN repeated writes to a simulated broker
 - WHEN a record is written
 - THEN only the newest 100 records per topic SHALL be retained
 - AND the reason SHALL be that this is a console's scratch buffer, not a broker
@@ -79,11 +133,27 @@ grant. The broker is simulated in this phase, and every response says so.
 - WHEN it runs
 - THEN it SHALL read one partition or all of them, from a position — the latest N (default 20), the
   earliest, an offset of one partition, or a time — returning at most the maximum asked for and never
-  more than 100, each record with its partition, offset, key, headers, value and timestamp
+  more than the server's cap (`KAFKA_PLAYGROUND_MAX_MESSAGES`, default 100, at most 500), each record
+  with its partition, offset, key, headers, value and timestamp
 - AND an offset without a partition SHALL be refused with `400`, because an offset is one partition's
 - AND there SHALL be no consumer group joined and no cursor moved; the response and the portal SHALL
   name the grant's consumer group as not used by the test
 - AND the reason SHALL be that a console read must not be able to disturb a real consumer's position
+
+#### Scenario: Records are read from a real broker
+
+- GIVEN a stage with a real broker
+- WHEN a read runs
+- THEN it SHALL look up each partition's leader and watermarks, resolve the position — a time through
+  the broker's offsets-for-times — and fetch from the leaders directly, joining no consumer group and
+  committing nothing
+- AND it SHALL read records compressed with gzip, snappy, lz4 or zstd, skip transaction markers, and
+  refuse a batch that fails its CRC rather than show it
+- AND the latest N SHALL be the newest N across the partitions read, newest first, approximate across
+  several partitions
+- AND a value SHALL be shown as text when it is text, and as base64 — saying so — when it starts with
+  the schema registry's magic byte or holds a NUL; only its first 64 KiB SHALL be returned, with
+  `valueTruncated` saying when there was more
 
 #### Scenario: An unknown action is requested
 
@@ -102,18 +172,19 @@ grant. The broker is simulated in this phase, and every response says so.
 - AND an entry SHALL hold what was asked and what came back, naming a certificate by its name and
   never holding credential material
 
-### Requirement: Say that every result is simulated
+### Requirement: Say whether every result is simulated
 
 #### Scenario: Any playground response is returned
 
 - GIVEN a read or a write
 - WHEN it answers
-- THEN the response SHALL be marked simulated
-- AND the tab SHALL say so, in words, beside the request
+- THEN the response SHALL carry `simulated`, `false` only in a stage with a real broker
+- AND the tab SHALL say which, in words, beside the request: a simulated broker, or the stage's
+  broker as the grant's principal
 
 #### Scenario: A playground action is audited
 
 - GIVEN a read or a write
 - WHEN it completes
 - THEN one audit row SHALL record the action, the topic, the application and the grant
-- AND the detail SHALL record that it was simulated
+- AND the detail SHALL record whether it was simulated, and for a failure the stage it failed at

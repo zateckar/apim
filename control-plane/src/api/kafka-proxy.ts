@@ -13,6 +13,7 @@ import {
 } from "../router.ts";
 import { getResource } from "./common.ts";
 import { can } from "../auth.ts";
+import type { KafkaProduceUnit } from "../../../shared/policy.ts";
 import {
   configureResource,
   currentSnapshot,
@@ -36,6 +37,7 @@ import {
   KAFKA_PROXY_ROLE,
   PLATFORM_APPLICATION_ID,
   sharedProxyDefinition,
+  topicApiBasePath,
   topicApiBlockers,
   topicApiDefinition,
   topicApiName,
@@ -57,6 +59,9 @@ interface SharedInput {
   environment?: string;
   backendUrl?: string;
   clusterId?: string;
+  certificateId?: string | null;
+  /** The stage's identity provider, where a topic's OAuth writers' tokens are checked; empty for none. */
+  oauthIssuerRef?: string | null;
 }
 
 /**
@@ -92,7 +97,7 @@ export function registerKafkaProxyRoutes(router: Router) {
             .get(shared.id, environment)
         : null;
       const pool = (snapshot?.backend as { pool?: Array<{ url: string }> } | undefined)?.pool ?? [];
-      const produce = snapshot?.policy?.kafkaProduce as { clusterId?: string } | undefined;
+      const produce = snapshot?.policy?.kafkaProduce as KafkaProduceUnit | undefined;
       return {
         environment,
         published: Boolean(snapshot),
@@ -100,7 +105,12 @@ export function registerKafkaProxyRoutes(router: Router) {
         operation: operation ?? null,
         keyReady: platformKafkaKey(db, ctx.app.kek, environment) !== null,
         ...(user.isAdmin
-          ? { backendUrl: pool[0]?.url ?? null, clusterId: produce?.clusterId ?? null }
+          ? {
+              backendUrl: pool[0]?.url ?? null,
+              clusterId: produce?.clusterId ?? null,
+              certificateId: (snapshot?.backend as { clientCertRef?: string } | undefined)?.clientCertRef ?? null,
+              oauthIssuerRef: produce?.oauth?.issuerRef ?? null,
+            }
           : {}),
       };
     });
@@ -126,14 +136,23 @@ export function registerKafkaProxyRoutes(router: Router) {
           applicationId: topic.application_id,
           applicationName: topic.application_name ?? topic.application_id,
           schemaType: topic.schema_type,
+          certificateId: topic.certificate_id,
           certificateName: topic.certificate_name,
+          // What the list draws: the API's title and version, and where it was given an address.
+          apiVersion: api?.api_version ?? null,
           canEdit: can(user, topic.application_id),
           apiResourceId: api?.id ?? null,
           published: inStage,
           blockers: topicApiBlockers(topicFacts(db, topic)),
         };
       });
-    return json({ sharedResourceId: shared?.id ?? null, environments, topics });
+    return json({
+      sharedResourceId: shared?.id ?? null,
+      environments,
+      topics,
+      // What the form offers for a stage's OAuth writers: the administrator's registered issuers.
+      ...(user.isAdmin ? { issuers: Object.keys(ctx.app.config.integrations.issuers ?? {}).sort() } : {}),
+    });
   });
 
   /**
@@ -151,7 +170,24 @@ export function registerKafkaProxyRoutes(router: Router) {
     if (typeof body.clusterId !== "string" || !CLUSTER_ID.test(body.clusterId))
       throw badRequest("clusterId: the Kafka cluster id, 1–255 letters, digits, dots, underscores or hyphens");
     const backendUrl = body.backendUrl.trim();
-    const produce = { kafkaProduce: { clusterId: body.clusterId } };
+    // A topic's OAuth writers send a bearer token the shared proxy checks against this stage's issuer
+    // (kafka-rest-proxy, "The shared proxy produces only for a topic's writers"). One the integrations
+    // file does not register is refused here rather than left to fail as an unresolved reference.
+    const oauthIssuerRef = typeof body.oauthIssuerRef === "string" && body.oauthIssuerRef ? body.oauthIssuerRef : null;
+    if (oauthIssuerRef && !ctx.app.config.integrations.issuers?.[oauthIssuerRef])
+      throw badRequest(`oauthIssuerRef: ${oauthIssuerRef} is not an issuer in the integrations file`);
+    const produce = {
+      kafkaProduce: { clusterId: body.clusterId, ...(oauthIssuerRef ? { oauth: { issuerRef: oauthIssuerRef } } : {}) },
+    };
+    // The super user's certificate (kafka-rest-proxy, "The REST Proxy is behind an mTLS front"): a
+    // platform certificate in this stage, presented by the shared proxy and by the control plane.
+    // Required over HTTPS, where the front is; a plain-HTTP proxy is a lab or the local stack.
+    const certificateId = typeof body.certificateId === "string" && body.certificateId ? body.certificateId : null;
+    if (backendUrl.startsWith("https:") && !certificateId)
+      throw badRequest(
+        "certificateId: the Kafka REST Proxy is behind an mTLS front; choose the platform's super-user certificate",
+      );
+    const identity = certificateId ? { clientCertRef: certificateId } : { clientCertRef: null };
 
     const shared = sharedProxy(ctx.app.db);
     if (!shared) {
@@ -170,6 +206,7 @@ export function registerKafkaProxyRoutes(router: Router) {
             "The portal's proxy to the Kafka REST Proxy. Every Kafka topic's API calls it; nobody else subscribes to it.",
           spec: sharedProxyDefinition(),
           backendUrl,
+          ...(certificateId ? { clientCertRef: certificateId } : {}),
           policy: { ...DEFAULT_POLICY, ...produce },
           ...SHARED_DOMAIN,
         },
@@ -183,7 +220,7 @@ export function registerKafkaProxyRoutes(router: Router) {
       return configureResource(
         ctx,
         row,
-        { environment, backendUrl, policy: { ...here.policy, ...produce } },
+        { environment, backendUrl, ...identity, policy: { ...here.policy, ...produce } },
         { generated: true },
       );
     }
@@ -191,17 +228,19 @@ export function registerKafkaProxyRoutes(router: Router) {
     return promoteResource(ctx, row, {
       environment,
       backendUrl,
+      ...identity,
       policy: { ...(previous?.policy ?? DEFAULT_POLICY), ...produce },
     });
   });
 
   /**
-   * A topic's owner gives it an API — or carries the one it has into the topic's stage.
+   * A topic's owner gives it an API in the topic's stage — or carries the one it has there.
    *
-   * In Kafka's first stage this publishes a new API generated from the topic — in TEST, not the API
-   * chain's DEV, because the API is only as real as the topic it produces to; in a later one it
-   * promotes that API, bound to this stage's shared proxy and this topic's certificate. Refused, with
-   * the first reason, while the topic cannot have one (`topicApiBlockers`).
+   * With no API yet this publishes one generated from this stage's topic, in that stage — TEST or
+   * PROD, never the API chain's DEV, because the API is only as real as the topic it produces to.
+   * With the API in the stage before, it promotes that API, bound to this stage's shared proxy and
+   * this topic's certificate. Refused, with the first reason, while the topic cannot have one
+   * (`topicApiBlockers`).
    */
   function proxyTopicOr404(ctx: Ctx, id: string): TopicRow {
     const topic = ctx.app.db
@@ -220,21 +259,31 @@ export function registerKafkaProxyRoutes(router: Router) {
     const blockers = topicApiBlockers(topicFacts(ctx.app.db, topic));
     if (blockers.length > 0) throw conflict(blockers[0]!);
 
+    // Each stage's HTTP proxy is created from that stage's topic, as the predecessor portal's are
+    // (kafka-rest-proxy, "A topic's owner creates its API"): PROD needs no TEST proxy first. When the
+    // API is already in the stage before, it is carried here — one API, with its policies and
+    // subscriptions' product, bound to this stage's shared proxy and topic certificate — rather than
+    // a second one with the same name.
     const existing = topicApiOf(ctx.app.db, topic);
     const index = chainIndex(ctx, topic.environment);
     if (existing) {
       if (currentSnapshot(ctx, existing.id, topic.environment))
-        throw conflict(`${topic.name} already has an API in ${topic.environment.toUpperCase()}.`);
-      if (index === 0) throw conflict(`${topic.name} already has an API.`);
-      return promoteResource(ctx, getResource(ctx, existing.id), { environment: topic.environment });
-    }
-    if (index !== 0)
+        throw conflict(`${topic.name} already has an HTTP proxy in ${topic.environment.toUpperCase()}.`);
+      const before = index > 0 ? ctx.app.config.kafka.environments[index - 1]! : null;
+      if (before && currentSnapshot(ctx, existing.id, before))
+        return promoteResource(ctx, getResource(ctx, existing.id), { environment: topic.environment });
+      // Created in a later stage first: the chain only carries an API forward, so this stage's
+      // proxy cannot be made from it.
       throw conflict(
-        `A topic's API starts in ${ctx.app.config.kafka.environments[0]!.toUpperCase()}, where Kafka's ` +
-          `stages do. Give ${topic.name} an API there, then promote it.`,
+        `${topic.name}'s HTTP proxy was created in a later stage first, and an API is only carried ` +
+          `forward along the stages: it cannot also be created in ${topic.environment.toUpperCase()}.`,
       );
+    }
     const row = { application_id: topic.application_id, kafka_topic: topic.name };
     const binding = topicApiBinding(ctx.app.db, row, topic.environment);
+    const application = ctx.app.db
+      .query<{ name: string }, [string]>("SELECT name FROM application WHERE id = ?")
+      .get(topic.application_id);
     return publishResource(
       ctx,
       {
@@ -245,6 +294,9 @@ export function registerKafkaProxyRoutes(router: Router) {
         description: topic.description || `Produce records to the Kafka topic ${topic.name}.`,
         spec: topicApiDefinition(topic.name, parseSchema(topic.schema_json)!, topic.description),
         ...binding,
+        // Under the platform's Kafka proxy space rather than the domain's: a record is posted to
+        // /kafka-proxy/<application>/v1/<id>/topics/<topic>.
+        basePath: topicApiBasePath(application?.name ?? topic.application_id, topic.name),
         domain: topic.domain ?? undefined,
         subdomain: topic.subdomain,
       },

@@ -232,7 +232,21 @@ export function summarize(unitKey: string, value: unknown): string | null {
   const duration = humanDuration;
   switch (unitKey) {
     case "auth.subscriptionKey":
-      return `${String(v.in ?? "header")} ${String(v.name ?? "")}`.trim();
+      return `${String(v.in ?? "header")} ${String(v.name ?? "")}${v.scheme ? ` (${String(v.scheme)})` : ""}`.trim();
+    case "transform": {
+      const bits: string[] = [];
+      if (v.response === "soap-to-json") bits.push("SOAP to JSON");
+      if (v.reshape && typeof v.reshape === "object") {
+        const r = v.reshape as Record<string, unknown>;
+        if (typeof r.select === "string") bits.push(`select ${r.select || "body"}`);
+        const edits = ["rename", "set", "truncate"].reduce(
+          (n, key) => n + (r[key] && typeof r[key] === "object" ? Object.keys(r[key] as object).length : 0),
+          Array.isArray(r.remove) ? r.remove.length : 0,
+        );
+        if (edits > 0) bits.push(`${edits} ${edits === 1 ? "edit" : "edits"}`);
+      }
+      return bits.length > 0 ? bits.join(" · ") : "no change";
+    }
     case "auth.jwt":
       return `${v.issuerRef || "no issuer"} · ${count("audience", "audience")}`;
     case "auth.introspection":
@@ -638,6 +652,7 @@ export function PolicyForm({
                 certificate={certificate}
                 onCertificate={onCertificate}
                 catalogue={catalogue}
+                kind={kind}
               />
             ))}
           </div>
@@ -753,7 +768,9 @@ function PolicyCard({
   certificate,
   onCertificate,
   catalogue,
+  kind,
 }: {
+  kind?: string;
   unit: UnitCatalogueEntry;
   value: unknown;
   summary: string | null;
@@ -879,6 +896,7 @@ function PolicyCard({
               certificate={certificate}
               onCertificate={onCertificate}
               catalogue={catalogue}
+              kind={kind}
             />
           </fieldset>
         </div>
@@ -915,6 +933,8 @@ export interface UnitFormProps {
   onCertificate: (id: string) => void;
   /** What the credential and issuer pickers are drawn from. */
   catalogue: CredentialCatalogue;
+  /** The API's kind, where a form offers a choice only one kind can take (SOAP to JSON). */
+  kind?: string;
 }
 
 export function UnitForm({
@@ -926,6 +946,7 @@ export function UnitForm({
   certificate,
   onCertificate,
   catalogue,
+  kind,
 }: UnitFormProps) {
   const num = (next: string) => Number(next);
 
@@ -941,6 +962,20 @@ export function UnitForm({
         <Field label="Named">
           <input value={value?.name ?? ""} onChange={(e) => onChange({ ...value, name: e.target.value })} />
         </Field>
+        {(value?.in ?? "header") === "header" && (
+          <Field label="The header's value is">
+            <select
+              value={value?.scheme ?? ""}
+              onChange={(e) => {
+                const { scheme: _scheme, ...rest } = value ?? {};
+                onChange(e.target.value ? { ...rest, scheme: e.target.value } : rest);
+              }}
+            >
+              <option value="">the key itself</option>
+              <option value="Bearer">Bearer and the key — as in Authorization: Bearer &lt;key&gt;</option>
+            </select>
+          </Field>
+        )}
         <Field label="Forward the credential to the backend">
           <select
             value={value?.forwardCredentials ? "yes" : "no"}
@@ -1272,15 +1307,24 @@ export function UnitForm({
   if (unitKey === "transform") {
     return (
       <>
-        <Field label="Response">
-          <select
-            value={value?.response ?? "soap-to-json"}
-            onChange={(e) => onChange({ ...value, request: "none", response: e.target.value })}
-          >
-            <option value="soap-to-json">SOAP to JSON</option>
-            <option value="none">none</option>
-          </select>
-        </Field>
+        {kind === "soap" && (
+          <Field label="Response">
+            <select
+              value={value?.response ?? "none"}
+              onChange={(e) => onChange({ ...value, request: "none", response: e.target.value })}
+            >
+              <option value="soap-to-json">SOAP to JSON</option>
+              <option value="none">none</option>
+            </select>
+          </Field>
+        )}
+        <ReshapeField
+          value={value?.reshape}
+          onChange={(reshape) => {
+            const { reshape: _reshape, ...rest } = value ?? {};
+            onChange(reshape === undefined ? rest : { ...rest, reshape });
+          }}
+        />
         <p className="muted">
           The request direction is <span className="mono">none</span> only: generating XML from an
           XSD is a writer, not a reader.
@@ -1919,6 +1963,51 @@ function HeaderRulesForm({
         set; anything else is refused on save.
       </p>
     </div>
+  );
+}
+
+/**
+ * `transform.reshape` as JSON. Its edits are pointer → value maps, which a row-per-field form would
+ * only restate, and the order they run in is fixed whatever is written — so the note says it.
+ */
+function ReshapeField({ value, onChange }: { value: unknown; onChange: (next: unknown) => void }) {
+  const [text, setText] = useState(() => (value === undefined ? "" : JSON.stringify(value, null, 2)));
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <>
+      <Field
+        label="Reshape the JSON answer"
+        hint='For example {"select": "/data/0", "set": {"/brandId": "C"}, "truncate": {"/country": 2}, "rename": {"/motorNumber": "motorNr"}}. Leave empty for none.'
+      >
+        <textarea
+          rows={8}
+          className="mono"
+          value={text}
+          onChange={(e) => {
+            setText(e.target.value);
+            if (!e.target.value.trim()) {
+              onChange(undefined);
+              setError(null);
+              return;
+            }
+            try {
+              onChange(JSON.parse(e.target.value));
+              setError(null);
+            } catch (err) {
+              setError((err as Error).message);
+            }
+          }}
+        />
+      </Field>
+      <p className="muted">
+        Every target is a JSON Pointer. They run in this order, whatever order they are written in:{" "}
+        <strong>select</strong> part of the body, then <strong>remove</strong>, <strong>rename</strong>,{" "}
+        <strong>set</strong> and <strong>truncate</strong> members of what was selected. Only 2xx answers
+        are reshaped unless <span className="mono">onStatus</span> lists others; a body that is not
+        JSON, or whose selection is missing, goes through unchanged.
+      </p>
+      {error && <Notice kind="error">Not valid JSON: {error}</Notice>}
+    </>
   );
 }
 

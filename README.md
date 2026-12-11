@@ -421,6 +421,62 @@ be a second credential to protect, with no owner and no revocation story, to sav
 closed: a gateway out of contact with the portal keeps serving its last-good configuration
 indefinitely, but a gateway whose token was revoked stops.
 
+### A real Kafka
+
+Kafka is simulated until a stage names a Confluent REST Proxy. Set `KAFKA_REST_URL_<ENV>` (and
+`KAFKA_CLUSTER_ID_<ENV>` if the proxy fronts more than one cluster) for each Kafka stage that has a
+cluster. From then on that stage's topics are created and resized on the broker, grants become ACLs,
+revocations delete them, and the playground reads and writes on that broker over the Kafka protocol,
+as the grant's own principal. Stages without the variable stay simulated, and the portal says which
+is which (`kafka-workspace`).
+
+The REST Proxy must reach the broker as a **super user**, because it creates topics and ACLs for
+everybody. Consumers connect to the broker directly, on the mTLS and OAuth listeners
+(`KAFKA_BOOTSTRAP_<ENV>`, `KAFKA_MTLS_PORT`, `KAFKA_OAUTH_PORT`), where the authorizer enforces those
+ACLs. Principals are compared as strings, so an mTLS principal is the DN in RFC 2253 form, and the
+broker's `ssl.principal.mapping.rules` must stay `DEFAULT`.
+
+The REST Proxy has no authentication of its own, so it sits behind an **mTLS front** that admits one
+certificate subject: the portal's super-user. Upload that certificate (and its key) to the platform
+application in the stage, register the CA that signed the front's certificate as a trust anchor
+there, and pick the certificate for the shared Kafka proxy on *Kafka REST Proxy*. The control plane
+presents it for every topic and ACL call, and the shared proxy presents it for every record. Keep the
+REST Proxy itself on a network only the front reaches.
+
+Topics bigger than size S need the cluster's free space, which the portal reads from the estate's
+metrics in ELK: the logs provider must be `elk`, the brokers' filesystems must be shipped as
+`system.filesystem` documents (Metricbeat's system module) into `KAFKA_CAPACITY_INDEX` (default
+`metrics-*`) with `host.name` equal to the broker host the REST Proxy reports, and a reading must be
+younger than thirty minutes. Without that, only size S can be created on a real stage — the
+predecessor's fallback — and the wizard says so (`kafka-workspace`, "Topic size limits and cluster
+capacity gate").
+
+The playground needs the stage's bootstrap host (`KAFKA_BOOTSTRAP_<ENV>`), the CA of the broker's
+certificate as a trust anchor, and, to try OAuth grants, the identity provider's token endpoint
+(`KAFKA_OAUTH_TOKEN_URL_<ENV>`). The control plane must reach the broker's two listeners.
+
+For a lab broker, `scripts/kafka-lab.sh` runs one with Docker or Podman (`DOCKER=podman`), on Linux
+or in WSL:
+
+- KRaft Kafka 3.9 with an mTLS listener on 9400 and a SASL_SSL OAUTHBEARER listener on 9800, using
+  the ACL authorizer with nothing allowed by default (`docker/kafka/server.properties`);
+- the Confluent REST Proxy, reachable only through an NGINX mTLS front on 8443 that admits
+  `CN=integration-portal,O=Integration Portal Lab` (`.data/kafka-lab/portal-admin.*`,
+  `docker/kafka/rest-front.conf`);
+- a small client-credentials token server on 9810 (`tools/kafka-oauth`).
+
+```bash
+bash scripts/kafka-lab.sh up                    # certificates and CA under .data/kafka-lab, then start
+bash scripts/kafka-lab.sh client "CN=ABC123X,O=SKODA AUTO a.s."   # a client certificate for a principal
+bash scripts/kafka-lab.sh oauth-client my-app   # an OAuth client; its secret is printed once
+KAFKA_REST_URL_TEST=https://127.0.0.1:8443 KAFKA_BOOTSTRAP_TEST=127.0.0.1 \
+  KAFKA_OAUTH_TOKEN_URL_TEST=http://127.0.0.1:9810/oauth2/token pwsh -File scripts/stack.ps1 -Up
+KAFKA_LAB_REST_URL=https://127.0.0.1:8443 bun test test/kafka-lab.test.ts   # the journey, against it
+```
+
+Set `KAFKA_PUBLIC_HOST` to the VM's name when clients connect from another machine. `down` keeps the
+broker's volume, and `purge` drops every topic and ACL.
+
 ### Health, readiness and what each answer means
 
 | | | |
@@ -782,8 +838,9 @@ ui/             React + Vite SPA, served by the control plane
                 ui/src/portal/      the branded shell and the screens built for it
                 ui/src/views/       the plainer screens the shell embeds
 docker/         one Dockerfile per plane; one docker-compose.<plane>.yml each, at the root
-tools/          the local upstreams (REST/SOAP/SSE/WebSocket, MCP, A2A, Kafka REST)
-scripts/        seed · stack · demo · mint-instance
+tools/          the local upstreams (REST/SOAP/SSE/WebSocket, MCP, A2A, Kafka REST), and the
+                Kafka lab's OAuth token server (`tools/kafka-oauth`)
+scripts/        seed · stack · demo · mint-instance · kafka-lab (a real broker, `docker/kafka/`)
 test/           bun test — control plane and shared
 ui/test/        bun test — the parts of the interface that are decisions rather than markup
 lifecycle/       bun test in a container — every lifecycle step through the management API, on the

@@ -1,1 +1,1 @@
-{"body":{"detail":"wireVersion 6 is not supported (this control plane speaks 7)","expected":7,"received":6,"status":400,"title":"Bad Request","type":"about:blank"},"contentType":"application/problem+json; charset=utf-8","status":400}
+{"body":{"detail":"wireVersion 7 is not supported (this control plane speaks 8)","expected":8,"received":7,"status":400,"title":"Bad Request","type":"about:blank"},"contentType":"application/problem+json; charset=utf-8","status":400}

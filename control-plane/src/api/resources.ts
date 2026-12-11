@@ -93,6 +93,9 @@ export function resourceView(ctx: Ctx, row: ResourceRow) {
     discoveryUrl: row.discovery_url,
     // Where a generated MCP server came from (mcp-from-rest); `null` on everything else.
     generatedFrom: generatedFromOf(row),
+    // The Kafka topic a topic's HTTP proxy produces to (kafka-rest-proxy); `null` on everything else.
+    // An application's own APIs list leaves these out — they are listed on Kafka REST Proxy.
+    kafkaTopic: row.kafka_topic ?? null,
     // The taxonomy, which is also the first segment of the published path (schema-007).
     domain: row.domain,
     subdomain: row.subdomain,

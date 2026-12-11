@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState, type ReactNode } from "react";
 import CodeMirror from "@uiw/react-codemirror";
 import { json as jsonLanguage } from "@codemirror/lang-json";
 import { EditorView } from "@codemirror/view";
@@ -29,11 +29,17 @@ import { ALLOWED } from "../lib/capabilities";
 import { kafkaGrantChip, kafkaTopicChip, topicApiChip } from "../lib/status";
 import {
   grantSections,
+  companionRows,
   matchesSearch,
+  mibToBytes,
   openingStage,
+  sizeFallbackReason,
+  topicSizeCheck,
+  type KafkaLimits,
   splitPublishedSubscribed,
   stageAction,
   topicListRows,
+  withAutomatic,
   type GrantRow,
   type TopicListRow,
   type TopicRow,
@@ -44,8 +50,14 @@ import {
   TOPIC_LIMITS,
   TOPIC_OPERATIONS,
   TOPIC_SIZES,
+  TOPIC_SIZE_RULES,
+  MIB,
   buildTopicName,
   displayNameError,
+  footprintBytes,
+  mibLabel,
+  minInsyncMax,
+  retentionLimitBytes,
   principalError,
   prettySchema,
   schemaCheck,
@@ -371,8 +383,8 @@ function SubscribeDialog({
     ? "Choose a topic and a stage it is in."
     : principalError(authType, principal) ??
       (operations.length === 0
-        ? "Choose at least one operation."
-        : purpose.trim().length < 3 || purpose.trim().length > 500
+        ? "Choose Read, Write or both."
+        : target.applicationId !== s.application && (purpose.trim().length < 3 || purpose.trim().length > 500)
           ? "A purpose of 3–500 characters: what this principal will do with the topic."
           : null);
 
@@ -383,7 +395,7 @@ function SubscribeDialog({
           <StatusChip chip={kafkaGrantChip(result.state as "pending")} />{" "}
           {result.state === "pending"
             ? `Sent to ${result.owner} for approval. Their decision appears on the topic's Subscriptions tab and in Mail.`
-            : "Your own topic, so no approval is needed. The simulated broker applies it within seconds."}
+            : "Your own topic, so no approval is needed. The broker applies it within seconds."}
         </p>
         <div className="native-actions">
           <button type="button" className="btn primary" onClick={close}>Done</button>
@@ -391,8 +403,11 @@ function SubscribeDialog({
       </Modal>
     );
 
+  const own = target ? target.applicationId === s.application : false;
+  const toggle = (operation: "read" | "write") =>
+    setOperations((current) => (current.includes(operation) ? current.filter((op) => op !== operation) : [...current, operation]));
   return (
-    <Modal title={preset ? `New subscription to ${preset.displayName}` : "Subscribe to Topic"} close={close}>
+    <Modal title="Subscribe To Topic" close={close}>
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -400,18 +415,34 @@ function SubscribeDialog({
           void w.run(async () => {
             const response = await api.post<{ state: string }>(`/api/kafka/topics/${target.id}/subscribe`, {
               applicationId: s.application,
-              purpose: purpose.trim(),
+              // The owner's own access is decided by nobody, so nobody reads a purpose; the server
+              // still records one (kafka-workspace, "An application asks for access").
+              purpose: own && !purpose.trim() ? `${s.applicationName(s.application)}'s own access to its topic` : purpose.trim(),
               authType,
               principal: principal.trim(),
-              operations,
+              operations: withAutomatic(operations),
             });
             setResult({ state: response.state, owner: target.applicationName });
             onDone();
           });
         }}
       >
-        <p className="muted">For {s.applicationName(s.application)}.</p>
-        {!preset && (
+        {target && (
+          <p>
+            {own
+              ? `You own this topic — access will be granted immediately for ${s.applicationName(s.application)} (no approval needed).`
+              : `${target.applicationName} owns this topic — they approve access for ${s.applicationName(s.application)} before it is granted.`}
+          </p>
+        )}
+        {preset ? (
+          <Field label="Topic">
+            <code className="kafka-built-name">
+              {preset.displayName} · {preset.version ?? "—"}
+              <br />
+              <span className="muted">{preset.name} · owner: {preset.applicationName}</span>
+            </code>
+          </Field>
+        ) : (
           <>
             <Field label="Find a topic">
               <input type="search" value={search} placeholder="Name, title or owner…" onChange={(e) => setSearch(e.target.value)} />
@@ -436,33 +467,37 @@ function SubscribeDialog({
             </Field>
           </>
         )}
-        <Field label="Stage" hint="Access is granted per stage, like a subscription's keys.">
-          <select value={environment} onChange={(e) => setEnvironment(e.target.value)} disabled={stages.length === 0}>
-            {s.meta.kafkaChain.map((stage) => (
-              <option key={stage} value={stage} disabled={!stages.includes(stage)}>
-                {envLabel(stage)}{stages.includes(stage) ? "" : " — the topic is not here"}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <div className="native-field">
-          <span className="lbl">Authentication</span>
-          <Segmented
-            label="Authentication"
-            value={authType}
-            onChange={setAuthType}
-            options={[
-              { value: "mtls", label: "mTLS" },
-              { value: "oauth", label: "OAuth" },
-            ]}
-          />
-        </div>
+        {preset || stages.length <= 1 ? (
+          <Field label="Environment" hint={preset ? undefined : "Access is granted per stage, like a subscription's keys."}>
+            <code className="kafka-built-name">{envLabel(environment)}</code>
+          </Field>
+        ) : (
+          <Field label="Environment" hint="Access is granted per stage, like a subscription's keys.">
+            <select value={environment} onChange={(e) => setEnvironment(e.target.value)}>
+              {s.meta.kafkaChain.map((stage) => (
+                <option key={stage} value={stage} disabled={!stages.includes(stage)}>
+                  {envLabel(stage)}{stages.includes(stage) ? "" : " — the topic is not here"}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
+        <h3>How does your app authenticate to Kafka?</h3>
+        <Segmented
+          label="How does your app authenticate to Kafka?"
+          value={authType}
+          onChange={setAuthType}
+          options={[
+            { value: "mtls", label: "mTLS (client certificate)" },
+            { value: "oauth", label: "OAuth (client credentials)" },
+          ]}
+        />
         <Field
-          label={authType === "mtls" ? "Principal — the client certificate's DN" : "Principal — the OAuth client id"}
+          label={authType === "mtls" ? "Certificate DN" : "OAuth client id"}
           hint={
             authType === "mtls"
-              ? `What the broker binds the ACL to. ${subjects.length ? "Your certificates in this stage are offered." : "Upload the certificate on Credentials to be offered its DN."}`
-              : "The client id your identity provider issued to the consuming service."
+              ? "The exact Distinguished Name of the client certificate your app presents to Kafka — the broker ACL is bound to this DN, so it must match your cert exactly. Kafka reads the DN in RFC 2253 format; get the correct string with:"
+              : "The client id your identity provider issued to the consuming service — the token's subject, which the broker binds the ACL to."
           }
         >
           <input
@@ -470,49 +505,69 @@ function SubscribeDialog({
             required
             list={authType === "mtls" ? listId : undefined}
             value={principal}
-            placeholder={authType === "mtls" ? "CN=ABC123X,O=SKODA AUTO a.s.,C=CZ" : "orders-consumer"}
+            placeholder={authType === "mtls" ? "CN=ABC123X,O=SKODA AUTO a.s." : "orders-consumer"}
             onChange={(e) => setPrincipal(e.target.value)}
           />
         </Field>
+        {authType === "mtls" && <code className="kafka-built-name">openssl x509 -in certificate.crt -noout -subject -nameopt RFC2253</code>}
         <datalist id={listId}>
           {subjects.map((c) => (
             <option key={c.id} value={c.subject}>{c.name}</option>
           ))}
         </datalist>
         <Notice kind="warn">{certificates.error && `Certificates could not be read: ${certificates.error}`}</Notice>
-        <fieldset className="choice-field">
-          <legend>Operations</legend>
-          <div className="choice-options">
-            {TOPIC_OPERATIONS.map((operation) => (
-              <label key={operation} className={operations.includes(operation) ? "choice-option selected" : "choice-option"}>
-                <input
-                  type="checkbox"
-                  checked={operations.includes(operation)}
-                  onChange={(e) =>
-                    setOperations(e.target.checked ? [...operations, operation] : operations.filter((op) => op !== operation))
-                  }
-                />
-                <span>{operation.toUpperCase()}</span>
-              </label>
-            ))}
-          </div>
-          <p className="hint">READ consumes through a consumer group of its own; WRITE produces. DESCRIBE and DELETE are what tooling asks for.</p>
-        </fieldset>
-        <Field label="Purpose" hint="3–500 characters. The topic's owner reads this when deciding.">
-          <textarea required minLength={3} maxLength={500} value={purpose} onChange={(e) => setPurpose(e.target.value)} />
-        </Field>
+        <h3>Access</h3>
+        <div className="gateway-toggle-pair" role="group" aria-label="Access">
+          {ACCESS_TILES.map((tile) => {
+            const on = tile.auto ? withAutomatic(operations).includes(tile.operation) : operations.includes(tile.operation);
+            return (
+              <button
+                key={tile.operation}
+                type="button"
+                className={`gateway-toggle ${on ? "on" : "off"}${tile.auto ? " locked" : ""}`}
+                aria-pressed={on}
+                disabled={tile.auto}
+                title={tile.auto ? tile.detail : undefined}
+                onClick={() => !tile.auto && toggle(tile.operation as "read" | "write")}
+              >
+                <span className="dot" aria-hidden="true">{on ? <I.Check size={14} /> : <I.X size={14} />}</span>
+                <span className="lbl">
+                  <span className="lbl-line">{tile.title}</span>
+                  <span className="lbl-sub">{tile.detail}</span>
+                </span>
+                <span className="state">{tile.auto ? "Auto" : on ? "On" : "Off"}</span>
+              </button>
+            );
+          })}
+        </div>
+        {!own && target && (
+          <Field label="Purpose" hint="3–500 characters. The topic's owner reads this when deciding.">
+            <textarea required minLength={3} maxLength={500} value={purpose} onChange={(e) => setPurpose(e.target.value)} />
+          </Field>
+        )}
         <Notice kind="error">{w.error}</Notice>
         {problem && <p className="muted">Still needed: {problem}</p>}
         <div className="native-actions">
           <button type="button" className="btn" onClick={close}>Cancel</button>
           <button className="btn primary" disabled={w.busy || Boolean(problem)}>
-            {target && target.applicationId === s.application ? "Grant access" : "Request access"}
+            Subscribe
           </button>
         </div>
       </form>
     </Modal>
   );
 }
+
+/**
+ * The four operations as the predecessor drew them: Read and Write are chosen, Describe comes with
+ * either and Delete with Write (kafka-workspace, "Access is granted to a principal").
+ */
+const ACCESS_TILES = [
+  { operation: "read", title: "Read", detail: "Subscribe your app as a consumer", auto: false },
+  { operation: "write", title: "Write", detail: "Produce messages to the topic", auto: false },
+  { operation: "describe", title: "Describe", detail: "Topic and cluster metadata · comes with Read or Write", auto: true },
+  { operation: "delete", title: "Delete", detail: "Purge records from the topic · comes with Write", auto: true },
+] as const;
 
 // ------------------------------------------------------------------------------- the wizard
 
@@ -549,6 +604,7 @@ export function KafkaCreate({ session: s }: { session: Session }) {
   const [taxonomy, setTaxonomy] = useState({ domain: "", subdomain: "" });
   const [size, setSize] = useState<TopicSize | "custom">("S");
   const [custom, setCustom] = useState({ partitions: 8, replication: 2, retentionDays: 1 });
+  const [retentionMib, setRetentionMib] = useState("250");
   const [description, setDescription] = useState("");
   const [wikiLink, setWikiLink] = useState("");
   const [created, setCreated] = useState<string | null>(null);
@@ -562,6 +618,14 @@ export function KafkaCreate({ session: s }: { session: Session }) {
     version,
   });
   const numbers = size === "custom" ? custom : TOPIC_SIZES[size];
+  const limits = useAsync(() => api.get<KafkaLimits>(`/api/kafka/limits?environment=${first}`), [first]);
+  // A preset takes the largest cap its shape allows (the server's own default); Custom says it.
+  const retentionBytes =
+    size === "custom"
+      ? mibToBytes(retentionMib)
+      : Math.min(TOPIC_SIZES[size].retentionBytes, retentionLimitBytes(numbers.partitions, numbers.replication));
+  const shape = { partitions: numbers.partitions, replication: numbers.replication, retentionBytes, minInsyncReplicas: null };
+  const sized = topicSizeCheck(shape, retentionBytes === null ? 0 : footprintBytes(retentionBytes, shape.partitions, shape.replication), limits.data);
   const check = schemaCheck(schemaType, definition, name || "topic");
   const taken = name ? existing.data?.items.find((t) => t.name === name) : undefined;
   const started = Boolean(definition.trim() || displayName.trim() || taxonomy.domain || description.trim());
@@ -589,10 +653,16 @@ export function KafkaCreate({ session: s }: { session: Session }) {
         return taken.state === "deleted"
           ? `${name} was deleted; a name is not reused. Choose another version.`
           : `${name} already exists. Open it, or choose another version.`;
-      for (const [field, value] of Object.entries(numbers) as Array<[keyof typeof TOPIC_LIMITS, number]>) {
+      for (const field of ["partitions", "replication", "retentionDays"] as const) {
         const { min, max } = TOPIC_LIMITS[field];
+        const value = numbers[field];
         if (!Number.isInteger(value) || value < min || value > max) return `${field}: ${min}–${max}`;
       }
+      if (retentionBytes === null) return "A retention size in MiB per partition.";
+      if (limits.loading) return "Reading the cluster's free space…";
+      const fallback = size === "custom" ? null : sizeFallbackReason(numbers, limits.data);
+      if (fallback) return fallback;
+      if (sized.problem) return sized.problem;
       const wiki = wikiLinkError(wikiLink);
       if (wiki) return wiki;
       return null;
@@ -620,7 +690,7 @@ export function KafkaCreate({ session: s }: { session: Session }) {
               version,
               domain: taxonomy.domain,
               subdomain: taxonomy.subdomain || null,
-              ...(size === "custom" ? custom : { size }),
+              ...(size === "custom" ? { ...custom, retentionBytes } : { size }),
               schemaType,
               schemaDefinition: definition,
               compatibility: compatibility || null,
@@ -721,14 +791,27 @@ export function KafkaCreate({ session: s }: { session: Session }) {
                 value={size}
                 onChange={setSize}
                 options={[
-                  ...(Object.keys(TOPIC_SIZES) as TopicSize[]).map((key) => ({
-                    value: key,
-                    label: `${key} · ${TOPIC_SIZES[key].partitions} partitions`,
-                  })),
+                  ...(Object.keys(TOPIC_SIZES) as TopicSize[]).map((key) => {
+                    const reason = sizeFallbackReason(TOPIC_SIZES[key], limits.data);
+                    return {
+                      value: key,
+                      label: `${key} · ${TOPIC_SIZES[key].partitions} partitions`,
+                      disabled: Boolean(reason),
+                      ...(reason ? { reason } : {}),
+                    };
+                  }),
                   { value: "custom" as const, label: "Custom" },
                 ]}
               />
             </div>
+            <Notice kind="error">{limits.error}</Notice>
+            {limits.data?.capacityChecked && !limits.data.capacity && (
+              <Notice kind="warn">
+                {limits.data.capacityReason ?? "The cluster's free space cannot be read right now."} Only size S can be
+                created until it can — at most {TOPIC_SIZE_RULES.fallback.partitions} partitions and replication{" "}
+                {TOPIC_SIZE_RULES.fallback.replication}.
+              </Notice>
+            )}
             <div className="native-form-grid">
               {(["partitions", "replication", "retentionDays"] as const).map((field) => (
                 <Field
@@ -752,7 +835,27 @@ export function KafkaCreate({ session: s }: { session: Session }) {
                   />
                 </Field>
               ))}
+              <Field
+                label="Retention size (MiB per partition)"
+                hint={`${TOPIC_SIZE_RULES.minRetentionMib} MiB to ${mibLabel(sized.limit)} with this shape; segments are half of it.`}
+              >
+                <input
+                  type="number"
+                  min={TOPIC_SIZE_RULES.minRetentionMib}
+                  step={0.1}
+                  disabled={size !== "custom"}
+                  value={size === "custom" ? retentionMib : retentionBytes === null ? "" : String(Math.floor((retentionBytes / MIB) * 10) / 10)}
+                  onChange={(e) => setRetentionMib(e.target.value)}
+                />
+              </Field>
             </div>
+            {sized.footprint !== null && (
+              <p className="hint">
+                Up to {mibLabel(sized.footprint)} on the cluster's disks: {mibLabel(retentionBytes ?? 0)} and one{" "}
+                {mibLabel(sized.segment ?? 0)} segment per partition, on each of {numbers.replication} replicas.
+                {limits.data?.capacity && ` ${mibLabel(limits.data.capacity.available)} free.`}
+              </p>
+            )}
             {/* Not a `Field`: the editor's toolbar is buttons, and a label around it clicks the first. */}
             <div className="native-field">
               <span className="lbl">Description</span>
@@ -772,6 +875,7 @@ export function KafkaCreate({ session: s }: { session: Session }) {
             <div className="kv"><span className="k">Domain</span><span className="v">{domainOf({ domain: taxonomy.domain, subdomain: taxonomy.subdomain || null })}</span></div>
             <div className="kv"><span className="k">Stage</span><span className="v">{envLabel(first)}</span></div>
             <div className="kv"><span className="k">Size</span><span className="v">{numbers.partitions} partitions · {numbers.replication} replicas · {numbers.retentionDays} days retention</span></div>
+            <div className="kv"><span className="k">Retention size</span><span className="v">{mibLabel(retentionBytes ?? 0)} per partition · segments of {mibLabel(sized.segment ?? 0)} · up to {mibLabel(sized.footprint ?? 0)} on disk</span></div>
             <div className="kv"><span className="k">Schema</span><span className="v">{schemaType.toUpperCase()} · {compatibility || "registry default"} · subject <span className="mono">{name}-value</span> v1</span></div>
             {wikiLink.trim() && <div className="kv"><span className="k">Wiki</span><span className="v">{wikiLink.trim()}</span></div>}
           </div>
@@ -899,11 +1003,18 @@ export function KafkaTopic({
           {topic.wikiLink && (
             <a className="btn" href={topic.wikiLink} target="_blank" rel="noopener noreferrer">Open wiki ↗</a>
           )}
-          {topic.canEdit && topic.schemaType === "json" && (
-            <button type="button" className="btn" onClick={() => setDialog("proxy")}>
-              {topic.apiPublished ? "HTTP Proxy" : "Create HTTP Proxy"}
-            </button>
-          )}
+          {/* Once the API exists the control opens it: the topic is where the proxy is made, the API
+              is where its traffic is read (kafka-rest-proxy, "The API is created from the topic's page"). */}
+          {topic.canEdit && topic.schemaType === "json" &&
+            (topic.apiPublished && topic.apiResourceId ? (
+              <Link className="btn" to={`/${topic.applicationId}/kafka-proxy/${topic.apiResourceId}`} ariaLabel="Open this stage's HTTP proxy">
+                <I.Globe size={16} /> HTTP Proxy exists
+              </Link>
+            ) : (
+              <button type="button" className="btn" onClick={() => setDialog("proxy")}>
+                <I.Globe size={16} /> Create HTTP Proxy
+              </button>
+            ))}
           {stage.next && topic.canEdit && (
             <span className="action">
               <button type="button" className="btn primary" disabled={Boolean(stage.reason)} title={stage.reason ?? undefined} onClick={() => setDialog("stage")}>
@@ -956,7 +1067,15 @@ export function KafkaTopic({
       {dialog === "stage" && stage.next && (
         <StageDialog topic={topic} next={stage.next} session={s} close={() => setDialog(null)} onStaged={reload} />
       )}
-      {dialog === "proxy" && <HttpProxyDialog topic={topic} session={s} close={() => setDialog(null)} onChanged={reload} />}
+      {dialog === "proxy" && (
+        <NewHttpProxyDialog
+          environment={topic.environment}
+          topics={[{ ...topic, blockers: topic.apiBlockers }]}
+          session={s}
+          close={() => setDialog(null)}
+          onCreated={reload}
+        />
+      )}
     </div>
   );
 }
@@ -1077,21 +1196,46 @@ function PropertiesCard({ topic, onSaved }: { topic: TopicRow; onSaved: () => vo
     partitions: topic.partitions,
     retentionDays: topic.retentionDays === null ? "" : String(topic.retentionDays),
     minInsync: topic.minInsyncReplicas === null ? "" : String(topic.minInsyncReplicas),
+    retentionMib: topic.retentionBytes === null ? "" : String(Math.floor((topic.retentionBytes / MIB) * 10) / 10),
   };
   const [partitions, setPartitions] = useState(stored.partitions);
   const [retentionDays, setRetentionDays] = useState(stored.retentionDays);
   const [minInsync, setMinInsync] = useState(stored.minInsync);
+  const [retentionMib, setRetentionMib] = useState(stored.retentionMib);
   const w = useAction();
-  const dirty = partitions !== stored.partitions || retentionDays !== stored.retentionDays || minInsync !== stored.minInsync;
+  const limits = useAsync(
+    () => (topic.canEdit ? api.get<KafkaLimits>(`/api/kafka/limits?environment=${topic.environment}`) : Promise.resolve(null)),
+    [topic.environment, topic.canEdit],
+  );
+  const capChanged = retentionMib !== stored.retentionMib;
+  const dirty =
+    partitions !== stored.partitions || retentionDays !== stored.retentionDays || minInsync !== stored.minInsync || capChanged;
   useLeaveGuard(dirty, `the properties of ${topic.name} in ${envLabel(topic.environment)}`);
+  // The cap the server will keep: the one typed, or — with more partitions sharing the budget — the
+  // stored one shrunk to what the new count allows (kafka-workspace, "Topic size limits…").
+  const retentionBytes = capChanged
+    ? mibToBytes(retentionMib)
+    : partitions === topic.partitions
+      ? topic.retentionBytes
+      : Math.min(topic.retentionBytes ?? Infinity, retentionLimitBytes(partitions, topic.replication));
+  const before = topic.retentionBytes === null ? 0 : footprintBytes(topic.retentionBytes, topic.partitions, topic.replication);
+  const sized = topicSizeCheck(
+    { partitions, replication: topic.replication, retentionBytes, minInsyncReplicas: minInsync ? Number(minInsync) : null },
+    (retentionBytes === null ? 0 : footprintBytes(retentionBytes, partitions, topic.replication)) - before,
+    limits.data,
+  );
   const problem =
     !Number.isInteger(partitions) || partitions < topic.partitions || partitions > TOPIC_LIMITS.partitions.max
       ? `Partitions: ${topic.partitions}–${TOPIC_LIMITS.partitions.max}. A partition cannot be taken away.`
       : retentionDays && (Number(retentionDays) < 1 || Number(retentionDays) > TOPIC_LIMITS.retentionDays.max || !Number.isInteger(Number(retentionDays)))
         ? `Retention: 1–${TOPIC_LIMITS.retentionDays.max} days, or empty for the broker's default.`
-        : minInsync && (Number(minInsync) < 1 || Number(minInsync) > topic.replication || !Number.isInteger(Number(minInsync)))
-          ? `min.insync.replicas: 1–${topic.replication}, the replication factor — or empty for the broker's default.`
-          : null;
+        : minInsync && (Number(minInsync) < 1 || !Number.isInteger(Number(minInsync)))
+          ? `min.insync.replicas: 1–${minInsyncMax(topic.replication)} — or empty for the broker's default.`
+          : capChanged && retentionBytes === null
+            ? "Retention size: a number of MiB per partition."
+            : dirty
+              ? sized.problem
+              : null;
   if (!topic.canEdit)
     return (
       <Panel title="Properties">
@@ -1100,6 +1244,7 @@ function PropertiesCard({ topic, onSaved }: { topic: TopicRow; onSaved: () => vo
           <div className="kv"><span className="k">Replication</span><span className="v">{topic.replication}</span></div>
           <div className="kv"><span className="k">Retention</span><span className="v">{topic.retentionDays === null ? "broker default" : `${topic.retentionDays} days`}</span></div>
           <div className="kv"><span className="k">min.insync.replicas</span><span className="v">{topic.minInsyncReplicas ?? "broker default"}</span></div>
+          <div className="kv"><span className="k">Retention size</span><span className="v">{topic.retentionBytes === null ? "broker default" : `${mibLabel(topic.retentionBytes)} per partition · segments of ${mibLabel(topic.segmentBytes ?? 0)}`}</span></div>
           <div className="kv"><span className="k">Consumers</span><span className="v">{topic.consumers}</span></div>
         </div>
       </Panel>
@@ -1115,9 +1260,23 @@ function PropertiesCard({ topic, onSaved }: { topic: TopicRow; onSaved: () => vo
       <Field label="Retention (days)" hint="Empty for the broker's default.">
         <input type="number" min={1} max={TOPIC_LIMITS.retentionDays.max} value={retentionDays} onChange={(e) => setRetentionDays(e.target.value)} />
       </Field>
-      <Field label="min.insync.replicas" hint={`At most ${topic.replication}. Empty for the broker's default.`}>
-        <input type="number" min={1} max={topic.replication} value={minInsync} onChange={(e) => setMinInsync(e.target.value)} />
+      <Field label="min.insync.replicas" hint={`At most ${minInsyncMax(topic.replication)}, so one replica can be down. Empty for the broker's default.`}>
+        <input type="number" min={1} max={minInsyncMax(topic.replication)} value={minInsync} onChange={(e) => setMinInsync(e.target.value)} />
       </Field>
+      <Field
+        label="Retention size (MiB per partition)"
+        hint={`${TOPIC_SIZE_RULES.minRetentionMib} MiB to ${mibLabel(sized.limit)} with ${partitions} partitions; segments are half of it.`}
+      >
+        <input type="number" min={TOPIC_SIZE_RULES.minRetentionMib} step={0.1} value={retentionMib} placeholder="broker default" onChange={(e) => setRetentionMib(e.target.value)} />
+      </Field>
+      {dirty && sized.footprint !== null && (
+        <p className="hint">
+          Up to {mibLabel(sized.footprint)} on the cluster's disks
+          {retentionBytes !== null && !capChanged && retentionBytes !== topic.retentionBytes && `, the cap shrinking to ${mibLabel(retentionBytes)} per partition`}.
+          {limits.data?.capacity && ` ${mibLabel(limits.data.capacity.available)} free.`}
+        </p>
+      )}
+      <Notice kind="error">{limits.error}</Notice>
       {problem && <p className="field-error">{problem}</p>}
       <Notice kind="error">{w.error}</Notice>
       {/* Said, because the form looks the same after a save as before it. */}
@@ -1133,6 +1292,7 @@ function PropertiesCard({ topic, onSaved }: { topic: TopicRow; onSaved: () => vo
                 partitions,
                 retentionDays: retentionDays ? Number(retentionDays) : null,
                 minInsyncReplicas: minInsync ? Number(minInsync) : null,
+                ...(capChanged ? { retentionBytes } : {}),
               });
               onSaved();
             }, "Saved.")
@@ -1221,7 +1381,8 @@ function SubscriptionsTab({
   const mine = grants.filter((g) => g.applicationId === s.application);
   const sections = grantSections(mine);
   const others = grantSections(grants.filter((g) => g.applicationId !== s.application));
-  const count = sections.read.length + sections.write.length + sections.other.length;
+  const count = sections.read.length + sections.write.length + companionRows(sections.other).length;
+  const owner = topic.canEdit && topic.applicationId === s.application;
   const connection = useAsync(
     () => api.get<{ bootstrap: string | null; variable: string; listeners: Array<{ authType: string; port: number; address: string | null }> }>(
       `/api/kafka/connection?environment=${encodeURIComponent(topic.environment)}`,
@@ -1241,7 +1402,7 @@ function SubscriptionsTab({
         <I.Trash size={14} />
       </button>
     ) : null;
-  const principalCell = (g: GrantRow) =>
+  const principalCell = (g: Pick<GrantRow, "principal">) =>
     g.principal ? <span className="mono small">{g.principal}</span> : <span className="muted small">granted before principals — no principal recorded</span>;
 
   return (
@@ -1262,95 +1423,31 @@ function SubscriptionsTab({
         }
         flush
       >
-        <h4 className="kafka-grant-head">Read</h4>
-        {sections.read.length ? (
-          <table className="tbl">
-            <thead><tr><th>Principal</th><th>Group ID</th><th>Auth</th><th>State</th><th /></tr></thead>
-            <tbody>
-              {sections.read.map((g) => (
-                <tr key={g.id}>
-                  <td>{principalCell(g)}</td>
-                  <td>
-                    {g.groupId ? (
-                      <span className="copy-row"><code>{g.groupId}</code><CopyButton value={g.groupId} what="the consumer group" /></span>
-                    ) : "—"}
-                  </td>
-                  <td>{AUTH_LABEL[g.authType ?? ""] ?? "—"}</td>
-                  <td><StatusChip chip={kafkaGrantChip(g.state as "active")} /></td>
-                  <td className="row-end">{action(g)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        ) : (
-          <p className="muted kafka-grant-none">No READ grants here.</p>
-        )}
-        <h4 className="kafka-grant-head">Write</h4>
-        {sections.write.length ? (
-          <table className="tbl">
-            <thead><tr><th>Principal</th><th>Auth</th><th>State</th><th /></tr></thead>
-            <tbody>
-              {sections.write.map((g) => (
-                <tr key={g.id}>
-                  <td>{principalCell(g)}</td>
-                  <td>{AUTH_LABEL[g.authType ?? ""] ?? "—"}</td>
-                  <td><StatusChip chip={kafkaGrantChip(g.state as "active")} /></td>
-                  <td className="row-end">{action(g)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        ) : (
-          <p className="muted kafka-grant-none">No WRITE grants here.</p>
-        )}
-        <h4 className="kafka-grant-head">Delete / Describe</h4>
-        {sections.other.length ? (
-          <table className="tbl">
-            <thead><tr><th>Principal</th><th>Auth</th><th>Permissions</th><th>State</th><th /></tr></thead>
-            <tbody>
-              {sections.other.map((g) => (
-                <tr key={g.id}>
-                  <td>{principalCell(g)}</td>
-                  <td>{AUTH_LABEL[g.authType ?? ""] ?? "—"}</td>
-                  <td>{g.operation.toUpperCase()}</td>
-                  <td><StatusChip chip={kafkaGrantChip(g.state as "active")} /></td>
-                  <td className="row-end">{action(g)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        ) : (
-          <p className="muted kafka-grant-none">No Delete / Describe grants — they are added with new Read and Write subscriptions.</p>
-        )}
+        <GrantSections sections={sections} action={action} principalCell={principalCell} />
       </Panel>
 
-      {/* Both sides of the relationship, for the owner: a topic cannot be deleted while anybody holds
-          it, so the owner has to be able to find — and revoke — every grant, not only their own. */}
-      {topic.canEdit && topic.applicationId === s.application && (
-        <Panel title="Other applications" hint="Who else may read or write this topic here. A pending request is decided on Approvals." flush>
-          {others.read.length + others.write.length + others.other.length === 0 ? (
-            <p className="muted kafka-grant-none">Nobody else holds access to this topic in {envLabel(topic.environment)}.</p>
-          ) : (
-            <table className="tbl">
-              <thead><tr><th>Application</th><th>Principal</th><th>Operation</th><th>State</th><th /></tr></thead>
-              <tbody>
-                {[...others.read, ...others.write, ...others.other].map((g) => (
-                  <tr key={g.id}>
-                    <td>{g.applicationName ?? s.applicationName(g.applicationId)}</td>
-                    <td>{principalCell(g)}</td>
-                    <td>{g.operation.toUpperCase()}</td>
-                    <td><StatusChip chip={kafkaGrantChip(g.state as "active")} /></td>
-                    <td className="row-end">
-                      {g.state === "pending" ? <Link className="btn sm" to={`/${s.application}/approvals`}>Review</Link> : action(g)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </Panel>
-      )}
-
+      {/* Who else uses the topic, for everybody to see (kafka-workspace, "Other apps' subscriptions"):
+          the owner can revoke them — a topic cannot be deleted while anybody holds it — and anyone
+          else reads them. */}
+      <Panel
+        title="Other apps' subscriptions"
+        hint={
+          owner
+            ? "Who else may read or write this topic here. A pending request is decided on Approvals."
+            : "Read-only: only the topic's owner can revoke another application's access."
+        }
+        flush
+      >
+        <GrantSections
+          sections={others}
+          withApp={(g) => g.applicationName ?? s.applicationName(g.applicationId)}
+          action={(g) =>
+            !owner ? null : g.state === "pending" ? <Link className="btn sm" to={`/${s.application}/approvals`}>Review</Link> : action(g)
+          }
+          principalCell={principalCell}
+          empty={`Nobody else holds access to this topic in ${envLabel(topic.environment)}.`}
+        />
+      </Panel>
       <Panel title="Connection" hint={`Where a client connects to ${envLabel(topic.environment)}'s cluster.`}>
         <Notice kind="error">{connection.error}</Notice>
         {connection.data && (
@@ -1382,6 +1479,96 @@ function SubscriptionsTab({
   );
 }
 
+/**
+ * The three sections of a grant list (kafka-workspace, "The Subscriptions tab"): READ with its
+ * consumer group, WRITE, and the DESCRIBE / DELETE companions folded per principal with no state
+ * and no action of their own. `withApp` adds the application column for other apps' grants.
+ */
+function GrantSections({
+  sections,
+  action,
+  principalCell,
+  withApp,
+  empty,
+}: {
+  sections: ReturnType<typeof grantSections>;
+  action: (g: GrantRow) => ReactNode;
+  principalCell: (g: Pick<GrantRow, "principal">) => ReactNode;
+  withApp?: (g: Pick<GrantRow, "applicationId" | "applicationName">) => string;
+  empty?: string;
+}) {
+  const companions = companionRows(sections.other);
+  if (empty && sections.read.length + sections.write.length + companions.length === 0)
+    return <p className="muted kafka-grant-none">{empty}</p>;
+  const app = (g: Pick<GrantRow, "applicationId" | "applicationName">) => (withApp ? <td>{withApp(g)}</td> : null);
+  const appHead = withApp ? <th>Application</th> : null;
+  return (
+    <>
+      <h4 className="kafka-grant-head">Read</h4>
+      {sections.read.length ? (
+        <table className="tbl">
+          <thead><tr>{appHead}<th>Principal</th><th>Group ID</th><th>Auth</th><th>State</th><th /></tr></thead>
+          <tbody>
+            {sections.read.map((g) => (
+              <tr key={g.id}>
+                {app(g)}
+                <td>{principalCell(g)}</td>
+                <td>
+                  {g.groupId ? (
+                    <span className="copy-row"><code>{g.groupId}</code><CopyButton value={g.groupId} what="the consumer group" /></span>
+                  ) : "—"}
+                </td>
+                <td>{AUTH_LABEL[g.authType ?? ""] ?? "—"}</td>
+                <td><StatusChip chip={kafkaGrantChip(g.state as "active")} /></td>
+                <td className="row-end">{action(g)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : (
+        <p className="muted kafka-grant-none">No READ grants here.</p>
+      )}
+      <h4 className="kafka-grant-head">Write</h4>
+      {sections.write.length ? (
+        <table className="tbl">
+          <thead><tr>{appHead}<th>Principal</th><th>Auth</th><th>State</th><th /></tr></thead>
+          <tbody>
+            {sections.write.map((g) => (
+              <tr key={g.id}>
+                {app(g)}
+                <td>{principalCell(g)}</td>
+                <td>{AUTH_LABEL[g.authType ?? ""] ?? "—"}</td>
+                <td><StatusChip chip={kafkaGrantChip(g.state as "active")} /></td>
+                <td className="row-end">{action(g)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : (
+        <p className="muted kafka-grant-none">No WRITE grants here.</p>
+      )}
+      <h4 className="kafka-grant-head">Delete / Describe</h4>
+      {companions.length ? (
+        <table className="tbl">
+          <thead><tr>{appHead}<th>Principal</th><th>Auth</th><th>Permissions</th></tr></thead>
+          <tbody>
+            {companions.map((row) => (
+              <tr key={row.key}>
+                {app(row)}
+                <td>{principalCell(row)}</td>
+                <td>{AUTH_LABEL[row.authType ?? ""] ?? "—"}</td>
+                <td>{row.operations.map((op) => <span key={op} className="chip">{op.toUpperCase()}</span>)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : (
+        <p className="muted kafka-grant-none">No Delete / Describe grants — they come with Read and Write and go with the last of them.</p>
+      )}
+    </>
+  );
+}
+
 function RevokeDialog({
   grant,
   topic,
@@ -1407,7 +1594,7 @@ function RevokeDialog({
         consequence={
           pending
             ? "The whole request is withdrawn — every operation asked for with it — before the owner decides."
-            : `${whose} loses ${grant.operation.toUpperCase()} for ${grant.principal ?? "this grant"} in ${envLabel(topic.environment)}. The other operations stay. Revoked access cannot be restored; asking again is a new request.`
+            : `${whose} loses ${grant.operation.toUpperCase()} for ${grant.principal ?? "this grant"} in ${envLabel(topic.environment)}. The other operations stay, except DESCRIBE, which goes with the last READ or WRITE, and DELETE, which goes with the last WRITE. Revoked access cannot be restored; asking again is a new request.`
         }
         permission={ALLOWED}
         busy={w.busy}
@@ -1445,7 +1632,7 @@ function StageDialog({
       {done ? (
         <>
           <p>
-            <StatusChip chip={kafkaTopicChip("provisioning")} /> The simulated broker is creating it in {envLabel(next)}. Access there is asked
+            <StatusChip chip={kafkaTopicChip("provisioning")} /> The broker is creating it in {envLabel(next)}. Access there is asked
             for separately — grants do not travel.
           </p>
           <div className="native-actions">
@@ -1489,47 +1676,83 @@ function StageDialog({
   );
 }
 
+/** What the New HTTP Proxy dialog needs of a topic — the topic page's row and the REST Proxy screen's both have it. */
+export interface ProxyCandidate {
+  id: string;
+  name: string;
+  environment: string;
+  applicationId: string;
+  applicationName: string;
+  certificateId: string | null;
+  /** `topicApiBlockers`, as the control plane said them. */
+  blockers: string[];
+}
+
 /**
- * A topic's HTTP proxy (kafka-rest-proxy): an API generated from its JSON schema, produced to
- * through the shared proxy with the certificate chosen here. The certificate is set on the topic,
- * then the API is created — both from here, where the topic is.
+ * New HTTP Proxy (kafka-rest-proxy, "The API is created from the topic's page"): an API generated
+ * from a JSON topic's schema, in the topic's stage, produced to through the shared Kafka proxy.
+ *
+ * The predecessor's dialog, which names the topic and nothing else. Opened from a topic it names
+ * that topic; opened from Kafka REST Proxy it offers the application's topics that can still have
+ * one. The one thing it may also ask is the client certificate, and only when the topic has none
+ * that is still usable — the proxy presents it to the shared proxy, and it is saved on the topic.
  */
-function HttpProxyDialog({
-  topic,
+export function NewHttpProxyDialog({
+  environment,
+  topics,
   session: s,
   close,
-  onChanged,
+  onCreated,
 }: {
-  topic: TopicRow;
+  environment: string;
+  topics: ProxyCandidate[];
   session: Session;
   close: () => void;
-  onChanged: () => void;
+  onCreated: (created: ProxyCandidate) => void;
 }) {
+  const [topicId, setTopicId] = useState(topics.length === 1 ? topics[0]!.id : "");
+  const topic = topics.find((t) => t.id === topicId) ?? null;
+  const needsCertificate = Boolean(topic?.blockers.some((b) => /certificate/i.test(b)));
   const certificates = useAsync(
     () =>
-      api.get<{ items: Array<{ id: string; name: string; applicationId: string; expired: boolean; subject: string }> }>(
-        `/api/certificates?environment=${encodeURIComponent(topic.environment)}`,
-      ),
-    [topic.environment],
+      needsCertificate
+        ? api.get<{ items: Array<{ id: string; name: string; applicationId: string; expired: boolean }> }>(
+            `/api/certificates?environment=${encodeURIComponent(environment)}`,
+          )
+        : Promise.resolve({ items: [] }),
+    [environment, needsCertificate],
   );
-  const usable = (certificates.data?.items ?? []).filter((c) => c.applicationId === topic.applicationId && !c.expired);
-  const [certificateId, setCertificateId] = useState(topic.certificateId ?? "");
+  const usable = (certificates.data?.items ?? []).filter((c) => c.applicationId === topic?.applicationId && !c.expired);
+  const [certificateId, setCertificateId] = useState("");
   const w = useAction();
-  const [created, setCreated] = useState(false);
-  const blockers = topic.apiBlockers.filter((b) => certificateId === (topic.certificateId ?? "") || !/certificate/i.test(b));
+  // What still stands in the way once the certificate chosen here is counted.
+  const blockers = (topic?.blockers ?? []).filter((b) => !(needsCertificate && certificateId && /certificate/i.test(b)));
+  const ENV = envLabel(environment);
+  const last = s.meta.kafkaChain.at(-1);
   return (
-    <Modal title={topic.apiPublished ? "HTTP Proxy" : "Create HTTP Proxy"} close={close}>
+    <Modal title="New HTTP Proxy" close={close}>
       <p>
-        <StatusChip chip={topicApiChip(topic.apiPublished, topic.apiBlockers[0])} /> An API generated from this topic's JSON schema, which
-        produces each call's body as a record through the shared Kafka proxy.
+        Creates an HTTP API on <strong>{ENV}</strong> that produces JSON messages to a Kafka topic — consumers can POST JSON
+        instead of speaking the Kafka protocol. Only JSON topics can be proxied.
+        {last && last !== environment && ` For ${envLabel(last)}, open the topic on ${envLabel(last)} and create its proxy there.`}
       </p>
-      {topic.apiPublished && topic.apiResourceId ? (
-        <div className="native-actions">
-          <Link className="btn primary" to={`/${topic.applicationId}/apis/${topic.apiResourceId}`}>Open its API</Link>
-        </div>
+      {topics.length === 1 ? (
+        <Field label="Topic">
+          <div className="readonly-value mono">{topics[0]!.name}</div>
+        </Field>
       ) : (
+        <Field label="Topic" hint={`${s.applicationName(s.application)}'s JSON topics in ${ENV} that have no HTTP proxy yet.`}>
+          <select value={topicId} onChange={(e) => setTopicId(e.target.value)}>
+            <option value="">— Select a topic —</option>
+            {topics.map((t) => (
+              <option key={t.id} value={t.id}>{t.name}</option>
+            ))}
+          </select>
+        </Field>
+      )}
+      {needsCertificate && (
         <>
-          <Field label="Client certificate" hint={`The certificate records are produced with — one of ${topic.applicationName}'s in ${envLabel(topic.environment)}.`}>
+          <Field label="Client certificate" hint={`The proxy presents it to the shared Kafka proxy — one of ${topic?.applicationName}'s in ${ENV}. It is saved on the topic.`}>
             <select value={certificateId} onChange={(e) => setCertificateId(e.target.value)}>
               <option value="">— Select a certificate —</option>
               {usable.map((c) => (
@@ -1540,40 +1763,35 @@ function HttpProxyDialog({
           <Notice kind="warn">{certificates.error && `Certificates could not be read: ${certificates.error}`}</Notice>
           {certificates.data && usable.length === 0 && (
             <p className="hint">
-              No certificate in {envLabel(topic.environment)} yet. <Link to={`/${s.application}/credentials`}>Add one on Credentials</Link>
+              No certificate in {ENV} yet. <Link to={`/${s.application}/credentials`}>Add one on Certificates</Link>
             </p>
           )}
-          {blockers.length > 0 && (
-            <ul className="plain">
-              {blockers.map((b) => <li key={b} className="muted small">{b}</li>)}
-            </ul>
-          )}
-          <Notice kind="error">{w.error}</Notice>
-          <Notice kind="ok">{created ? "Created. Activity shows it reaching the gateways; it is listed with your APIs." : null}</Notice>
-          <div className="native-actions">
-            <button type="button" className="btn" onClick={close}>Close</button>
-            <button
-              type="button"
-              className="btn primary"
-              disabled={w.busy || !certificateId || created}
-              onClick={() =>
-                void w.run(async () => {
-                  if (certificateId !== (topic.certificateId ?? ""))
-                    await api.patch(`/api/kafka/topics/${topic.id}`, { certificateId });
-                  await command(`/api/kafka/topics/${topic.id}/proxy`, {});
-                  setCreated(true);
-                  onChanged();
-                })
-              }
-            >
-              Create HTTP Proxy
-            </button>
-          </div>
-          <p className="muted small">
-            The shared proxy itself is an administrator's, per stage, on <Link to={`/${s.application}/kafka-proxy`}>Kafka REST Proxy</Link>.
-          </p>
         </>
       )}
+      {blockers.length > 0 && (
+        <ul className="plain">
+          {blockers.map((b) => <li key={b} className="muted small">{b}</li>)}
+        </ul>
+      )}
+      <Notice kind="error">{w.error}</Notice>
+      <div className="native-actions">
+        <button type="button" className="btn" onClick={close}>Cancel</button>
+        <button
+          type="button"
+          className="btn primary"
+          disabled={w.busy || !topic || blockers.length > 0}
+          onClick={() =>
+            void w.run(async () => {
+              if (needsCertificate && certificateId) await api.patch(`/api/kafka/topics/${topic!.id}`, { certificateId });
+              await command(`/api/kafka/topics/${topic!.id}/proxy`, {});
+              onCreated(topic!);
+              close();
+            })
+          }
+        >
+          Create HTTP Proxy
+        </button>
+      </div>
     </Modal>
   );
 }

@@ -42,6 +42,13 @@ const CALLABLE = ["pending", "activating", "active"];
 export interface KeyUnit {
   in: "header" | "query";
   name: string;
+  /** `Bearer`: the header carries `Bearer <key>` rather than the bare key. */
+  scheme?: string;
+}
+
+/** The header value a caller sends, with `placeholder` standing for the key. */
+export function keyHeaderValue(key: KeyUnit, placeholder: string): string {
+  return key.scheme ? `${key.scheme} ${placeholder}` : placeholder;
 }
 
 /**
@@ -64,7 +71,7 @@ export function callExample(
 ): string {
   const base = url.replace(/\/$/, "");
   const query = key?.in === "query" ? `?${key.name}=$SUBSCRIPTION_KEY` : "";
-  const header = key?.in === "header" ? ` -H "${key.name}: $SUBSCRIPTION_KEY"` : "";
+  const header = key?.in === "header" ? ` -H "${key.name}: ${keyHeaderValue(key, "$SUBSCRIPTION_KEY")}"` : "";
   if (kind === "mcp") {
     return `curl -X POST "${base}${query}"${header} -H "content-type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'`;
   }
@@ -410,7 +417,7 @@ function CallTargetBlock({
                 ) : key === null ? (
                   <>It asks for no subscription key in {envLabel(environment)}.</>
                 ) : key.in === "header" ? (
-                  <>Send the key in the <code>{key.name}</code> header.</>
+                  <>Send the key in the <code>{key.name}</code> header{key.scheme && <>, as <code>{keyHeaderValue(key, "<key>")}</code></>}.</>
                 ) : (
                   <>Send the key as the <code>{key.name}</code> query parameter.</>
                 )}

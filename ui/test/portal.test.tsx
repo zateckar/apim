@@ -4,7 +4,9 @@ import { Portal } from "../src/portal/Portal.tsx";
 import {
   definitionChanged,
   editorTab,
+  KAFKA_PROXY_UNITS,
   nextVersion,
+  proxyUnitOffer,
   prettyDefinition,
   versionedPath,
   versionRefusal,
@@ -242,6 +244,22 @@ describe("the portal shell", () => {
     // A panel nobody has is ignored rather than left blank, and so is no panel at all.
     expect(editorTab("nonsense")).toBe("definition");
     expect(editorTab(null)).toBe("definition");
+  });
+
+  test("a Kafka topic's HTTP proxy opens on Overview and has only the predecessor's five panels", () => {
+    expect(editorTab(null, true)).toBe("properties");
+    expect(editorTab("policy", true)).toBe("policies");
+    expect(editorTab("logs", true)).toBe("logs");
+    // No playground, revisions or history on a proxy: those land on Overview.
+    expect(editorTab("try", true)).toBe("properties");
+    expect(editorTab("revisions", true)).toBe("properties");
+  });
+
+  test("a proxy's Add picker offers the curated set, and keeps whatever the proxy already carries", () => {
+    const units = ["auth.mtls", "auth.jwt", "rateLimit", "ipAllow", "headers.request", "cors", "cache", "transform", "backendAuth", "quota"].map((key) => ({ key }));
+    const offered = proxyUnitOffer(units, JSON.stringify({ backendAuth: {} }), ["quota"]).map((u) => u.key);
+    expect(offered).toEqual(["auth.mtls", "auth.jwt", "rateLimit", "ipAllow", "headers.request", "cors", "backendAuth", "quota"]);
+    expect(offered.filter((key) => !KAFKA_PROXY_UNITS.includes(key))).toEqual(["backendAuth", "quota"]);
   });
 
   test("the top bar names the build, and the name comes from the change log", () => {

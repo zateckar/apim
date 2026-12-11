@@ -65,7 +65,88 @@ The topic's schema, type and certificate are `kafka-workspace`'s; the `kafkaProd
   with `platform_role = 'kafka-proxy'`, visibility `unlisted`, domain IT / Operation, a contract of
   one operation `POST /topics/{topic}` accepting any JSON body, and a policy of the default
   subscription key and `kafkaProduce`
+- AND it SHALL take the platform's super-user certificate for that stage (`certificateId`), required
+  for an `https` address and refused with `400` without one, and stored as the shared proxy's
+  backend identity (`clientCertRef`)
+- AND it SHALL take the stage's OAuth issuer (`oauthIssuerRef`), one the integrations file
+  registers (`400` otherwise), stored as `kafkaProduce.oauth.issuerRef`; empty means the stage's
+  topics have mTLS writers only
+- AND `GET /api/kafka/proxy` SHALL answer an administrator with each stage's certificate and issuer
+  and the issuers the integrations file registers, and SHALL NOT answer anybody else with them
 - AND a non-administrator SHALL be refused with `403`
+
+### Requirement: The REST Proxy is reached as the platform's super-user, through its mTLS front
+
+#### Scenario: The control plane manages topics and ACLs on a real broker
+
+- GIVEN a stage whose `KAFKA_REST_URL_<ENV>` is `https`
+- WHEN the broker runner creates, resizes or deletes a topic, or creates or deletes ACLs, there
+- THEN it SHALL present the certificate and key of the shared proxy's `clientCertRef` in that stage,
+  trusting the stage's trust anchors, because the REST Proxy has no authentication of its own and
+  its front admits only the platform's super-user
+- AND that certificate SHALL belong to the `platform` application and be unexpired; otherwise the
+  call SHALL fail with `503` saying an administrator picks it for the shared Kafka proxy in that
+  stage, and the outbox event SHALL be retried like any broker failure
+- AND a plain-HTTP REST Proxy (a lab or the local stack) SHALL be called without one
+
+#### Scenario: The super-user certificate is uploaded in place
+
+- GIVEN an administrator on the shared Kafka proxy's form in a stage
+- WHEN the certificate to pick is not there yet, or is being replaced
+- THEN the form SHALL offer *Upload a certificate* beside the picker, which asks for a name
+  (default `kafka-super-user`), the certificate, optional intermediates and the private key in PEM
+- AND the upload SHALL be the ordinary `POST /api/certificates` for the `platform` application in that
+  stage — the same checks, the key encrypted on arrival — and the new certificate SHALL be picked
+  in the form, which still has to be saved to take effect
+- AND the reason SHALL be that the platform is nobody's application to select, so its Certificates
+  page is not where an administrator setting up the proxy is
+- AND the dialog SHALL say what is missing before it can upload — a name by the certificate store's
+  rule and not already the platform's here, a PEM certificate, a PEM private key — and render the
+  server's refusal, a key that does not match included
+
+#### Scenario: The shared proxy produces a record
+
+- GIVEN the shared proxy in a stage
+- WHEN it produces a record to the REST Proxy
+- THEN it SHALL present the same super-user certificate, which its backend identity names, over HTTPS
+  only (`A topic's API presents its identity over HTTPS and nowhere else`)
+
+### Requirement: The shared proxy produces only for a topic's writers
+
+#### Scenario: The writers reach the gateway
+
+- GIVEN the shared proxy's route in a stage's document
+- WHEN it is built
+- THEN `kafkaProduce.writers` SHALL carry, for every topic of the stage that is not deleted, the
+  principals of its `active` WRITE grants — `subjects` the mTLS DNs, `clients` the OAuth client ids —
+  and a topic with none SHALL be absent
+- AND a grant without a principal SHALL stand for nobody, as it stands for no ACL
+- AND the writers SHALL be derived on every build and never stored: a stored document naming
+  `writers` SHALL be refused by the unit's validation
+- AND any insert, update or delete of a grant SHALL move the configuration epoch and mark the shared
+  proxy's route (schema-025), so a grant activated or revoked reaches the gateways on their next poll
+
+#### Scenario: A record reaches the shared proxy
+
+- GIVEN a produce to `POST <shared proxy>/topics/{topic}` with the platform's key
+- WHEN it arrives, after the platform's key and an empty body are refused and before its body is read,
+  as any authentication unit runs before validation
+- THEN a topic absent from `writers` SHALL be refused with `403` naming it, whoever asks
+- AND a client certificate whose subject DN equals one of the topic's `subjects` — compared part by
+  part, in any order and case — SHALL be admitted; the certificate SHALL be read only where the
+  gateway trusts its source (a trusted proxy's verified-certificate headers, or its own TLS
+  handshake with a client CA), so on this route it is the topic's certificate the topic's API
+  presented
+- AND otherwise a bearer token SHALL be checked against the stage's issuer as `auth.jwt` checks one,
+  and admitted when its principal claim (`sub`, or `kafkaProduce.oauth.principalClaim`) is one of
+  the topic's `clients`
+- AND a request with neither, to a topic with OAuth writers and an issuer, SHALL be refused with
+  `401` asking for the client's bearer token; every other refusal SHALL be `403` saying what was
+  presented and that it holds no active WRITE grant
+- AND a refusal SHALL be counted as `bad-credential`, and nothing SHALL reach the REST Proxy
+- AND the token SHALL NOT travel past the shared proxy: its subscription key strips `Authorization`
+- AND the reason SHALL be that the REST Proxy reaches Kafka as a super user, so this is the one place
+  the topic's ACLs can be applied to an HTTP producer
 
 #### Scenario: The platform's own key reaches a stage with the shared proxy
 
@@ -90,35 +171,113 @@ The topic's schema, type and certificate are `kafka-workspace`'s; the `kafkaProd
 
 #### Scenario: A topic's owner creates its API
 
-- GIVEN a member of the topic's application, a topic that can have an API, in Kafka's first stage
-  (TEST), with the shared proxy published there
+- GIVEN a member of the topic's application, a topic that can have an API, in a Kafka stage (TEST or
+  PROD), with the shared proxy published there
 - WHEN `POST /api/kafka/topics/:id/proxy` is called with an `Idempotency-Key`
 - THEN a REST API SHALL be published, owned by the topic's application, with `kafka_topic` set to
   the topic's name, named `kafka-` and the topic's name folded to `[a-z0-9-]` (cut to 61 characters
   with a short hash of the whole name when it is longer), version `v1`, listed, in the topic's
   domain and sub-domain
-- AND its definition SHALL be OpenAPI 3.1 with one operation, `POST /topics/<topic>`, whose request
-  body is the topic's JSON Schema with `$schema` and `$id` removed and `$defs` (or `definitions`)
-  moved to `components.schemas` with every `$ref` into them rewritten — because inside an OpenAPI
-  document a `#/…` pointer resolves against the document
-- AND validation SHALL be at its default, blocking, so a record the topic would not accept is
-  refused at the first gateway and never reaches Kafka
+- AND its base path SHALL be `/kafka-proxy/<application>/v1/<code>` (`topicApiBasePath`): the
+  owning application's name as a slug, and the predecessor portal's `topicUrlCode` — the text after
+  the topic's last `-` when it is 4 to 12 letters or digits (a live topic's own hash, which keeps the
+  address traceable to it), otherwise a six-digit code (`31`-multiplier string hash modulo
+  1 000 000, zero-padded) — so one topic has the same address in both portals and a record is
+  posted to `/kafka-proxy/<application>/v1/<code>/topics/<topic>`, under the platform's Kafka proxy
+  space rather than the domain's
+- AND its definition SHALL be OpenAPI 3.1 titled `(Kafka Proxy) <topic>`, with two operations:
+  `POST /topics/<topic>`, operationId `produceKafkaMessage`, summarised "Produce a JSON message to
+  <topic>", whose request body is the topic's JSON Schema with `$schema` and `$id` removed and
+  `$defs` (or `definitions`) moved to `components.schemas` with every `$ref` into them rewritten —
+  because inside an OpenAPI document a `#/…` pointer resolves against the document — and
+  `POST /topics/<topic>/batch`, operationId `produceKafkaMessages`, whose body is
+  `{ type: "array", minItems: 1, maxItems: 500, items: <that schema> }`
+- AND validation SHALL be at its default, blocking, so a record — or any element of a batch — the
+  topic would not accept is refused at the first gateway and never reaches Kafka
 - AND its backend SHALL be every published address of the shared proxy in that environment, as a
   `failover` pool, and its client certificate the topic's
-- AND the API SHALL be published in TEST itself — the one API that does not start in the chain's
-  first stage — so that DEV never holds an API with no topic behind it
-- AND the same call in PROD SHALL promote the API the topic already has, and in TEST with an API
-  already there it SHALL be refused with `409`
+- AND the API SHALL be published in the topic's own stage — never the API chain's DEV, so DEV never
+  holds an API with no topic behind it — PROD's made from the PROD topic with no TEST proxy first,
+  as the predecessor portal's proxies are per stage
+- AND when the API is already in the stage before, the call SHALL promote it into this one rather
+  than make a second API of the same name; with the API already here, or made in a later stage
+  first (the chain only carries an API forward), it SHALL be refused with `409`
+
+#### Scenario: The `/kafka-proxy` space is reserved
+
+- GIVEN any publish, configure or promote
+- WHEN the API's base path is under `/kafka-proxy`
+- THEN it SHALL be accepted only for a topic's API, and refused with `400` for any other API, saying
+  the portal publishes topic proxies there
+- AND a topic's API SHALL be exempt from the domain prefix an API's base path otherwise starts with
+- AND a configure of a topic's API that changes its base path, other than the platform's own
+  regeneration, SHALL be refused with `409`, because consumers post to it
 
 #### Scenario: The API is created from the topic's page
 
 - GIVEN the owner on a JSON topic's page (`kafka-workspace`)
 - WHEN *Create HTTP Proxy* is chosen
-- THEN the portal SHALL ask for the client certificate from the application's usable certificates
-  in the topic's stage, save it on the topic, and then create the API as above, listing what still
-  blocks it
-- AND once the API exists the same control SHALL read *HTTP Proxy* and offer opening it, because the topic
-  page is where the certificate is chosen and the API is where its traffic is read
+- THEN the *New HTTP Proxy* modal SHALL open on that topic, saying that it creates an HTTP API in
+  the stage that produces JSON messages to the topic, so consumers can POST JSON instead of speaking
+  the Kafka protocol, and that only JSON topics can be proxied
+- AND it SHALL ask for a client certificate — from the application's usable certificates in the
+  topic's stage, saved on the topic — only when the topic has none, list whatever else still blocks
+  the API, and offer Cancel and *Create HTTP Proxy*
+- AND once the API exists in the stage being viewed the same control SHALL read *HTTP Proxy exists*
+  and open the proxy's page in that stage, because the topic page is where the certificate is chosen
+  and the proxy's page is where its traffic is read; a proxy in TEST only, viewed on PROD, SHALL
+  still offer *Create HTTP Proxy* for PROD
+
+### Requirement: The proxy's own page
+
+A topic's HTTP proxy SHALL open on a page of its own, `/<application>/kafka-proxy/<id>[/<tab>]`
+(route `kafka-proxy-edit`, under Kafka REST Proxy): the API workspace in its proxy mode, as the
+predecessor portal's dedicated proxy page is.
+
+#### Scenario: A proxy is opened
+
+- GIVEN a topic's API
+- WHEN its page opens, or any address of it as an API (`/apis/<id>…`), which SHALL be replaced by the
+  proxy's own
+- THEN its head SHALL show the KAFKA PROXY badge, a *Published* chip, and the callable address
+  `POST <address>/topics/<topic>`, with Kafka's stages to switch between — those the proxy is not in
+  disabled — and Refresh, where an API's version, *New version* and *Promote* sit; a proxy has none
+  of those
+- AND its tabs SHALL be Definition, Overview, Logs, Policies and Subscriptions, opening on Overview;
+  an address naming any other panel SHALL land on Overview
+- AND Overview SHALL name the topic it produces to, linked to the topic's page, and its gateway
+  publication, and nothing else: its name and address are the topic's, its backend the shared proxy
+- AND Policies' *Add* SHALL offer the predecessor's curated proxy set in this vocabulary —
+  `auth.mtls`, `auth.jwt`, `rateLimit`, `ipAllow`, `headers.request`, `cors` — while every unit the
+  proxy already carries, or the environment sets for every API, stays on the page as a card; the
+  predecessor's seventh, the backend client certificate, is the topic's here (`editor` returns
+  `kafka.certificateValid`)
+
+#### Scenario: The topic's certificate is gone
+
+- GIVEN a published proxy whose topic's certificate in that stage is missing or no longer usable
+- WHEN its page opens
+- THEN Overview SHALL be its only panel, under an error saying the proxy needs a valid client
+  certificate to produce and cannot reach the shared Kafka proxy without one, linking to the topic,
+  where the certificate is chosen
+- AND once the certificate is usable again the full set of panels SHALL return with no notice
+
+### Requirement: A batch is one record per element
+
+#### Scenario: A batch is produced
+
+- GIVEN a JSON array of 1 to 500 records, each one the topic accepts
+- WHEN it is posted to `…/topics/<topic>/batch` on the topic's API
+- THEN the first gateway SHALL validate every element and call the shared proxy's
+  `POST /topics/{topic}/batch` the same way as a single record
+- AND the shared proxy's gateway SHALL check the writers as for one record, then produce one
+  streamed request to `/v3/clusters/<cluster>/topics/<topic>/records`: each element as
+  `{"value":{"type":"JSON","data":<element>}}`, one per line, in array order — the REST Proxy's
+  streamed produce, because its `records:batch` takes at most ten
+- AND it SHALL answer the REST Proxy's one JSON object per line as one JSON array, in record order,
+  each element keeping its own `error_code`, so a `200` can carry a record that failed
+- AND a body that is not a JSON array of 1 to 500 elements SHALL be refused with `400` before Kafka
+  is asked; a REST Proxy answer that is not `200`, or not lines of JSON, SHALL be passed on as sent
 
 #### Scenario: A topic's API reaches the shared proxy
 
@@ -127,14 +286,19 @@ The topic's schema, type and certificate are `kafka-workspace`'s; the `kafkaProd
 - THEN it SHALL carry `backendAuth` `{ type: "api-key", credentialRef: "platform:kafka-proxy",
   in: "header", name: "X-Api-Key" }`, which the configuration build SHALL resolve to the `platform`
   application's primary key to the shared proxy in that environment
+- AND it SHALL carry `auth.subscriptionKey` `{ in: "header", name: "X-Api-Key",
+  forwardCredentials: true }`, forced like `backendAuth` and never refused as an owner's change to
+  the subscription key, so a consumer's bearer token reaches the shared proxy, which decides; the
+  consumer's own key does not, because `backendAuth` writes the platform's into the same header
 - AND that reference resolving to nothing SHALL be reported like any unresolved reference
 
 #### Scenario: A consumer produces a record
 
 - GIVEN a consumer subscribed to a topic's API and a record that matches the topic's schema
 - WHEN it is posted to the topic's API with the consumer's key
-- THEN the first gateway SHALL validate it and call the shared proxy with the portal's key and the
-  topic's certificate, and the shared proxy's gateway SHALL produce it as
+- THEN the first gateway SHALL validate it and call the shared proxy with the portal's key, the
+  topic's certificate and the consumer's `Authorization`, and the shared proxy's gateway SHALL admit
+  it only for one of the topic's writers and produce it as
   `{"value":{"type":"JSON","data":<record>}}` to the Kafka REST Proxy, returning its answer
 - AND a record that does not match SHALL be refused with `400` by the first gateway
 - AND a consumer's own key SHALL be refused by the shared proxy (`403`), because nobody but the
@@ -206,25 +370,42 @@ The topic's schema, type and certificate are `kafka-workspace`'s; the `kafkaProd
 
 - GIVEN the sidebar's Kafka group and a selected environment
 - WHEN Kafka REST Proxy opens
-- THEN it SHALL show the shared proxy in that environment — published, not set up, or its
-  operation in progress — and, to an administrator, a form for its Kafka REST Proxy URL and cluster
-  id whose button says what it will do: publish it, promote it here, or save
-- AND anybody else SHALL see only the state, and the far end SHALL NOT be returned to them
-- AND it SHALL list the selected application's own topics in that environment, each with whether
-  it has an HTTP API, its schema type and certificate, and one next step: open the API, create it,
-  promote it here, or the first reason there is none with a link to Kafka Topics
+- THEN its head SHALL offer Refresh and *New HTTP Proxy*, which opens the modal above over the
+  selected application's JSON topics in that environment that have no proxy yet — offering a topic
+  to choose — with the shared proxy's absence the reason it is disabled
+- AND it SHALL list the selected application's topic proxies, one row per topic family: a KAFKA
+  PROXY badge, the API's title `(Kafka Proxy) <topic>` linking to the proxy's page, the topic's
+  name, and a version and stage picker over Kafka's stages opening the proxy in the chosen one
+- AND *New HTTP Proxy* SHALL offer a topic in any Kafka stage, creating its proxy there, or
+  promoting it when the stage before has it
+- AND each row the owner may change SHALL carry a delete, behind a typed confirmation of the topic's
+  name, targeting the proxy's most-promoted stage: a proxy in one stage SHALL be deleted; one in two
+  SHALL be refused there with the reason, because it is one API carried through the stages and a
+  stage is not taken back out of the chain one at a time (the predecessor deletes PROD's and keeps
+  TEST's, which are separate APIs there)
+- AND with none, an empty state SHALL say what a proxy is and offer *New HTTP Proxy*
+- AND while the shared proxy is not published in that environment, a panel above the list SHALL say
+  so — to an administrator with the form for its Kafka REST Proxy URL and cluster id, whose button
+  says what it will do: publish it, promote it here, or save; to anybody else as a sentence
+- AND once it is published, the form SHALL stay reachable to an administrator below the list, folded
+  away, because it is changed rarely and the list is what the screen is for
+- AND anybody but an administrator SHALL NOT be returned the far end
 - AND it SHALL say that other applications' topic APIs are in the Catalog, and SHALL NOT offer
   creating a topic
 - AND its environment switcher SHALL offer Kafka's stages only, TEST and PROD
 - AND arriving with the shell on a stage Kafka does not have, it SHALL say so, with a control to open
   TEST, rather than a form that could only be refused
 
-#### Scenario: A topic's API is in the Catalog
+#### Scenario: Proxies are kept out of the catalog unless asked for
 
 - GIVEN a topic's API
-- WHEN the Catalog lists it
-- THEN it SHALL be listed and subscribed to like any API, with a "Kafka topic" chip naming the
-  topic it produces to
+- WHEN `GET /api/catalog` or `/api/catalog/facets` is called without `includeKafkaProxies=true`
+- THEN it SHALL NOT be listed or counted
+- AND with it, it SHALL be listed with `kafkaProxy: true`; the Catalog screen (the predecessor's
+  Discover) SHALL ask, and draw it with the KAFKA PROXY badge and a "Kafka topic" chip naming the
+  topic, subscribed to like any API
+- AND an application's own APIs list SHALL leave it out whatever is asked, because it is listed on
+  Kafka REST Proxy
 - AND the shared proxy SHALL NOT be listed to anybody but an administrator, because it is unlisted
   and nobody else owns it
 

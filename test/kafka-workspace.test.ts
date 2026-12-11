@@ -263,7 +263,7 @@ describe("access", () => {
     const request = await response.json();
     expect(request.state).toBe("pending");
     expect(request.items.map((i: { operation: string }) => i.operation)).toEqual(["read", "write"]);
-    expect(request.items[0].groupId).toStartWith(`${name}_ORDERS_`);
+    expect(request.items[0].groupId).toMatch(new RegExp(`^${name}-cg-[0-9a-f]{8}$`));
     expect(request.items[1].groupId).toBeNull();
 
     // Asking again for an operation already asked for is refused by name.
@@ -403,7 +403,7 @@ describe("the playground", () => {
       await w.run({ accessId: w.read, action: "consume", partition: a1.partition, position: { kind: "offset", offset: 1 } })
     ).json();
     expect(read.items.map((m: { value: string }) => m.value)).toEqual(["b"]);
-    expect(read.groupId).toContain("_PLATFORM-APIS_");
+    expect(read.groupId).toContain("-cg-");
 
     const latest = await (await w.run({ accessId: w.read, action: "consume", position: { kind: "latest", count: 1 } })).json();
     expect(latest.items.map((m: { value: string }) => m.value)).toEqual(["b"]);

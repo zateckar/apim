@@ -10,7 +10,9 @@ use crate::{
     client_mtls::ClientMtls,
     collect,
     exchange::RouteLog,
-    full, key_exchange,
+    full,
+    json_reshape::Reshape,
+    key_exchange,
     origin_pool::{Breaker, BreakerSettings, Origin, Retry, Rotation},
     parameters::{Parameters, WireParameter, WireResponseHeader, segments},
     policies::{self, Admission, Basic, Concurrency, Cors, Precondition, References},
@@ -274,11 +276,15 @@ struct WireSubscriptionKey {
     location: String,
     name: String,
     #[serde(default)]
+    scheme: Option<String>,
+    #[serde(default)]
     forward_credentials: bool,
 }
 
 pub struct SubscriptionKey {
     source: KeySource,
+    /// The header carries `Bearer <key>` rather than the key (shared/policy.ts `scheme`).
+    bearer: bool,
     /// The parameter's name as the control plane wrote it. The header form is lowercased inside
     /// `HeaderName`, but the refusal names it the way the operator did
     /// (rust-gateway-qualification, "a subscription key is required in the X-Api-Key header").
@@ -320,6 +326,15 @@ impl SubscriptionKey {
                 keys.next()
                     .and_then(|key| key.to_str().ok())
                     .filter(|_| keys.next().is_none())
+                    // `Bearer <key>`: the scheme is case-insensitive (RFC 9110 §11.1); a value without it
+                    // carries no key, so it is refused as a missing one rather than hashed as one.
+                    .and_then(|value| {
+                        if !self.bearer {
+                            return Some(value);
+                        }
+                        let (scheme, key) = value.split_once(' ')?;
+                        scheme.eq_ignore_ascii_case("bearer").then(|| key.trim())
+                    })
                     .map(Cow::Borrowed)
             }
             KeySource::Query(name) => form_urlencoded::parse(query.unwrap_or_default().as_bytes())
@@ -330,11 +345,16 @@ impl SubscriptionKey {
             status: StatusCode::UNAUTHORIZED,
             outcome: "no-key",
             detail: format!(
-                "a subscription key is required in the {} {}",
+                "a subscription key is required in the {} {}{}",
                 self.name,
                 match self.source {
                     KeySource::Header(_) => "header",
                     KeySource::Query(_) => "query",
+                },
+                if self.bearer {
+                    ", as \"Bearer <key>\""
+                } else {
+                    ""
                 }
             ),
         })?;
@@ -656,7 +676,12 @@ pub struct Operation {
     pub action: Option<String>,
     element: Option<String>,
     pub topic_segment: Option<usize>,
+    /// A Kafka produce operation whose template ends `{topic}/batch`: its body is a JSON array, one
+    /// record per element (kafka-rest-proxy, "A batch is one record per element").
+    pub kafka_batch: bool,
     pub timeout: Duration,
+    /// `operations["<id>"].rewrite`, which replaces the route's `rewrite` whole for this operation.
+    pub rewrite: Option<UpstreamRewrite>,
     pub rules: Result<OperationRules, &'static str>,
     /// The REST request a generated tool's call becomes. `None` on every other operation.
     pub rest: Option<crate::mcp_rest::RestCall>,
@@ -898,11 +923,10 @@ pub struct RouteRules {
     /// Which ceiling `cap` is, named as the inbound check names it when it refuses a declared body over it.
     pub cap_owner: &'static str,
     pub media: Vec<String>,
-    pub strip_base: bool,
-    pub rewrite_path: Option<String>,
-    pub copy_query: bool,
-    pub rewrite_query: RewriteQuery,
+    pub rewrite: UpstreamRewrite,
     pub subscription_key: Option<SubscriptionKey>,
+    /// The policy names a `${header.<name>}`, so the request's headers are copied for the templates.
+    pub reads_headers: bool,
     pub json_scan: Option<Validation>,
     pub rpc: Option<crate::rpc::Kind>,
     /// A generated MCP server's identity and tool list (mcp-from-rest). `None` on a passthrough server.
@@ -911,7 +935,10 @@ pub struct RouteRules {
     pub soap_prefix: Option<(usize, usize, usize)>,
     pub cache: Option<CacheRule>,
     pub transform: Option<SoapTransform>,
+    /// `transform.reshape`, run on the answer after `transform` (json_reshape.rs).
+    pub reshape: Option<Arc<Reshape>>,
     pub kafka_cluster: Option<String>,
+    pub kafka_writers: Option<Arc<crate::kafka_writers::KafkaWriters>>,
     pub secure: Option<Arc<SecureBackend>>,
     /// The route's backend TLS policy, present when an origin is HTTPS. The pool in `secure` is built
     /// from it.
@@ -1086,14 +1113,14 @@ struct Prerequisites {
     timeout: Duration,
     cap: usize,
     policy: Policy,
-    strip_base: bool,
-    rewrite_path: Option<String>,
-    copy_query: bool,
-    rewrite_query: RewriteQuery,
+    rewrite: UpstreamRewrite,
     subscription_key: Option<SubscriptionKey>,
+    reads_headers: bool,
     cache: Option<CacheRule>,
     transform: Option<SoapTransform>,
+    reshape: Option<Arc<Reshape>>,
     kafka_cluster: Option<String>,
+    kafka_writers: Option<Arc<crate::kafka_writers::KafkaWriters>>,
     tls: Option<TlsPolicy>,
 }
 
@@ -1105,6 +1132,45 @@ struct Rewrite {
     copy_unmatched_params: Option<bool>,
     #[serde(default)]
     query: RewriteQuery,
+}
+
+/// How the upstream path and query are built: the route's `rewrite`, or an operation's own
+/// `operations["<id>"].rewrite`, which replaces it whole as every per-operation unit does.
+pub struct UpstreamRewrite {
+    pub strip_base: bool,
+    pub path: Option<String>,
+    pub copy_query: bool,
+    pub query: RewriteQuery,
+}
+
+impl Default for UpstreamRewrite {
+    /// No `rewrite` unit at all: the base path still comes off, and the query travels unchanged.
+    fn default() -> Self {
+        Self {
+            strip_base: true,
+            path: None,
+            copy_query: true,
+            query: RewriteQuery::default(),
+        }
+    }
+}
+
+impl UpstreamRewrite {
+    fn compile(raw: &Value) -> Result<Self, &'static str> {
+        let rewrite: Rewrite =
+            serde_json::from_value(raw.clone()).map_err(|_| "unsupported rewrite")?;
+        let mut compiled = Self {
+            strip_base: rewrite.strip_base_path.unwrap_or(true),
+            query: rewrite.query,
+            ..Self::default()
+        };
+        if let Some(path) = rewrite.path {
+            crate::template::validate_path(&path)?;
+            compiled.copy_query = rewrite.copy_unmatched_params.unwrap_or(true);
+            compiled.path = Some(path);
+        }
+        Ok(compiled)
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -1159,6 +1225,10 @@ impl RewriteQuery {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct KafkaProduce {
     cluster_id: String,
+    /// Per topic, its active WRITE grants' principals. Written by the control plane's build, never by
+    /// an owner; absent on a document from before the check, which then admits as it always did.
+    writers: Option<HashMap<String, crate::kafka_writers::WritersWire>>,
+    oauth: Option<crate::kafka_writers::OauthWire>,
 }
 
 pub fn kafka_name(value: &str) -> bool {
@@ -1175,30 +1245,38 @@ pub fn kafka_name(value: &str) -> bool {
 struct WireTransform {
     request: Option<String>,
     response: Option<String>,
+    reshape: Option<Value>,
 }
 
 /// The `transform` unit, as shared/policy.ts accepts it. `none` on either side is a no-op, and an
 /// absent key is `none`, so `{}` and `{"request":"none","response":"none"}` change nothing. The
 /// reader takes `transform?.response ?? "none"` and never the request
-/// side. `soap-to-json` is the only transform there is, and only a SOAP route can carry it.
+/// side. `soap-to-json` only a SOAP route can carry. `reshape` edits a JSON answer — a REST one, or a
+/// SOAP one after `soap-to-json` made it JSON — and never an RPC one, whose body is the protocol.
 fn transform_unit(
     raw: &Value,
     kind: &str,
     xml: &XmlLimits,
-) -> Result<Option<SoapTransform>, &'static str> {
+) -> Result<(Option<SoapTransform>, Option<Arc<Reshape>>), &'static str> {
     let wire: WireTransform =
         serde_json::from_value(raw.clone()).map_err(|_| "unsupported transform policy")?;
-    match (
+    let reshape = match wire.reshape {
+        None => None,
+        Some(raw) if matches!(kind, "rest" | "soap") => Some(Arc::new(Reshape::compile(&raw)?)),
+        Some(_) => return Err("unsupported transform policy"),
+    };
+    let soap = match (
         wire.request.as_deref().unwrap_or("none"),
         wire.response.as_deref().unwrap_or("none"),
     ) {
-        ("none", "none") => Ok(None),
-        ("none", "soap-to-json") if kind == "soap" => Ok(Some(SoapTransform {
+        ("none", "none") => None,
+        ("none", "soap-to-json") if kind == "soap" => Some(SoapTransform {
             depth: xml.max_depth,
             elements: xml.max_elements,
-        })),
-        _ => Err("unsupported transform policy"),
-    }
+        }),
+        _ => return Err("unsupported transform policy"),
+    };
+    Ok((soap, reshape))
 }
 
 fn timeout_ms(raw: &Value) -> Result<Duration, &'static str> {
@@ -1322,30 +1400,19 @@ impl WireRoute {
         let mut request = Headers::default();
         let mut response = Headers::default();
         let mut timeout = Duration::from_secs(120);
-        let mut strip_base = true;
-        let mut rewrite_path = None;
-        let mut copy_query = true;
-        let mut rewrite_query = RewriteQuery::default();
+        let mut rewrite = UpstreamRewrite::default();
         let mut subscription_key = None;
         let mut admission = Admission::default();
         let mut cache = None;
         let mut transform = None;
+        let mut reshape = None;
         let mut kafka_cluster = None;
+        let mut kafka_writers = None;
         let mut retries = None;
         let mut breaker = None;
         for (key, raw) in &self.policy {
             match key.as_str() {
-                "rewrite" => {
-                    let rewrite: Rewrite =
-                        serde_json::from_value(raw.clone()).map_err(|_| "unsupported rewrite")?;
-                    strip_base = rewrite.strip_base_path.unwrap_or(true);
-                    if let Some(path) = rewrite.path {
-                        crate::template::validate_path(&path)?;
-                        copy_query = rewrite.copy_unmatched_params.unwrap_or(true);
-                        rewrite_path = Some(path);
-                    }
-                    rewrite_query = rewrite.query;
-                }
+                "rewrite" => rewrite = UpstreamRewrite::compile(raw)?,
                 "errorFormat" if self.error_format().is_some() => {}
                 "validate" => {
                     validate = Some(
@@ -1358,6 +1425,11 @@ impl WireRoute {
                     let wire: WireSubscriptionKey = serde_json::from_value(raw.clone())
                         .map_err(|_| "invalid subscription policy")?;
                     let name = wire.name.clone();
+                    let bearer = match wire.scheme.as_deref() {
+                        None => false,
+                        Some("Bearer") if wire.location == "header" => true,
+                        Some(_) => return Err("unsupported subscription key scheme"),
+                    };
                     let source = match wire.location.as_str() {
                         "header" => KeySource::Header(parse_header(&wire.name)?),
                         "query" if !wire.name.is_empty() => KeySource::Query(wire.name),
@@ -1365,6 +1437,7 @@ impl WireRoute {
                     };
                     subscription_key = Some(SubscriptionKey {
                         source,
+                        bearer,
                         name,
                         forward: wire.forward_credentials,
                         products: self.product_ids.clone(),
@@ -1393,7 +1466,7 @@ impl WireRoute {
                     .is_some_and(|(id, unit)| {
                         matches!(
                             unit,
-                            "timeoutMs" | "validate" | "rateLimit" | "quota" | "cache"
+                            "timeoutMs" | "validate" | "rateLimit" | "quota" | "cache" | "rewrite"
                         ) && self.operations.iter().any(|op| op.id == id)
                     }) => {}
                 "auth.jwt" => {
@@ -1419,13 +1492,38 @@ impl WireRoute {
                 "circuitBreaker" => breaker = Some(BreakerSettings::compile(raw)?),
                 "quota" => subscriber_limits.quota = Some(SubscriberLimit::compile(raw, true)?),
                 "rateLimit" => subscriber_limits.rate = Some(SubscriberLimit::compile(raw, false)?),
-                "transform" => transform = transform_unit(raw, &self.kind, &doc.limits.xml)?,
-                "kafkaProduce" if self.kind == "rest" && !self.policy.contains_key("rewrite") => {
+                "transform" => {
+                    (transform, reshape) = transform_unit(raw, &self.kind, &doc.limits.xml)?
+                }
+                "kafkaProduce"
+                    if self.kind == "rest"
+                        && !self.policy.keys().any(|key| {
+                            key == "rewrite"
+                                || (key.starts_with("operations[\"")
+                                    && key.ends_with("\"].rewrite"))
+                        }) =>
+                {
                     let kafka: KafkaProduce = serde_json::from_value(raw.clone())
                         .map_err(|_| "invalid Kafka produce policy")?;
                     if !kafka_name(&kafka.cluster_id) {
                         return Err("invalid Kafka cluster identifier");
                     }
+                    if kafka.oauth.is_some() && kafka.writers.is_none() {
+                        return Err("invalid Kafka produce policy");
+                    }
+                    kafka_writers = kafka
+                        .writers
+                        .map(|writers| {
+                            crate::kafka_writers::KafkaWriters::compile(
+                                writers,
+                                kafka.oauth,
+                                &doc.references.issuers,
+                                doc.settings.jwks_min_refetch_sec,
+                                jwks,
+                            )
+                        })
+                        .transpose()?
+                        .map(Arc::new);
                     kafka_cluster = Some(kafka.cluster_id);
                 }
                 "kafkaProduce" => return Err("unsupported Kafka produce policy combination"),
@@ -1448,6 +1546,7 @@ impl WireRoute {
                 || cache.is_some()
                 || scoped_cache
                 || transform.is_some()
+                || reshape.is_some()
                 || (rpc.is_none() && stream.sse && policy.response != "disabled")
         }) {
             return Err("unsupported stream policy combination");
@@ -1508,6 +1607,7 @@ impl WireRoute {
                 origin.breaker = Some(Arc::new(Breaker::new(settings)));
             }
         }
+        let reads_headers = self.template_headers(&admission, subscription_key.as_ref())?;
         Ok(Prerequisites {
             subscriber_limits,
             streams,
@@ -1520,16 +1620,49 @@ impl WireRoute {
             timeout,
             cap,
             policy,
-            strip_base,
-            rewrite_path,
-            copy_query,
-            rewrite_query,
+            rewrite,
             subscription_key,
+            reads_headers,
             cache,
             transform,
+            reshape,
             kafka_cluster,
+            kafka_writers,
             tls,
         })
+    }
+
+    /// The request headers this route's templates read, refused where shared/policy.ts refuses them:
+    /// a framing header, or one an authentication unit consumes and strips. Copying a stripped
+    /// credential through a template would undo the strip that `forwardCredentials` decides.
+    fn template_headers(
+        &self,
+        admission: &Admission,
+        subscription_key: Option<&SubscriptionKey>,
+    ) -> Result<bool, &'static str> {
+        let mut names = Vec::new();
+        for value in self.policy.values() {
+            crate::template::referenced_headers(value, &mut names);
+        }
+        for name in &names {
+            let name = parse_header(name).map_err(|_| "unsupported request header template")?;
+            let consumed = subscription_key
+                .is_some_and(|key| !key.forward && key.header_name() == Some(name.as_str()))
+                || (name == AUTHORIZATION
+                    && (admission.basic.as_ref().is_some_and(|auth| !auth.forward)
+                        || admission
+                            .introspection
+                            .as_ref()
+                            .is_some_and(|auth| !auth.forward)))
+                || admission
+                    .jwt
+                    .as_ref()
+                    .is_some_and(|jwt| !jwt.forward && jwt.header == name);
+            if consumed {
+                return Err("request header template reads a credential");
+            }
+        }
+        Ok(!names.is_empty())
     }
 
     fn client_identity(&self) -> Option<&str> {
@@ -1577,17 +1710,35 @@ impl WireRoute {
                     .policy
                     .get(&format!("operations[\"{}\"].timeoutMs", binding.id))
                     .map_or(Ok(pre.timeout), timeout_ms);
+                // An operation's own rewrite. One that cannot be compiled makes only its own operation
+                // unavailable, as a bad per-operation timeout does.
+                let rewrite = self
+                    .policy
+                    .get(&format!("operations[\"{}\"].rewrite", binding.id))
+                    .map(UpstreamRewrite::compile)
+                    .transpose();
                 let rules = timeout.and_then(|_| {
+                    rewrite.as_ref().map_err(|reason| *reason)?;
                     self.compile_operation(binding, &pre.policy, &doc.limits, artifact)
                 });
-                let topic_segment = pre.kafka_cluster.as_ref().and_then(|_| {
-                    (binding.method.eq_ignore_ascii_case("POST"))
-                        .then(|| {
-                            crate::parameters::segments(&binding.template)
-                                .position(|part| part == "{topic}")
-                        })
-                        .flatten()
+                let rewrite = rewrite.ok().flatten();
+                // A produce takes the topic from `{topic}`, and is one record when nothing follows it or
+                // a batch when `/batch` does. Any other tail is not a produce this route can make.
+                let kafka_target = pre.kafka_cluster.as_ref().and_then(|_| {
+                    let parts: Vec<&str> = crate::parameters::segments(&binding.template).collect();
+                    let index = parts.iter().position(|part| *part == "{topic}")?;
+                    let batch = match &parts[index + 1..] {
+                        [] => false,
+                        ["batch"] => true,
+                        _ => return None,
+                    };
+                    binding
+                        .method
+                        .eq_ignore_ascii_case("POST")
+                        .then_some((index, batch))
                 });
+                let topic_segment = kafka_target.map(|(index, _)| index);
+                let kafka_batch = kafka_target.is_some_and(|(_, batch)| batch);
                 let rules = if pre.kafka_cluster.is_some() && topic_segment.is_none() {
                     Err("Kafka produce operation requires a POST topic parameter")
                 } else {
@@ -1615,7 +1766,9 @@ impl WireRoute {
                     action: binding.soap_action.clone(),
                     element: binding.element.clone(),
                     topic_segment,
+                    kafka_batch,
                     timeout: timeout.unwrap_or(pre.timeout),
+                    rewrite,
                     rules,
                     rest,
                 }
@@ -1656,7 +1809,9 @@ impl WireRoute {
             action: None,
             element: None,
             topic_segment: None,
+            kafka_batch: false,
             timeout: pre.timeout,
+            rewrite: None,
             rest: None,
             rules: Ok(OperationRules {
                 subscriber_limits: SubscriberLimits::default(),
@@ -1684,7 +1839,9 @@ impl WireRoute {
             action: None,
             element: None,
             topic_segment: None,
+            kafka_batch: false,
             timeout: pre.timeout,
+            rewrite: None,
             rest: None,
             rules: Ok(OperationRules {
                 subscriber_limits: SubscriberLimits::default(),
@@ -1743,7 +1900,9 @@ impl WireRoute {
             media: pre.policy.always.content_type,
             cache: pre.cache,
             transform: pre.transform,
+            reshape: pre.reshape,
             kafka_cluster: pre.kafka_cluster,
+            kafka_writers: pre.kafka_writers,
             soap_prefix: (self.kind == "soap").then_some((
                 doc.limits.xml.max_prefix_bytes,
                 doc.limits.xml.max_depth,
@@ -1753,11 +1912,9 @@ impl WireRoute {
                     .max_elements
                     .min(doc.limits.xml.max_elements),
             )),
-            strip_base: pre.strip_base,
-            rewrite_path: pre.rewrite_path,
-            copy_query: pre.copy_query,
-            rewrite_query: pre.rewrite_query,
+            rewrite: pre.rewrite,
             subscription_key: pre.subscription_key,
+            reads_headers: pre.reads_headers,
             secure: None,
             backend_tls: pre.tls,
             operations,
@@ -2033,8 +2190,9 @@ impl Snapshot {
 }
 
 /// The wire version this build speaks, in the poll body. The control plane refuses any other with a
-/// `400` naming the version it speaks (`wire_mismatch`).
-pub const WIRE_VERSION: u64 = 7;
+/// `400` naming the version it speaks (`wire_mismatch`). It is also the only `configVersion` a document
+/// is activated under — shared/config-doc.ts `CONFIG_VERSION`, one number for both.
+pub const WIRE_VERSION: u64 = 8;
 
 #[derive(Debug)]
 pub enum ControlError {
@@ -2676,7 +2834,7 @@ impl Control {
         saved: Option<&Saved<'_>>,
     ) -> Result<(Snapshot, Assets), ControlError> {
         let mut doc: Document = serde_json::from_str(raw.get()).map_err(ControlError::retry)?;
-        if doc.config_version != 7
+        if doc.config_version != WIRE_VERSION as u32
             || doc.digest.is_empty()
             || doc.settings.max_body_bytes == 0
             || doc.settings.blocking_buffer_budget_bytes == 0
@@ -3103,7 +3261,7 @@ mod backend_tls_routes {
 
     /// Whether a one-origin route to `url`, carrying backend `tls`, compiles.
     fn compiles(url: &str, tls: Value) -> Result<(), &'static str> {
-        let config = sealed(json!({"configVersion":7,
+        let config = sealed(json!({"configVersion":8,
             "settings":{"maxBodyBytes":1024,"blockingBufferBudgetBytes":2048,"maxConcurrentRequests":16},
             "limits":{"xml":{"maxBytes":1024,"maxElements":16,"maxDepth":8},"validation":{"maxBodyBytes":1024}},
             "routes":[{"kind":"rest","host":"*","basePath":"/test","lifecycle":"active",

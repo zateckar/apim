@@ -123,6 +123,9 @@ export function MarketView({
   // drawn open from it without one request each.
   query.set("sort", browsing ? "name" : sort);
   query.set("limit", browsing ? String(BROWSE_LIMIT) : "60");
+  // The catalog leaves topics' HTTP proxies out unless asked; this screen is the predecessor's
+  // Discover, which asks, and draws each as a Kafka proxy (kafka-rest-proxy).
+  query.set("includeKafkaProxies", "true");
 
   // The index is local and small enough that immediate feedback is more useful than a debounce.
   const listing = useAsync(
@@ -130,7 +133,7 @@ export function MarketView({
     [q, kind, tag, application, environment, sort],
     query.toString(),
   );
-  const facets = useAsync(() => api.get<MarketFacets>("/api/catalog/facets"), []);
+  const facets = useAsync(() => api.get<MarketFacets>("/api/catalog/facets?includeKafkaProxies=true"), []);
 
   const items = listing.data?.items ?? [];
   const applicationName = (id: string) => applications.find((entry) => entry.id === id)?.name ?? id;
@@ -357,7 +360,7 @@ function DomainSection({
   const fetches = open && preloaded === null;
   const listing = useAsync(
     () => fetches
-      ? api.get<{ items: MarketCard[] }>(`/api/catalog?domain=${encodeURIComponent(entry.value)}&sort=name&limit=${BROWSE_LIMIT}`)
+      ? api.get<{ items: MarketCard[] }>(`/api/catalog?domain=${encodeURIComponent(entry.value)}&sort=name&limit=${BROWSE_LIMIT}&includeKafkaProxies=true`)
       : Promise.resolve({ items: [] as MarketCard[] }),
     [fetches, entry.value],
   );
@@ -440,7 +443,7 @@ function ListingCard({
         <div className="catalog-result-copy">
           <div className="catalog-result-title">
             <Link to={`/catalog/${item.id}`}><strong>{item.title}</strong></Link>
-            <KindBadge kind={item.kind as Kind} />
+            <KindBadge kind={(item.kafkaTopic ? "kproxy" : item.kind) as Kind} />
             {/* A generated API is still a REST API; this says what it is for, which the kind cannot. */}
             {item.kafkaTopic && <StatusChip chip={kafkaTopicApiChip(item.kafkaTopic)} />}
             {item.unpublished && <StatusChip chip={unpublishedChip()} />}

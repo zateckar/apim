@@ -889,7 +889,7 @@ mod tests {
         })
         .await;
         let backend = format!("http://{origin}/backend");
-        let document = serde_json::json!({"wireVersion":7,"config": crate::tests::sealed(serde_json::json!({"configVersion": 7,
+        let document = serde_json::json!({"wireVersion":8,"config": crate::tests::sealed(serde_json::json!({"configVersion": 8,
             "settings": {"maxBodyBytes": 1024, "blockingBufferBudgetBytes": 4096, "maxConcurrentRequests": 16},
             "limits": {"xml": {"maxBytes": 1024, "maxElements": 16, "maxDepth": 8}, "validation": {"maxBodyBytes": 1024}},
             "routes": [

@@ -3,9 +3,12 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { mailChip, operationKindLabel, topicApiChip } from "../src/lib/status.ts";
 import {
+  apiInStageBefore,
   approvalFilterOptions,
   awaitingDecision,
+  proxyDeleteTarget,
   sharedProxyAction,
+  superUserUploadProblem,
   topicApiAction,
 } from "../src/portal/processes.tsx";
 
@@ -15,6 +18,25 @@ import {
  */
 
 const source = (...path: string[]) => readFileSync(join(import.meta.dir, "..", "src", ...path), "utf8");
+
+describe("the super-user certificate uploaded in place (kafka-rest-proxy)", () => {
+  const pem = { certPem: "-----BEGIN CERTIFICATE-----\nx", keyPem: "-----BEGIN PRIVATE KEY-----\ny" };
+  test("says what is missing, in the order it is filled in", () => {
+    expect(superUserUploadProblem({ name: "", ...pem }, [])).toBe("Give it a name.");
+    expect(superUserUploadProblem({ name: "Kafka Super", ...pem }, [])).toContain("lowercase");
+    expect(superUserUploadProblem({ name: "kafka-super-user", ...pem }, ["kafka-super-user"])).toContain("already has");
+    expect(superUserUploadProblem({ name: "kafka-super-user", certPem: "", keyPem: pem.keyPem }, [])).toContain("certificate");
+    expect(superUserUploadProblem({ name: "kafka-super-user", certPem: pem.certPem, keyPem: "secret" }, [])).toContain("private key");
+    expect(superUserUploadProblem({ name: "kafka-super-user", certPem: pem.certPem, keyPem: "-----BEGIN EC PRIVATE KEY-----" }, [])).toBeNull();
+  });
+
+  test("the dialog is not inside the shared proxy's form, whose submit would publish with it", () => {
+    const screen = source("portal", "processes.tsx");
+    const form = screen.slice(screen.indexOf("const sharedFields"), screen.indexOf("const sharedForm"));
+    expect(form).not.toContain("<SuperUserUpload");
+    expect(screen.slice(screen.indexOf("const sharedForm"))).toContain("<SuperUserUpload");
+  });
+});
 
 describe("what a change is called", () => {
   test("the three operation kinds read as what happened, not as the endpoint that queued them", () => {
@@ -91,13 +113,35 @@ describe("the Kafka REST Proxy", () => {
 
   test("a topic's row offers the one next step, or the first reason there is none", () => {
     const ready = { published: false, apiResourceId: null, blockers: [], canEdit: true };
-    expect(topicApiAction({ ...ready, published: true, apiResourceId: "r" }, { published: true, first: true }).kind).toBe("open");
-    expect(topicApiAction(ready, { published: true, first: true }).kind).toBe("create");
-    expect(topicApiAction({ ...ready, apiResourceId: "r" }, { published: true, first: false }).kind).toBe("promote");
-    expect(topicApiAction(ready, { published: true, first: false }).reason).toContain("starts where Kafka's stages do");
-    expect(topicApiAction(ready, { published: false, first: true }).reason).toContain("not published here");
-    expect(topicApiAction({ ...ready, blockers: ["no schema"] }, { published: true, first: true })).toEqual({ kind: "none", reason: "no schema" });
-    expect(topicApiAction({ ...ready, canEdit: false }, { published: true, first: true }).reason).toContain("owner");
+    const stage = { published: true, apiBefore: false };
+    expect(topicApiAction({ ...ready, published: true, apiResourceId: "r" }, stage).kind).toBe("open");
+    // Each stage's proxy is made from that stage's topic: PROD needs no TEST proxy first.
+    expect(topicApiAction(ready, stage).kind).toBe("create");
+    expect(topicApiAction({ ...ready, apiResourceId: "r" }, { ...stage, apiBefore: true }).kind).toBe("promote");
+    expect(topicApiAction({ ...ready, apiResourceId: "r" }, stage).reason).toContain("later stage first");
+    expect(topicApiAction(ready, { ...stage, published: false }).reason).toContain("not published here");
+    expect(topicApiAction({ ...ready, blockers: ["no schema"] }, stage)).toEqual({ kind: "none", reason: "no schema" });
+    expect(topicApiAction({ ...ready, canEdit: false }, stage).reason).toContain("owner");
+  });
+
+  test("a proxy row's delete targets its most-promoted stage, and only a proxy in one stage", () => {
+    const chain = ["test", "prod"];
+    expect(proxyDeleteTarget({ stages: new Set(["test"]), canEdit: true }, chain)).toEqual({ stage: "test", blocked: null });
+    expect(proxyDeleteTarget({ stages: new Set(["prod"]), canEdit: true }, chain)).toEqual({ stage: "prod", blocked: null });
+    const both = proxyDeleteTarget({ stages: new Set(["test", "prod"]), canEdit: true }, chain);
+    expect(both.stage).toBe("prod");
+    expect(both.blocked).toContain("TEST and PROD");
+    expect(proxyDeleteTarget({ stages: new Set(["test"]), canEdit: false }, chain).blocked).toContain("owner");
+  });
+
+  test("the stage before is read from the Kafka chain, not the API chain", () => {
+    const topics = [
+      { name: "a", environment: "test", published: true },
+      { name: "b", environment: "test", published: false },
+    ];
+    expect(apiInStageBefore(topics, "a", "prod", ["test", "prod"])).toBe(true);
+    expect(apiInStageBefore(topics, "b", "prod", ["test", "prod"])).toBe(false);
+    expect(apiInStageBefore(topics, "a", "test", ["test", "prod"])).toBe(false);
   });
 
   test("the proxy screen offers no topic creation — that is Kafka Topics'", () => {

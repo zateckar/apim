@@ -65,6 +65,10 @@ export const MIGRATIONS: Migration[] = [
   // Read state moves from each browser to the control plane, per reader (notifications-and-mail).
   // The file name is distinctive so a parallel branch's step 24 cannot collide with it on disk.
   { version: 24, name: "mail read state, kept per reader", file: "schema-024-mail-read-state.sql" },
+  // The shared Kafka proxy's writers come from the grants (kafka-rest-proxy), so a grant marks it.
+  { version: 25, name: "a grant marks the shared Kafka proxy", file: "schema-025-kafka-writers.sql" },
+  // A topic's size cap, written to the broker with half of it as its segment (kafka-workspace).
+  { version: 26, name: "a topic's size cap", file: "schema-026-kafka-retention-bytes.sql" },
 ];
 
 /**

@@ -38,7 +38,7 @@ describe("canonical JSON and digests", () => {
   test("the poll answer reuses the document's text and is still canonical, byte for byte", () => {
     const config = { routes: [{ b: 1, a: [2, { z: 1, y: undefined }] }], digest: "sha256:x" };
     const full = {
-      wireVersion: 7,
+      wireVersion: 8,
       unchanged: false,
       digest: "sha256:x",
       acceptedWindows: [{ start: 1, id: "w" }],
@@ -48,7 +48,7 @@ describe("canonical JSON and digests", () => {
     expect(pollBody(full)).toBe(canonicalJson(full));
     // The second answer for the same document comes from the cache and must not differ.
     expect(pollBody(full)).toBe(canonicalJson(full));
-    const idle = { wireVersion: 7, unchanged: true, digest: "sha256:x", acceptedWindows: [] } as unknown as PollResponse;
+    const idle = { wireVersion: 8, unchanged: true, digest: "sha256:x", acceptedWindows: [] } as unknown as PollResponse;
     expect(pollBody(idle)).toBe(canonicalJson(idle));
   });
 });

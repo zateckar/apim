@@ -2,6 +2,7 @@ use crate::{
     client_mtls::TemplateCertificate,
     config::{ActiveSubscription, Operation, Route},
 };
+use hyper::header::{HeaderMap, HeaderName};
 use serde_json::Value;
 use std::fmt::Write as _;
 use std::{borrow::Cow, net::IpAddr};
@@ -16,6 +17,10 @@ pub(crate) struct Context<'a> {
     pub trace_id: Option<[u8; 32]>,
     pub client_ip: IpAddr,
     pub query: Option<&'a str>,
+    /// The caller's headers as they arrived, for `${header.<name>}`. Only a route whose policy names
+    /// one takes the copy (`Route::reads_headers`); everywhere else this is `None` and the family
+    /// renders empty, which no such route can observe.
+    pub headers: Option<&'a HeaderMap>,
     pub claims: Option<&'a Value>,
     pub jwt: bool,
     pub certificate: Option<TemplateCertificate>,
@@ -57,6 +62,13 @@ impl Context<'_> {
                 }
                 if let Some(name) = name.strip_prefix("query.") {
                     return self.query.and_then(|query| first_query_value(query, name)).unwrap_or_default();
+                }
+                if let Some(name) = name.strip_prefix("header.") {
+                    return self
+                        .headers
+                        .zip(HeaderName::from_bytes(name.as_bytes()).ok())
+                        .and_then(|(headers, name)| crate::parameters::header_value(headers, &name))
+                        .unwrap_or_default();
                 }
                 if let Some(value) = name.strip_prefix("jwt.claim.").and_then(|name| self.claims?.get(name)) {
                     return match value {
@@ -102,6 +114,35 @@ pub(crate) fn render<'a>(input: &'a str, context: &Context<'_>) -> Cow<'a, str> 
         rest = next;
     }
     Cow::Owned(rendered)
+}
+
+/// Every request header a policy value reads through `${header.<name>}`, lowercased, by walking every
+/// string in it the way `render` finds a placeholder. Read once at activation: it decides whether
+/// the route copies the caller's headers at all, and which names the route refuses to read.
+pub(crate) fn referenced_headers(value: &Value, found: &mut Vec<String>) {
+    match value {
+        Value::String(raw) => {
+            let mut rest = raw.as_str();
+            while let Some((_, tail)) = rest.split_once("${") {
+                let Some((variable, next)) = tail.split_once('}') else {
+                    break;
+                };
+                if let Some(name) = variable.trim().strip_prefix("header.")
+                    && !name.is_empty()
+                {
+                    found.push(name.to_ascii_lowercase());
+                }
+                rest = next;
+            }
+        }
+        Value::Array(values) => values
+            .iter()
+            .for_each(|value| referenced_headers(value, found)),
+        Value::Object(values) => values
+            .values()
+            .for_each(|value| referenced_headers(value, found)),
+        _ => {}
+    }
 }
 
 pub(crate) fn render_json(value: &Value, context: &Context<'_>) -> Value {

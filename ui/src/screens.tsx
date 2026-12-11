@@ -89,6 +89,17 @@ export const SCREENS: Record<string, (context: ScreenContext) => ReactNode> = {
     <KafkaTopic name={match.params.topic!} tab={match.params.tab} session={session} tick={tick} />
   ),
   "kafka-proxy": ({ session, tick }) => <KafkaProxy session={session} tick={tick} />,
+  // The same workspace in its proxy mode, which it takes from the resource itself.
+  "kafka-proxy-edit": ({ match, session, operations, tick }) => (
+    <Editor
+      key={`${match.params.resourceId}:${session.environment}`}
+      id={match.params.resourceId!}
+      tab={match.params.tab}
+      session={session}
+      operations={operations}
+      tick={tick}
+    />
+  ),
   credentials: ({ session }) => (
     <CredentialsView key={`${session.application}:${session.environment}`} session={session} />
   ),

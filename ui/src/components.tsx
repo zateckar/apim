@@ -124,7 +124,7 @@ export function LeaveDialog() {
 }
 
 export function usePath(): string {
-  const [path, setPath] = useState(window.location.pathname);
+  const [path, setPath] = useState(window.location.pathname + window.location.search);
   // Where the reader was before the browser moved, so a back button can be put back.
   const shown = useRef(window.location.pathname + window.location.search);
   useEffect(() => {
@@ -132,7 +132,7 @@ export function usePath(): string {
       const to = window.location.pathname + window.location.search;
       if (guards.size === 0) {
         shown.current = to;
-        return setPath(window.location.pathname);
+        return setPath(to);
       }
       // The browser has already moved. Put the address back while the question is open, and move
       // again only if the answer is to leave.
@@ -140,7 +140,7 @@ export function usePath(): string {
       whenLeaving(() => {
         window.history.pushState({}, "", to);
         shown.current = to;
-        setPath(window.location.pathname);
+        setPath(to);
       });
     };
     window.addEventListener("popstate", onPop);

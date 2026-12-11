@@ -95,3 +95,130 @@ test("a notification about an agent or server links under its own listing", asyn
 
   expectNoErrors(errors);
 });
+
+for (const kind of ["mcp", "a2a"] as const) {
+  test(`Publish from ${kind} retains the kind on reload`, async ({ page }) => {
+    const app = await openPortal(page);
+    await page.goto(`/${app}/${kind}`);
+    await page.locator(".native-page-head a[href*='/publish']").click();
+    for (const reload of [false, true]) {
+      if (reload) await page.reload();
+      await expect(page.locator("aside [aria-current=page]")).toHaveText(LISTING[kind]!);
+      await expect(page.locator("nav.page-trail a")).toHaveAttribute("href", `/${app}/${kind}`);
+      await expect(page.locator("main .api-kind-badge")).toHaveText(BADGE[kind]!);
+      await expect(page.locator("h1")).toContainText(BADGE[kind]!);
+    }
+  });
+}
+
+test("a topic keeps its tab, owner listing and schema badge through Back", async ({ page }) => {
+  const app = await openPortal(page);
+  const { items } = await (await page.request.get("/api/kafka/topics")).json();
+  const topic = items.find((row: any) => row.applicationId === app && row.schemaType && row.state === "ready");
+  test.skip(!topic, "no ready topic for this application");
+  await page.goto(`/${app}/kafka/${encodeURIComponent(topic.name)}`);
+  await page.getByRole("group", { name: "Environment" }).getByRole("button", { name: topic.environment.toUpperCase() }).click();
+  const badge = page.locator(".workspace-head .api-kind-badge");
+  await expect(badge).toHaveAttribute("data-schema-type", topic.schemaType.toUpperCase());
+  await page.getByRole("tab", { name: "Subscriptions" }).click();
+  await expect(page).toHaveURL(/\/subscriptions$/);
+  await page.keyboard.press("ArrowRight");
+  await expect(page).toHaveURL(/\/playground$/);
+  await page.goBack();
+  await expect(page.getByRole("tab", { name: "Subscriptions" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator("aside [aria-current=page]")).toHaveText("Kafka Topics");
+  await expect(page.locator("nav.page-trail a")).toHaveAttribute("href", `/${app}/kafka`);
+  await expect(badge).toHaveAttribute("data-schema-type", topic.schemaType.toUpperCase());
+});
+
+test("Products opens a subscription with the publisher's trail and the member's kind", async ({ page }) => {
+  await openPortal(page);
+  const { items } = await (await page.request.get("/api/products")).json();
+  const subscriptions = await (await page.request.get("/api/subscriptions")).json();
+  const product = items.find((row: any) => row.members.length && subscriptions.items.some((s: any) => s.productId === row.id));
+  test.skip(!product, "no populated product with a subscriber");
+  const subscription = subscriptions.items.find((row: any) => row.productId === product.id);
+  const products = `/${product.applicationId}/products`;
+  await page.goto(products);
+  await page.locator(`main a[href$="/subscriptions/${subscription.id}"]`).first().click();
+  await expect(page.locator("aside [aria-current=page]")).toHaveText("Products");
+  await expect(page.locator("nav.page-trail a")).toHaveAttribute("href", products);
+  await expect(page.locator("h1")).toContainText(product.name);
+  const member = await (await page.request.get(`/api/catalog/${product.members[0].id}`)).json();
+  await expect(page.locator("main .api-kind-badge").first()).toHaveText(member.kind.toUpperCase());
+});
+
+test("Subscribe again carries the previous product and stage into the Catalog", async ({ page }) => {
+  await openPortal(page);
+  const { items } = await (await page.request.get("/api/subscriptions")).json();
+  const previous = items.find((row: any) => row.viewerIs === "consumer" && ["revoked", "rejected", "cancelled"].includes(row.state));
+  test.skip(!previous, "no terminal subscription");
+  await page.goto(`/${previous.applicationId}/subscriptions`);
+  await page.getByRole("group", { name: "Environment" }).getByRole("button", { name: previous.environment.toUpperCase() }).click();
+  const row = page.locator(".subscription-row").filter({ has: page.locator(`a[href$="/${previous.id}"]`) });
+  await row.getByRole("link", { name: "Subscribe again" }).click();
+  await expect(page.locator("aside [aria-current=page]")).toHaveText("Catalog");
+  await expect(page.locator("nav.page-trail a")).toHaveAttribute("href", "/catalog");
+  await expect(page.locator("h1")).toContainText("New subscription");
+  const resourceId = new URL(page.url()).pathname.split("/")[2];
+  const listing = await (await page.request.get(`/api/catalog/${resourceId}`)).json();
+  await expect(page.locator("main .api-kind-badge").first()).toHaveText(listing.kind.toUpperCase());
+  expect(new URL(page.url()).searchParams.get("product")).toBe(previous.productId);
+  await expect(page.locator("main [aria-pressed=true]").first()).toHaveText(previous.environment.toUpperCase());
+});
+
+test("Call it from here starts in the Catalog and opens a listing with its kind", async ({ page }) => {
+  await openPortal(page, "/how");
+  await page.locator("main header").filter({ hasText: "Call it from here" }).getByRole("link").click();
+  await expect(page.locator("aside [aria-current=page]")).toHaveText("Catalog");
+  const card = page.locator("article.listing").first();
+  const badge = await card.locator(".api-kind-badge").first().innerText();
+  await card.locator("a").first().click();
+  await expect(page.locator("nav.page-trail a")).toHaveAttribute("href", "/catalog");
+  await expect(page.locator("main .api-kind-badge").first()).toHaveText(badge);
+});
+
+test("the published total opens the application's mixed resource count", async ({ page }) => {
+  const app = await openPortal(page);
+  await page.goto(`/${app}/dashboard`);
+  await page.getByRole("button", { name: /^Published resources/ }).click();
+  await expect(page).toHaveURL(new RegExp(`/applications/${app}$`));
+  await expect(page.locator("aside [aria-current=page]")).toHaveText("Applications");
+  await expect(page.locator("nav.page-trail a")).toHaveAttribute("href", "/applications");
+  // An application aggregates kinds. Its equivalent of the kind badge is the ownership breakdown.
+  await expect(page.locator(".ownership-summary")).toContainText("Resources");
+});
+
+test("a legacy proxy link offers a Kafka stage under the proxy listing", async ({ page }) => {
+  await openPortal(page);
+  const { items } = await (await page.request.get("/api/resources")).json();
+  const proxy = items.find((item: any) => item.kafkaTopic);
+  test.skip(!proxy, "no HTTP proxy");
+  const base = `/${proxy.applicationId}`;
+  await page.goto(`${base}/apis/${proxy.id}`);
+  await expect(page.locator("aside [aria-current=page]")).toHaveText("Kafka REST Proxy");
+  await expect(page.locator("nav.page-trail a")).toHaveAttribute("href", base + "/kafka-proxy");
+  await expect(page.locator("main .api-kind-badge").first()).toHaveText(/Kafka proxy/i);
+  await expect(page.getByRole("heading", { level: 1 })).toContainText(proxy.kafkaTopic);
+  await page.getByRole("button", { name: "Open TEST" }).click();
+  await expect(page.getByRole("group", { name: "Environment" }).getByRole("button", { name: "TEST" })).toHaveAttribute("aria-pressed", "true");
+});
+
+test("a publisher's old subscriber bookmark recovers the owning Products trail", async ({ page }) => {
+  await openPortal(page);
+  const { items } = await (await page.request.get("/api/products")).json();
+  const data = await (await page.request.get("/api/subscriptions")).json();
+  const product = items.find((row: any) => row.members.length && data.items.some((s: any) => s.productId === row.id));
+  test.skip(!product, "no populated product with a subscriber");
+  const subscription = data.items.find((row: any) => row.productId === product.id);
+  // The suite's administrator can be both parties. Reproduce the publisher-only response locally.
+  await page.route("**/api/subscriptions", (route) =>
+    route.fulfill({ json: { ...data, items: [{ ...subscription, viewerIs: "publisher" }] } }));
+  const base = `/${product.applicationId}`;
+  await page.goto(`${base}/subscriptions/${subscription.id}`);
+  await expect(page.locator("aside [aria-current=page]")).toHaveText("Products");
+  await expect(page.locator("nav.page-trail a")).toHaveAttribute("href", base + "/products");
+  await expect(page.locator("main dt").filter({ hasText: "key owner" })).toHaveCount(1);
+  const member = await (await page.request.get(`/api/catalog/${product.members[0].id}`)).json();
+  await expect(page.locator("main .api-kind-badge").first()).toHaveText(member.kind.toUpperCase());
+});

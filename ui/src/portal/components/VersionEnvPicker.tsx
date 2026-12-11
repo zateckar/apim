@@ -91,7 +91,7 @@ export function VersionEnvPicker({
   failedEnvironments?: ReadonlyMap<string, string>;
   onSelectVersion: (version: string) => void;
   onSelectEnvironment: (environment: string) => void;
-  /** MCP servers and A2A agents have no version dimension; the footprint is still reserved. */
+  /** A proxy workspace has a fixed version. Reserve its footprint to align the stages. */
   hideVersion?: boolean;
   trailing?: ReactNode;
 }) {
@@ -116,7 +116,7 @@ export function VersionEnvPicker({
           <select
             className="version-picker-select"
             value={selectedVersion}
-            aria-label="API version"
+            aria-label="Version"
             onChange={(event) => onSelectVersion(event.target.value)}
           >
             {versions.map((version) => (
@@ -168,7 +168,8 @@ export function VersionEnvPicker({
               <button
                 type="button"
                 className={`env-btn ${state}`}
-                disabled={!available}
+                aria-disabled={!available || undefined}
+                aria-label={title}
                 data-available={available ? "true" : "false"}
                 data-loading={loading ? "true" : undefined}
                 data-failed={failed ? "true" : undefined}
@@ -181,6 +182,7 @@ export function VersionEnvPicker({
                 </svg>
                 <span className="env-btn-label">{envLabel(environment)}</span>
               </button>
+              {!available && <span className="env-help" aria-hidden="true">{title}</span>}
             </span>
           );
         })}

@@ -105,6 +105,8 @@ interface OperationRow {
   updated_at: string;
 }
 export interface PublishInput extends PoolInput {
+  /** New version only. The saved sibling whose catalog metadata to copy. */
+  sourceResourceId?: string;
   applicationId?: string;
   name?: string;
   kind?: string;
@@ -701,6 +703,19 @@ export async function publishResource(
         .get(applicationId, body.name!, version)
     )
       throw conflict("API name and version already exist");
+    // Resolve the exact sibling inside the transaction. An owner may branch from an older
+    // version, and neither a newer sibling nor the workspace draft is its saved metadata.
+    let sibling: ResourceRow | null = null;
+    if (body.sourceResourceId !== undefined) {
+      if (typeof body.sourceResourceId === "string") {
+        sibling = ctx.app.db
+          .query<ResourceRow, [string, string, string, string]>(
+            "SELECT * FROM resource WHERE id=? AND application_id=? AND name=? AND kind=?",
+          )
+          .get(body.sourceResourceId, applicationId, body.name!, kind);
+      }
+      if (!sibling) throw badRequest("sourceResourceId must identify a version of this resource in this application");
+    }
     let productId = body.productId;
     if (productId) {
       const p = ctx.app.db
@@ -732,16 +747,20 @@ export async function publishResource(
       productId = ownProductFor(ctx.app.db, applicationId, body.name!);
     }
     ctx.app.db.run(
-      `INSERT INTO resource(id,kind,name,application_id,api_version,lifecycle,description,docs_url,domain,subdomain,created_at,updated_at,kafka_topic,platform_role,visibility)
-    VALUES (?,?,?,?,?,'active',?,?,?,?,?,?,?,?,?)`,
+      `INSERT INTO resource(id,kind,name,application_id,api_version,lifecycle,
+          summary,description,tags_json,docs_url,icon,domain,subdomain,created_at,updated_at,kafka_topic,platform_role,visibility)
+    VALUES (?,?,?,?,?,'active',?,?,?,?,?,?,?,?,?,?,?,?)`,
       [
         id,
         kind,
         body.name!,
         applicationId,
         version,
-        body.description ?? "",
-        readDocsUrl(body.docsUrl) ?? null,
+        sibling?.summary ?? null,
+        sibling ? sibling.description : body.description ?? "",
+        sibling?.tags_json ?? "[]",
+        sibling ? sibling.docs_url : readDocsUrl(body.docsUrl) ?? null,
+        sibling?.icon ?? null,
         taxonomy.domain,
         taxonomy.subdomain,
         at,

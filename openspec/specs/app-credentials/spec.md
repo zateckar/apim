@@ -15,6 +15,14 @@ certificate is and how it is renewed, this capability owns where its owner finds
 
 ## Requirements
 
+### Requirement: Name both rotation choices
+
+#### Scenario: Its actions render
+
+- GIVEN a credential rotation dialog
+- WHEN its actions render
+- THEN the actions SHALL be Rotate and Cancel, with Cancel closing the dialog without a write.
+
 ### Requirement: Split references by whether resolving one reaches a URL
 
 The line is not who is trusted, it is what resolving the reference makes the gateway do. A password

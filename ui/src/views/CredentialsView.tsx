@@ -746,9 +746,12 @@ function RotateCredential({
             />
           </>
         )}
-        <button className="btn primary" disabled={w.busy || blocked}>
-          {w.busy ? "Rotating…" : "Replace it"}
-        </button>
+        <div className="native-actions">
+          <button type="button" className="btn" onClick={close}>Cancel</button>
+          <button className="btn primary" disabled={w.busy || blocked}>
+            {w.busy ? "Rotating…" : "Rotate"}
+          </button>
+        </div>
       </form>
     </Modal>
   );

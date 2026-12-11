@@ -55,7 +55,7 @@ const SYSTEMS: Record<string, { label: string; role: string }> = {
   ldapws: { label: "LdapWS directory", role: "Looks up the people responsible for an application." },
   fixme: { label: "FixMe", role: "Diagnoses an application's deployment and repairs it. Run from Health Status." },
   leanix: { label: "LeanIX", role: "Supplies each application's business metadata: its id, description and owner." },
-  elk: { label: "Log search", role: "Searches the gateways' access logs for the Logs tab of an API." },
+  elk: { label: "Log search", role: "Queries access logs directly. These reads have no entry in Recent exchanges." },
 };
 
 function systemLabel(name: string): string {

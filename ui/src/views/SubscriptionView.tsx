@@ -6,10 +6,12 @@ import {
   type Subscription,
   type SubscriptionUsage,
 } from "../api";
+import { publisherSubscriptionAddress } from "../lib/routes";
 import { SubscriptionKeys } from "./SubscriptionKeys";
 import {
   Panel,
   CopyButton,
+  Redirect,
   DangerZone,
   EmptyState,
   Link,
@@ -160,7 +162,7 @@ export function SubscriptionView({ subscriptionId }: { subscriptionId: string })
         <dl className="kv">
           <dt>State</dt>
           <dd><StatusChip chip={subscriptionChip(subscription.state)} /></dd>
-          <dt>Application</dt>
+          <dt>{asPublisher ? "Application (key owner)" : "Application"}</dt>
           <dd>{subscription.applicationName ?? subscription.applicationId}</dd>
           <dt>Product</dt>
           <dd>{subscription.productName ?? subscription.productId}</dd>
@@ -181,15 +183,7 @@ export function SubscriptionView({ subscriptionId }: { subscriptionId: string })
         </dl>
       </div>
 
-      {asPublisher ? (
-        <Panel title="Keys">
-          <p className="muted">
-            The keys belong to {subscription.applicationName}. Publishing {subscription.productName} lets
-            you see who calls it and revoke their access, not read or replace their keys — a rotated
-            key would break their caller at a moment of your choosing.
-          </p>
-        </Panel>
-      ) : (
+      {!asPublisher && (
         <Panel title="Keys" hint="Two keys, so one can be replaced while your callers use the other.">
           <SubscriptionKeys subscription={subscription} onChanged={list.reload} />
         </Panel>
@@ -292,6 +286,10 @@ function Entitlements({ subscription, consumer }: { subscription: Subscription; 
     [subscription.id, consumer],
   );
   const callable = CALLABLE.includes(subscription.state);
+  if (!consumer && product) {
+    const publisher = publisherSubscriptionAddress(product.applicationId, subscription.id);
+    if (location.pathname !== publisher) return <Redirect to={publisher} />;
+  }
 
   return (
     <>
@@ -299,8 +297,8 @@ function Entitlements({ subscription, consumer }: { subscription: Subscription; 
         title="What it may call"
         hint={
           consumer && callable
-            ? `The APIs in ${subscription.productName}, at their addresses in ${environment}. Set SUBSCRIPTION_KEY to one of the keys above before running an example.`
-            : `The APIs in ${subscription.productName}, at their addresses in ${environment}.`
+            ? `The resources in ${subscription.productName}, at their addresses in ${environment}. Set SUBSCRIPTION_KEY to one of the keys above before running an example.`
+            : `The resources in ${subscription.productName}, at their addresses in ${environment}.`
         }
       >
         <Notice kind="error">{products.error}</Notice>
@@ -313,7 +311,7 @@ function Entitlements({ subscription, consumer }: { subscription: Subscription; 
           )
         ) : members.length === 0 ? (
           <p className="muted">
-            {subscription.productName} holds no APIs at the moment, so this subscription reaches nothing.
+            {subscription.productName} holds no resources at the moment, so this subscription reaches nothing.
           </p>
         ) : (
           (targets.data ?? []).map((target) => (

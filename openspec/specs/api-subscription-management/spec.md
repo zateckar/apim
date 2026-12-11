@@ -7,6 +7,18 @@ who may see a key, and what each side of the relationship is allowed to do to th
 
 ## Requirements
 
+### Requirement: Preserve subscription context through renewal and inspection
+
+#### Scenario: Its details, keys or repeat request are opened
+
+- GIVEN a subscription in a product or application
+- WHEN its details, keys or repeat request are opened
+- THEN the product count SHALL identify its scope across environments
+- AND A publisher SHALL see key ownership in the details
+- AND A consumer’s keys dialog SHALL name the product and stage
+- AND Subscribe again SHALL carry a known member, product and environment to the wizard, falling back to the Catalog without a member
+- AND The wizard SHALL show the resource kind and entitlements SHALL cover all resource kinds.
+
 ### Requirement: Distinguish configured limits and known subscriptions from missing data
 
 #### Scenario: Limits are reviewed

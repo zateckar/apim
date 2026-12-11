@@ -12,7 +12,7 @@
  * each `id`; `portal/Portal.tsx` draws the frame around whatever comes back. Nothing else routes.
  *
  * The rule "every screen has a title and a one-line purpose" is enforced structurally: the shell
- * renders both from here, so a screen cannot exist without them and `routes.test.ts` asserts the
+ * renders the title and How this works lists sidebar purposes. The route tests assert the
  * property over every route rather than over every component.
  */
 
@@ -50,7 +50,7 @@ export interface RouteDef {
    */
   patterns: string[];
   title: string;
-  /** One line, under the title, saying what this screen is for and to whom. */
+  /** One line for the navigation guide describing what this screen is for and to whom. */
   purpose: string;
   /**
    * `application` screens hang off the selected application and the sidebar writes them as
@@ -154,7 +154,7 @@ export const ROUTES: RouteDef[] = [
     // Not "API": the same workspace holds MCP servers and A2A agents.
     title: "Resource",
     parent: "apis",
-    purpose: "One API: its definition, where it is live, and everything set per environment.",
+    purpose: "The resource’s definition, releases and settings in each environment.",
     scope: "application",
   },
   {
@@ -186,7 +186,7 @@ export const ROUTES: RouteDef[] = [
   },
   {
     id: "subscription",
-    patterns: ["/subscriptions/:subscriptionId"],
+    patterns: ["/subscriptions/:subscriptionId", "/products/subscriptions/:subscriptionId"],
     title: "Subscription",
     parent: "subscriptions",
     purpose:
@@ -201,7 +201,7 @@ export const ROUTES: RouteDef[] = [
     // listed with its environment instead.
     patterns: ["/approvals"],
     title: "Approvals",
-    purpose: "Requests to call what this application publishes, waiting on somebody here.",
+    purpose: "Pending and decided requests for products and Kafka topics this application publishes.",
     scope: "application",
     nav: { group: "API", label: "Approvals", icon: "Check" },
   },
@@ -275,7 +275,7 @@ export const ROUTES: RouteDef[] = [
     // opening a popover first.
     patterns: ["/mail"],
     title: "Mail",
-    purpose: "Every message this portal sent about this application, and what was in it.",
+    purpose: "Recent messages about this application and their delivery status.",
     scope: "application",
     nav: { group: "Overview", label: "Mail", icon: "Mail" },
   },
@@ -562,7 +562,12 @@ export function matchRoute(path: string, applications: ReadonlyArray<{ id: strin
         break;
       }
     }
-    if (ok) return { route, params, applicationId: named?.id ?? null, section: rest[0] ?? "dashboard" };
+    if (ok) {
+      const section = route.id === "publish"
+        ? resourceSection(new URLSearchParams(path.split("?")[1]).get("kind"))
+        : rest[0] ?? "dashboard";
+      return { route, params, applicationId: named?.id ?? null, section };
+    }
   }
   return { route: NOT_FOUND, params: {}, applicationId: named?.id ?? null, section: rest[0] ?? "dashboard" };
 }
@@ -606,6 +611,11 @@ export function onKafkaStages(route: RouteDef): boolean {
 export function publishAddress(applicationId: string, kind?: string | null): string {
   const section = resourceSection(kind);
   return `/${applicationId}/publish${section === "apis" ? "" : `?kind=${section}`}`;
+}
+
+/** The publisher returns to the product that contains the subscriber. */
+export function publisherSubscriptionAddress(application: string, subscription: string): string {
+  return `/${encodeURIComponent(application)}/products/subscriptions/${encodeURIComponent(subscription)}`;
 }
 
 /** The workspace address of one resource, under its kind's listing and, given one, its owner. */
@@ -670,7 +680,9 @@ export function parentOf(
     (route) => route.nav && route.patterns[0] === `/${match.section}` && route.scope === match.route.scope,
   );
   const parent =
-    match.route.id === "api" && listed ? listed : ROUTES.find((route) => route.id === match.route.parent);
+    listed && ["api", "publish", "subscription"].includes(match.route.id)
+      ? listed
+      : ROUTES.find((route) => route.id === match.route.parent);
   if (!parent) return null;
   return { route: parent, address: addressOf(parent, applicationId) };
 }

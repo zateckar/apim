@@ -61,7 +61,7 @@ export function GatewayAdminView() {
       <header className="page">
         <div>
           <p className="muted">
-            An API says which of an environment's gateways it answers on. Whether each one is
+            A resource says which of an environment's gateways it answers on. Whether each one is
             healthy and up to date is on <Link to="/fleet">Health Status</Link>; open a gateway to
             see its replicas and the settings in force for it.
           </p>
@@ -146,7 +146,7 @@ function AddGateway({
       <TextField label="Internet address (optional)" type="url" value={publicUrl} onChange={setPublicUrl} error={httpUrlError(publicUrl, true)} placeholder="https://gateway.example.com" />
       <TextField label="Intranet address (optional)" type="url" value={intranetUrl} onChange={setIntranetUrl} error={httpUrlError(intranetUrl, true)} placeholder="https://gateway.internal" />
       <p className="hint">
-        It starts empty: nothing already published in {envLabel(environment)} moves onto it. Each API
+        It starts empty: nothing already published in {envLabel(environment)} moves onto it. Each resource
         arrives here when somebody publishes or promotes it onto this gateway.
       </p>
       <Notice kind="error">{action.error}</Notice>
@@ -210,7 +210,7 @@ function Gateway({ row, onChanged }: { row: GatewayRow; onChanged: () => void })
         <dd>{row.publicUrl ? <Address url={row.publicUrl} /> : <span className="muted">Not published</span>}</dd>
         <dt>Intranet address</dt>
         <dd>{row.intranetUrl ? <Address url={row.intranetUrl} /> : <span className="muted">None</span>}</dd>
-        <dt>APIs published</dt>
+        <dt>Resources published</dt>
         <dd>{row.published}</dd>
         <dt>Replicas answering</dt>
         <dd>
@@ -221,7 +221,7 @@ function Gateway({ row, onChanged }: { row: GatewayRow; onChanged: () => void })
       {row.addresses.length === 0 && (
         <Notice kind="warn">
           This gateway has no published address, so the portal has no URL to give consumers for the
-          APIs on it. Edit it to add one.
+          resources on it. Edit it to add one.
         </Notice>
       )}
 
@@ -231,7 +231,7 @@ function Gateway({ row, onChanged }: { row: GatewayRow; onChanged: () => void })
       <DangerZone
         what={`Remove the ${row.name} gateway from ${envLabel(row.environment)}`}
         name={row.name}
-        consequence="Everything published on this gateway stops being served there. It is refused while any replica is un-revoked or any API is still published on it."
+        consequence="Everything published on this gateway stops being served there. It is refused while any replica is un-revoked or any resource is still published on it."
         permission={ALLOWED}
         busy={remove.busy}
         error={remove.error}

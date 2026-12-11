@@ -194,7 +194,7 @@ function Exceptions({ user, environment }: { user: User; environment: string }) 
         <table>
           <thead>
             <tr>
-              <th>API</th>
+              <th>Resource</th>
               <th>Backend</th>
               <th>Mode</th>
               <th>Expires</th>
@@ -357,9 +357,9 @@ function NewException({ environment, onDone }: { environment: string; onDone: ()
     <div className="subform">
       <Notice kind="error">{action.error ?? resources.error}</Notice>
       <div className="row">
-        <Field label="API">
+        <Field label="Resource">
           <select value={resourceId} onChange={(event) => setResourceId(event.target.value)}>
-            <option value="">Choose an API…</option>
+            <option value="">Choose a resource…</option>
             {(resources.data?.items ?? []).map((resource) => (
               <option key={resource.id} value={resource.id}>
                 {resource.name} {resource.apiVersion}
@@ -368,7 +368,7 @@ function NewException({ environment, onDone }: { environment: string; onDone: ()
           </select>
         </Field>
         <TextField
-          label="Backend URL (optional)" type="url" hint="Leave empty to apply to every backend in this API’s pool." error={httpUrlError(backendUrl, true)}
+          label="Backend URL (optional)" type="url" hint="Leave empty to apply to every backend in this resource’s pool." error={httpUrlError(backendUrl, true)}
           value={backendUrl}
           onChange={setBackendUrl}
           placeholder="https://backend.internal:8443"
@@ -407,7 +407,7 @@ function NewException({ environment, onDone }: { environment: string; onDone: ()
         <textarea minLength={20} value={reason} onChange={(event) => setReason(event.target.value)} />
       </Field>
 
-      {invalid && <p className="hint">Choose an API, provide a reason of at least 20 characters, and complete the fields required by the selected mode.</p>}
+      {invalid && <p className="hint">Choose a resource, provide a reason of at least 20 characters, and complete the fields required by the selected mode.</p>}
       <button
         type="button"
         className="btn primary" disabled={action.busy || invalid || unconfirmed}
@@ -693,64 +693,65 @@ function NewDenyRule({
   return (
     <div className="subform">
       <Notice kind="error">{action.error ?? dry.error}</Notice>
-      <div className="row">
-        <TextField
-          label="Host pattern"
-          hint="An exact host, or *.suffix — which does not match the bare suffix itself."
-          error={patternError}
-          value={hostPattern}
-          onChange={(next) => {
-            setHostPattern(next);
-            setPreview(null);
-          }}
-          placeholder="*.internal.example.com"
-        />
-        <Field label="Applies to">
-          <select
-            value={scope}
-            onChange={(event) => {
-              setScope(event.target.value);
+      <fieldset className="unit-form" disabled={dry.busy || action.busy}>
+        <div className="row">
+          <TextField
+            label="Host pattern"
+            hint="An exact host, or *.suffix — which does not match the bare suffix itself."
+            error={patternError}
+            value={hostPattern}
+            onChange={(next) => {
+              setHostPattern(next);
               setPreview(null);
             }}
-          >
-            <option value="">Every environment</option>
-            {meta.chain.map((name) => (
-              <option key={name} value={name}>
-                {envLabel(name)} only
-              </option>
-            ))}
-          </select>
-        </Field>
-        <Field label="Scheme">
-          <select
-            value={scheme}
-            onChange={(event) => {
-              setScheme(event.target.value as "" | "http" | "https");
+            placeholder="*.internal.example.com"
+          />
+          <Field label="Applies to">
+            <select
+              value={scope}
+              onChange={(event) => {
+                setScope(event.target.value);
+                setPreview(null);
+              }}
+            >
+              <option value="">Every environment</option>
+              {meta.chain.map((name) => (
+                <option key={name} value={name}>
+                  {envLabel(name)} only
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Scheme">
+            <select
+              value={scheme}
+              onChange={(event) => {
+                setScheme(event.target.value as "" | "http" | "https");
+                setPreview(null);
+              }}
+            >
+              <option value="">Both</option>
+              <option value="http">http only</option>
+              <option value="https">https only</option>
+            </select>
+          </Field>
+          <TextField
+            label="Ports (optional)"
+            hint="Comma-separated. Empty means every port."
+            error={portsError}
+            value={ports}
+            onChange={(next) => {
+              setPorts(next);
               setPreview(null);
             }}
-          >
-            <option value="">Both</option>
-            <option value="http">http only</option>
-            <option value="https">https only</option>
-          </select>
+            placeholder="443, 8443"
+          />
+        </div>
+
+        <Field label="Reason" hint="At least 20 characters — name the ticket, and what would have to be true to remove this.">
+          <textarea minLength={20} value={reason} onChange={(event) => setReason(event.target.value)} />
         </Field>
-        <TextField
-          label="Ports (optional)"
-          hint="Comma-separated. Empty means every port."
-          error={portsError}
-          value={ports}
-          onChange={(next) => {
-            setPorts(next);
-            setPreview(null);
-          }}
-          placeholder="443, 8443"
-        />
-      </div>
-
-      <Field label="Reason" hint="At least 20 characters — name the ticket, and what would have to be true to remove this.">
-        <textarea minLength={20} value={reason} onChange={(event) => setReason(event.target.value)} />
-      </Field>
-
+      </fieldset>
       {/* Before saving, not after. A rule here stops routes across the fleet within a poll or two,
           and this is the only moment where that is still a question rather than an incident. */}
       <div className="native-actions">
@@ -760,6 +761,7 @@ function NewDenyRule({
           disabled={dry.busy || !hostPattern.trim() || Boolean(patternError || portsError)}
           onClick={() =>
             dry.run(async () => {
+              setPreview(null);
               setPreview(
                 await api.post<{ blocking: BlockedRoute[]; count: number }>(
                   "/api/trust/deny-rules/preview",
@@ -831,7 +833,7 @@ function Report() {
         <table>
           <thead>
             <tr>
-              <th>API</th>
+              <th>Resource</th>
               <th>Environment</th>
               <th>Backend</th>
               <th>Mode</th>
@@ -878,7 +880,7 @@ function Report() {
         <table>
           <thead>
             <tr>
-              <th>API</th>
+              <th>Resource</th>
               <th>Environment</th>
               <th>Backend</th>
               <th>Blocked by</th>

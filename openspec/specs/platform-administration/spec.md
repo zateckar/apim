@@ -8,6 +8,17 @@ Administration group.
 
 ## Requirements
 
+### Requirement: Describe the records that are present
+
+#### Scenario: The reader checks what the record represents
+
+- GIVEN an application, gateway detail or integration list
+- WHEN the reader checks what the record represents
+- THEN the application SHALL label the combined activity and Kafka count and identify nonzero deletion blockers
+- AND Gateway publication counts SHALL include all resource kinds under Resources published
+- AND A missing gateway SHALL omit the serving description
+- AND Log search SHALL explain why its direct reads have no entry in Recent exchanges.
+
 ### Requirement: Keep administration actions consistent with their prerequisites
 
 #### Scenario: A member sees an empty application directory

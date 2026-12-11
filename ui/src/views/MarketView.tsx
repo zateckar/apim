@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type Application, type MarketCard, type MarketFacets, type Meta, type User } from "../api";
 import { EmptyState, Panel, Link, Notice, Segmented, Skeleton, StatusChip, envLabel, useAsync } from "../components";
-import { catalogAccessChip, kafkaTopicApiChip, lifecycleChip, unpublishedChip } from "../lib/status";
+import { catalogAccessChip, kafkaTopicApiChip, lifecycleChip, plural, unpublishedChip } from "../lib/status";
 import * as I from "../portal/icons";
 import { KindBadge, type Kind } from "../portal/components/KindBadge";
 
@@ -359,8 +359,8 @@ function DomainSection({
   const fetches = open && preloaded === null;
   const listing = useAsync(
     () => fetches
-      ? api.get<{ items: MarketCard[] }>(`/api/catalog?domain=${encodeURIComponent(entry.value)}&sort=name&limit=${BROWSE_LIMIT}&includeKafkaProxies=true`)
-      : Promise.resolve({ items: [] as MarketCard[] }),
+      ? api.get<{ items: MarketCard[]; truncated: boolean }>(`/api/catalog?domain=${encodeURIComponent(entry.value)}&sort=name&limit=${BROWSE_LIMIT}&includeKafkaProxies=true`)
+      : Promise.resolve({ items: [] as MarketCard[], truncated: false }),
     [fetches, entry.value],
   );
   const shown = preloaded ?? listing.data?.items ?? [];
@@ -385,6 +385,7 @@ function DomainSection({
             </p>
           )}
           <Notice kind="error">{listing.error}</Notice>
+          {fetches && listing.data?.truncated && <p className="hint">Showing the first {plural(shown.length, "resource")} in this domain. Search by name to find more.</p>}
           {fetches && listing.loading ? (
             <Skeleton rows={Math.min(entry.count, 4) || 1} />
           ) : (

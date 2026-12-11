@@ -87,7 +87,7 @@ export function normalizeMcp(raw: string): NormalizeResult {
   const model: ApiModel = {
     title: manifest.serverInfo.name,
     version: manifest.serverInfo.version ?? manifest.protocolVersion,
-    ...(descriptionOf(manifest) ? { description: descriptionOf(manifest)! } : {}),
+    description: mcpDescription(binding),
     servers: manifest.originUrl ? [manifest.originUrl] : [],
     operations: operationsFromManifest(binding),
     mcp: binding,
@@ -98,12 +98,11 @@ export function normalizeMcp(raw: string): NormalizeResult {
   return { model, format: "mcp-manifest" };
 }
 
-function descriptionOf(manifest: McpManifest): string | undefined {
-  const counts = [
-    `${manifest.tools.length} tool${manifest.tools.length === 1 ? "" : "s"}`,
-    ...(manifest.resources.length > 0 ? [`${manifest.resources.length} resources`] : []),
-    ...(manifest.prompts.length > 0 ? [`${manifest.prompts.length} prompts`] : []),
-  ];
+export function mcpDescription(manifest: McpBinding): string {
+  const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+  const counts = [count(manifest.tools.length, "tool")];
+  if (manifest.resources.length) counts.push(count(manifest.resources.length, "resource"));
+  if (manifest.prompts.length) counts.push(count(manifest.prompts.length, "prompt"));
   return `MCP server speaking protocol ${manifest.protocolVersion}, offering ${counts.join(", ")}.`;
 }
 

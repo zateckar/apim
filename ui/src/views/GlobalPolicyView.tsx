@@ -81,18 +81,18 @@ export function GlobalPolicyView({
   return (
     <>
       <p className="muted small">
-        Merged <strong>under</strong> every API's own policy: an API that sets the same unit keeps
-        its own value, and detaching here removes it only from the APIs that were relying on it.
+        Merged <strong>under</strong> every resource's own policy: a resource that sets the same unit keeps
+        its own value, and detaching here removes it only from the resources that were relying on it.
       </p>
 
       {/* The same linter the per-API screen uses, so the wording is per-route. Said out loud here,
-          because on this page the subject is the environment rather than one API. */}
+          because on this page the subject is the environment rather than one resource. */}
       {/* Folded: the linter's findings are worth having and too long to read on every visit — a
           paragraph of limits and timeouts above the units (ui-review D5). */}
       {policy.data.warnings.length > 0 && (
         <details className="global-warnings">
           <summary>
-            What every API in {env} inherits unless it says otherwise ({policy.data.warnings.length})
+            What every resource in {env} inherits unless it says otherwise ({policy.data.warnings.length})
           </summary>
           {policy.data.warnings.map((warning) => (
             <Notice key={warning} kind="warn">{warning}</Notice>
@@ -102,7 +102,7 @@ export function GlobalPolicyView({
       {!canEdit && (
         <Notice kind="info">
           Only a platform administrator can change the global tier, because one edit here changes
-          every API in {env} at once. The current values are readable here.
+          every resource in {env} at once. The current values are readable here.
         </Notice>
       )}
 
@@ -110,7 +110,7 @@ export function GlobalPolicyView({
         <div className="stats">
           <div className="stat">
             <span className="value">{policy.data.affectedResources}</span>
-            <span className="label">APIs in {env}</span>
+            <span className="label">Resources in {env}</span>
           </div>
           <div className="stat">
             <span className="value">{policy.data.units.length}</span>
@@ -130,7 +130,7 @@ export function GlobalPolicyView({
             <summary>Why {notAttachable} units may not be attached here</summary>
             <p className="muted">
               The allowlist is deliberate: a unit is not globally attachable until somebody decides it
-              should be. The ones that are missing are per-API by nature —{" "}
+              should be. The ones that are missing are per-resource by nature —{" "}
               <span className="mono">errorFormat</span> follows the variant;{" "}
               <span className="mono">rewrite</span>, <span className="mono">transform</span> and{" "}
               <span className="mono">backendAuth</span> describe one backend;{" "}
@@ -183,7 +183,7 @@ export function GlobalPolicyView({
 
       <Panel
         title="Validation downgrades"
-        hint={`Every API in ${env} that does not refuse invalid requests, with the reason its owner gave. Downgrading is allowed; being on this list is the price.`}
+        hint={`Every resource in ${env} that does not refuse invalid requests, with the reason its owner gave. Downgrading is allowed; being on this list is the price.`}
       >
         <Notice kind="error">{downgrades.error}</Notice>
         {!downgrades.data ? (
@@ -193,7 +193,7 @@ export function GlobalPolicyView({
             <table>
               <thead>
                 <tr>
-                  <th>API</th>
+                  <th>Resource</th>
                   <th>Request</th>
                   <th>Response</th>
                   <th>Reason</th>
@@ -221,7 +221,7 @@ export function GlobalPolicyView({
                 {downgrades.data.items.length === 0 && (
                   <tr>
                     <td colSpan={5} className="muted">
-                      Nothing is downgraded in {env} — every API refuses invalid requests.
+                      No validation downgrades in {env}.
                     </td>
                   </tr>
                 )}
@@ -336,9 +336,9 @@ function GlobalUnit({
           {attached && attached.overriddenBy > 0 && (
             <StatusChip
               chip={{
-                label: `${attached.overriddenBy} API${attached.overriddenBy === 1 ? "" : "s"} override it`,
+                label: `${attached.overriddenBy} resource${attached.overriddenBy === 1 ? "" : "s"} override${attached.overriddenBy === 1 ? "s" : ""} it`,
                 tone: "warn",
-                title: "These APIs set this unit themselves, so the global value does not reach them.",
+                title: "These resources set this unit themselves, so the global value does not reach them.",
               }}
             />
           )}
@@ -407,7 +407,7 @@ function GlobalUnit({
               onClick={async () => {
                 const ok = await action.run(
                   () => api.put(endpoint, { value: draft }),
-                  attached ? `Saved for every API in ${env}.` : `Attached to every API in ${env}.`,
+                  attached ? `Saved for every resource in ${env}.` : `Attached to every resource in ${env}.`,
                 );
                 if (ok) {
                   setOpen(false);
@@ -415,7 +415,7 @@ function GlobalUnit({
                 }
               }}
             >
-              {attached ? "Save" : `Attach to every API in ${env}`}
+              {attached ? "Save" : `Attach to every resource in ${env}`}
             </button>
             {attached && (
               <button
@@ -431,7 +431,7 @@ function GlobalUnit({
               {/* The same figure the detach dialog uses: an API that sets its own value does not
                   receive this one, so counting it overstated what Save changes. */}
               {/* The overrides are the chip's to say (ui-review D4). */}
-              Reaches {attached ? relying : affected} API{(attached ? relying : affected) === 1 ? "" : "s"} in {env} at the next configuration.
+              Reaches {attached ? relying : affected} resource{(attached ? relying : affected) === 1 ? "" : "s"} in {env} at the next configuration.
             </span>
           </div>
         </>
@@ -440,13 +440,13 @@ function GlobalUnit({
 
       {/* A dialog rather than a typed confirmation: detaching is undone by attaching again, so the
           typed name would be a guard pointing the wrong way. But it is not one click either — it
-          changes every API relying on the value at once, and the value itself is not kept. */}
+          changes every resource relying on the value at once, and the value itself is not kept. */}
       {detaching && attached && (
         <Modal title={`Detach ${title} in ${env}?`} close={() => setDetaching(false)}>
           <p>
             {relying === 0
-              ? `No API in ${env} is relying on it — every one sets ${title} itself — so nothing it serves changes.`
-              : `${relying} API${relying === 1 ? "" : "s"} in ${env} stop${relying === 1 ? "s" : ""} receiving it at the next configuration.`}{" "}
+              ? `No resource in ${env} is relying on it — every one sets ${title} itself — so nothing it serves changes.`
+              : `${relying} resource${relying === 1 ? "" : "s"} in ${env} stop${relying === 1 ? "s" : ""} receiving it at the next configuration.`}{" "}
             {attached.overriddenBy > 0 &&
               `The ${attached.overriddenBy} that set their own value keep it. `}
             The configuration here is discarded; attaching it again starts from the default.

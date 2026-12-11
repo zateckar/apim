@@ -169,16 +169,16 @@ export function KafkaTopics({ session: s, tick }: { session: Session; tick: numb
               value={side}
               onChange={setSide}
               options={[
-                { value: "published", label: `Published ${published.length}` },
-                { value: "subscribed", label: `Subscribed ${subscribed.length}` },
+                { value: "published", label: topics.data ? `Published ${published.length}` : "Published" },
+                { value: "subscribed", label: topics.data && access.data ? `Subscribed ${subscribed.length}` : "Subscribed" },
               ]}
             />
           </>
         }
       >
         <Notice kind="error">{topics.error ?? access.error}</Notice>
-        {!topics.data || !access.data ? (
-          topics.error || access.error ? null : <Skeleton rows={4} />
+        {!topics.data || (side === "subscribed" && !access.data) ? (
+          topics.error || (side === "subscribed" && access.error) ? null : <Skeleton rows={4} />
         ) : shown.length === 0 ? (
           search.trim() ? (
             <EmptyState
@@ -937,14 +937,18 @@ export function KafkaTopic({
   // navigation draws. Not the estate's schemas, nor its whole access list.
   const named = useAsync(() => api.get<{ items: TopicRow[] }>(`/api/kafka/topics?name=${encodeURIComponent(name)}`), [name, tick]);
   const navigation = useAsync(() => api.get<{ items: TopicSummary[] }>("/api/kafka/topics?summary=1"), [tick]);
-  const [tab, setTab] = useState<TopicTab>(TOPIC_TABS.includes(asked as TopicTab) ? (asked as TopicTab) : "schema");
-  const [dialog, setDialog] = useState<"stage" | "proxy" | null>(null);
+  const tab = TOPIC_TABS.includes(asked as TopicTab) ? asked as TopicTab : "schema";
+  const setTab = (next: TopicTab) => {
+    if (next !== tab) go(topicAddress(s.application, name, next));
+  };
+  const [dialog, setDialog] = useState<"stage" | "proxy" | "repair" | null>(null);
   const tabId = useId();
   const rows = (named.data?.items ?? []).filter((t) => t.state !== "deleted");
   const topic = rows.find((t) => t.environment === s.environment) ?? null;
   const access = useAsync(
     () => (topic ? api.get<{ items: GrantRow[] }>(`/api/kafka/access?topicId=${encodeURIComponent(topic.id)}`) : Promise.resolve({ items: [] as GrantRow[] })),
-    [topic?.id, tick],
+    [tick],
+    topic?.id,
   );
   usePageTitle(topic?.displayName ?? rows[0]?.displayName ?? name);
   const reload = () => {
@@ -1034,6 +1038,12 @@ export function KafkaTopic({
                 <I.Globe size={16} /> Create HTTP Proxy
               </button>
             ))}
+          {topic.canEdit && topic.apiPublished && topic.apiBlockers.some((reason) => /certificate/i.test(reason)) && (
+            <button type="button" className="btn" onClick={() => setDialog("repair")}>Replace certificate</button>
+          )}
+          {topic.canEdit && topic.schemaType !== "json" && (
+            <span className="hint">Only JSON topics support HTTP proxies.</span>
+          )}
           {stage.next && topic.canEdit && (
             <span className="action">
               <button type="button" className="btn primary" disabled={Boolean(stage.reason)} title={stage.reason ?? undefined} onClick={() => setDialog("stage")}>
@@ -1077,17 +1087,19 @@ export function KafkaTopic({
         ))}
       </div>
       <div role="tabpanel" className="workspace-panel" id={`${tabId}-panel`} aria-labelledby={`${tabId}-${tab}`} tabIndex={0}>
-        {tab === "schema" && <SchemaTab key={`${topic.id}:${topic.schemaVersion}`} topic={topic} onSaved={reload} />}
-        {tab === "subscriptions" && (
+        {tab === "schema" && <SchemaTab key={topic.id} topic={topic} onSaved={reload} />}
+        {tab !== "schema" && !access.data && !access.error && <Skeleton rows={3} />}
+        {tab === "subscriptions" && access.data && (
           <SubscriptionsTab topic={topic} grants={grants} session={s} topics={rows} onChanged={reload} />
         )}
-        {tab === "playground" && <KafkaPlayground topic={topic} grants={grants} session={s} />}
+        {tab === "playground" && access.data && <KafkaPlayground topic={topic} grants={grants} session={s} />}
       </div>
       {dialog === "stage" && stage.next && (
         <StageDialog topic={topic} next={stage.next} session={s} close={() => setDialog(null)} onStaged={reload} />
       )}
-      {dialog === "proxy" && (
+      {(dialog === "proxy" || dialog === "repair") && (
         <NewHttpProxyDialog
+          repair={dialog === "repair"}
           environment={topic.environment}
           topics={[{ ...topic, blockers: topic.apiBlockers }]}
           session={s}
@@ -1102,10 +1114,11 @@ export function KafkaTopic({
 // ------------------------------------------------------------------------ schema & properties
 
 function SchemaTab({ topic, onSaved }: { topic: TopicRow; onSaved: () => void }) {
+  const [schemaNote, setSchemaNote] = useState<string | null>(null);
   return (
     <div className="split-cols kafka-schema-tab">
       <div>
-        <SchemaCard topic={topic} onSaved={onSaved} />
+        <SchemaCard key={topic.schemaVersion} topic={topic} onSaved={onSaved} note={schemaNote} setNote={setSchemaNote} />
         <DetailsCard topic={topic} onSaved={onSaved} />
       </div>
       <PropertiesCard topic={topic} onSaved={onSaved} />
@@ -1113,7 +1126,12 @@ function SchemaTab({ topic, onSaved }: { topic: TopicRow; onSaved: () => void })
   );
 }
 
-function SchemaCard({ topic, onSaved }: { topic: TopicRow; onSaved: () => void }) {
+function SchemaCard({ topic, onSaved, note, setNote }: {
+  topic: TopicRow;
+  onSaved: () => void;
+  note: string | null;
+  setNote: (note: string | null) => void;
+}) {
   const stored = {
     type: topic.schemaType ?? "json",
     compatibility: topic.compatibility ?? "",
@@ -1122,7 +1140,6 @@ function SchemaCard({ topic, onSaved }: { topic: TopicRow; onSaved: () => void }
   const [type, setType] = useState(stored.type);
   const [compatibility, setCompatibility] = useState(stored.compatibility);
   const [definition, setDefinition] = useState(stored.definition);
-  const [note, setNote] = useState<string | null>(null);
   const w = useAction();
   const dirty = type !== stored.type || compatibility !== stored.compatibility || definition !== stored.definition;
   useLeaveGuard(dirty, `the schema of ${topic.name} in ${envLabel(topic.environment)}`);
@@ -1176,7 +1193,7 @@ function SchemaCard({ topic, onSaved }: { topic: TopicRow; onSaved: () => void }
       )}
       {refusal && <p className="field-error">{refusal}</p>}
       <Notice kind="error">{w.error}</Notice>
-      <Notice kind="ok">{note}</Notice>
+      <Notice kind="ok">{!dirty && note}</Notice>
       {topic.canEdit && (
         <div className="native-actions">
           <button
@@ -1431,7 +1448,7 @@ function SubscriptionsTab({
   return (
     <>
       <Panel
-        title={`${count} owned by ${s.applicationName(s.application)}`}
+        title={`${plural(count, "subscription")} for ${s.applicationName(s.application)}`}
         hint={`Access in ${envLabel(topic.environment)}. Each operation is its own grant; a READ has its own consumer group.`}
         actions={
           // Disabled with the reason beside it, not a button that simply does nothing.
@@ -1736,6 +1753,7 @@ export interface ProxyCandidate {
  * that is still usable — the proxy presents it to the shared proxy, and it is saved on the topic.
  */
 export function NewHttpProxyDialog({
+  repair = false,
   environment,
   topics,
   session: s,
@@ -1743,6 +1761,7 @@ export function NewHttpProxyDialog({
   onCreated,
 }: {
   environment: string;
+  repair?: boolean;
   topics: ProxyCandidate[];
   session: Session;
   close: () => void;
@@ -1750,7 +1769,7 @@ export function NewHttpProxyDialog({
 }) {
   const [topicId, setTopicId] = useState(topics.length === 1 ? topics[0]!.id : "");
   const topic = topics.find((t) => t.id === topicId) ?? null;
-  const needsCertificate = Boolean(topic?.blockers.some((b) => /certificate/i.test(b)));
+  const needsCertificate = repair || Boolean(topic?.blockers.some((b) => /certificate/i.test(b)));
   const certificates = useAsync(
     () =>
       needsCertificate
@@ -1768,12 +1787,14 @@ export function NewHttpProxyDialog({
   const ENV = envLabel(environment);
   const last = s.meta.kafkaChain.at(-1);
   return (
-    <Modal title="New HTTP Proxy" close={close}>
-      <p>
+    <Modal title={repair ? "Replace certificate" : "New HTTP Proxy"} close={close}>
+      {repair ? (
+        <p>Saving updates this topic’s HTTP proxy in {ENV}. Follow deployment in Activity.</p>
+      ) : <p>
         Creates an HTTP API on <strong>{ENV}</strong> that produces JSON messages to a Kafka topic — consumers can POST JSON
         instead of speaking the Kafka protocol. Only JSON topics can be proxied.
         {last && last !== environment && ` For ${envLabel(last)}, open the topic on ${envLabel(last)} and create its proxy there.`}
-      </p>
+      </p>}
       {topics.length === 1 ? (
         <Field label="Topic">
           <div className="readonly-value mono">{topics[0]!.name}</div>
@@ -1801,7 +1822,7 @@ export function NewHttpProxyDialog({
           <Notice kind="warn">{certificates.error && `Certificates could not be read: ${certificates.error}`}</Notice>
           {certificates.data && usable.length === 0 && (
             <p className="hint">
-              No certificate in {ENV} yet. <Link to={`/${s.application}/credentials`}>Add one on Credentials</Link>
+              No certificate in {ENV} yet. <Link to={`/${topic?.applicationId ?? s.application}/credentials`}>Add one on Credentials</Link>
             </p>
           )}
         </>
@@ -1817,17 +1838,17 @@ export function NewHttpProxyDialog({
         <button
           type="button"
           className="btn primary"
-          disabled={w.busy || !topic || blockers.length > 0}
+          disabled={w.busy || !topic || blockers.length > 0 || (needsCertificate && !usable.some(c => c.id === certificateId))}
           onClick={() =>
             void w.run(async () => {
               if (needsCertificate && certificateId) await api.patch(`/api/kafka/topics/${topic!.id}`, { certificateId });
-              await command(`/api/kafka/topics/${topic!.id}/proxy`, {});
+              if (!repair) await command(`/api/kafka/topics/${topic!.id}/proxy`, {});
               onCreated(topic!);
               close();
             })
           }
         >
-          Create HTTP Proxy
+          {repair ? "Save certificate" : "Create HTTP Proxy"}
         </button>
       </div>
     </Modal>

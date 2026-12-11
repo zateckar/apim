@@ -37,6 +37,7 @@ import { ALLOWED, type Permission } from "../lib/capabilities";
 import { aResourceNoun, publishAddress, resourceAddress, resourceNoun, workspaceAddress } from "../lib/routes";
 import { lifecycleChip, localityChip } from "../lib/status";
 import { KindBadge } from "./components/KindBadge";
+import { topicApiTitle } from "../../../shared/kafka-proxy";
 import { VersionEnvPicker } from "./components/VersionEnvPicker";
 import * as I from "./icons";
 import { parse } from "yaml";
@@ -167,6 +168,7 @@ export function DomainPicker({
  */
 export function GatewayPicker({
   localities,
+  admin = false,
   selected,
   path,
   environment,
@@ -174,6 +176,7 @@ export function GatewayPicker({
   disabled,
 }: {
   localities: Locality[];
+  admin?: boolean;
   selected: string[];
   /** The base path the API answers at, appended to each address so the line is callable. */
   path: string;
@@ -184,8 +187,10 @@ export function GatewayPicker({
   if (localities.length === 0) {
     return (
       <p className="muted">
-        {envLabel(environment)} has no gateway. An administrator adds one on the Gateways
-        screen; until then nothing published here is served.
+        {envLabel(environment)} has no gateway.{" "}
+        {admin ? <Link to="/gateways">Add a gateway</Link> : (
+          <>Ask an administrator to add one. <Link to="/fleet">Check Health Status</Link></>
+        )}
       </p>
     );
   }
@@ -481,7 +486,7 @@ export function Publish({ session: s }: { session: Session }) {
               <TextField label={`${noun} name`} value={name} onChange={setName} required pattern={NAME_PATTERN}
                 hint={NAME_HINT} error={name ? nameProblem : null} maxLength={61} />
               <div className="publish-short-fields">
-                {fixedKind ? <div className="native-field"><span className="lbl">Type</span><strong>{fixedKind.toUpperCase()}</strong></div> :
+                {fixedKind ? <div className="native-field"><span className="lbl">Type</span><KindBadge kind={fixedKind} /></div> :
                   <ChoiceField label="Type" value={kind} onChange={setKind} options={[{value: "rest", label: "REST"}, {value: "soap", label: "SOAP"}]} />}
                 <TextField label="Version" value={apiVersion} onChange={setApiVersion} required pattern="v[1-9][0-9]{0,30}"
                   hint={VERSION_HINT} error={apiVersion ? versionProblem : null} maxLength={32} />
@@ -586,6 +591,7 @@ export function Publish({ session: s }: { session: Session }) {
               bundle it with others on <Link to={`/${s.application}/products`}>Products</Link>.
             </p>
             <GatewayPicker
+              admin={s.user.isAdmin}
               localities={localities}
               selected={selected}
               environment={first}
@@ -1005,7 +1011,7 @@ function storedEdits(d: any, localities: Locality[]): WorkspaceEdits {
     domain: d.resource.domain ?? "",
     subdomain: d.resource.subdomain ?? "",
     pool: (d.settings?.backend?.pool ?? []).map((entry: PoolEntry) => ({ ...entry })),
-    rule: d.settings?.backend?.rule ?? "failover",
+    rule: (d.settings?.backend?.pool?.length ?? 0) < 2 ? "failover" : d.settings.backend.rule ?? "failover",
     // Where it answers today. Falling back to every gateway rather than to none: a row published
     // before an environment could hold more than one is on all of them, and an empty list here
     // would read as "on nothing" and refuse the next save.
@@ -1071,7 +1077,7 @@ function EditorForm({
     [pool, setPool] = useState<PoolEntry[]>(() =>
       stored.pool.length ? stored.pool.map((entry) => ({ ...entry })) : [{ url: "" }],
     ),
-    [rule, setRule] = useState<string>(stored.rule),
+    [selectedRule, setRule] = useState<string>(stored.rule),
     [domain, setDomain] = useState<string>(stored.domain),
     [subdomain, setSubdomain] = useState<string>(stored.subdomain),
     [spec, setSpec] = useState(() => prettyDefinition(d.definition ?? "", d.resource.kind)),
@@ -1084,7 +1090,7 @@ function EditorForm({
   const tab = tabs.includes(chosenTab) ? chosenTab : tabs[0]!;
   // The shell's heading names the object, not the kind of screen: two workspaces open in two tabs
   // were both "API workspace", and the version is half of which API it is.
-  usePageTitle(`${d.resource.name} ${d.resource.apiVersion}`);
+  usePageTitle(proxy ? topicApiTitle(d.resource.kafkaTopic) : `${d.resource.name} ${d.resource.apiVersion}`);
   const certificates = useAsync(
     () =>
       d.resource.canEdit
@@ -1137,13 +1143,10 @@ function EditorForm({
       })
     : (d.settings?.basePath ?? "");
   const move = domain && !proxy ? addressMove(d.settings?.basePath, basePath) : null;
-  /** Changes this API has made that have not reached every gateway yet. */
-  const inFlight = operations.filter(
-    (operation) => !["complete", "superseded", "failed"].includes(operation.state),
-  ).length;
   /** Load balancing and the breaker need somewhere to fail over to. */
   const members = pool.filter((entry) => entry.url.trim()).length;
   const canBalance = members >= 2;
+  const rule = canBalance ? selectedRule : "failover";
   const edits: WorkspaceEdits = {
     description, docsUrl, domain, subdomain, pool, rule, gateways, policy, certificate, spec,
   };
@@ -1254,6 +1257,19 @@ function EditorForm({
     </Panel>
   );
 
+  if (d.resource.kafkaTopic && !s.meta.kafkaChain.includes(s.environment)) {
+    const stage = s.meta.kafkaChain.find((env) => d.stages?.includes(env)) ?? s.meta.kafkaChain[0]!;
+    return (
+      <div className="api-workspace">
+        <div className="workspace-head"><KindBadge kind="kproxy" /></div>
+        <EmptyState
+          title={`Kafka has no ${ENV}`}
+          detail="Open a Kafka stage to see this proxy’s publication."
+          action={<button className="btn primary" onClick={() => s.setEnvironment(stage)}>Open {envLabel(stage)}</button>}
+        />
+      </div>
+    );
+  }
   return (
     <div className="api-workspace">
       {/* The head is the API's identity and the acts that move it between environments and
@@ -1517,6 +1533,7 @@ function EditorForm({
               <Panel title={`Gateway publication · ${ENV}`}>
                 <div className="field-group">
                   <GatewayPicker
+                    admin={s.user.isAdmin}
                     localities={localities}
                     selected={gateways}
                     path={basePath}
@@ -1644,7 +1661,7 @@ function EditorForm({
                 <Field label="How calls are spread across the backends">
                   <select
                     disabled={!d.resource.canEdit || !canBalance}
-                    value={canBalance ? rule : "failover"}
+                    value={rule}
                     onChange={(e) => setRule(e.target.value)}
                   >
                     <option value="failover">
@@ -1703,6 +1720,7 @@ function EditorForm({
               </div>
               <div className="field-group">
                 <GatewayPicker
+                  admin={s.user.isAdmin}
                   localities={localities}
                   selected={gateways}
                   path={basePath}
@@ -1816,7 +1834,7 @@ function EditorForm({
         )}
         {/* No Save bar for a reader who cannot change it: a disabled Save and "Read-only — see the
             note above" said the banner's sentence a third time (ui-review D4). */}
-        {saveTab && d.resource.canEdit && (
+        {saveTab && d.resource.canEdit && dirty.length > 0 && (
           <div className="workspace-save">
             {/* Every problem that stops Save, named, with the tab it is on. It used to be one
                 reason at a time, and only the missing domain — a policy that was not JSON failed
@@ -1855,8 +1873,6 @@ function EditorForm({
                   `Nothing to save: this ${thing} is not in ${ENV}.`
                 ) : blockers.length > 0 ? (
                   "Fix the problems above first."
-                ) : dirty.length === 0 ? (
-                  "No unsaved changes."
                 ) : (
                   <>
                     Saves your changes to the {dirtyNames} and deploys them to {ENV}.
@@ -1873,7 +1889,8 @@ function EditorForm({
         <NewVersion
           data={d}
           session={s}
-          spec={spec}
+          spec={prettyDefinition(d.definition ?? "", d.resource.kind)}
+          unsaved={dirty.map(tabLabel)}
           close={() => setVersion(false)}
         />
       )}
@@ -2005,6 +2022,7 @@ function PromoteDialog({
               />
             </Field>
             <GatewayPicker
+              admin={s.user.isAdmin}
               localities={localities}
               selected={selected}
               environment={to}
@@ -2264,17 +2282,19 @@ function sameSet(a: string[], b: string[]): boolean {
 /**
  * A new version is a *different* API that serves at the same time as this one, so it is a dialog
  * rather than a tab: nothing here edits the version you are looking at. It starts as a copy of the
- * definition, backends and policies on screen, and it needs its own path because both answer at once.
+ * saved definition, backends and policies, and it needs its own path because both answer at once.
  */
 function NewVersion({
   data: d,
   session: s,
   spec,
+  unsaved,
   close,
 }: {
   data: any;
   session: Session;
   spec: string;
+  unsaved: string[];
   close: () => void;
 }) {
   const w = useAction(),
@@ -2296,6 +2316,7 @@ function NewVersion({
         })
       : versionedPath(d.settings?.basePath ?? "", d.resource.apiVersion, version);
   const [identifier, setIdentifier] = useState(() => nextVersion(existing));
+  const [replacement, setReplacement] = useState<File | null>(null);
   // Derived from the identifier above, not held in state. It was a state the identifier's own
   // `onChange` wrote and a text box could then overwrite — so a path outside the API's domain
   // prefix was one keystroke away, which is the address contradicting the catalog that the
@@ -2317,13 +2338,17 @@ function NewVersion({
           e.preventDefault();
           if (refusal) return;
           void w.run(async () => {
+            const definition = replacement ? await replacement.text() : spec;
+            if (!definition.trim()) throw new Error("Choose a non-empty definition file.");
             const result = await command("/api/publish", {
               applicationId: d.resource.applicationId,
               name: d.resource.name,
               kind: d.resource.kind,
               apiVersion: identifier,
+              sourceResourceId: d.resource.id,
               productId,
               description: d.resource.description ?? "",
+              docsUrl: d.resource.docsUrl ?? null,
               host: d.settings.host,
               // A version is the same API in the same part of the catalog.
               domain: d.resource.domain,
@@ -2336,7 +2361,7 @@ function NewVersion({
               ...(d.settings.backend.clientCertRef
                 ? { clientCertRef: d.settings.backend.clientCertRef }
                 : {}),
-              spec: d.resource.kind === "soap" ? spec : parse(spec),
+              spec: d.resource.kind === "soap" ? definition : parse(definition),
             });
             close();
             // One guarded step: the workspace this dialog sits on may hold unsaved edits, and
@@ -2352,6 +2377,7 @@ function NewVersion({
           This publishes a separate {resourceNoun(d.resource.kind)} to {envLabel(first)}.{" "}
           <strong>{d.resource.apiVersion}</strong> keeps serving on its own path.
         </p>
+        {unsaved.length > 0 && <Notice kind="warn">Unsaved edits on {unsaved.join(", ")} are excluded from the new version. Cancel and save them first to include them.</Notice>}
         {/* Conditional on the product chosen below, because that is what actually decides it: a
             subscription is held against a product, not against an API, so putting both versions in
             one product means one key opens both (finding 7). */}
@@ -2401,8 +2427,16 @@ function NewVersion({
             ))}
           </select>
         </Field>
+        <Field label="Import definition" hint="Leave empty to copy the saved definition.">
+          <input
+            type="file"
+            accept={d.resource.kind === "soap" ? ".wsdl,.xml" : ".json,.yaml,.yml"}
+            disabled={w.busy}
+            onChange={(event) => setReplacement(event.target.files?.[0] ?? null)}
+          />
+        </Field>
         <p className="muted">
-          Carried over: the definition on screen, the {envLabel(first)}{" "}
+          Carried over: the saved summary, description, tags, documentation link, icon, {envLabel(first)}{" "}
           backends, gateway selection and saved policies. Access comes from the selected product's
           subscriptions. Settings in later environments are not carried over.
         </p>

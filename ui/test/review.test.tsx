@@ -227,7 +227,7 @@ describe("decisions D1–D11", () => {
     const apis = source("portal/apis.tsx");
     expect(apis).not.toContain('"Read-only"');
     expect(apis).not.toContain("Read-only — see the note above.");
-    expect(apis).toContain("{saveTab && d.resource.canEdit && (");
+    expect(apis).toContain("{saveTab && d.resource.canEdit && dirty.length > 0 && (");
   });
 
   test("D5: simulated is said once, in the topbar, as a link a keyboard reaches", () => {

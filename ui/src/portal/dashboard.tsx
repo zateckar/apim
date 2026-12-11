@@ -126,14 +126,7 @@ export function Dashboard({
           <I.Refresh /> Refresh
         </button>
       </div>
-      <Notice kind="error">
-        {data.error && (
-          <>
-            {data.error}{" "}
-            <button className="btn sm" onClick={data.reload}>Try again</button>
-          </>
-        )}
-      </Notice>
+      <Notice kind="error">{data.error}</Notice>
 
       {/* The same rows the attention list below draws, so the same component: this was a second
           rendering with its own chip, its own button and the raw severity word as its label. */}
@@ -198,16 +191,16 @@ export function Dashboard({
 
       <div className="kpi-row">
         <Kpi
-          label="Published APIs"
+          label="Published resources"
           value={shown(d ? String(d.owner.apis.total) : null)}
-          onOpen={() => go(`/${s.application}/apis`)}
+          onOpen={() => go(`/applications/${encodeURIComponent(s.application)}`)}
           hint={d ? `${d.owner.apis.liveByEnvironment[s.environment] ?? 0} live in ${env}` : undefined}
         />
         <Kpi
           label="Subscriptions"
-          value={shown(d ? String(d.consumer.subscriptions.length) : null)}
+          value={shown(d ? String(d.consumer.subscriptions.length + d.consumer.subscriptionsTruncated) : null)}
           onOpen={() => go(`/${s.application}/subscriptions`)}
-          hint="products this application consumes"
+          hint="including past requests"
         />
         <Kpi
           label="Changes in progress"
@@ -226,19 +219,19 @@ export function Dashboard({
           label="Needs attention"
           value={shown(d ? String(attention.length + truncated) : null)}
           tone={attention.some((row) => row.severity === "blocker") ? "err" : attention.length ? "warn" : undefined}
-          hint={attention.length === 0 ? "nothing is waiting on you" : "listed below"}
+          hint={!d ? undefined : attention.length === 0 ? "nothing is waiting on you" : "listed below"}
         />
       </div>
 
       <QuickActions applicationId={s.application} />
 
-      <Panel title="Traffic by API">
+      <Panel title="Traffic by resource">
         {!d ? (
           !data.error && <Skeleton rows={4} />
         ) : d.owner.topApis.length === 0 ? (
           <EmptyState
             title={`No traffic in ${env} over this window`}
-            detail="An API that answered nothing in this window has no row. Try a longer window."
+            detail="Only resources with traffic appear here. Try a longer window."
             action={
               <Link className="btn sm" to={`/${s.application}/apis`}>
                 Open your APIs
@@ -249,7 +242,7 @@ export function Dashboard({
           <table className="tbl">
             <thead>
               <tr>
-                <th>API</th>
+                <th>Resource</th>
                 <th className="num">Requests</th>
                 <th className="num">Served</th>
                 <th className="num">Refused</th>

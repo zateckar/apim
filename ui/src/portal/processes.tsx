@@ -131,6 +131,11 @@ export function Subscriptions({
       (!term || [productName(products, r), r.id, r.purpose ?? ""].join(" ").toLowerCase().includes(term)),
   );
   const states = [...new Set(all.map((r) => r.state as Parameters<typeof subscriptionChip>[0]))].sort();
+  function subscribeAgain(r: { productId: string; environment: string }) {
+    const product = products.data?.items.find((item) => item.id === r.productId);
+    const member = resourceId ?? product?.members[0]?.id;
+    return member ? subscribeHref(member, { product: r.productId, environment: r.environment }) : "/catalog";
+  }
   const keyRow = rows.find((r) => r.id === keyId);
   if (data.error || products.error) return <Notice kind="error">{data.error ?? products.error}</Notice>;
   if (!data.data || !products.data) return <Skeleton rows={4} />;
@@ -246,7 +251,7 @@ export function Subscriptions({
                 mine(s, r) && (
                   // A link, because it goes somewhere: a button that navigated could not be opened
                   // in a new tab, and read to a screen reader as an action on this row.
-                  <Link className="btn sm" to="/catalog">
+                  <Link className="btn sm" to={subscribeAgain(r)}>
                     Subscribe again
                   </Link>
                 )}
@@ -294,7 +299,7 @@ export function Subscriptions({
         //
         // The row is looked up by id rather than held, so a rotation's reload refreshes the ages
         // under the reader without remounting the panel and throwing away the key it just minted.
-        <Modal title="Subscription keys" close={() => setKeyId(null)}>
+        <Modal title={`Keys for ${keyRow.productName ?? keyRow.productId} in ${envLabel(keyRow.environment)}`} close={() => setKeyId(null)}>
           <SubscriptionKeys subscription={keyRow} onChanged={data.reload} />
         </Modal>
       )}
@@ -970,10 +975,11 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
         <button type="button" className="btn" onClick={() => status.reload()} disabled={status.loading}>
           <I.Refresh /> Refresh
         </button>
-        <button type="button" className="btn primary" onClick={() => setCreating(true)}>
+        <button type="button" className="btn primary" disabled={!here?.published} onClick={() => setCreating(true)} aria-describedby={!here?.published ? "shared-proxy-required" : undefined}>
           <I.Plus /> New HTTP Proxy
         </button>
       </PageActions>
+      {!here?.published && <p id="shared-proxy-required" className="hint">Publish the shared Kafka proxy in {envLabel(s.environment)} before creating a topic proxy.</p>}
       {!here?.published && (
         <Panel
           title={`Shared Kafka proxy in ${envLabel(s.environment)}`}
@@ -996,7 +1002,7 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
             title={`${s.applicationName(s.application)} has no HTTP proxies yet`}
             detail="A proxy is made from a JSON topic: consumers POST JSON to it instead of speaking the Kafka protocol."
             action={
-              candidates.length > 0 ? (
+              here?.published && candidates.length > 0 ? (
                 <button type="button" className="btn sm" onClick={() => setCreating(true)}>New HTTP Proxy</button>
               ) : (
                 <Link className="btn sm" to={kafka}>Open Kafka Topics</Link>

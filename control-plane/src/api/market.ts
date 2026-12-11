@@ -1,5 +1,6 @@
 import { RESOURCE_KINDS, type ApiModel, type ApiOperation } from "../../../shared/types.ts";
 import { can } from "../auth.ts";
+import { mcpDescription } from "../normalize-mcp.ts";
 import { bm25Expression, matchExpression } from "../search.ts";
 import { badRequest, json, notFound, ownerInBody, READ, readJson, Router, type Ctx } from "../router.ts";
 import { createSubscription } from "./catalog.ts";
@@ -760,7 +761,13 @@ function latestModel(ctx: Ctx, resourceId: string): ApiModel | null {
     .get(resourceId);
   if (!row) return null;
   try {
-    return JSON.parse(row.model) as ApiModel;
+    const model = JSON.parse(row.model) as ApiModel;
+    // Older revisions froze the generated sentence with plural nouns even for one item.
+    // Rebuild only that fallback from the frozen capabilities, leaving publisher text alone.
+    if (model.mcp && model.description?.startsWith("MCP server speaking protocol ")) {
+      model.description = mcpDescription(model.mcp);
+    }
+    return model;
   } catch {
     return null;
   }

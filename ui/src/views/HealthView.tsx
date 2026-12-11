@@ -119,7 +119,7 @@ export function HealthView({ user }: { user: User }) {
         <div className="native-actions">
           {user.isAdmin && (
             <>
-              <Link className="btn ghost" to="/telemetry">Traffic &amp; errors →</Link>
+              <Link className="btn ghost" to="/telemetry">Telemetry →</Link>
               <Link className="btn ghost" to="/gateways">Manage gateways →</Link>
             </>
           )}

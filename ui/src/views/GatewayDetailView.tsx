@@ -45,15 +45,17 @@ export function GatewayDetailView({ environment, gateway }: { environment: strin
 
   return (
     <>
-      <header className="page">
-        <div>
-          <p className="muted">
-            What {gateway} in {envLabel(environment)} answers on, runs, is set to and has been up. Whether
-            the environment as a whole is serving what was published is on{" "}
-            <Link to="/fleet">Health Status</Link>.
-          </p>
-        </div>
-      </header>
+      {row && (
+        <header className="page">
+          <div>
+            <p className="muted">
+              What {gateway} in {envLabel(environment)} answers on, runs, is set to and has been up. Whether
+              the environment as a whole is serving what was published is on{" "}
+              <Link to="/fleet">Health Status</Link>.
+            </p>
+          </div>
+        </header>
+      )}
 
       <Notice kind="error">{gateways.error}</Notice>
       {gateways.loading && !gateways.data && <Skeleton rows={4} />}
@@ -75,7 +77,7 @@ export function GatewayDetailView({ environment, gateway }: { environment: strin
         <>
           <Panel
             title="Addresses"
-            hint="Every API URL the portal shows a consumer for this gateway is built from these."
+            hint="Every resource URL the portal shows a consumer for this gateway is built from these."
             actions={<EditGatewayButton row={row} onChanged={gateways.reload} />}
           >
             <dl className="kv">
@@ -85,13 +87,13 @@ export function GatewayDetailView({ environment, gateway }: { environment: strin
               <dd>{row.intranetUrl ? <Address url={row.intranetUrl} /> : <span className="muted">None</span>}</dd>
               <dt>Locality</dt>
               <dd>{row.label ?? <span className="muted">Not recorded</span>}</dd>
-              <dt>APIs published</dt>
+              <dt>Resources published</dt>
               <dd>{row.published}</dd>
             </dl>
             {row.addresses.length === 0 && (
               <Notice kind="warn">
                 This gateway has no published address, so the portal has no URL to give consumers for the
-                APIs on it. Edit it to add one.
+                resources on it. Edit it to add one.
               </Notice>
             )}
           </Panel>

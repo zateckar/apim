@@ -155,9 +155,9 @@ export const SCREENS: Record<string, (context: ScreenContext) => ReactNode> = {
       <AdministratorsOnly />
     ),
   "gateway-settings": ({ session }) =>
-    session.user.isAdmin ? <GatewaySettingsView /> : <AdministratorsOnly />,
+    session.user.isAdmin ? <GatewaySettingsView /> : <AdministratorsOnly answer="settings" />,
   integrations: ({ session }) =>
-    session.user.isAdmin ? <ExternalSystemsView session={session} /> : <AdministratorsOnly />,
+    session.user.isAdmin ? <ExternalSystemsView session={session} /> : <AdministratorsOnly answer="integrations" />,
   applications: ({ session }) => (
     <ApplicationsView user={session.user} unmappedGroups={session.me.unmappedGroups ?? []} />
   ),
@@ -211,6 +211,16 @@ export const SCREENS: Record<string, (context: ScreenContext) => ReactNode> = {
  * in it rather than as a screen that is not theirs.
  */
 const MEMBER_ANSWER = {
+  settings: {
+    detail: "Ask an administrator to change gateway settings. To check availability, see Gateway uptime on Health Status.",
+    to: "/fleet",
+    label: "Open Health Status",
+  },
+  integrations: {
+    detail: "Ask an administrator about integration settings or exchange records. Health Status shows External systems and lets you run Diagnose and repair for your application.",
+    to: "/fleet",
+    label: "Open Health Status",
+  },
   gateways: {
     detail: "Whether each environment's gateways are serving what was published is on Health Status, which is open to everybody.",
     to: "/fleet",

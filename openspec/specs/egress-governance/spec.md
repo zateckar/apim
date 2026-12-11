@@ -27,6 +27,15 @@ wrote down. Packet-level guarantees are network egress policy and live outside t
 
 ## Requirements
 
+### Requirement: Keep a host preview tied to the submitted draft
+
+#### Scenario: A preview starts or fails
+
+- GIVEN a host rule preview
+- WHEN a preview starts or fails
+- THEN a new check SHALL clear the old result and hold the matching fields fixed while the check is pending
+- AND A failed check SHALL leave saving available.
+
 ### Requirement: Allow egress by default and forbid it by rule
 
 The platform SHALL NOT require a host to be registered before it may be used as a backend.

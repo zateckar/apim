@@ -364,3 +364,71 @@ describe("the fixtures the Rust gateway loads", () => {
     await writeFixture("versioning", norm.document(config as unknown as Record<string, unknown>));
   });
 });
+
+describe("workspace version publication", () => {
+  const publish = {
+    applicationId: "application_platform", name: "stock", apiVersion: "v3",
+    domain: "IT", subdomain: "Solution", backendUrl: "http://127.0.0.1:9999", spec: MINI_SPEC,
+  };
+  const headers = () => ({ "idempotency-key": crypto.randomUUID() });
+
+  test("the selected saved version supplies all five catalog fields, even with an imported contract", async () => {
+    const v1 = await publishApi(cp, { name: "stock", backendUrl: publish.backendUrl });
+    const metadata = {
+      summary: "Stock availability", description: "Current inventory", tags: ["stock", "warehouse"],
+      docsUrl: "https://wiki.example/stock", icon: "box",
+    };
+    const path = `/api/resources/${v1.resourceId}`;
+    const detail = await (await cp.call("GET", path, { cookie: v1.pavel })).json();
+    const saved = await cp.call("PATCH", path, {
+      cookie: v1.pavel, headers: { "if-match": detail.etag }, body: metadata,
+    });
+    expect(saved.status).toBe(200);
+    const v2 = await cp.call("POST", "/api/publish", {
+      cookie: v1.pavel, headers: headers(), body: { ...publish, apiVersion: "v2", description: "Other version" },
+    });
+    expect(v2.status).toBe(202);
+    const result = await cp.call("POST", "/api/publish", {
+      cookie: v1.pavel, headers: headers(),
+      body: {
+        ...publish, sourceResourceId: v1.resourceId, description: "Draft", docsUrl: null,
+        spec: { ...MINI_SPEC, info: { title: "Replacement", version: "3" } },
+      },
+    });
+    expect(result.status).toBe(202);
+    const { resourceId } = await result.json();
+    const version = await cp.call("GET", `/api/resources/${resourceId}`, { cookie: v1.pavel });
+    expect(await version.json()).toMatchObject({ ...metadata, apiVersion: "v3" });
+  });
+
+  test("an empty saved field does not fall back to draft metadata", async () => {
+    const v1 = await publishApi(cp, { name: "stock", backendUrl: publish.backendUrl });
+    const result = await cp.call("POST", "/api/publish", {
+      cookie: v1.pavel, headers: headers(),
+      body: { ...publish, sourceResourceId: v1.resourceId, docsUrl: "https://draft.example", description: "Draft" },
+    });
+    expect(result.status).toBe(202);
+    const { resourceId } = await result.json();
+    const read = async (id: string) => (await cp.call("GET", `/api/resources/${id}`, { cookie: v1.pavel })).json();
+    const { summary, description, docsUrl, tags, icon } = await read(v1.resourceId);
+    expect(await read(resourceId)).toMatchObject({ summary, description, docsUrl, tags, icon });
+  });
+
+  test("a foreign or unrelated source cannot create a version or product", async () => {
+    const v1 = await publishApi(cp, { name: "stock", backendUrl: publish.backendUrl });
+    for (const change of [
+      { applicationId: "application_orders" }, { name: "unrelated" }, { sourceResourceId: "missing" },
+      { sourceResourceId: 7 }, { sourceResourceId: "" },
+      { kind: "mcp", spec: { serverInfo: { name: "stock" }, capabilities: {}, tools: [{ name: "lookup" }] } },
+    ]) {
+      const result = await cp.call("POST", "/api/publish", {
+        cookie: await cp.login("alice"), headers: headers(),
+        body: { ...publish, productName: "unwanted", sourceResourceId: v1.resourceId, ...change },
+      });
+      expect(result.status).toBe(400);
+      expect((await result.json()).detail).toContain("sourceResourceId");
+    }
+    expect(cp.app.db.query("SELECT id FROM product WHERE name='unwanted'").get()).toBeNull();
+    expect(cp.app.db.query("SELECT id FROM resource WHERE api_version='v3'").get()).toBeNull();
+  });
+});

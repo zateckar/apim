@@ -10,6 +10,16 @@ They are two lists because they answer two questions, and each is exactly one sc
 
 ## Requirements
 
+### Requirement: Explain availability and partial results
+
+#### Scenario: A reader inspects the list
+
+- GIVEN a subscribed resource, unavailable stage or folded domain
+- WHEN a reader inspects the list
+- THEN subscribed rows SHALL identify the publisher, products and stages in visible text
+- AND Shared version controls SHALL use neutral labels and expose unavailable reasons on focus and hover
+- AND Each truncated domain read SHALL state how many rows are shown and how to search for more.
+
 ### Requirement: Keep catalog filters and calling guidance truthful
 
 #### Scenario: Filters are cleared

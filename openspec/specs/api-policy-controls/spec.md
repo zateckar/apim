@@ -8,6 +8,14 @@ tier and the resource's own — and the form that edits it. See *Policy Vocabula
 
 ## Requirements
 
+### Requirement: Name the full population affected by global units
+
+#### Scenario: An environment contains several resource kinds
+
+- GIVEN REST, SOAP, MCP or A2A resources
+- WHEN a reader checks counts, overrides or validation downgrades
+- THEN the screen SHALL refer to resources and SHALL report an empty downgrade list without claiming that every request was validated.
+
 ### Requirement: Invalidate a copy preview when its source changes
 
 #### Scenario: A different source environment is selected

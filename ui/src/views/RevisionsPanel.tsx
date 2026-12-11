@@ -80,12 +80,28 @@ export function RevisionsPanel({
   onOpenDefinition?: () => void;
 }) {
   const list = useAsync(() => api.get<RevisionList>(`/api/resources/${resourceId}/revisions`), [resourceId]);
+  const [older, setOlder] = useState<RevisionList | null>(null);
+  const more = useAction();
   const [compare, setCompare] = useState<{ from: string; to: string } | null>(null);
   const [rollback, setRollback] = useState<RevisionRow | null>(null);
 
   if (list.error) return <Notice kind="error">{list.error}</Notice>;
   if (!list.data) return <Skeleton rows={5} />;
-  const items = list.data.items;
+  const items = [...list.data.items, ...(older?.items ?? [])];
+  const cursor = older ? older.nextCursor : list.data.nextCursor;
+  function loadOlder() {
+    if (!cursor || more.busy) return;
+    void more.run(async () => {
+      const page = await api.get<RevisionList>(
+        `/api/resources/${resourceId}/revisions?cursor=${encodeURIComponent(cursor)}`,
+      );
+      const seen = new Set(items.map(item => item.id));
+      setOlder({
+        ...page,
+        items: [...(older?.items ?? []), ...page.items.filter(item => !seen.has(item.id))],
+      });
+    });
+  }
 
   if (items.length === 0) {
     return (
@@ -115,7 +131,7 @@ export function RevisionsPanel({
             <tr>
               <th>Revision</th>
               <th>Where it runs</th>
-              <th>Operations</th>
+              <th>Gateway operations</th>
               <th>Came from</th>
               <th />
             </tr>
@@ -171,6 +187,7 @@ export function RevisionsPanel({
                     <Compare
                       revision={revision}
                       previous={items[index + 1] ?? null}
+                      hasMore={Boolean(cursor)}
                       onCompare={(from) => setCompare({ from, to: revision.id })}
                     />
                     {environment && canPublish && (
@@ -195,8 +212,11 @@ export function RevisionsPanel({
             ))}
           </tbody>
         </table>
-        {list.data.nextCursor && (
-          <p className="muted small">Older revisions exist; this page shows the most recent.</p>
+        <Notice kind="error">{more.error}</Notice>
+        {cursor && (
+          <button type="button" className="btn sm" disabled={more.busy} onClick={loadOlder}>
+            {more.busy ? "Loading…" : "Load older revisions"}
+          </button>
         )}
       </Panel>
 
@@ -241,10 +261,12 @@ export function RevisionsPanel({
 function Compare({
   revision,
   previous,
+  hasMore,
   onCompare,
 }: {
   revision: RevisionRow;
   previous: RevisionRow | null;
+  hasMore: boolean;
   onCompare: (from: string) => void;
 }) {
   // A pruned revision is a tombstone: the row survives so releases and audit still resolve, and
@@ -254,7 +276,7 @@ function Compare({
   // they apply — a sentence in a tooltip was a reason nobody on a keyboard or a phone ever read.
   const permission = first(
     blockedBecause(!revision.diffable, "Pruned"),
-    blockedBecause(previous === null, "First revision"),
+    blockedBecause(previous === null, hasMore ? "Load older revisions to compare" : "First revision"),
     blockedBecause(previous !== null && !previous.diffable, "Previous one pruned"),
   );
   return (
@@ -542,7 +564,7 @@ function DiffBody({ diff }: { diff: ModelDiff }) {
     return (
       <p className="muted">
         No change to the contract. The upload differs as a file — reformatted, reordered or converted
-        — but describes the same API.
+        — but describes the same contract.
       </p>
     );
   }
@@ -589,7 +611,7 @@ function DiffBody({ diff }: { diff: ModelDiff }) {
       <table>
         <thead>
           <tr>
-            <th>Operation</th>
+            <th>Contract item</th>
             <th>Change</th>
             <th>Why it matters</th>
           </tr>

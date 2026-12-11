@@ -12,6 +12,7 @@ import { FIXTURE_ORIGIN, Normaliser, writeArtifact, writeFixture } from "./fixtu
 import { McpServer, startMcpServer } from "../tools/mcp/server.ts";
 import type { Integrations } from "../control-plane/src/egress.ts";
 import { MCP_PROTOCOL_VERSION } from "../shared/mcp.ts";
+import { normalizeMcp } from "../control-plane/src/normalize-mcp.ts";
 
 /**
  * Goal 4: publish an existing MCP server and subscribe to it like an API.
@@ -422,5 +423,40 @@ describe("the fixtures the Rust gateway loads", () => {
     } finally {
       origin.stop();
     }
+  });
+});
+
+describe("generated MCP descriptions", () => {
+  const manifest = {
+    protocolVersion: MCP_PROTOCOL_VERSION, serverInfo: { name: "books" }, capabilities: {},
+    tools: [{ name: "find" }], resources: [{ uri: "books://index" }], prompts: [{ name: "read" }],
+  };
+  test("normalization counts each capability independently", () => {
+    const describeManifest = (doc: unknown) => normalizeMcp(JSON.stringify(doc)).model.description;
+    expect(describeManifest(manifest)).toContain("offering 1 tool, 1 resource, 1 prompt.");
+    expect(describeManifest({ ...manifest, tools: [], resources: [], prompts: [] })).toContain("offering 0 tools.");
+    expect(describeManifest({
+      ...manifest, tools: [...manifest.tools, { name: "browse" }],
+      resources: [...manifest.resources, { uri: "books://new" }], prompts: [...manifest.prompts, { name: "write" }],
+    })).toContain("offering 2 tools, 2 resources, 2 prompts.");
+  });
+
+  test("old MCP revisions get corrected Catalog copy without a rewrite or loss of publisher text", async () => {
+    const cookie = await cp.login("pavel");
+    const { id } = await (await cp.call("POST", "/api/resources", {
+      cookie, body: { kind: "mcp", name: "books", applicationId: "application_platform", apiVersion: "v1" },
+    })).json();
+    const response = await cp.call("POST", `/api/resources/${id}/revisions`, { cookie, body: { spec: manifest } });
+    expect(response.status).toBe(201);
+    const old = `MCP server speaking protocol ${MCP_PROTOCOL_VERSION}, offering 1 tool, 1 resources, 1 prompts.`;
+    const model = JSON.stringify({ ...(await response.json()).model, description: old });
+    cp.app.db.run("UPDATE revision SET model=? WHERE resource_id=?", [model, id]);
+    const listing = async () => (await cp.call("GET", `/api/catalog/${id}`, { cookie })).json();
+    const card = await listing();
+    expect(card.summary).toContain("1 resource, 1 prompt.");
+    expect(card.description).toBe(card.summary);
+    expect(cp.app.db.query("SELECT model FROM revision WHERE resource_id=?").get(id)).toEqual({ model });
+    cp.app.db.run("UPDATE resource SET summary='Books', description='Library' WHERE id=?", [id]);
+    expect(await listing()).toMatchObject({ summary: "Books", description: "Library" });
   });
 });

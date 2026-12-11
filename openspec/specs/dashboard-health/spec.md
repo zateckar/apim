@@ -10,6 +10,17 @@ them read from.
 
 ## Requirements
 
+### Requirement: Describe dashboard totals and recovery actions accurately
+
+#### Scenario: The reader inspects totals or initiates recovery
+
+- GIVEN the application dashboard or Health Status
+- WHEN the reader inspects totals or initiates recovery
+- THEN the dashboard SHALL label the cross-kind count and traffic table as resources, open application ownership from the count, and include truncated rows in the selected environment’s subscription total
+- AND Refresh SHALL be the single retry control
+- AND A failed read SHALL NOT imply an empty attention list
+- AND Health Status SHALL name Telemetry and the diagnose and repair action and calculate rate limits only for answering replicas.
+
 ### Requirement: Keep displayed metrics tied to the selected window
 
 #### Scenario: A time range changes

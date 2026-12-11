@@ -396,7 +396,7 @@ export function Mailbox({ session: s, tick }: { session: Session; tick: number }
                       </span>
                     </div>
                   </div>
-                  <p>{item.body || "This message carried no body beyond its subject line."}</p>
+                  {item.body && <p>{item.body}</p>}
                   {item.href && (
                     <Link className="btn primary sm" to={item.href}>
                       Open related page <I.ChevRight />

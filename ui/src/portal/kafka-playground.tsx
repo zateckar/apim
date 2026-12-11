@@ -102,6 +102,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
   const [offset, setOffset] = useState(0);
   const [from, setFrom] = useState("");
   const [maxMessages, setMaxMessages] = useState(PLAYGROUND_MAX_MESSAGES);
+  const readLimit = position === "latest" ? count : maxMessages;
   const [key, setKey] = useState("");
   const [headers, setHeaders] = useState<Array<{ key: string; value: string }>>([]);
   const [value, setValue] = useState("");
@@ -148,6 +149,8 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
         ? `The value is over ${PLAYGROUND_MAX_VALUE} characters.`
         : operation === "write" && lastStage && !prodConfirmed
           ? `Confirm the write to ${envLabel(topic.environment)} above.`
+          : operation === "read" && (!Number.isInteger(readLimit) || readLimit < 1 || readLimit > PLAYGROUND_MAX_MESSAGES)
+            ? `Choose a whole number of messages from 1 to ${PLAYGROUND_MAX_MESSAGES}.`
           : operation === "read" && position === "offset" && partition === ""
             ? "An offset belongs to one partition — choose it."
             : operation === "read" && position === "timestamp" && !from
@@ -174,7 +177,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
                   : position === "timestamp"
                     ? { kind: "timestamp", at: new Date(from).toISOString() }
                     : { kind: "earliest" },
-            maxMessages,
+            maxMessages: readLimit,
           };
     void w.run(async () => {
       const entry: HistoryEntry = {
@@ -351,7 +354,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
                     </select>
                   </Field>
                   {position === "latest" && (
-                    <Field label="How many">
+                    <Field label="How many" hint={`At most ${PLAYGROUND_MAX_MESSAGES}.`}>
                       <input type="number" min={1} max={PLAYGROUND_MAX_MESSAGES} value={count} onChange={(e) => setCount(Number(e.target.value))} />
                     </Field>
                   )}
@@ -365,9 +368,11 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
                       <input type="datetime-local" value={from} onChange={(e) => setFrom(e.target.value)} />
                     </Field>
                   )}
-                  <Field label="Max messages" hint={`At most ${PLAYGROUND_MAX_MESSAGES}.`}>
-                    <input type="number" min={1} max={PLAYGROUND_MAX_MESSAGES} value={maxMessages} onChange={(e) => setMaxMessages(Number(e.target.value))} />
-                  </Field>
+                  {position !== "latest" && (
+                    <Field label="Max messages" hint={`At most ${PLAYGROUND_MAX_MESSAGES}.`}>
+                      <input type="number" min={1} max={PLAYGROUND_MAX_MESSAGES} value={maxMessages} onChange={(e) => setMaxMessages(Number(e.target.value))} />
+                    </Field>
+                  )}
                 </>
               )}
             </div>
@@ -461,7 +466,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
                   <td>{entry.action === "produce" ? "Write" : "Read"}</td>
                   <td className="mono small">{entry.principal ?? "—"}</td>
                   <td>
-                    <span className={entry.ok ? "chip ok" : "chip err"}>{entry.ok ? "OK" : "Refused"}</span> {entry.summary}
+                    <span className={entry.ok ? "chip ok" : "chip err"}>{entry.ok ? "OK" : "Failed"}</span> {entry.summary}
                   </td>
                   <td className="row-end">
                     <button type="button" className="btn sm" onClick={() => setShown(entry)}>Show</button>
@@ -481,14 +486,14 @@ function PlaygroundResult({ entry }: { entry: HistoryEntry }) {
   if (entry.omitted)
     return (
       <p>
-        <span className={entry.ok ? "chip ok" : "chip err"}>{entry.ok ? "OK" : "Refused"}</span> {entry.summary}{" "}
+        <span className={entry.ok ? "chip ok" : "chip err"}>{entry.ok ? "OK" : "Failed"}</span> {entry.summary}{" "}
         <span className="muted small">The response was too large to keep in the history; send the request again to see it.</span>
       </p>
     );
   if (!entry.ok || !response)
     return (
       <p>
-        <span className="chip err">Refused</span> {entry.summary}
+        <span className="chip err">Failed</span> {entry.summary}
       </p>
     );
   const records = response.record ? [response.record] : response.items ?? [];

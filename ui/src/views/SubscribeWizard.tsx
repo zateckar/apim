@@ -1,3 +1,4 @@
+import { KindBadge, type Kind } from "../portal/components/KindBadge";
 import { useState } from "react";
 import type { Session } from "../App";
 import {
@@ -76,7 +77,7 @@ export function SubscribeWizard({ resourceId, session }: { resourceId: string; s
       {!done && (
         <p className="muted">
           Subscribing as <strong>{application.name}</strong> to a product containing{" "}
-          <Link to={`/catalog/${resourceId}`}>{api_.title} {api_.apiVersion}</Link>.
+          <Link to={`/catalog/${resourceId}`}>{api_.title} {api_.apiVersion}</Link> <KindBadge kind={api_.kind as Kind} />
         </p>
       )}
 

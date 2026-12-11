@@ -13,6 +13,15 @@ every request, and never sample.
 
 ## Requirements
 
+### Requirement: Offer only available log follow-up actions
+
+#### Scenario: The logs are displayed
+
+- GIVEN a resource with simulated or empty logs
+- WHEN the logs are displayed
+- THEN the notice SHALL cover all resource kinds
+- AND An empty view SHALL mention Playground only where that panel exists.
+
 ### Requirement: Keep log results tied to their filters
 
 #### Scenario: The query or page changes

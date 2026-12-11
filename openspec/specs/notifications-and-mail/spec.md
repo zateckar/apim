@@ -9,6 +9,14 @@ control plane, so it is the same on every device the reader uses.
 
 ## Requirements
 
+### Requirement: Show a subject without a placeholder body
+
+#### Scenario: The reader opens it
+
+- GIVEN a message with no body
+- WHEN the reader opens it
+- THEN the subject and delivery information SHALL remain visible with no substitute body text.
+
 ### Requirement: The feed is the email outbox, not a second list
 
 #### Scenario: The feed is built

@@ -11,6 +11,29 @@ registry says which component answers each of them. The shell resolves nothing o
 
 ## Requirements
 
+### Requirement: Give members a relevant alternative on restricted screens
+
+#### Scenario: A member opens Gateway settings or External systems
+
+- GIVEN a reader without administration rights
+- WHEN the reader follows a link to either screen
+- THEN Gateway settings SHALL direct them to Gateway uptime on Health Status
+- AND External systems SHALL identify the member's system status and repair options on Health Status
+- AND both SHALL explain which actions require an administrator
+
+### Requirement: Keep the route and its navigation context together
+
+#### Scenario: The page loads or its address is reloaded
+
+- GIVEN a publisher opening Publish, a subscriber record, or a guide journey
+- WHEN the page loads or its address is reloaded
+- THEN Publish SHALL highlight and link back to the requested kind’s listing, including when a query string selects MCP or A2A
+- AND A subscriber opened through Products SHALL retain Products as its parent
+- AND The ordinary subscription address SHALL retain Subscriptions for a consumer
+- AND A publisher-only reader following a legacy bookmark SHALL be redirected to the product owner’s subscriber address
+- AND The Call it from here journey SHALL start at the Catalog
+- AND The guide SHALL describe recent mail and both pending and decided approvals.
+
 ### Requirement: Keep screen state attached to its context
 
 #### Scenario: The displayed context changes

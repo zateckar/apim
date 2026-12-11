@@ -184,7 +184,7 @@ export function LogsPanel({
         // reading this banner cannot set it anyway.
         <Notice kind="warn">
           These request logs are <strong>simulated</strong>: no log index is connected, so this
-          traffic is generated from the APIs published here. Nothing below was observed.
+          traffic is generated from the resources published here. Nothing below was observed.
         </Notice>
       )}
 
@@ -319,7 +319,7 @@ export function LogsPanel({
       ) : list.error ? null : items.length === 0 ? (
         <EmptyState
           title="No requests in this window"
-          detail="Nothing matched. Widen the range, clear a filter, or call the API from the Playground tab and look again."
+          detail={onTry ? "Widen the range, clear a filter, or make a call from the Playground." : "Widen the range or clear a filter."}
           action={
             <button className="btn" onClick={() => retarget(Date.now() - 24 * 3600_000, Date.now())}>
               Look at the last 24 hours

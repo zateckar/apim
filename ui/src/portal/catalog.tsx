@@ -550,7 +550,11 @@ function CatalogRow({
               ? `${family.domain}${family.subdomain ? ` / ${family.subdomain}` : ""}`
               : "no domain yet"}
           </span>
-          {via && <span className="di-path">by {s.applicationName(family.applicationId)}</span>}
+          {via && (
+            <span className="di-path">
+              by {s.applicationName(family.applicationId)} via {via.products.join(", ")} in {[...via.environments].map(envLabel).join(", ")}
+            </span>
+          )}
           <StatusChip chip={lifecycleChip(version.lifecycle as Lifecycle)} />
           {/* No "not published" tag: every stage greyed in the picker on the right says it
               (ui-review D4). */}

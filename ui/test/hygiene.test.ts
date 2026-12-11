@@ -470,3 +470,30 @@ describe("interaction hygiene", () => {
     }
   });
 });
+
+test("mixed resource controls use neutral labels, including accessible names", () => {
+  for (const file of ["views/TrustView.tsx", "portal/components/VersionEnvPicker.tsx", "views/LogsPanel.tsx", "portal/dashboard.tsx"]) {
+    const source = withoutComments(readFileSync(join(SRC, file), "utf8"));
+    expect(source, file).not.toMatch(/(?:aria-)?label="(?:API version|API|Published APIs)"|Choose an API|call the API|Traffic by API|<th>API<\/th>/i);
+  }
+});
+
+test("topic panel changes use the same guarded address for clicks and arrow keys", () => {
+  const topic = withoutComments(readFileSync(join(SRC, "portal/kafka.tsx"), "utf8"));
+  expect(topic).not.toMatch(/useState<TopicTab>|history\.(pushState|replaceState)/);
+  expect(topic).toContain("go(topicAddress(");
+});
+
+test("every resource inventory uses the same noun across mixed-kind rows", () => {
+  for (const file of ["GatewayAdminView", "GatewayDetailView", "GlobalPolicyView", "SubscriptionView"]) {
+    const source = withoutComments(readFileSync(join(SRC, "views", file + ".tsx"), "utf8"));
+    expect(source, file).not.toMatch(/APIs published|The APIs in |holds no APIs|every API in |APIs in \{/i);
+  }
+});
+
+test("publisher subscription links go through the route builder", () => {
+  for (const file of files(SRC, ".tsx")) {
+    expect(withoutComments(readFileSync(file, "utf8")), relative(SRC, file)).not.toContain("/products/subscriptions/");
+  }
+  expect(readFileSync(join(SRC, "views/ProductsView.tsx"), "utf8")).toContain("publisherSubscriptionAddress(");
+});

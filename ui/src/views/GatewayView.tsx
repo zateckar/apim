@@ -160,6 +160,8 @@ function GatewaySection({
  * one banner.
  */
 function RateLimitArithmetic({ items }: { items: EnvironmentsView["items"] }) {
+  const serving = items.filter(item => item.liveInstances > 0);
+  if (!serving.length) return null;
   return (
     <details className="page-aside">
       <summary>How a rate limit adds up</summary>
@@ -168,7 +170,7 @@ function RateLimitArithmetic({ items }: { items: EnvironmentsView["items"] }) {
         across a fleet is <code>calls × replicas</code>:
       </p>
       <ul>
-        {items.map((item) => (
+        {serving.map((item) => (
           <li key={item.environment}>
             <strong>{envLabel(item.environment)}</strong>: {item.liveInstances} replica
             {item.liveInstances === 1 ? "" : "s"} answering of {item.instances} — a limit of{" "}

@@ -232,7 +232,7 @@ know the kind. A head's **Publish** opens the wizard on the listing's kind (`?ki
 | `publish` | `/publish` · `/apis/new` | Publish an API | application | — |
 | `products` | `/products` | Products | application | API |
 | `subscriptions` | `/subscriptions` | Subscriptions | application | API |
-| `subscription` | `/subscriptions/:subscriptionId` | Subscription | application | — |
+| `subscription` | `/subscriptions/:subscriptionId` · `/products/subscriptions/:subscriptionId` | Subscription | application | — |
 | `approvals` | `/approvals` | Approvals | application | API |
 | `kafka` | `/kafka` | Kafka Topics | application | Kafka |
 | `kafka-create` | `/kafka/new` | Create Kafka Topic | application | — |

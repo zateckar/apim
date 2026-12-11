@@ -72,7 +72,7 @@ const JOURNEYS: Array<{ title: string; who: string; steps: string[]; ends: strin
       "Send. The request goes through the gateway like any other call.",
     ],
     ends: "A response, and an entry in your own history you can send again or compare with another environment.",
-    to: "/subscriptions",
+    to: "/catalog",
   },
   {
     title: "Run the platform",

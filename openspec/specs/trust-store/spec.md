@@ -14,6 +14,14 @@ the estate rather than about an API.
 
 ## Requirements
 
+### Requirement: Describe all eligible TLS exception targets
+
+#### Scenario: A target is identified
+
+- GIVEN a TLS exception form or list
+- WHEN a target is identified
+- THEN the target SHALL be called a resource, including for MCP servers and A2A agents.
+
 ### Requirement: Keep trust previews tied to the material and source reviewed
 
 #### Scenario: A certificate preview is pending

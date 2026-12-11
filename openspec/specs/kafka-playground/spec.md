@@ -10,6 +10,24 @@ the broker is simulated. Every response says which.
 
 ## Requirements
 
+### Requirement: Give each read one message limit
+
+#### Scenario: The reader switches between Latest and another position
+
+- GIVEN a grant that permits reads
+- WHEN the reader selects Latest
+- THEN How many SHALL set both the latest count and the maximum returned, initially 20
+- AND the other positions SHALL show Max messages instead and retain their independent limit
+- AND either limit SHALL be a whole number from one through the playground maximum
+
+### Requirement: Distinguish failures from a policy decision
+
+#### Scenario: The result or its history entry renders
+
+- GIVEN a failed request including a timeout or broker error
+- WHEN the result or its history entry renders
+- THEN the status SHALL say Failed and preserve the available error summary.
+
 ### Requirement: The playground is a tab of the topic
 
 #### Scenario: The playground is opened

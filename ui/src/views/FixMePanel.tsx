@@ -113,7 +113,7 @@ export function FixMePanel({ session: s }: { session: Session }) {
           disabled={run.busy}
           onClick={() => (lastStage ? setConfirming(true) : start())}
         >
-          {run.busy ? "Starting…" : `Diagnose ${name} in ${envLabel(environment)}`}
+          {run.busy ? "Starting…" : `Diagnose and repair ${name} in ${envLabel(environment)}`}
         </button>
       </div>
       {/* A run repairs as well as diagnoses, so in the last stage — where real consumers are — it is

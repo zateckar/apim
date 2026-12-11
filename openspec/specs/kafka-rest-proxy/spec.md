@@ -26,6 +26,17 @@ The topic's schema, type and certificate are `kafka-workspace`'s; the `kafkaProd
 
 ## Requirements
 
+### Requirement: Offer only actions supported by the selected Kafka stage
+
+#### Scenario: A reader opens the workspace
+
+- GIVEN a topic or its HTTP proxy
+- WHEN a reader opens the workspace
+- THEN the proxy heading SHALL use the topic title from the list
+- AND Outside Kafka stages the reader SHALL be offered a Kafka stage before seeing any editor or callable address
+- AND A non-JSON topic SHALL explain the JSON requirement to its owner
+- AND An owner with an existing proxy and unusable certificate SHALL be able to select an unexpired certificate of the owning application in this stage and save it on the topic without creating another proxy.
+
 ### Requirement: Kafka's stages bound the proxy
 
 #### Scenario: A stage is named for the shared proxy or a topic's API

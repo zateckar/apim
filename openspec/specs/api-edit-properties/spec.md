@@ -8,6 +8,16 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
 
 ## Requirements
 
+### Requirement: Keep the selected pool rule consistent
+
+#### Scenario: Fewer than two addresses remain
+
+- GIVEN an editable backend pool
+- WHEN fewer than two addresses remain
+- THEN the editor SHALL display and submit failover and omit balancing weights
+- AND An untouched single-backend pool SHALL count as clean
+- AND When there are no gateways, administrators SHALL have a link to Gateways and members to Health Status.
+
 ### Requirement: Open one workspace with eight panels, in reading order
 
 #### Scenario: The workspace is opened
@@ -350,8 +360,7 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
 - GIVEN one or more operations this API has not finished deploying
 - WHEN the workspace renders
 - THEN the progress table SHALL appear on the History panel and on no other panel
-- AND the only other place SHALL be one link beside Save saying how many changes are still rolling
-  out, which opens History
+- AND the application-wide progress link SHALL remain in the top bar, including while Save is hidden
 - AND completion SHALL be announced through the notification feed (`operation.complete`) rather
   than by a table the reader has to be looking at
 - AND the reason SHALL be that a rollout table under the definition editor, the playground and the
@@ -365,8 +374,8 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
 - WHEN the workspace renders
 - THEN each tab holding an unsaved edit SHALL be marked in the tab strip, with a text alternative
   for assistive technology
-- AND the sentence beside Save SHALL name the tabs it would write, and say "No unsaved changes"
-  with Save disabled when there are none
+- AND the save bar SHALL appear only while there are edits and SHALL name the affected tabs
+- AND the domain field and workspace identity SHALL still indicate a missing domain before editing
 - AND a reformatted definition, a reordered gateway list or an empty backend row SHALL NOT count as
   an edit
 
@@ -374,7 +383,7 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
 
 - GIVEN a missing domain, an invalid backend or documentation URL, a policy that is not a JSON
   object, or an edited definition that does not parse
-- WHEN any of the three tabs is open
+- WHEN the reader has unsaved edits and any of the three tabs is open
 - THEN Save SHALL be disabled and every blocking problem SHALL be listed where Save is, each naming
   what is wrong
 - AND a problem on a tab other than the open one SHALL carry a control that opens that tab

@@ -11,6 +11,19 @@ response says which. Trying a grant is `kafka-playground`'s; producing to a topi
 
 ## Requirements
 
+### Requirement: Keep topic navigation and reads independent
+
+#### Scenario: A tab is selected, data refreshes or a read fails
+
+- GIVEN a topic or the topic list
+- WHEN a tab is selected, data refreshes or a read fails
+- THEN the topic SHALL use the guarded tab address for pointer and keyboard navigation
+- AND Back and reload SHALL restore the requested panel when the stage is opened
+- AND Published rows SHALL remain available if access fails
+- AND Unknown access SHALL NOT appear as zero subscriptions or an empty playground
+- AND Subscription counts SHALL name the acting application
+- AND Saving a schema SHALL preserve success feedback across the version refresh and retain independent details and properties drafts.
+
 ### Requirement: A topic is named by the convention
 
 #### Scenario: A topic is created in the portal

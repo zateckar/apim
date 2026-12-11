@@ -20,7 +20,7 @@ import {
 } from "../components";
 import { blockedBecause, first, permit } from "../lib/capabilities";
 import { subscriptionChip } from "../lib/status";
-import { resourceAddress } from "../lib/routes";
+import { publisherSubscriptionAddress, resourceAddress } from "../lib/routes";
 
 /**
  * My products (plan §9.7).
@@ -215,7 +215,7 @@ export function ProductCard({
       // It used to open "Owned by application_platform" — a raw id, and a redundant one: the
       // screen only lists products the selected application owns, so the answer was always the
       // application named in the picker two inches away.
-      hint={subscriptionsKnown ? `${subscriptions.length} subscription${subscriptions.length === 1 ? "" : "s"}.` : "Subscriber counts are unavailable."}
+      hint={subscriptionsKnown ? `${subscriptions.length} subscription${subscriptions.length === 1 ? "" : "s"} across all environments.` : "Subscriber counts are unavailable."}
     >
       <Notice kind="error">{action.error}</Notice>
       <Notice kind="ok">{action.message}</Notice>
@@ -288,7 +288,7 @@ export function ProductCard({
                     {/* It said "Withdraw it →" and did not withdraw anything: it opens the
                         subscription, where withdrawing is one of several things you can do. A
                         control names what it does. */}
-                    <Link to={`/subscriptions/${subscription.id}`}>Open →</Link>
+                    <Link to={publisherSubscriptionAddress(product.applicationId, subscription.id)}>Open →</Link>
                   </td>
                 </tr>
               ))}

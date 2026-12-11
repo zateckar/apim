@@ -56,6 +56,15 @@ variant uses and letting the rest of the spine work unchanged.
 
 ### Requirement: Protocol methods are operations like any other
 
+#### Scenario: Generated MCP descriptions count capabilities
+
+- GIVEN an uploaded or discovered MCP manifest
+- WHEN the control plane describes its tools, resources and prompts
+- THEN each count SHALL use the singular for one and the plural otherwise
+- AND zero tools SHALL remain visible while absent resources and prompts SHALL be omitted
+- AND the Catalog SHALL apply this wording to earlier generated descriptions without changing
+  stored revisions or overriding publisher-supplied summaries and descriptions
+
 #### Scenario: An MCP server's operations are indexed
 
 - GIVEN a normalized MCP model

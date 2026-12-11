@@ -192,7 +192,7 @@ const OWNED_LABEL: Record<string, string> = {
   products: "Products",
   subscriptions: "Subscriptions",
   certificates: "Certificates",
-  processes: "Changes",
+  processes: "Activity and Kafka records",
 };
 
 export function ApplicationView({ applicationId, user }: { applicationId: string; user: User }) {
@@ -219,7 +219,7 @@ export function ApplicationView({ applicationId, user }: { applicationId: string
       <Panel title="What it owns">
         {/* One label per kind, in the screen's case. The keys were printed as they came — "products",
             "certificates" in lowercase beside "APIs" — and "Process records" named nothing a reader
-            knows; they are the changes listed on the application's Activity. */}
+            knows; the count also includes Kafka topics, grants and messages. */}
         <div className="ownership-summary">
           {Object.entries(application.owns).map(([kind, count]) => (
             <div key={kind}>
@@ -334,8 +334,10 @@ export function ApplicationView({ applicationId, user }: { applicationId: string
         <Panel title="Delete this application">
           {total > 0 ? (
             <p className="muted">
-              It still owns {total} {total === 1 ? "thing" : "things"}. Move or withdraw those first —
-              deleting an application is not a way to delete published APIs.
+              Deletion is blocked by {Object.entries(application.owns)
+                .filter(([, count]) => count > 0)
+                .map(([kind, count]) => `${OWNED_LABEL[kind] ?? kind} (${count})`)
+                .join(", ")}.
             </p>
           ) : (
             <DangerZone

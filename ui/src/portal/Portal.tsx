@@ -126,6 +126,8 @@ export function Portal({ session: s, path }: { session: Session; path: string })
   const [objectTitle, setObjectTitle] = useState<string | null>(null);
   const title = objectTitle ?? route.title;
   const parent = parentOf(match, applicationId);
+  // A topic tab is a navigation within the same object. Preserve the focused tab and its data.
+  const screenKey = topicName ? `topic:${topicName}` : path;
   useEffect(() => {
     document.title = `${title} · Integration Portal`;
   }, [title]);
@@ -379,7 +381,7 @@ export function Portal({ session: s, path }: { session: Session; path: string })
           <PageTitleProvider value={setObjectTitle}>
             <PageActionsProvider value={actionsSlot}>
             <ApplicationNameProvider value={s.applicationName}>
-            <Fragment key={`${path}:${applicationId}:${route.environmentScoped ? s.environment : ""}`}>
+            <Fragment key={`${screenKey}:${applicationId}:${route.environmentScoped ? s.environment : ""}`}>
             {route.plainChrome ? (
               <div className="native-legacy">
                 {screenFor({ match, session: effective, operations: items, operationsLoading: operations.loading && !operations.data, tick })}

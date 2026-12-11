@@ -8,6 +8,29 @@ an order. See *Release States* in `openspec/project.md`.
 
 ## Requirements
 
+### Requirement: Copy catalog metadata from the version selected in the workspace
+
+#### Scenario: An owner publishes another version through the portal
+
+- GIVEN a saved source version, including one older than the latest
+- WHEN New version calls `POST /api/publish` with its `sourceResourceId`
+- THEN the control plane SHALL copy the source summary, description, tags, documentation link and icon
+  in the publish transaction, whether the definition is copied or imported
+- AND the saved values, including nulls, SHALL take precedence over draft metadata
+- AND a missing source or a different application, name or resource kind SHALL fail without creating
+  a resource, product or operation
+- AND without a source reference ordinary publication SHALL continue to use its own metadata
+
+### Requirement: Use the saved source for a new version
+
+#### Scenario: The owner opens New version
+
+- GIVEN a workspace holding edits
+- WHEN the owner opens New version
+- THEN the clone SHALL use the saved definition and settings and name the tabs whose edits are excluded
+- AND Revision history SHALL label gateway operation counts separately from contract items in a comparison and offer to load older pages while a cursor exists
+- AND A page boundary SHALL NOT be described as the first revision until history is exhausted.
+
 ### Requirement: Keep version and revision previews attached to the chosen source
 
 #### Scenario: A new version is published from the workspace
@@ -86,7 +109,8 @@ an order. See *Release States* in `openspec/project.md`.
 
 - GIVEN the new-version dialog
 - WHEN the source is chosen
-- THEN it SHALL offer either cloning the current definition or importing a new one
+- THEN it SHALL default to the saved definition and allow an optional replacement file
+- AND it SHALL reject an empty file before publishing and preserve WSDL as text
 - AND the new resource SHALL carry the current one's summary, description, tags, documentation link
   and icon across
 

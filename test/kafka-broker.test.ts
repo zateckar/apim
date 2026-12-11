@@ -29,6 +29,8 @@ class FakeRestProxy {
   acls: Acl[] = [];
   failAcls = false;
   calls: string[] = [];
+  /** The brokers the cluster lists, each keeping its logs in one directory. */
+  brokers: Array<{ broker_id: number; host: string }> = [{ broker_id: 1, host: "kafka-1" }];
   private server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (req) => this.fetch(req) });
   get url() {
     return `http://127.0.0.1:${this.server.port}`;
@@ -44,8 +46,8 @@ class FakeRestProxy {
     const body = req.method === "GET" || req.method === "DELETE" ? null : await req.json().catch(() => null);
     const base = `/v3/clusters/${this.cluster}`;
     if (path === "/v3/clusters") return Response.json({ data: [{ cluster_id: this.cluster }] });
-    if (path === `${base}/brokers`) return Response.json({ data: [{ broker_id: 1, host: "kafka-1" }] });
-    if (path === `${base}/brokers/1/configs/log.dirs`) return Response.json({ name: "log.dirs", value: "/var/lib/kafka/data" });
+    if (path === `${base}/brokers`) return Response.json({ data: this.brokers });
+    if (/^.*\/brokers\/\d+\/configs\/log\.dirs$/.test(path)) return Response.json({ name: "log.dirs", value: "/var/lib/kafka/data" });
     if (path === `${base}/topics` && req.method === "POST") {
       if (this.topics.has(body.topic_name))
         return Response.json({ error_code: 40002, message: `Topic '${body.topic_name}' already exists.` }, { status: 400 });
@@ -102,11 +104,14 @@ class FakeRestProxy {
 }
 
 /**
- * The estate's metrics in ELK, as far as the capacity gate reads them: `system.filesystem` documents
- * per host, newest first. `null` answers 503, the way an unreachable cluster looks.
+ * The estate's metrics in ELK, as far as the capacity gate reads them: which host each broker
+ * address reports `kafka.partition` metrics as, and `system.filesystem` documents per host, newest
+ * first. `null` answers 503, the way an unreachable cluster looks.
  */
 class FakeElk {
-  readings: Array<{ host: string; mount: string; available: number; total: number; at: string }> | null = [];
+  readings: Array<{ host: string; mount: string; available?: number; used?: number; total: number; at: string }> | null = [];
+  /** `kafka.broker.address` → `host.name`, as the `kafka.partition` documents carry them. */
+  addresses: Record<string, string> = {};
   asked: string[] = [];
   private server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (req) => this.fetch(req) });
   get url() {
@@ -118,15 +123,106 @@ class FakeElk {
   private async fetch(req: Request): Promise<Response> {
     this.asked.push(new URL(req.url).pathname);
     if (!this.readings) return new Response("unavailable", { status: 503 });
-    const body = (await req.json()) as { query: { bool: { filter: Array<{ term?: Record<string, string> }> } } };
+    const body = (await req.json()) as {
+      aggs?: { brokers?: unknown };
+      query: { bool: { filter: Array<{ term?: Record<string, string> }> } };
+    };
+    if (body.aggs?.brokers)
+      return Response.json({
+        hits: { hits: [] },
+        aggregations: {
+          brokers: {
+            buckets: Object.entries(this.addresses).map(([key, host]) => ({ key, hosts: { buckets: [{ key: host }] } })),
+          },
+        },
+      });
     const host = body.query.bool.filter.find((f) => f.term)?.term?.["host.name"];
     const hits = this.readings
       .filter((r) => r.host === host)
       .sort((a, b) => b.at.localeCompare(a.at))
       .map((r) => ({
-        _source: { "@timestamp": r.at, system: { filesystem: { mount_point: r.mount, available: r.available, total: r.total } } },
+        _source: {
+          "@timestamp": r.at,
+          system: {
+            filesystem: {
+              mount_point: r.mount,
+              ...(r.available === undefined ? {} : { available: r.available }),
+              ...(r.used === undefined ? {} : { used: { bytes: r.used } }),
+              total: r.total,
+            },
+          },
+        },
       }));
     return Response.json({ hits: { hits } });
+  }
+}
+
+/**
+ * A Confluent schema registry, as far as the portal drives it: a level per subject, versions that
+ * a repeated definition does not add to, and — while `refuse` is set — every new definition
+ * incompatible under any level but `NONE`, checked against the level the subject has *now*.
+ */
+class FakeRegistry {
+  levels = new Map<string, string>();
+  subjects = new Map<string, Array<{ schema: string; schemaType: string }>>();
+  refuse = false;
+  calls: string[] = [];
+  private server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (req) => this.fetch(req) });
+  get url() {
+    return `http://127.0.0.1:${this.server.port}`;
+  }
+  stop() {
+    this.server.stop(true);
+  }
+  private refuses(subject: string, schema: string): boolean {
+    const versions = this.subjects.get(subject) ?? [];
+    return this.refuse && versions.length > 0 && versions.at(-1)!.schema !== schema && this.levels.get(subject) !== "NONE";
+  }
+  private async fetch(req: Request): Promise<Response> {
+    const url = new URL(req.url);
+    const path = decodeURIComponent(url.pathname);
+    this.calls.push(`${req.method} ${path}`);
+    const body = req.method === "GET" || req.method === "DELETE" ? null : await req.json().catch(() => null);
+    const missing = (code: number, message: string) => Response.json({ error_code: code, message }, { status: 404 });
+    let m = /^\/config\/(.+)$/.exec(path);
+    if (m) {
+      if (req.method === "PUT") {
+        this.levels.set(m[1]!, body.compatibility);
+        return Response.json({ compatibility: body.compatibility });
+      }
+      if (req.method === "DELETE")
+        return this.levels.delete(m[1]!) ? Response.json({ compatibilityLevel: "BACKWARD" }) : missing(40408, "Subject not found");
+    }
+    m = /^\/subjects\/(.+)\/versions$/.exec(path);
+    if (m && req.method === "POST") {
+      const versions = this.subjects.get(m[1]!) ?? [];
+      const same = versions.findIndex((v) => v.schema === body.schema);
+      if (same >= 0) return Response.json({ id: same + 1 });
+      if (this.refuses(m[1]!, body.schema))
+        return Response.json({ error_code: 409, message: "Schema being registered is incompatible with an earlier schema" }, { status: 409 });
+      versions.push({ schema: body.schema, schemaType: body.schemaType });
+      this.subjects.set(m[1]!, versions);
+      return Response.json({ id: versions.length });
+    }
+    m = /^\/subjects\/(.+)\/versions\/latest$/.exec(path);
+    if (m && req.method === "GET") {
+      const versions = this.subjects.get(m[1]!);
+      return versions ? Response.json({ subject: m[1], version: versions.length }) : missing(40401, "Subject not found");
+    }
+    m = /^\/compatibility\/subjects\/(.+)\/versions\/latest$/.exec(path);
+    if (m && req.method === "POST") {
+      if (!this.subjects.has(m[1]!)) return missing(40401, "Subject not found");
+      const refused = this.refuses(m[1]!, body.schema);
+      return Response.json({ is_compatible: !refused, messages: refused ? ["property 'orderId' removed"] : [] });
+    }
+    m = /^\/subjects\/([^/]+)$/.exec(path);
+    if (m && req.method === "DELETE") {
+      const versions = this.subjects.get(m[1]!);
+      if (!versions) return missing(40401, "Subject not found");
+      this.subjects.delete(m[1]!);
+      return Response.json(versions.map((_, i) => i + 1));
+    }
+    return Response.json({ error_code: 404, message: `no ${req.method} ${path}` }, { status: 404 });
   }
 }
 
@@ -153,9 +249,11 @@ const MIB = 1024 * 1024;
 function disks(availableMib: number) {
   cp.app.config.logs = { ...cp.app.config.logs, provider: "elk", url: elk.url };
   forgetKafkaCapacity();
+  // The broker advertises `kafka-1`; its host reports metrics as `node-a`.
+  elk.addresses = { "kafka-1:9092": "node-a" };
   elk.readings = [
-    { host: "kafka-1", mount: "/", available: 1, total: 1, at: new Date(Date.now() - 60_000).toISOString() },
-    { host: "kafka-1", mount: "/var/lib/kafka", available: availableMib * MIB, total: 100_000 * MIB, at: new Date(Date.now() - 60_000).toISOString() },
+    { host: "node-a", mount: "/", available: 1, total: 1, at: new Date(Date.now() - 60_000).toISOString() },
+    { host: "node-a", mount: "/var/lib/kafka", available: availableMib * MIB, total: 100_000 * MIB, at: new Date(Date.now() - 60_000).toISOString() },
   ];
 }
 
@@ -446,6 +544,143 @@ describe("a stage with a real broker", () => {
     }
   });
 });
+describe("a stage with a schema registry", () => {
+  let registry: FakeRegistry;
+  beforeEach(() => {
+    registry = new FakeRegistry();
+    cp.app.config.kafka.rest = { test: { url: broker.url, clusterId: null, registryUrl: registry.url } };
+  });
+  afterEach(() => registry.stop());
+
+  const configures = () =>
+    cp.app.db
+      .query<{ n: number }, []>("SELECT COUNT(*) AS n FROM integration_event WHERE kind='topic.configure'")
+      .get()!.n;
+  const patch = (id: string, cookie: string, body: Record<string, unknown>) =>
+    cp.call("PATCH", `/api/kafka/topics/${id}`, { cookie, body });
+  const definition = (extra: string) =>
+    JSON.stringify({ type: "object", properties: { orderId: { type: "string" }, [extra]: { type: "string" } } });
+
+  test("a topic's schema is its subject: registered with its level on create, a new version on change, gone with the topic", async () => {
+    const pavel = await cp.login("pavel");
+    const { id, name } = await createTopic(pavel);
+    await runKafkaBroker(cp.app);
+    const subject = `${name}-value`;
+    expect(registry.subjects.get(subject)).toEqual([{ schema: JSON.stringify(JSON_SCHEMA), schemaType: "JSON" }]);
+    const created = cp.app.db
+      .query<{ result_json: string }, [string]>("SELECT result_json FROM integration_event WHERE subject=?")
+      .get(id)!;
+    expect(JSON.parse(created.result_json)).toMatchObject({ subject, registryVersion: 1 });
+
+    // A level and a definition in one edit: the level lands first, so the registry checks the
+    // version against the level that was chosen with it.
+    expect((await patch(id, pavel, { compatibility: "BACKWARD", schemaDefinition: definition("total") })).status).toBe(200);
+    expect(configures()).toBe(1);
+    registry.calls.length = 0;
+    await runKafkaBroker(cp.app);
+    expect(registry.calls.slice(0, 2)).toEqual([`PUT /config/${subject}`, `POST /subjects/${subject}/versions`]);
+    expect(registry.levels.get(subject)).toBe("BACKWARD");
+    expect(registry.subjects.get(subject)).toHaveLength(2);
+
+    // Incompatible under the unchanged level: refused before the row changes, saying the way out.
+    registry.refuse = true;
+    const refused = await patch(id, pavel, { schemaDefinition: definition("currency") });
+    expect(refused.status).toBe(409);
+    const said = (await refused.json()) as { detail?: string; error?: string; message?: string };
+    expect(JSON.stringify(said)).toContain("Choose NONE");
+    expect(JSON.stringify(said)).toContain("property 'orderId' removed");
+    expect(configures()).toBe(1);
+    expect(
+      cp.app.db.query<{ v: number }, [string]>("SELECT schema_version AS v FROM kafka_topic WHERE id=?").get(id)!.v,
+    ).toBe(2);
+
+    // NONE with the breaking change: not pre-checked, and the level first lets the version in.
+    expect((await patch(id, pavel, { compatibility: "NONE", schemaDefinition: definition("currency") })).status).toBe(200);
+    await runKafkaBroker(cp.app);
+    expect(registry.levels.get(subject)).toBe("NONE");
+    expect(registry.subjects.get(subject)).toHaveLength(3);
+
+    // Back to the registry's default: the subject's own level is deleted, the version untouched.
+    expect((await patch(id, pavel, { compatibility: null })).status).toBe(200);
+    await runKafkaBroker(cp.app);
+    expect(registry.levels.has(subject)).toBe(false);
+    expect(registry.subjects.get(subject)).toHaveLength(3);
+
+    expect((await cp.call("DELETE", `/api/kafka/topics/${id}`, { cookie: pavel })).status).toBe(200);
+    await runKafkaBroker(cp.app);
+    expect(registry.subjects.has(subject)).toBe(false);
+    const deleted = cp.app.db
+      .query<{ result_json: string }, [string]>("SELECT result_json FROM integration_event WHERE subject=? AND kind='topic.delete'")
+      .get(id)!;
+    expect(JSON.parse(deleted.result_json)).toMatchObject({ subjectDeleted: true });
+  });
+
+  test("a version the registry refuses keeps the event retrying with the reason", async () => {
+    const pavel = await cp.login("pavel");
+    const { id, name } = await createTopic(pavel);
+    await runKafkaBroker(cp.app);
+    registry.refuse = true;
+    // A level change is not pre-checked; FULL still refuses the breaking version when it is registered.
+    expect((await patch(id, pavel, { compatibility: "FULL", schemaDefinition: definition("total") })).status).toBe(200);
+    await runKafkaBroker(cp.app);
+    const event = cp.app.db
+      .query<{ state: string; result_json: string }, []>("SELECT state, result_json FROM integration_event WHERE kind='topic.configure'")
+      .get()!;
+    expect(event.state).toBe("retrying");
+    expect(JSON.parse(event.result_json).error).toContain("choose NONE");
+    expect(registry.subjects.get(`${name}-value`)).toHaveLength(1);
+  });
+
+  test("a stage without a registry keeps the schema on the topic and queues nothing for it", async () => {
+    cp.app.config.kafka.rest = { test: { url: broker.url, clusterId: null } };
+    const pavel = await cp.login("pavel");
+    const { id } = await createTopic(pavel);
+    await runKafkaBroker(cp.app);
+    expect((await patch(id, pavel, { compatibility: "BACKWARD", schemaDefinition: definition("total") })).status).toBe(200);
+    expect(configures()).toBe(0);
+    expect(registry.calls).toEqual([]);
+  });
+});
+
+describe("the capacity gate's metrics hosts", () => {
+  const capacity = async () => {
+    const pavel = await cp.login("pavel");
+    return ((await (await cp.call("GET", "/api/kafka/limits?environment=test", { cookie: pavel })).json()) as {
+      capacity: { available: number; total: number } | null;
+    }).capacity;
+  };
+  const at = () => new Date(Date.now() - 60_000).toISOString();
+
+  test("each broker is read under the host its metrics name, and a missing available is total − used", async () => {
+    disks(10_000);
+    broker.brokers = [
+      { broker_id: 1, host: "kafka-1" },
+      { broker_id: 2, host: "kafka-2" },
+    ];
+    elk.addresses = { "kafka-1:9092": "node-a", "kafka-2:9092": "node-b" };
+    // node-b's collector reports no `available`: 100 000 − 70 000 MiB is 30 000 free.
+    elk.readings!.push({ host: "node-b", mount: "/var/lib/kafka", used: 70_000 * MIB, total: 100_000 * MIB, at: at() });
+    expect(await capacity()).toMatchObject({ available: 40_000 * MIB, total: 200_000 * MIB });
+    // The address the REST Proxy gives is not a metrics host, and was never searched as one.
+    expect(elk.asked.length).toBe(3);
+  });
+
+  test("a broker with no metrics host, or two on one, is no reading", async () => {
+    disks(10_000);
+    broker.brokers = [
+      { broker_id: 1, host: "kafka-1" },
+      { broker_id: 2, host: "kafka-2" },
+    ];
+    expect(await capacity()).toBeNull();
+    elk.addresses = { "kafka-1:9092": "node-a", "kafka-2:9092": "node-a" };
+    expect(await capacity()).toBeNull();
+    // Mapped, but neither available nor used: nothing said about the free space.
+    elk.addresses = { "kafka-1:9092": "node-a", "kafka-2:9092": "node-b" };
+    elk.readings!.push({ host: "node-b", mount: "/var/lib/kafka", total: 100_000 * MIB, at: at() });
+    expect(await capacity()).toBeNull();
+  });
+});
+
 describe("the bindings a grant stands for", () => {
   test("a READ reads its group too; an old grant with no principal stands for nothing", () => {
     expect(aclBindingsFor({ operation: "read", principal: "client-1", group_id: "t_APP_X", topic: "t" })).toEqual([

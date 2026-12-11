@@ -32,6 +32,8 @@ import { KAFKA_PROXY_ROLE, PLATFORM_APPLICATION_ID } from "../../shared/kafka-pr
 export interface RestTarget {
   url: string;
   clusterId: string | null;
+  /** The stage's schema registry (`KAFKA_SCHEMA_REGISTRY_URL_<ENV>`), or none: subjects are not kept. */
+  registryUrl?: string | null;
   /** The stage, for the super-user identity and the trust bundle the call is made with. */
   environment?: string;
 }
@@ -123,6 +125,54 @@ export class BrokerError extends Error {
 const TIMEOUT_MS = 15_000;
 const DAY_MS = 86_400_000;
 
+/**
+ * One JSON call to the REST Proxy or the schema registry: both answer errors as
+ * `{ error_code, message }`, which becomes a `BrokerError` carrying the status and the code, and
+ * both are reached with the stage's trust and super-user certificate.
+ */
+async function restCall(
+  what: string,
+  baseUrl: string,
+  tls: RestTls,
+  method: string,
+  path: string,
+  body?: unknown,
+  contentType = "application/json",
+  accept?: string,
+): Promise<unknown> {
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers: {
+        ...(body !== undefined ? { "content-type": contentType } : {}),
+        ...(accept ? { accept } : {}),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+      ...(tls.cert || tls.ca ? { tls: { ...tls } } : {}),
+    } as RequestInit);
+  } catch (error) {
+    throw new BrokerError(`${what} at ${baseUrl} did not answer: ${(error as Error).message}`, 0);
+  }
+  const text = await response.text();
+  let parsed: unknown = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    parsed = text;
+  }
+  if (!response.ok) {
+    const p = parsed as { message?: string; error_code?: number } | null;
+    throw new BrokerError(
+      `${method} ${path}: ${response.status} ${p?.message ?? (typeof parsed === "string" ? parsed.slice(0, 300) : "")}`.trim(),
+      response.status,
+      p?.error_code ?? null,
+    );
+  }
+  return parsed;
+}
+
 export interface BrokerTopic {
   name: string;
   partitions: number;
@@ -204,38 +254,8 @@ export class KafkaRestBroker {
     return new KafkaRestBroker(target, restTls(app, target));
   }
 
-  private async call(method: string, path: string, body?: unknown, contentType = "application/json", accept?: string) {
-    let response: Response;
-    try {
-      response = await fetch(`${this.target.url}${path}`, {
-        method,
-        headers: {
-          ...(body !== undefined ? { "content-type": contentType } : {}),
-          ...(accept ? { accept } : {}),
-        },
-        body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-        ...(this.tls.cert || this.tls.ca ? { tls: { ...this.tls } } : {}),
-      } as RequestInit);
-    } catch (error) {
-      throw new BrokerError(`the Kafka REST Proxy at ${this.target.url} did not answer: ${(error as Error).message}`, 0);
-    }
-    const text = await response.text();
-    let parsed: unknown = null;
-    try {
-      parsed = text ? JSON.parse(text) : null;
-    } catch {
-      parsed = text;
-    }
-    if (!response.ok) {
-      const p = parsed as { message?: string; error_code?: number } | null;
-      throw new BrokerError(
-        `${method} ${path}: ${response.status} ${p?.message ?? (typeof parsed === "string" ? parsed.slice(0, 300) : "")}`.trim(),
-        response.status,
-        p?.error_code ?? null,
-      );
-    }
-    return parsed;
+  private call(method: string, path: string, body?: unknown, contentType = "application/json", accept?: string) {
+    return restCall("the Kafka REST Proxy", this.target.url, this.tls, method, path, body, contentType, accept);
   }
 
   /** The cluster the stage names, or the first one the proxy lists. */
@@ -440,6 +460,133 @@ export class KafkaRestBroker {
 
 }
 
+// ------------------------------------------------------------------------------ the schema registry
+
+/** What a topic's subject is told: its definition in the registry's words, and its level. */
+export interface RegistrySchema {
+  /** `JSON`, `AVRO` or `PROTOBUF`, as the registry names them. */
+  schemaType: string;
+  schema: string;
+  /** `null` returns the subject to the registry's default level. */
+  compatibility: string | null;
+}
+
+/** A topic's value subject, the registry's TopicNameStrategy — what the schema card names. */
+export function subjectOf(topic: string): string {
+  return `${topic}-value`;
+}
+
+/** The registry's view of a topic row's schema, or `null` for a topic with none. */
+export function registrySchemaOf(t: {
+  schema_type: string | null;
+  schema_json: string | null;
+  schema_text: string | null;
+  compatibility: string | null;
+}): RegistrySchema | null {
+  const schema = t.schema_type === "json" ? t.schema_json : t.schema_text;
+  if (!t.schema_type || !schema) return null;
+  return { schemaType: t.schema_type.toUpperCase(), schema, compatibility: t.compatibility };
+}
+
+const REGISTRY_JSON = "application/vnd.schemaregistry.v1+json";
+
+/**
+ * A stage's Confluent schema registry (kafka-workspace, "A topic's schema is registered where the
+ * stage has a registry"), as the predecessor portal drives it: the topic's `<name>-value` subject,
+ * its compatibility level set before a version is registered — the registry checks a new version
+ * against the subject's *current* level, so a level chosen with a breaking change has to land
+ * first — and the subject deleted with the topic.
+ *
+ * Every call is safe to repeat, which the outbox needs: registering a definition the subject
+ * already holds answers its existing id, and deleting a subject or a level that is not there is
+ * taken as done.
+ */
+export class SchemaRegistry {
+  constructor(
+    readonly url: string,
+    private readonly tls: RestTls = {},
+  ) {}
+
+  /** The registry a stage names, with the super user it is called as — or none. */
+  static for(app: Pick<App, "db" | "kek">, target: RestTarget): SchemaRegistry | null {
+    if (!target.registryUrl) return null;
+    // The registry sits behind the same front as the REST Proxy, and is admitted the same way.
+    const tls = target.registryUrl.startsWith("https:") ? restTls(app, { ...target, url: target.registryUrl }) : {};
+    return new SchemaRegistry(target.registryUrl, tls);
+  }
+
+  private call(method: string, path: string, body?: unknown) {
+    return restCall("the schema registry", this.url, this.tls, method, path, body, REGISTRY_JSON, REGISTRY_JSON);
+  }
+
+  /** The level first, then the version; answers the version the subject's latest now is. */
+  async register(subject: string, schema: RegistrySchema): Promise<{ id: number | null; version: number | null }> {
+    const s = encodeURIComponent(subject);
+    if (schema.compatibility) await this.call("PUT", `/config/${s}`, { compatibility: schema.compatibility });
+    else await this.forget(() => this.call("DELETE", `/config/${s}`));
+    let registered: { id?: number } | null;
+    try {
+      registered = (await this.call("POST", `/subjects/${s}/versions`, {
+        schema: schema.schema,
+        schemaType: schema.schemaType,
+      })) as { id?: number } | null;
+    } catch (error) {
+      throw incompatible(error);
+    }
+    const latest = (await this.call("GET", `/subjects/${s}/versions/latest`).catch(() => null)) as { version?: number } | null;
+    return { id: registered?.id ?? null, version: latest?.version ?? null };
+  }
+
+  /**
+   * Whether a definition could become the subject's next version under its current level, asked
+   * before the row changes. A subject with no version yet takes anything.
+   */
+  async compatible(subject: string, schema: RegistrySchema): Promise<{ ok: boolean; messages: string[] }> {
+    try {
+      const answer = (await this.call(
+        "POST",
+        `/compatibility/subjects/${encodeURIComponent(subject)}/versions/latest?verbose=true`,
+        { schema: schema.schema, schemaType: schema.schemaType },
+      )) as { is_compatible?: boolean; messages?: string[] } | null;
+      return { ok: answer?.is_compatible !== false, messages: answer?.messages ?? [] };
+    } catch (error) {
+      if (error instanceof BrokerError && error.status === 404) return { ok: true, messages: [] };
+      throw error;
+    }
+  }
+
+  /** Soft-deletes the subject, as the predecessor does: a topic name is not reused in a stage. */
+  async deleteSubject(subject: string): Promise<{ existed: boolean }> {
+    const gone = await this.forget(() => this.call("DELETE", `/subjects/${encodeURIComponent(subject)}`));
+    return { existed: !gone };
+  }
+
+  /** Runs a call whose 404 means "already as asked"; answers whether it was that 404. */
+  private async forget(call: () => Promise<unknown>): Promise<boolean> {
+    try {
+      await call();
+      return false;
+    } catch (error) {
+      if (error instanceof BrokerError && error.status === 404) return true;
+      throw error;
+    }
+  }
+}
+
+/**
+ * A registry `409` is "incompatible with the subject's current version under its level": said so,
+ * with the registry's own reason and the way out, rather than as a bare status.
+ */
+function incompatible(error: unknown): unknown {
+  if (!(error instanceof BrokerError) || error.status !== 409) return error;
+  return new BrokerError(
+    `the schema registry refused the new version as incompatible with the current one under the subject's ` +
+      `compatibility level — choose NONE to allow a breaking change, or make the change compatible (${error.message})`,
+    409,
+    error.code,
+  );
+}
+
 // ------------------------------------------------------------------------------- the outbox runner
 
 interface TopicFields {
@@ -452,6 +599,10 @@ interface TopicFields {
   retention_days: number | null;
   min_insync_replicas: number | null;
   retention_bytes: number | null;
+  schema_type: string | null;
+  schema_json: string | null;
+  schema_text: string | null;
+  compatibility: string | null;
 }
 
 /** The stage an outbox event is about, read from the row it names. */
@@ -480,7 +631,9 @@ export function kafkaEventEnvironment(app: App, event: Pick<IntegrationEvent, "k
 function topicRow(app: App, id: string): TopicFields | null {
   return app.db
     .query<TopicFields, [string]>(
-      "SELECT id,name,environment,state,partitions,replication,retention_days,min_insync_replicas,retention_bytes FROM kafka_topic WHERE id=?",
+      `SELECT id,name,environment,state,partitions,replication,retention_days,min_insync_replicas,retention_bytes,
+              schema_type,schema_json,schema_text,compatibility
+         FROM kafka_topic WHERE id=?`,
     )
     .get(id);
 }
@@ -521,26 +674,52 @@ function grantRow(app: App, id: string): GrantFields | null {
  * grant revoked while its ACLs waited — and writes its state only under the state it expects. With
  * events run one at a time, that is what keeps the broker's ACLs and the rows in step.
  */
-async function handle(app: App, broker: KafkaRestBroker, event: IntegrationEvent): Promise<Record<string, unknown>> {
+async function handle(
+  app: App,
+  broker: KafkaRestBroker,
+  registry: SchemaRegistry | null,
+  event: IntegrationEvent,
+): Promise<Record<string, unknown>> {
   const db = app.db;
+  /**
+   * The row's schema registered as its subject's latest — after the topic exists, before the row
+   * says ready, so a topic is never ready with a definition its registry does not hold. A topic
+   * with no schema, or a cleared one, leaves the subject as it is: the registry keeps what it had.
+   */
+  const register = async (t: TopicFields): Promise<Record<string, unknown>> => {
+    const schema = registrySchemaOf(t);
+    if (!registry || !schema) return {};
+    const registered = await registry.register(subjectOf(t.name), schema);
+    return { subject: subjectOf(t.name), registryVersion: registered.version };
+  };
   switch (event.kind) {
     case "topic.create": {
       const t = topicRow(app, event.subject);
       if (!t || t.state !== "provisioning") return { skipped: `the topic is ${t?.state ?? "gone"}` };
       const made = await broker.createTopic(asBrokerTopic(t));
+      const subject = await register(t);
       db.run("UPDATE kafka_topic SET state='ready' WHERE id=? AND state='provisioning'", [t.id]);
-      return { topic: t.name, ...made, ...(made.replication < t.replication ? { replicationAsked: t.replication } : {}) };
+      return {
+        topic: t.name,
+        ...made,
+        ...(made.replication < t.replication ? { replicationAsked: t.replication } : {}),
+        ...subject,
+      };
     }
     case "topic.configure": {
       const topicId = (JSON.parse(event.payload_json) as { topicId?: string }).topicId ?? "";
       const t = topicRow(app, topicId);
       if (!t || t.state !== "ready") return { skipped: `the topic is ${t?.state ?? "gone"}` };
-      return { topic: t.name, ...(await broker.configureTopic(asBrokerTopic(t))) };
+      // Applied as the row is now, size and schema both: each is safe to apply again unchanged.
+      return { topic: t.name, ...(await broker.configureTopic(asBrokerTopic(t))), ...(await register(t)) };
     }
     case "topic.delete": {
       const t = topicRow(app, event.subject);
       if (!t || t.state !== "deleted") return { skipped: `the topic is ${t?.state ?? "gone"}` };
       const deleted = await broker.deleteTopic(t.name);
+      // The subject goes with the topic, as the predecessor's delete does it; one never registered
+      // is already gone.
+      const subject = registry ? { subjectDeleted: (await registry.deleteSubject(subjectOf(t.name))).existed } : {};
       // Kafka keeps a topic's ACLs after the topic is gone, and a topic of the same name created
       // later — by anyone — would inherit them. Every grant was revoked before the delete was
       // allowed; what is left is whatever was bound outside the portal, and its consumer groups.
@@ -552,7 +731,7 @@ async function handle(app: App, broker: KafkaRestBroker, event: IntegrationEvent
         { resourceType: "TOPIC", resourceName: t.name },
         ...groups.map((name) => ({ resourceType: "GROUP" as const, resourceName: name })),
       ]);
-      return { topic: t.name, ...deleted, aclsSwept: swept };
+      return { topic: t.name, ...deleted, aclsSwept: swept, ...subject };
     }
     case "access.grant": {
       const g = grantRow(app, event.subject);
@@ -633,7 +812,7 @@ async function brokerPass(app: App): Promise<number> {
       if (!target) continue;
       const attempts = event.attempts + 1;
       try {
-        const result = await handle(app, KafkaRestBroker.for(app, target), event);
+        const result = await handle(app, KafkaRestBroker.for(app, target), SchemaRegistry.for(app, target), event);
         app.db.run(
           "UPDATE integration_event SET state='delivered',result_json=?,attempts=?,next_attempt_at=NULL,updated_at=? WHERE id=?",
           [JSON.stringify({ simulated: false, broker: target.url, ...result }), attempts, nowIso(), event.id],

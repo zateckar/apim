@@ -6,13 +6,15 @@ import type { KafkaCapacity } from "../../shared/kafka.ts";
 /**
  * A Kafka cluster's free disk space (kafka-workspace, "Topic size limits and cluster capacity gate"),
  * as the predecessor portal reads it: the REST Proxy says where each broker keeps its logs and
- * reports no usage, so the free space is the estate's own metrics — the newest
- * `system.filesystem` reading in ELK of the filesystem holding each broker's `log.dirs`, summed
- * over the brokers.
+ * reports no usage, so the free space is the estate's own metrics — each broker's address mapped to
+ * the host it reports metrics as through `kafka.partition` documents, then the newest
+ * `system.filesystem` reading in ELK of that host's filesystem holding the broker's `log.dirs`,
+ * summed over the brokers; `available`, or total − used where a collector reports no `available`.
  *
  * The reading is *unavailable* — and then only size S may be created — when the logs provider is
  * not ELK, the stage's broker is simulated, a query fails or takes longer than five seconds, a
- * broker has no reading, two brokers name the same host, or a reading is older than thirty minutes.
+ * broker has no metrics host or two share one, a broker has no reading or one with neither
+ * available nor used space, or a reading is older than thirty minutes.
  * An available reading is kept for five minutes per stage; an unavailable one never is, because a
  * degraded answer that outlived its cause would keep refusing topics the cluster could take. Reads
  * of one stage share one attempt, also when it fails.
@@ -60,7 +62,12 @@ function unavailable(environment: string, detail: string): CapacityReading {
 
 interface FilesystemHit {
   "@timestamp"?: string;
-  system?: { filesystem?: { mount_point?: string; available?: number; total?: number } };
+  system?: { filesystem?: { mount_point?: string; available?: number; total?: number; used?: { bytes?: number } } };
+}
+
+/** A broker's address without its port: `kafka-1.example:9092` and the REST Proxy's `kafka-1.example` match. */
+function hostOf(address: string): string {
+  return address.replace(/:\d+$/, "");
 }
 
 async function read(app: App, environment: string): Promise<CapacityReading> {
@@ -70,33 +77,70 @@ async function read(app: App, environment: string): Promise<CapacityReading> {
   if (!target) return unavailable(environment, "the broker is simulated");
   const brokers = await KafkaRestBroker.for(app, target).brokerDisks();
   if (brokers.length === 0) return unavailable(environment, "the REST Proxy lists no broker");
-  if (new Set(brokers.map((b) => b.host)).size !== brokers.length)
-    return unavailable(environment, "two brokers name the same host");
-  let available = 0;
-  let total = 0;
-  let oldest = Date.now();
-  for (const broker of brokers) {
+  const search = async (body: unknown) => {
     const response = await fetch(`${logs.url}/${encodeURIComponent(app.config.kafka.capacityIndex)}/_search`, {
       method: "POST",
       headers: { "content-type": "application/json", ...elkHeaders(logs) },
-      body: JSON.stringify({
-        size: 50,
-        sort: [{ "@timestamp": "desc" }],
-        _source: ["@timestamp", "system.filesystem.mount_point", "system.filesystem.available", "system.filesystem.total"],
-        query: {
-          bool: {
-            filter: [
-              { term: { "host.name": broker.host } },
-              { exists: { field: "system.filesystem.available" } },
-              { range: { "@timestamp": { gte: `now-${FRESH_MS / 60_000}m` } } },
-            ],
-          },
-        },
-      }),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
-    if (!response.ok) return unavailable(environment, `ELK answered ${response.status} for ${broker.host}`);
-    const hits = ((await response.json()) as { hits?: { hits?: Array<{ _source?: FilesystemHit }> } }).hits?.hits ?? [];
+    if (!response.ok) throw new Error(`ELK answered ${response.status}`);
+    return (await response.json()) as Record<string, any>;
+  };
+  const recent = { range: { "@timestamp": { gte: `now-${FRESH_MS / 60_000}m` } } };
+
+  // The address a broker advertises is not the name its host reports metrics under. The estate's
+  // `kafka.partition` documents carry both — `kafka.broker.address` and `host.name` — so each broker
+  // is looked up there first, as the predecessor portal does (its `kafka/capacity.ts`). A broker
+  // with no mapping, or two brokers on one metrics host, is no reading: summing one disk twice, or
+  // a disk that is not the broker's, would let through a topic the cluster cannot hold.
+  const mapping = await search({
+    size: 0,
+    query: { bool: { filter: [{ exists: { field: "kafka.broker.address" } }, recent] } },
+    aggs: {
+      brokers: {
+        terms: { field: "kafka.broker.address", size: 50 },
+        aggs: { hosts: { terms: { field: "host.name", size: 1 } } },
+      },
+    },
+  });
+  const hostByBroker = new Map<string, string>();
+  for (const bucket of mapping?.aggregations?.brokers?.buckets ?? []) {
+    const host = bucket?.hosts?.buckets?.[0]?.key;
+    if (typeof host === "string" && host) hostByBroker.set(hostOf(String(bucket.key)), host);
+  }
+  const metricHosts = brokers.map((b) => hostByBroker.get(hostOf(b.host)));
+  const unmapped = brokers.filter((_, i) => !metricHosts[i]);
+  if (unmapped.length) return unavailable(environment, `no kafka.partition metrics map ${unmapped.map((b) => b.host).join(", ")} to a host`);
+  if (new Set(metricHosts).size !== brokers.length) return unavailable(environment, "two brokers report metrics as one host");
+
+  let available = 0;
+  let total = 0;
+  let oldest = Date.now();
+  for (const [index, broker] of brokers.entries()) {
+    const metricHost = metricHosts[index]!;
+    let answer: Record<string, any>;
+    try {
+      answer = await search({
+        size: 50,
+        sort: [{ "@timestamp": "desc" }],
+        _source: [
+          "@timestamp",
+          "system.filesystem.mount_point",
+          "system.filesystem.available",
+          "system.filesystem.total",
+          "system.filesystem.used.bytes",
+        ],
+        query: {
+          bool: {
+            filter: [{ term: { "host.name": metricHost } }, { exists: { field: "system.filesystem.total" } }, recent],
+          },
+        },
+      });
+    } catch (error) {
+      return unavailable(environment, `${(error as Error).message} for ${metricHost}`);
+    }
+    const hits = ((answer as { hits?: { hits?: Array<{ _source?: FilesystemHit }> } }).hits?.hits ?? []);
     // The newest reading of each filesystem, and of those the ones holding a log directory — the
     // longest mount point that is a prefix of it, as the kernel resolves a path. One filesystem
     // holding two directories is counted once.
@@ -119,9 +163,20 @@ async function read(app: App, environment: string): Promise<CapacityReading> {
       const at = Date.parse(fs["@timestamp"] ?? "");
       if (!Number.isFinite(at) || Date.now() - at > FRESH_MS)
         return unavailable(environment, `${broker.host}:${mount} was last read more than 30 minutes ago`);
+      // Not every collector reports `available`; total − used is the same figure, as the
+      // predecessor derives it. A reading with neither says nothing about the free space.
+      const f = fs.system?.filesystem ?? {};
+      const free =
+        typeof f.available === "number"
+          ? f.available
+          : typeof f.total === "number" && typeof f.used?.bytes === "number"
+            ? Math.max(0, f.total - f.used.bytes)
+            : null;
+      if (free === null || typeof f.total !== "number")
+        return unavailable(environment, `${broker.host}:${mount} reports neither available nor used space`);
       oldest = Math.min(oldest, at);
-      available += fs.system?.filesystem?.available ?? 0;
-      total += fs.system?.filesystem?.total ?? 0;
+      available += free;
+      total += f.total;
     }
   }
   return { capacity: { available, total, asOf: new Date(oldest).toISOString() }, reason: null };

@@ -250,7 +250,10 @@ services:
       KAFKA_OAUTH_PORT: ${KAFKA_OAUTH_PORT:-}
       # A stage with a real broker names its Confluent REST Proxy the same way — add
       # `KAFKA_REST_URL_TEST: ${KAFKA_REST_URL_TEST:-}` (and `KAFKA_CLUSTER_ID_TEST` when the proxy
-      # fronts more than one cluster). Unset, that stage's broker is simulated.
+      # fronts more than one cluster). Unset, that stage's broker is simulated. Its schema registry,
+      # where topics' AVRO, PROTOBUF and JSON schemas are registered and their compatibility enforced,
+      # is named beside it — add `KAFKA_SCHEMA_REGISTRY_URL_TEST: ${KAFKA_SCHEMA_REGISTRY_URL_TEST:-}`;
+      # it needs that stage's KAFKA_REST_URL, and unset the schema stays on the topic only.
       # The playground talks to a real broker natively, as the grant: one deadline per request, and
       # a cap on what one read returns. To try OAuth grants a stage names its identity provider's
       # token endpoint the same way — add `KAFKA_OAUTH_TOKEN_URL_TEST: ${KAFKA_OAUTH_TOKEN_URL_TEST:-}`.

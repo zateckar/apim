@@ -273,7 +273,12 @@ export interface CpConfig {
     bootstrap: Record<string, string>;
     mtlsPort: number;
     oauthPort: number;
-    rest?: Record<string, { url: string; clusterId: string | null }>;
+    /**
+     * Per stage, the Confluent REST Proxy a real broker is driven through and, optionally, the
+     * schema registry its topics' subjects live in (`KAFKA_SCHEMA_REGISTRY_URL_<ENV>`), reached
+     * with the same trust and super-user certificate.
+     */
+    rest?: Record<string, { url: string; clusterId: string | null; registryUrl?: string | null }>;
     /**
      * The playground's own client (kafka-playground, `kafka-wire.ts`): the identity provider an
      * OAuth grant's client id and secret are exchanged at, per stage — absent, OAuth testing is off
@@ -678,10 +683,18 @@ export function loadConfig(overrides: Partial<CpConfig> = {}): CpConfig {
         kafkaEnvironments.flatMap((environment) => {
           const upper = environment.toUpperCase();
           const url = (process.env[`KAFKA_REST_URL_${upper}`] ?? "").trim().replace(/\/+$/, "");
-          if (!url) return [];
+          // The registry belongs to a real broker: a simulated stage has no subjects to keep, and a
+          // registry named without its broker would be a stage half real, which is said, not guessed.
+          const registryUrl = (process.env[`KAFKA_SCHEMA_REGISTRY_URL_${upper}`] ?? "").trim().replace(/\/+$/, "") || null;
+          if (!url) {
+            if (registryUrl) throw new Error(`KAFKA_SCHEMA_REGISTRY_URL_${upper}: needs KAFKA_REST_URL_${upper} — a simulated stage has no registry`);
+            return [];
+          }
           if (!/^https?:\/\/[^/]+/.test(url)) throw new Error(`KAFKA_REST_URL_${upper}: expected an http(s) URL`);
+          if (registryUrl && !/^https?:\/\/[^/]+/.test(registryUrl))
+            throw new Error(`KAFKA_SCHEMA_REGISTRY_URL_${upper}: expected an http(s) URL`);
           const clusterId = (process.env[`KAFKA_CLUSTER_ID_${upper}`] ?? "").trim() || null;
-          return [[environment, { url, clusterId }]];
+          return [[environment, { url, clusterId, registryUrl }]];
         }),
       ),
       // `KAFKA_OAUTH_TOKEN_URL_TEST=https://idp.example/oauth2/token`: where the playground exchanges

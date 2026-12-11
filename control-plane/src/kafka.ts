@@ -52,7 +52,15 @@ import { certificateUsable, parseSchema, topicApiOf, topicFacts, type TopicRow }
 import { configureResource, currentSnapshot } from "./operations.ts";
 import { getResource } from "./api/common.ts";
 import { HttpError } from "./errors.ts";
-import { BrokerError, kafkaAnySimulated, kafkaSimulated } from "./kafka-broker.ts";
+import {
+  BrokerError,
+  brokerTarget,
+  kafkaAnySimulated,
+  kafkaSimulated,
+  registrySchemaOf,
+  SchemaRegistry,
+  subjectOf,
+} from "./kafka-broker.ts";
 import { kafkaCapacity } from "./kafka-capacity.ts";
 import {
   KafkaWireError,
@@ -713,6 +721,32 @@ export function registerKafkaRoutes(router: Router) {
       const definitionChanged =
         next.schema_type !== t.schema_type || next.schema_json !== t.schema_json || next.schema_text !== t.schema_text;
       const hasSchema = Boolean(next.schema_json || next.schema_text);
+      const contractChanged = definitionChanged || next.compatibility !== t.compatibility;
+
+      /**
+       * Where the stage keeps its subjects in a registry (kafka-workspace, "A topic's schema is
+       * registered where the stage has a registry"), a new definition is asked about first, as the
+       * predecessor's editor was answered: one the registry would refuse under the subject's
+       * level is refused here, before the row says something the registry will never hold. Only
+       * under an unchanged level — a new level lands before the version, so the registry's answer
+       * now would be about the old one — and only a definite "no": a registry that cannot be asked
+       * leaves the decision to the outbox, which says why it is retrying.
+       */
+      const target = brokerTarget(ctx.app, t.environment);
+      const hasRegistry = Boolean(target?.registryUrl);
+      const proposed = registrySchemaOf(next);
+      if (target && hasRegistry && proposed && definitionChanged && next.compatibility === t.compatibility) {
+        const answer = await Promise.resolve()
+          .then(() => SchemaRegistry.for(ctx.app, target)!.compatible(subjectOf(t.name), proposed))
+          .catch(() => null);
+        if (answer && !answer.ok)
+          throw conflict(
+            `The schema registry would refuse this definition: it is incompatible with ${subjectOf(t.name)}'s current ` +
+              `version under its compatibility level (${t.compatibility ?? "the registry's default"}). Choose NONE to ` +
+              `allow a breaking change, or make the change compatible.` +
+              (answer.messages.length ? ` Registry: ${answer.messages.join("; ").slice(0, 300)}` : ""),
+          );
+      }
 
       /**
        * A topic with an API in its stage carries that API with it (kafka-rest-proxy, "A schema edit
@@ -789,7 +823,9 @@ export function registerKafkaRoutes(router: Router) {
         // The broker is told the new size with the row, in one transaction: the outbox is what makes
         // the two agree. Each change is its own event — the outbox keys on the subject — and the
         // handler applies the row as it is when it runs, so two quick edits end at the second.
-        if (written.changes > 0 && sized)
+        // A schema or level change is the registry's too, where the stage has one; a stage without
+        // one — a simulated stage among them — queues nothing for it, as before there was a registry.
+        if (written.changes > 0 && (sized || (contractChanged && hasRegistry)))
           emitIntegration(ctx.app, t.application_id, "kafka", "topic.configure", newId("kcfg"), { topicId: t.id });
         return written;
       })();

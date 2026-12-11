@@ -155,13 +155,18 @@ infra group; a bigger topic is an exception the infra group makes on the cluster
 - GIVEN a create, a stage, or a change that adds bytes — footprint (cap + segment) × P × R, the
   growth for a change — in a stage whose broker is real
 - WHEN the request is checked
-- THEN the free space SHALL be the newest `system.filesystem` reading in ELK (index
-  `KAFKA_CAPACITY_INDEX`, default `metrics-*`) of the filesystem holding each broker's `log.dirs`
-  (the longest mount point that holds it), summed over the brokers the REST Proxy lists
+- THEN each broker the REST Proxy lists SHALL be mapped to the host it reports metrics as — the
+  `host.name` of the last thirty minutes' documents carrying its address as `kafka.broker.address`
+  (the `kafka.partition` metrics), the port ignored — in ELK (index `KAFKA_CAPACITY_INDEX`, default
+  `metrics-*`)
+- AND the free space SHALL be the newest `system.filesystem` reading of that host's filesystem holding
+  the broker's `log.dirs` (the longest mount point that holds it), summed over the brokers; a reading
+  without `available` SHALL count `total − used.bytes`
 - AND a change needing more than that SHALL be refused with `400` and `code: "kafka-capacity"`
 - AND while the free space cannot be read — the logs provider is not ELK, ELK fails or takes over
-  five seconds, a broker has no reading or one older than thirty minutes, two brokers name one host
-  — only size S SHALL be allowed: at most 8 partitions and replication 2
+  five seconds, a broker has no metrics host or two brokers share one, a broker has no reading, one
+  with neither available nor used space, or one older than thirty minutes — only size S SHALL be
+  allowed: at most 8 partitions and replication 2
 - AND an available reading SHALL be kept five minutes per stage and an unavailable one not at all
 - AND a simulated stage has no disks: only the budget SHALL apply there
 
@@ -211,6 +216,55 @@ infra group; a bigger topic is an exception the infra group makes on the cluster
 - THEN the API SHALL be regenerated as described in `kafka-rest-proxy`
 - AND a change to a non-JSON type, or taking the schema or certificate off, SHALL be refused with
   `409` while the API exists
+
+### Requirement: A topic's schema is registered where the stage has a registry
+
+A stage with a real broker may name a Confluent schema registry; there a topic's schema is the
+registry's subject, not only a column, and the registry enforces its compatibility level the way the
+predecessor portal relies on it to.
+
+#### Scenario: A stage names a schema registry
+
+- GIVEN `KAFKA_SCHEMA_REGISTRY_URL_<ENV>` set to an http(s) address for a stage whose
+  `KAFKA_REST_URL_<ENV>` is also set — set without it, the control plane SHALL refuse to start
+- WHEN that stage's topic events are delivered (`control-plane/src/kafka-broker.ts`)
+- THEN the subject SHALL be `<name>-value`, reached with the same trust and super-user certificate as
+  the stage's REST Proxy
+- AND `topic.create` SHALL, after the topic exists and before the row is written `ready`, set the
+  subject's compatibility — `PUT /config/<subject>`, or `DELETE /config/<subject>` for the registry's
+  default — and then register the definition, `POST /subjects/<subject>/versions` with `schema` and
+  `schemaType` (`JSON`, `AVRO` or `PROTOBUF`), the level first because the registry checks a version
+  against the subject's current level
+- AND the event's result SHALL name the subject and the registry's latest version
+  (`GET /subjects/<subject>/versions/latest`)
+- AND a change of a topic's definition, type or compatibility SHALL queue a `topic.configure`, which
+  SHALL set the level and register the definition the same way; a cleared definition SHALL leave the
+  subject as it is, because the registry keeps what it had
+- AND `topic.delete` SHALL delete the subject after the topic, a subject never registered being success
+- AND a topic with no schema SHALL register nothing
+- AND a registry that refuses or does not answer SHALL leave the event `retrying` with its answer, a
+  `409` said as an incompatible version with the way out — choose `NONE`, or make the change
+  compatible
+
+#### Scenario: An incompatible definition is saved
+
+- GIVEN a topic in a stage with a registry, whose compatibility level the edit does not change
+- WHEN its owner saves a new definition
+- THEN the registry SHALL be asked first —
+  `POST /compatibility/subjects/<subject>/versions/latest?verbose=true` — and a definite
+  `is_compatible: false` SHALL refuse the edit with `409`, naming the level, the way out and the
+  registry's reasons, before the row changes
+- AND a subject with no version yet, or a registry that cannot be asked, SHALL NOT refuse it: the
+  outbox carries the decision and says why it is retrying
+- AND an edit that also changes the level SHALL NOT be pre-checked, because the registry's answer
+  would be about the old level
+
+#### Scenario: A stage without a registry
+
+- GIVEN a simulated stage, or a real one with no `KAFKA_SCHEMA_REGISTRY_URL_<ENV>`
+- WHEN a topic's schema is set or changed
+- THEN the schema SHALL be kept on the topic only, and a change of schema or compatibility alone SHALL
+  queue no event
 
 ### Requirement: A topic's classification is fixed
 
@@ -467,8 +521,9 @@ infra group; a bigger topic is an exception the infra group makes on the cluster
   `control-plane/src/kafka-broker.ts`, and the simulated integration SHALL leave them alone
 - AND `topic.create` SHALL create the topic with its partitions, its replication — capped at the
   broker's broker count, the asked figure kept in the event's result — and its retention, retention
-  size, segment size and min.insync.replicas, a topic that already exists being configured instead; then write
-  `UPDATE kafka_topic SET state='ready' WHERE id=? AND state='provisioning'`
+  size, segment size and min.insync.replicas, a topic that already exists being configured instead;
+  register its schema where the stage has a registry ("A topic's schema is registered where the stage
+  has a registry"); then write `UPDATE kafka_topic SET state='ready' WHERE id=? AND state='provisioning'`
 - AND `topic.configure` SHALL set the retention size before it raises partitions (never lowering
   them), and set or delete retention and min.insync.replicas
 - AND `topic.delete` SHALL delete the topic, a topic already gone being success, and then every ACL

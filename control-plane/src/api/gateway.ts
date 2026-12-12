@@ -132,6 +132,42 @@ function recordActivationBlocked(ctx: Ctx, instanceId: string, reason: string): 
   ]);
 }
 
+// The JSON cast in readReport cannot validate wire data. Validate the entire batch before
+// touching either buffer: an invalid tail must not consume the sequence or leave a partial
+// report behind, and an unbindable value would prevent every later SQLite retry committing.
+function validateCounters({ quota, telemetry }: PollRequest): void {
+  if (quota !== undefined) {
+    if (!Array.isArray(quota?.deltas)) throw badRequest("quota.deltas: expected an array");
+    if (quota.seq !== undefined && !(Number.isSafeInteger(quota.seq) && quota.seq > 0))
+      throw badRequest("quota.seq: expected a positive integer");
+    for (const d of quota.deltas) {
+      if (!d || typeof d.subscriptionId !== "string" || !d.subscriptionId ||
+          typeof d.scopeId !== "string" || !d.scopeId ||
+          !["route", "operation", "product"].includes(d.scopeKind) ||
+          !Number.isSafeInteger(d.periodSec) || d.periodSec < 60 || d.periodSec > 366 * 86400 ||
+          typeof d.windowStart !== "string" || !Number.isFinite(Date.parse(d.windowStart)) ||
+          !Number.isSafeInteger(d.count) || d.count <= 0)
+        throw badRequest("quota.deltas: invalid quota counter");
+    }
+  }
+  if (telemetry === undefined) return;
+  if (!Array.isArray(telemetry?.windows)) throw badRequest("telemetry.windows: expected an array");
+  const measured = (n: unknown) => typeof n === "number" && Number.isFinite(n) && n >= 0;
+  const buckets = (values: unknown) => values === undefined || (Array.isArray(values) && values.every(measured));
+  for (const window of telemetry.windows) {
+    if (typeof window?.windowStart !== "string" || !Number.isFinite(Date.parse(window.windowStart)) ||
+        !Array.isArray(window.series)) throw badRequest("telemetry.windows: invalid window");
+    for (const s of window.series) {
+      if (!s || typeof s.outcome !== "string" || !Number.isSafeInteger(s.status) ||
+          typeof (s.resourceId ?? "") !== "string" || typeof (s.subscriptionId ?? "") !== "string" ||
+          ![s.count, s.durationMsSum, s.durationMsMax, s.bytesIn, s.bytesOut,
+            s.backendMsSum ?? 0, s.backendCount ?? 0].every(measured) ||
+          !buckets(s.buckets) || !buckets(s.gatewayBuckets))
+        throw badRequest("telemetry.windows: invalid series");
+    }
+  }
+}
+
 export function registerGatewayRoutes(router: Router): void {
   router.add("POST", "/api/gateway/poll", INSTANCE, async (ctx) => {
     const instance = ctx.instance!;
@@ -142,6 +178,7 @@ export function registerGatewayRoutes(router: Router): void {
     // document share a tick (`formal/Formal/Revocation.lean`, `revocation_is_final`).
     reauthorize(ctx);
 
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw badRequest("expected a poll object");
     if (body.wireVersion !== CONFIG_VERSION) {
       // Recorded before it is refused. The instance cannot report its own block — every poll it
       // makes is rejected — so if the control plane did not write it here, a gateway on an old
@@ -164,6 +201,9 @@ export function registerGatewayRoutes(router: Router): void {
       throw badRequest("instance.runId is required: it is what keeps a restart from replacing a window");
     }
 
+    validateCounters(body);
+    const reportSeq = body.quota?.seq;
+
     // The environment comes from the instance's target, never from the report: an instance
     // cannot report traffic for an environment it does not belong to.
     const environment = instance.environment;
@@ -179,10 +219,6 @@ export function registerGatewayRoutes(router: Router): void {
     // built, so a slow build cannot lose a report that has already arrived. A report that carries a
     // sequence is counted once per `(runId, seq)` (review 2026-12-11 §Q3): the gateway sends it again
     // when this answer is lost or refused after the count was taken, and that copy must not count twice.
-    const reportSeq = body.quota?.seq;
-    if (reportSeq !== undefined && !(Number.isSafeInteger(reportSeq) && reportSeq > 0)) {
-      throw badRequest("quota.seq: expected a positive integer");
-    }
     const quotaAck = ctx.app.quota.accept(
       environment,
       body.quota?.deltas,

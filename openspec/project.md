@@ -788,7 +788,8 @@ ConfigDelta  = { base, digest, generatedAt, set{}, unset[],
 - Quota reports are **sequenced** (review 2026-12-11 §Q3): `quota.seq` numbers each report per
   process (`runId`). The control plane counts each `(runId, seq)` once and answers `quotaAck` with
   the sequence it has applied. The gateway clears a report only up to that ack and otherwise sends
-  the same report again, so a lost answer under-counts nothing and never double-counts a consumer
+  the same report again. Extraction preserves the spent count locally and interleaved runs keep
+  separate watermarks, so a lost answer under-counts nothing and never double-counts a consumer
   into a 403. A report without `seq` is an older gateway and is counted as before.
 
 Upstream concurrency slots cover ordinary HTTP response transfer. Admitted SSE responses hand

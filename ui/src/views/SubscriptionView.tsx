@@ -344,7 +344,7 @@ function Entitlements({ subscription, consumer }: { subscription: Subscription; 
               </thead>
               <tbody>
                 {usage.data.windows.map((window) => {
-                  const limit = limitFor(window, targets.data ?? []);
+                  const limit = window.limit ?? null;
                   return (
                     <tr key={`${window.scopeKind}-${window.scopeId}-${window.periodSec}`}>
                       <td>{scopeLabel(window, members)}</td>
@@ -439,22 +439,6 @@ export function CallExample({ text }: { text: string }) {
       <CopyButton value={text} what="the example call" />
     </div>
   );
-}
-
-/** The limit a quota window is counted against, when the API's own policy says so. */
-function limitFor(window: SubscriptionUsage["windows"][number], targets: CallTarget[]): number | null {
-  const quotaOf = (target: CallTarget) =>
-    target.document?.quota as { calls: number; periodSec: number; scope?: string } | undefined;
-  if (window.scopeKind === "route") {
-    const quota = quotaOf(targets.find((target) => target.member.id === window.scopeId) ?? ({} as CallTarget));
-    return quota && quota.scope !== "product" && quota.periodSec === window.periodSec ? quota.calls : null;
-  }
-  if (window.scopeKind === "product") {
-    const quota = targets.map(quotaOf).find((unit) => unit?.scope === "product" && unit.periodSec === window.periodSec);
-    return quota?.calls ?? null;
-  }
-  // A per-operation limit is an override inside the policy, not the document's own `quota`.
-  return null;
 }
 
 /** What a quota window is counted for, by name rather than by id. */

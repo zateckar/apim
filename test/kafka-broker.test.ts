@@ -30,6 +30,9 @@ class FakeRestProxy {
   failAcls = false;
   /** The next create makes its topic and then answers 500: the answer is lost, the create is not. */
   loseNextCreate = false;
+  failDiscovery = false;
+  failDelete = false;
+  onCreated?: () => Promise<void>;
   /** Brokers whose log directories cannot be read: every config lookup is a 404. */
   logDirsMissing = false;
   calls: string[] = [];
@@ -50,6 +53,7 @@ class FakeRestProxy {
     const body = req.method === "GET" || req.method === "DELETE" ? null : await req.json().catch(() => null);
     const base = `/v3/clusters/${this.cluster}`;
     if (path === "/v3/clusters") return Response.json({ data: [{ cluster_id: this.cluster }] });
+    if (this.failDiscovery && path === `${base}/brokers`) return new Response("offline", { status: 503 });
     if (path === `${base}/brokers`) return Response.json({ data: this.brokers });
     if (this.logDirsMissing && /\/brokers\/\d+\/configs\//.test(path))
       return Response.json({ error_code: 40403, message: "no such config" }, { status: 404 });
@@ -59,6 +63,7 @@ class FakeRestProxy {
         return Response.json({ error_code: 40002, message: `Topic '${body.topic_name}' already exists.` }, { status: 400 });
       const configs = Object.fromEntries((body.configs ?? []).map((c: { name: string; value: string }) => [c.name, c.value]));
       this.topics.set(body.topic_name, { partitions: body.partitions_count, replication: body.replication_factor, configs });
+      await this.onCreated?.();
       if (this.loseNextCreate) {
         this.loseNextCreate = false;
         return Response.json({ error_code: 500, message: "connection reset after the topic was made" }, { status: 500 });
@@ -76,6 +81,7 @@ class FakeRestProxy {
         return Response.json({ topic_name: name, partitions_count: t.partitions });
       }
       if (req.method === "DELETE") {
+        if (this.failDelete) return new Response("offline", { status: 503 });
         this.topics.delete(name);
         return new Response(null, { status: 204 });
       }
@@ -179,6 +185,8 @@ class FakeElk {
  * incompatible under any level but `NONE`, checked against the level the subject has *now*.
  */
 class FakeRegistry {
+  onRegistered?: () => Promise<void>;
+  failSubjectDelete = false;
   levels = new Map<string, string>();
   subjects = new Map<string, Array<{ schema: string; schemaType: string }>>();
   refuse = false;
@@ -218,6 +226,7 @@ class FakeRegistry {
         return Response.json({ error_code: 409, message: "Schema being registered is incompatible with an earlier schema" }, { status: 409 });
       versions.push({ schema: body.schema, schemaType: body.schemaType });
       this.subjects.set(m[1]!, versions);
+      await this.onRegistered?.();
       return Response.json({ id: versions.length });
     }
     m = /^\/subjects\/(.+)\/versions\/latest$/.exec(path);
@@ -233,6 +242,7 @@ class FakeRegistry {
     }
     m = /^\/subjects\/([^/]+)$/.exec(path);
     if (m && req.method === "DELETE") {
+      if (this.failSubjectDelete) return new Response("unavailable", { status: 503 });
       const versions = this.subjects.get(m[1]!);
       if (!versions) return missing(40401, "Subject not found");
       this.subjects.delete(m[1]!);
@@ -568,6 +578,59 @@ describe("a stage with a schema registry", () => {
   });
   afterEach(() => registry.stop());
 
+  test("a failed ACL sweep retries without repeating either successful delete", async () => {
+    const cookie = await cp.login("pavel");
+    const { id, name } = await createTopic(cookie);
+    await runKafkaBroker(cp.app);
+    expect((await cp.call("DELETE", `/api/kafka/topics/${id}`, { cookie })).status).toBe(200);
+    broker.failAcls = true;
+    await runKafkaBroker(cp.app);
+    expect(broker.topics.has(name)).toBe(false);
+    expect(registry.subjects.has(`${name}-value`)).toBe(false);
+    broker.failAcls = false;
+    cp.app.db.run("UPDATE integration_event SET next_attempt_at=NULL");
+    await runKafkaBroker(cp.app);
+    expect(broker.calls.filter((c) => c.startsWith("DELETE ") && c.endsWith("/topics/" + name))).toHaveLength(1);
+    expect(registry.calls.filter((c) => c === `DELETE /subjects/${name}-value`)).toHaveLength(1);
+    const event = cp.app.db.query<{ state: string; result_json: string }, [string]>(
+      "SELECT state,result_json FROM integration_event WHERE subject=? AND kind='topic.delete'",
+    ).get(id)!;
+    expect(event.state).toBe("delivered");
+    expect(JSON.parse(event.result_json)).toMatchObject({ existed: true, subjectDeleted: true, aclsSwept: 0 });
+  });
+
+  test("registry retries cannot delete a replacement broker topic or sweep its grants", async () => {
+    const cookie = await cp.login("pavel");
+    const { id, name } = await createTopic(cookie);
+    await runKafkaBroker(cp.app);
+    registry.failSubjectDelete = true;
+    expect((await cp.call("DELETE", `/api/kafka/topics/${id}`, { cookie })).status).toBe(200);
+    await runKafkaBroker(cp.app);
+    expect(broker.topics.has(name)).toBe(false);
+    expect(registry.subjects.has(`${name}-value`)).toBe(true);
+    registry.failSubjectDelete = false;
+    broker.topics.set(name, { partitions: 2, replication: 1, configs: {} });
+    broker.acls.push({ resource_type: "TOPIC", resource_name: name, principal: "User:other", operation: "READ" });
+    cp.app.db.run("UPDATE integration_event SET next_attempt_at=NULL");
+    await runKafkaBroker(cp.app);
+    expect(broker.topics.has(name)).toBe(true);
+    expect(broker.acls).toHaveLength(1);
+    expect(registry.subjects.has(`${name}-value`)).toBe(true);
+  });
+
+  test("deletion during registration removes both the subject and the broker topic", async () => {
+    const cookie = await cp.login("pavel");
+    const { id, name } = await createTopic(cookie);
+    registry.onRegistered = async () => {
+      expect((await cp.call("DELETE", `/api/kafka/topics/${id}`, { cookie })).status).toBe(200);
+    };
+    await runKafkaBroker(cp.app);
+    expect(stateOf("kafka_topic", id)).toBe("deleted");
+    expect(registry.subjects.has(`${name}-value`)).toBe(false);
+    expect(registry.calls).toContain(`DELETE /subjects/${name}-value`);
+    expect(broker.topics.has(name)).toBe(false);
+  });
+
   const configures = () =>
     cp.app.db
       .query<{ n: number }, []>("SELECT COUNT(*) AS n FROM integration_event WHERE kind='topic.configure'")
@@ -734,6 +797,54 @@ describe("a broker topic is adopted only when this portal created it", () => {
 
   beforeEach(() => {
     cp.app.config.kafka.rest = { test: { url: broker.url, clusterId: null } };
+  });
+
+  test("a legacy claim written before discovery cannot adopt a foreign topic", async () => {
+    const pavel = await cp.login("pavel");
+    const { id } = await (await explicit(pavel, FOREIGN)).json();
+    cp.app.db.run("UPDATE kafka_topic SET broker_claim=1 WHERE id=?", [id]);
+    broker.topics.set(FOREIGN, { partitions: 3, replication: 1, configs: {} });
+    await runKafkaBroker(cp.app);
+    expect(stateOf("kafka_topic", id)).toBe("provisioning");
+    expect(eventOf(id).result_json).toContain("was not created by this topic's provisioning");
+    expect(broker.calls.every((call) => call.startsWith("GET "))).toBe(true);
+  });
+
+  test("failed discovery never grants ownership of a foreign name on retry", async () => {
+    const pavel = await cp.login("pavel");
+    const { id } = await (await explicit(pavel, FOREIGN)).json();
+    const original = { partitions: 3, replication: 1, configs: { "retention.ms": "123" } };
+    broker.topics.set(FOREIGN, structuredClone(original));
+    broker.failDiscovery = true;
+    await runKafkaBroker(cp.app);
+    expect(eventOf(id).state).toBe("retrying");
+    expect(broker.calls.some((c) => c.startsWith("POST"))).toBe(false);
+    broker.failDiscovery = false;
+    cp.app.db.run("UPDATE integration_event SET next_attempt_at=NULL");
+    await runKafkaBroker(cp.app);
+    expect(stateOf("kafka_topic", id)).toBe("provisioning");
+    expect(broker.topics.get(FOREIGN)).toEqual(original);
+    expect(eventOf(id).result_json).toContain("was not created by this topic's provisioning");
+  });
+
+  test("a delete racing the POST retains cleanup ownership through broker failure", async () => {
+    const cookie = await cp.login("pavel");
+    const { id, name } = await createTopic(cookie);
+    broker.onCreated = async () => {
+      expect((await cp.call("DELETE", `/api/kafka/topics/${id}`, { cookie })).status).toBe(200);
+    };
+    broker.failDelete = true;
+    await runKafkaBroker(cp.app);
+    const deletion = () => cp.app.db.query<{ state: string }, [string]>(
+      "SELECT state FROM integration_event WHERE subject=? AND kind='topic.delete'",
+    ).get(id)!.state;
+    expect(deletion()).toBe("retrying");
+    expect(broker.topics.has(name)).toBe(true);
+    broker.failDelete = false;
+    cp.app.db.run("UPDATE integration_event SET next_attempt_at=NULL");
+    await runKafkaBroker(cp.app);
+    expect(deletion()).toBe("delivered");
+    expect(broker.topics.has(name)).toBe(false);
   });
 
   test("a name the broker already holds is refused, not adopted, and the broker is left as it is", async () => {

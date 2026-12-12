@@ -46,6 +46,9 @@ export class TelemetryAggregator {
   /** `${instanceId}|${windowStart}` → run ids seen, so a crash loop cannot multiply rows. */
   private runsSeen = new Map<string, Set<string>>();
   private timer: ReturnType<typeof setInterval> | null = null;
+  // Hold a rolled-back batch intact. The instance can safely retry its sealed windows
+  // while SQLite recovers, without growing this buffer on every poll.
+  private retryingFlush = false;
   foldedRuns = 0;
 
   constructor(
@@ -65,6 +68,7 @@ export class TelemetryAggregator {
     report: TelemetryReport,
     nowMs = Date.now(),
   ): string[] {
+    if (this.retryingFlush) return [];
     const currentWindow = windowStartOf(nowMs);
     const accepted: string[] = [];
 
@@ -145,7 +149,7 @@ export class TelemetryAggregator {
       return 0;
     }
     const pending = [...this.buffer.values()];
-    this.buffer.clear();
+    this.retryingFlush = true;
 
     /*
      * Ids are stored as reported, including ones whose resource has since been deleted. There is
@@ -200,6 +204,8 @@ export class TelemetryAggregator {
       }
     });
     write(pending);
+    this.buffer.clear();
+    this.retryingFlush = false;
     this.forgetOldRunWindows();
     return pending.length;
   }

@@ -1,3 +1,4 @@
+import { clearPlaygroundHistory } from "./lib/kafka";
 import type { AttentionRow } from "../../shared/attention.ts";
 import type { BlockedRoute } from "../../shared/deny-rules.ts";
 import type { ModelDiff } from "../../shared/diff.ts";
@@ -148,6 +149,12 @@ export const api = {
     request<T>("PATCH", path, { body, ifMatch }),
   del: <T,>(path: string) => request<T>("DELETE", path),
 };
+
+/** Both the portal and the forced password change screen end the same session. */
+export async function signOut() {
+  clearPlaygroundHistory(localStorage);
+  return api.post<{ endSessionUrl?: string }>("/api/auth/logout");
+}
 
 // ------------------------------------------------------------------ shapes we read
 
@@ -665,6 +672,7 @@ export interface SubscriptionUsage {
     periodSec: number;
     windowStart: string;
     used: number;
+    limit?: number;
     resetsInSec: number;
   }>;
   rejections: Record<string, number>;

@@ -248,7 +248,9 @@ allocate without limit (review 2026-12-11 §W5).
 
 - GIVEN a signed-in user with playground history in the browser
 - WHEN they sign out from the portal
-- THEN every playground history in that browser SHALL be removed before the session ends
+- THEN every playground history in that browser SHALL be removed before the session ends,
+  including when signing out from the forced password change screen
+- AND a request started before sign-out SHALL NOT restore history when it completes, even in another tab
 
 ### Requirement: Say whether every result is simulated
 

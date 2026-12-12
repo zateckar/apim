@@ -358,6 +358,14 @@ them read from.
 - THEN it SHALL be flushed into rollups on `TELEMETRY_FLUSH_INTERVAL_SEC`
 - AND only the windows the control plane names in `acceptedWindows` SHALL be considered taken over
 
+#### Scenario: A telemetry flush rolls back
+
+- GIVEN a batch of accepted windows that SQLite could not commit
+- WHEN subsequent reports arrive
+- THEN the control plane SHALL retain the failed batch and acknowledge no further telemetry windows
+  until that batch commits, so a prolonged write failure cannot grow the buffer without bound
+- AND configuration polling and quota reporting SHALL continue independently
+
 #### Scenario: Telemetry is queried
 
 - GIVEN a telemetry query

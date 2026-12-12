@@ -122,6 +122,21 @@ describe("the control-plane aggregate", () => {
     expect(service.aggregatesFor("dev")[0]!.count).toBe(13);
   });
 
+  test("a failed usage transaction keeps the acknowledged batch until a successful retry", () => {
+    const q = cp.app.quota;
+    const delta = { subscriptionId: "sub", scopeKind: "route" as const, scopeId: "res",
+      periodSec: 3600, windowStart: windowStart(3600), count: 7 };
+    const report = { instanceId: "replica", runId: "run", seq: 1 };
+    q.accept("dev", [delta], report);
+    cp.app.db.exec("CREATE TEMP TRIGGER fail_usage BEFORE INSERT ON usage_counter BEGIN SELECT RAISE(ABORT,'busy'); END");
+    expect(() => q.flush()).toThrow("busy");
+    cp.app.db.exec("DROP TRIGGER fail_usage");
+    q.accept("dev", [delta], report);
+    q.accept("dev", [{ ...delta, count: 2 }], { ...report, seq: 2 });
+    expect(q.flush()).toBe(1);
+    expect(q.aggregatesFor("dev")[0]!.count).toBe(9);
+  });
+
   test("environments do not see each other's counts", () => {
     const service = new QuotaService(cp.app.db);
     const key = {
@@ -291,6 +306,9 @@ describe("a report the gateway sends again (review 2026-12-11 §Q3)", () => {
     await replay("quota_report_deltas");
     const restarted = await replay("quota_report_deltas", { runId: "run-after-restart" });
     expect(restarted.quotaAck).toBe(1);
+    // Late retransmissions must not replace either process's watermark.
+    expect((await replay("quota_report_deltas")).quotaAck).toBe(1);
+    expect((await replay("quota_report_deltas", { runId: "run-after-restart" })).quotaAck).toBe(1);
     cp.app.quota.flush();
     const stored = cp.app.db.query<{ count: number }, []>("SELECT count FROM usage_counter").get();
     expect(stored!.count).toBe(6);
@@ -374,6 +392,14 @@ describe("the bound: live windows first, and a pending delta is never a total (r
     expect(service.aggregatesFor("dev")).toEqual([
       { subscriptionId: "sub_1", scopeKind: "route", scopeId: "res_1", periodSec: 3600, windowStart: hour, count: 11 },
     ]);
+  });
+
+  test("a window closed half a second ago cannot occupy the last slot", () => {
+    const now = Date.parse("2026-09-02T12:30:00.500Z");
+    store(cp, now, { subscription: "live", scope: "r", periodSec: 3600, windowStart: windowStart(3600, now), count: 10, updatedMsAgo: 2000 });
+    store(cp, now, { subscription: "closed", scope: "r", periodSec: 60, windowStart: windowStart(60, now - 60_000), count: 1, updatedMsAgo: 1000 });
+    const service = new QuotaService(cp.app.db, 1, () => now);
+    expect(service.aggregatesFor("dev").map((w) => w.subscriptionId)).toEqual(["live"]);
   });
 
   test("a pending delta is added to the stored count of its own window, whatever the bound left out", () => {

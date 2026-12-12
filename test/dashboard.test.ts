@@ -664,6 +664,73 @@ describe("a subscription's own health", () => {
     );
   }
 
+  test("a previous period, scope or removed operation override cannot exhaust today's quota", async () => {
+    const api = await subscribed(10);
+    spend(api.subscriptionId!, api.resourceId, 20);
+    for (const [kind, id, period] of [
+      ["route", api.resourceId, 7200],
+      ["product", api.productId, 3600],
+      ["operation", api.resourceId + ":getInventory", 3600],
+    ] as const) {
+      cp.app.db.run("UPDATE usage_counter SET scope_kind=?,scope_id=?,period_sec=?", [kind, id, period]);
+      const dash = await dashboard(api.clara, "?environment=dev");
+      expect(codes(dash)).not.toContain("quota-exhausted");
+      expect(dash.consumer.subscriptions[0]!.quota).toBeNull();
+    }
+  });
+
+  test("a product limit is shown only while its members agree on the allowance", async () => {
+    const member = (calls: number) => publishApi(cp, {
+      backendUrl: backend.url,
+      policy: {
+        "auth.subscriptionKey": { in: "header", name: "X-Api-Key" },
+        quota: { calls, periodSec: 3600, per: "fleet", by: "subscription", scope: "product" },
+      },
+    });
+    const first = await member(10);
+    spend(first.subscriptionId!, first.productId, 8);
+    cp.app.db.run("UPDATE usage_counter SET scope_kind='product'");
+    const usage = async () => (await cp.call("GET", `/api/subscriptions/${first.subscriptionId}/usage`, {
+      cookie: first.clara,
+    })).json();
+    expect((await usage()).windows).toMatchObject([{ used: 8, limit: 10 }]);
+    const second = await member(20);
+    cp.app.db.run("INSERT INTO product_member(product_id,resource_id) VALUES (?,?)", [first.productId, second.resourceId]);
+    expect((await usage()).windows[0]).not.toHaveProperty("limit");
+    expect(codes(await dashboard(first.clara, "?environment=dev"))).not.toContain("quota-80");
+  });
+
+  test("an operation counter uses its own active override on both screens", async () => {
+    const api = await publishApi(cp, {
+      backendUrl: backend.url,
+      policy: {
+        "auth.subscriptionKey": { in: "header", name: "X-Api-Key" },
+        quota: { calls: 100, periodSec: 3600, per: "fleet", by: "subscription", scope: "route" },
+        'operations["getInventory"].quota': { calls: 10, periodSec: 3600, per: "fleet", by: "subscription", scope: "route" },
+      },
+    });
+    spend(api.subscriptionId!, api.resourceId + ":getInventory", 8);
+    cp.app.db.run("UPDATE usage_counter SET scope_kind='operation'");
+    const usage = await cp.call("GET", `/api/subscriptions/${api.subscriptionId}/usage`, { cookie: api.clara });
+    expect((await usage.json()).windows).toMatchObject([{ used: 8, limit: 10 }]);
+    expect(codes(await dashboard(api.clara, "?environment=dev"))).toContain("quota-80");
+  });
+
+  test("a live quota remains visible behind a hundred newer expired counters", async () => {
+    const api = await subscribed(10);
+    spend(api.subscriptionId!, api.resourceId, 8);
+    cp.app.db.run("UPDATE usage_counter SET window_start=?", [iso(-600_000)]);
+    for (let i = 0; i < 100; i++) {
+      cp.app.db.run(
+        "INSERT INTO usage_counter VALUES (?, 'dev', 'route', ?, 60, ?, 1, ?)",
+        [api.subscriptionId!, "expired" + i, iso(-120_000), iso(0)],
+      );
+    }
+    const usage = await cp.call("GET", `/api/subscriptions/${api.subscriptionId}/usage`, { cookie: api.clara });
+    expect((await usage.json()).windows).toMatchObject([{ used: 8, limit: 10 }]);
+    expect(codes(await dashboard(api.clara, "?environment=dev"))).toContain("quota-80");
+  });
+
   test("80% of the quota, then all of it", async () => {
     const api = await subscribed(10);
     spend(api.subscriptionId!, api.resourceId, 8);

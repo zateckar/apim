@@ -12,6 +12,7 @@ import {
   fitEntry,
   grantSections,
   historyKey,
+  historyWriter,
   matchesSearch,
   mibToBytes,
   openingStage,
@@ -365,6 +366,19 @@ describe("the playground's history, bounded and scoped (review 2026-12-11 §W13)
     expect(kept[0]!.id).toBe(String(HISTORY_LIMIT - 1));
   });
 
+  test("a reply from before logout cannot recreate history after a new login", () => {
+    const storage = store();
+    const key = historyKey("u1", "app-a", "test", "t");
+    const old = historyWriter(storage, key);
+    old(entry("before"));
+    clearPlaygroundHistory(storage);
+    expect(old(entry("late"))).toBeNull();
+    expect(readHistory(storage, key)).toEqual([]);
+    historyWriter(storage, key)(entry("new"));
+    expect(old(entry("later"))).toBeNull();
+    expect(readHistory(storage, key)).toEqual([entry("new")]);
+  });
+
   test("sign-out clears every playground history in the browser and nothing else", () => {
     const storage = store();
     appendHistory(storage, historyKey("u1", "app-a", "test", "t"), entry("1"));
@@ -378,7 +392,10 @@ describe("the playground's history, bounded and scoped (review 2026-12-11 §W13)
     const text = source("portal", "kafka-playground.tsx");
     expect(text).toContain("historyKey(s.user.id, s.application, topic.environment, topic.name)");
     expect(text).toContain("current.current === storageKey");
-    expect(source("portal", "Portal.tsx")).toContain("clearPlaygroundHistory(localStorage)");
+    expect(text).toContain("historyWriter(localStorage, storageKey)");
+    expect(source("portal", "Portal.tsx")).toContain("await signOut()");
+    expect(source("App.tsx")).toContain("await signOut()");
+    expect(source("api.ts")).toContain("clearPlaygroundHistory(localStorage)");
   });
 });
 

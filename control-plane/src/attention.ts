@@ -5,12 +5,12 @@ import {
   type AttentionRow,
   type AttentionSubject,
 } from "../../shared/attention.ts";
-import { activeDocument, AUTH_UNITS, operationUnitKey } from "../../shared/policy.ts";
+import { AUTH_UNITS } from "../../shared/policy.ts";
 import type { User } from "./auth.ts";
 import { buildRoutes, limitsFor } from "./config-build.ts";
 import { denyRulesFor } from "./deny-rules.ts";
 import type { DB } from "./db.ts";
-import { effectiveDocument, VALIDATION_DOWNGRADED } from "./globals.ts";
+import { VALIDATION_DOWNGRADED } from "./globals.ts";
 import { MAX_ATTEMPTS } from "./jobs.ts";
 import { openWindowsOf } from "./quota.ts";
 import type { App } from "./router.ts";
@@ -602,8 +602,8 @@ export interface QuotaView {
  */
 export function quotaFor(app: App, subscription: SubscriptionRow, now: number): QuotaView {
   let worst: QuotaView = { limit: null, used: 0, fraction: null, resetsInSec: null, periodSec: null };
-  for (const counter of openWindowsOf(app.db, subscription.id, subscription.environment, now)) {
-    const limit = quotaLimit(app, subscription, counter.scopeKind, counter.scopeId);
+  for (const counter of openWindowsOf(app.db, subscription, now)) {
+    const { limit } = counter;
     const fraction = limit === null ? null : counter.count / limit;
     if (fraction === null) {
       if (worst.limit === null && counter.count > worst.used) worst = { ...worst, used: counter.count };
@@ -620,60 +620,6 @@ export function quotaFor(app: App, subscription: SubscriptionRow, now: number): 
     }
   }
   return worst;
-}
-
-/**
- * The `quota` unit the counter was counting against, found the way the gateway keyed it (D31's
- * `applyQuota`): a `route` counter's scope id is the resource, a `product` counter's is the
- * product, and an `operation` counter's is `<resourceId>:<operationId>` and reads the
- * operation-scoped unit.
- *
- * Read from the document the gateway is served — `effectiveDocument`, then `activeDocument` — and
- * not from `policy_entry` and `global_policy_entry` separately. The hand-written merge it replaced
- * skipped the allowlist and `disabled`, so a quota an API had switched off still showed as a limit
- * it was about to hit (api-policy-controls, "Merge two tiers by whole unit": one function).
- */
-function quotaLimit(
-  app: App,
-  subscription: SubscriptionRow,
-  scopeKind: string,
-  scopeId: string,
-): number | null {
-  const served = (resourceId: string) =>
-    activeDocument(effectiveDocument(app.db, resourceId, subscription.environment) as Record<string, unknown>);
-  if (scopeKind === "operation") {
-    const separator = scopeId.lastIndexOf(":");
-    if (separator > 0) {
-      const document = served(scopeId.slice(0, separator));
-      // An operation counter under a route-level unit is legitimate: the override may have been
-      // removed while a window it opened is still counting.
-      return (
-        callsOf(document, operationUnitKey(scopeId.slice(separator + 1), "quota")) ??
-        callsOf(document, "quota")
-      );
-    }
-  }
-
-  const resourceIds =
-    scopeKind === "route"
-      ? [scopeId]
-      : app.db
-          .query<{ resource_id: string }, [string]>(
-            "SELECT resource_id FROM product_member WHERE product_id = ?",
-          )
-          .all(scopeKind === "product" ? scopeId : subscription.product_id)
-          .map((r) => r.resource_id);
-
-  for (const resourceId of resourceIds) {
-    const calls = callsOf(served(resourceId), "quota");
-    if (calls !== null) return calls;
-  }
-  return null;
-}
-
-function callsOf(document: Record<string, unknown>, unitKey: string): number | null {
-  const calls = (document[unitKey] as { calls?: unknown } | undefined)?.calls;
-  return typeof calls === "number" ? calls : null;
 }
 
 export function consumerAttention(app: App, scope: Scope): AttentionRow[] {

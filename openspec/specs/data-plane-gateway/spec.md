@@ -47,6 +47,15 @@ where that line is drawn and why. Its own bounds arrive in the document like eve
   telemetry windows the control plane accepted and the fleet's quota aggregates
 - AND the instance SHALL activate a document only if its members hash to its stated digest
 
+#### Scenario: A counter report is malformed
+
+- GIVEN a poll carrying an invalid quota sequence, a malformed quota delta or a malformed telemetry window
+- WHEN the poll is read
+- THEN the control plane SHALL reject it with `400` before accepting either set of counters or
+  advancing the sequence, so a corrected report can reuse that sequence
+- AND quota deltas SHALL carry non-empty subscription and scope identifiers, a supported scope,
+  a whole period in the quota policy range, a valid window start and a positive safe integer count
+
 #### Scenario: An instance polls without a configuration change
 
 - GIVEN the control plane has already built the target's configuration
@@ -615,12 +624,22 @@ the backend reads is the gateway's.
   `quotaAck` to a report that carried a `seq` SHALL clear it, as an older control plane counts every
   report it receives
 
+#### Scenario: Sending a report preserves enforcement
+
+- GIVEN a window with local admissions
+- WHEN its delta moves into an outstanding report
+- THEN the gateway SHALL add those admissions to its minimum known fleet count under the same lock
+- AND a lost answer, retransmission or missing aggregate SHALL NOT return any spent admissions
+- AND the gateway SHALL reconcile a reply by taking the larger count, without adding the report again
+
 #### Scenario: The control plane counts a report once
 
 - GIVEN a poll whose quota report carries `seq`
 - WHEN the control plane has already applied that `(runId, seq)`, or a later one
 - THEN it SHALL NOT add the deltas again
 - AND it SHALL answer with `quotaAck` set to that `seq`
+- AND interleaved runs of one instance SHALL retain separate sequence watermarks within the
+  4096 most recently reporting instance/run pairs
 - AND a `seq` that is not a positive integer SHALL be refused with `400` before anything is counted
 
 #### Scenario: A report without a sequence
@@ -628,6 +647,13 @@ the backend reads is the gateway's.
 - GIVEN an instance that predates report sequences
 - WHEN it reports deltas
 - THEN the control plane SHALL count them as it did before, and answer without `quotaAck`
+
+#### Scenario: A usage flush rolls back
+
+- GIVEN the control plane has acknowledged a quota report
+- WHEN the SQLite flush transaction fails
+- THEN the bounded pending map SHALL retain its counts for the next flush, including any subsequent
+  deltas, and a retransmission SHALL still be counted only once
 
 #### Scenario: Counts are lost on a restart
 
@@ -649,7 +675,7 @@ the backend reads is the gateway's.
 - WHEN the control plane builds an instance's aggregates
 - THEN windows this instance has counted SHALL be reported first, each as its stored count plus the
   pending delta
-- AND closed windows SHALL NOT be selected in place of live ones
+- AND closed windows SHALL be excluded at millisecond precision before limiting the result
 - AND the remaining places SHALL go to the most recently written live windows
 
 #### Scenario: A fleet count is never lowered within its window

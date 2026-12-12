@@ -5,7 +5,12 @@ import {
   type QuotaDelta,
   type QuotaScope,
 } from "../../shared/quota.ts";
+import { activeDocument, operationUnitKey, type QuotaUnit } from "../../shared/policy.ts";
 import type { DB } from "./db.ts";
+import { effectiveDocument } from "./globals.ts";
+
+// Apply exactly the same expiry test before either the fleet or subscription result is capped.
+const LIVE_WINDOW = "round(unixepoch(window_start, 'subsec') * 1000) + period_sec * 1000 > ?";
 
 /**
  * The fleet side of design section 5.7. Instances count locally and report deltas on the poll they
@@ -39,16 +44,7 @@ interface Pending {
 }
 
 /**
- * The last quota report applied for one instance. A report is numbered per gateway process, so a
- * `runId` change is a new numbering rather than a duplicate.
- */
-interface AppliedReport {
-  runId: string;
-  seq: number;
-}
-
-/**
- * How many instances' last reports are remembered. An instance is bounded by `MAX_INSTANCES_PER_TARGET`
+ * How many instance/run pairs' last reports are remembered. An instance is bounded by `MAX_INSTANCES_PER_TARGET`
  * per gateway, so this is far above any real estate; it exists so a flood of tokens cannot grow the map.
  */
 const MAX_REMEMBERED_REPORTERS = 4096;
@@ -57,12 +53,12 @@ export class QuotaService {
   /** Counted but not yet written. Bounded by the same ceiling the wire is. */
   private pending = new Map<string, Pending>();
   /**
-   * The newest report applied per instance, so a report the gateway sent again (its answer was lost,
+   * The newest report applied per instance and run, so a report the gateway sent again (its answer was lost,
    * or refused after it was applied) is acknowledged and not counted twice (review 2026-12-11 §Q3).
    * In memory, like `pending`: a restart forgets it, which can count one report twice only when that
    * report was also flushed and its answer was lost in the same crash. Insertion order is LRU order.
    */
-  private applied = new Map<string, AppliedReport>();
+  private applied = new Map<string, number>();
   /** Deltas that arrived past the ceiling, so the truncation is visible rather than silent. */
   droppedDeltas = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -90,15 +86,13 @@ export class QuotaService {
     report?: { instanceId: string; runId: string; seq: number },
   ): number | undefined {
     if (report) {
-      const last = this.applied.get(report.instanceId);
-      const retransmission =
-        last !== undefined && last.runId === report.runId && report.seq <= last.seq;
+      // A late packet from the old process must not evict the current run's watermark.
+      const key = JSON.stringify([report.instanceId, report.runId]);
+      const last = this.applied.get(key);
+      const retransmission = last !== undefined && report.seq <= last;
       // Re-inserted so the map's order is recency, and the oldest reporter is the one evicted.
-      this.applied.delete(report.instanceId);
-      this.applied.set(
-        report.instanceId,
-        retransmission && last ? last : { runId: report.runId, seq: report.seq },
-      );
+      this.applied.delete(key);
+      this.applied.set(key, Math.max(last ?? 0, report.seq));
       if (this.applied.size > MAX_REMEMBERED_REPORTERS) {
         const oldest = this.applied.keys().next().value;
         if (oldest !== undefined) this.applied.delete(oldest);
@@ -171,9 +165,8 @@ export class QuotaService {
       });
     }
 
-    // Then the stored live windows, most recently written first, while there is room. A superset of
-    // the live windows is selected so that closed ones cannot take a place a live one needs: the second
-    // of slack covers `unixepoch` dropping milliseconds, and `isLive` below is the exact test.
+    // Then the stored live windows, most recently written first, while there is room. Filter at the
+    // same millisecond boundary as isLive before LIMIT, even during the first second after expiry.
     const rows = this.db
       .query<
         {
@@ -189,7 +182,7 @@ export class QuotaService {
         `SELECT subscription_id, scope_kind, scope_id, period_sec, window_start, count
            FROM usage_counter
           WHERE environment = ?
-            AND (unixepoch(window_start) + period_sec + 1) * 1000 > ?
+            AND ${LIVE_WINDOW}
           ORDER BY updated_at DESC
           LIMIT ?`,
       )
@@ -237,7 +230,6 @@ export class QuotaService {
   flush(): number {
     if (this.pending.size === 0) return 0;
     const batch = [...this.pending.values()];
-    this.pending = new Map();
     // The injected clock, not the wall clock: `updated_at` is what `sweep` compares against, so a
     // service given a clock has to use it for both or the two disagree.
     const at = new Date(this.now()).toISOString();
@@ -262,7 +254,10 @@ export class QuotaService {
         );
       }
     });
+    // SQLite transactions here are synchronous. Until commit the original map still owns
+    // the acknowledged counts, including on rollback when a retransmission is deduplicated.
     write();
+    this.pending.clear();
     return batch.length;
   }
 
@@ -291,8 +286,7 @@ export class QuotaService {
       try {
         this.flush();
       } catch (err) {
-        // A failed flush loses that interval's counts, which is the RPO this design already
-        // accepts. It must not stop the timer, or the loss would be unbounded instead.
+        // The next tick retries the bounded batch with any new admissions.
         console.error("[cp] quota flush failed", err);
       }
     }, intervalMs);
@@ -329,6 +323,53 @@ export interface OpenWindow {
   windowStart: string;
   count: number;
   endsAt: number;
+  limit: number | null;
+}
+
+/**
+ * The usage page and dashboard must compare a counter with the same active policy unit.
+ * A previous period or a removed operation override can outlive that unit. Product members
+ * can even disagree on a limit, in which case there is no single denominator to display.
+ */
+function limitsForSubscription(db: DB, productId: string, environment: string) {
+  const members = new Set(db.query<{ resource_id: string }, [string]>(
+    "SELECT resource_id FROM product_member WHERE product_id=?",
+  ).all(productId).map((r) => r.resource_id));
+  const documents = new Map<string, Record<string, unknown>>();
+  function unit(id: string, key: string) {
+    if (!members.has(id)) return undefined;
+    let document = documents.get(id);
+    if (!document) {
+      document = activeDocument(effectiveDocument(db, id, environment) as Record<string, unknown>);
+      documents.set(id, document);
+    }
+    return document[key] as QuotaUnit | undefined;
+  }
+  const products = new Map<number, number | null>();
+  return (kind: string, id: string, period: number): number | null => {
+    if (kind === "product") {
+      if (id !== productId) return null;
+      if (!products.has(period)) {
+        const limits = new Set<number>();
+        for (const member of members) {
+          const quota = unit(member, "quota");
+          if (quota?.scope === "product" && quota.periodSec === period) limits.add(quota.calls);
+        }
+        products.set(period, limits.size === 1 ? [...limits][0]! : null);
+      }
+      return products.get(period) ?? null;
+    }
+    if (kind === "operation") {
+      // Only the first colon separates the resource. Operation ids can contain colons.
+      const at = id.indexOf(":");
+      if (at <= 0) return null;
+      const quota = unit(id.slice(0, at), operationUnitKey(id.slice(at + 1), "quota"));
+      return quota?.periodSec === period ? quota.calls : null;
+    }
+    if (kind !== "route") return null;
+    const quota = unit(id, "quota");
+    return quota?.scope === "route" && quota.periodSec === period ? quota.calls : null;
+  };
 }
 
 /**
@@ -339,28 +380,29 @@ export interface OpenWindow {
  */
 export function openWindowsOf(
   db: DB,
-  subscriptionId: string,
-  environment: string,
+  subscription: { id: string; environment: string; product_id: string },
   atMs: number,
 ): OpenWindow[] {
-  return db
+  const rows = db
     .query<
       { scope_kind: string; scope_id: string; period_sec: number; window_start: string; count: number },
-      [string, string]
+      [string, string, number]
     >(
       `SELECT scope_kind, scope_id, period_sec, window_start, count
          FROM usage_counter
-        WHERE subscription_id = ? AND environment = ?
+        WHERE subscription_id = ? AND environment = ? AND ${LIVE_WINDOW}
         ORDER BY window_start DESC LIMIT 100`,
     )
-    .all(subscriptionId, environment)
-    .map((row) => ({
-      scopeKind: row.scope_kind,
-      scopeId: row.scope_id,
-      periodSec: row.period_sec,
-      windowStart: row.window_start,
-      count: row.count,
-      endsAt: endsAt({ windowStart: row.window_start, periodSec: row.period_sec }),
-    }))
-    .filter((window) => window.endsAt > atMs);
+    .all(subscription.id, subscription.environment, atMs);
+  if (!rows.length) return [];
+  const limitFor = limitsForSubscription(db, subscription.product_id, subscription.environment);
+  return rows.map((row) => ({
+    limit: limitFor(row.scope_kind, row.scope_id, row.period_sec),
+    scopeKind: row.scope_kind,
+    scopeId: row.scope_id,
+    periodSec: row.period_sec,
+    windowStart: row.window_start,
+    count: row.count,
+    endsAt: endsAt({ windowStart: row.window_start, periodSec: row.period_sec }),
+  }));
 }

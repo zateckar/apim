@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import type { Session } from "../App";
-import { api } from "../api";
+import { api, signOut } from "../api";
 import {
   LeaveDialog,
   Link,
@@ -23,7 +23,6 @@ import { NotificationsBell } from "./notifications";
 import { ApplicationPicker } from "./components/ApplicationPicker";
 import { ChangeLog } from "./components/ChangeLog";
 import { portalVersion } from "../lib/changelog";
-import { clearPlaygroundHistory } from "../lib/kafka";
 import { define } from "../lib/glossary";
 
 /**
@@ -229,9 +228,7 @@ export function Portal({ session: s, path }: { session: Session; path: string })
             disabled={signout.busy}
             onClick={() =>
               void signout.run(async () => {
-                // The playground's request history is this user's, and goes with the session (review 2026-12-11 §W13).
-                clearPlaygroundHistory(localStorage);
-                const r = await api.post<{ endSessionUrl?: string }>("/api/auth/logout");
+                const r = await signOut();
                 if (r.endSessionUrl) location.href = r.endSessionUrl;
                 else s.reload();
               })

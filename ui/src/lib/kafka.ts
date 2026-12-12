@@ -350,6 +350,31 @@ export function historyKey(user: string, application: string, environment: strin
   return `${HISTORY_PREFIX}${encodeURIComponent(user)}:${encodeURIComponent(application)}:${environment}:${encodeURIComponent(topic)}`;
 }
 
+/**
+ * Capture the browser's history generation before sending. Sign-out removes the marker along
+ * with the entries, so a late reply (also in another tab) cannot recreate a cleared history.
+ */
+export function historyWriter(storage: Pick<Storage, "getItem" | "setItem">, key: string) {
+  const marker = HISTORY_PREFIX + "generation";
+  try {
+    let generation = storage.getItem(marker);
+    if (!generation) {
+      generation = crypto.randomUUID();
+      storage.setItem(marker, generation);
+    }
+    return (entry: HistoryEntry) => {
+      try {
+        if (storage.getItem(marker) !== generation) return null;
+        return appendHistory(storage, key, entry);
+      } catch {
+        return [fitEntry(entry)];
+      }
+    };
+  } catch {
+    return (entry: HistoryEntry) => [fitEntry(entry)];
+  }
+}
+
 /** Every playground history in this browser goes on sign-out (review 2026-12-11 §W13). */
 export function clearPlaygroundHistory(storage: Pick<Storage, "key" | "length" | "removeItem">): void {
   try {

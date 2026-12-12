@@ -127,10 +127,11 @@ const DAY_MS = 86_400_000;
 
 /**
  * What the portal knows about the broker's topic of a row's name (`kafka_topic.broker_claim`, migration
- * 29; review 2026-12-11 §K1). Only `ours` is deleted on the broker or swept of its ACLs: a topic the
+ * 28; review 2026-12-11 §K1). Only `ours` is deleted on the broker or swept of its ACLs: a topic the
  * portal never sent, or was refused, is someone else's until shown otherwise.
  */
-export const CLAIM = { none: 0, sent: 1, ours: 2, refused: 3 } as const;
+// Older workers wrote 1 before discovery. Treat it as unverified, never as evidence of a POST.
+export const CLAIM = { none: 0, legacy: 1, ours: 2, refused: 3, sent: 4 } as const;
 
 /**
  * A name the broker already holds that this provisioning did not create. Not adopted: adopting an
@@ -346,6 +347,17 @@ export class KafkaRestBroker {
     return Math.max(1, list?.data?.length ?? 1);
   }
 
+  /** Only a missing topic proves absence. A proxy or cluster lookup failure is retryable. */
+  async topicExists(name: string): Promise<boolean> {
+    try {
+      await this.call("GET", `${await this.base()}/topics/${encodeURIComponent(name)}`);
+      return true;
+    } catch (error) {
+      if (error instanceof BrokerError && error.status === 404 && error.code === 40403) return false;
+      throw error;
+    }
+  }
+
   private configs(topic: BrokerTopic) {
     return [
       topic.retentionDays === null
@@ -367,10 +379,15 @@ export class KafkaRestBroker {
    * it (`CLAIM.sent`). Without that proof the name belongs to someone else, and nothing on the broker
    * is changed: `TopicNotOurs` (review 2026-12-11 §K1).
    */
-  async createTopic(topic: BrokerTopic, adopt: boolean): Promise<{ replication: number; existed: boolean }> {
+  async createTopic(topic: BrokerTopic, adopt: boolean, begin: () => boolean) {
     const replication = Math.min(topic.replication, await this.brokerCount());
+    const path = `${await this.base()}/topics`;
+    if (!adopt && await this.topicExists(topic.name)) throw new TopicNotOurs(topic.name, this.target.url);
+    // No await between the guarded write and dispatch. The owner may have deleted
+    // the row while the broker count or the name was being looked up.
+    if (!begin()) return null;
     try {
-      await this.call("POST", `${await this.base()}/topics`, {
+      await this.call("POST", path, {
         topic_name: topic.name,
         partitions_count: topic.partitions,
         replication_factor: replication,
@@ -437,7 +454,7 @@ export class KafkaRestBroker {
       await this.call("DELETE", `${await this.base()}/topics/${encodeURIComponent(name)}`);
       return { existed: true };
     } catch (error) {
-      if (error instanceof BrokerError && error.status === 404) return { existed: false };
+      if (error instanceof BrokerError && error.status === 404 && error.code === 40403) return { existed: false };
       throw error;
     }
   }
@@ -738,40 +755,42 @@ async function handle(
       // Refused once, refused for good: the name was someone else's before this provisioning, and
       // the retry must not find that out as "ours" (review 2026-12-11 §K1).
       if (t.broker_claim === CLAIM.refused) throw new TopicNotOurs(t.name, broker.target.url);
-      // The claim is written before the create is sent, so a retry knows a create of this provisioning
-      // may already have reached the broker. A retry adopts only then (`createTopic`'s `adopt`).
-      if (t.broker_claim === CLAIM.none)
-        db.run("UPDATE kafka_topic SET broker_claim=? WHERE id=? AND state='provisioning' AND broker_claim=?", [
-          CLAIM.sent,
-          t.id,
-          CLAIM.none,
-        ]);
-      let made: Awaited<ReturnType<KafkaRestBroker["createTopic"]>>;
-      try {
-        made = await broker.createTopic(asBrokerTopic(t), t.broker_claim === CLAIM.sent);
-      } catch (error) {
-        // The claim written above was `sent` and the topic is not ours: record the refusal.
-        if (error instanceof TopicNotOurs)
-          db.run("UPDATE kafka_topic SET broker_claim=? WHERE id=? AND state='provisioning' AND broker_claim=?", [
-            CLAIM.refused,
-            t.id,
-            CLAIM.sent,
-          ]);
-        throw error;
+      // A retry after successful creation only has registry work left. Persist ownership
+      // before that await, including when a delete raced the POST, so cleanup can retry.
+      let made = null;
+      if (t.broker_claim !== CLAIM.ours) {
+        try {
+          made = await broker.createTopic(asBrokerTopic(t), t.broker_claim === CLAIM.sent, () =>
+            db.run("UPDATE kafka_topic SET broker_claim=? WHERE id=? AND state='provisioning' AND broker_claim=?", [
+              CLAIM.sent, t.id, t.broker_claim,
+            ]).changes === 1,
+          );
+        } catch (error) {
+          if (error instanceof TopicNotOurs) {
+            db.run("UPDATE kafka_topic SET broker_claim=? WHERE id=? AND state='provisioning'", [CLAIM.refused, t.id]);
+          } else if (t.broker_claim !== CLAIM.sent && error instanceof BrokerError &&
+                     error.status >= 400 && error.status < 500 && error.status !== 408) {
+            // A definite rejection of the first POST cannot authorize adoption on retry.
+            db.run("UPDATE kafka_topic SET broker_claim=? WHERE id=? AND broker_claim=?", [CLAIM.none, t.id, CLAIM.sent]);
+          }
+          throw error;
+        }
+        if (!made) return { skipped: "the topic changed before creation" };
+        db.run("UPDATE kafka_topic SET broker_claim=? WHERE id=? AND broker_claim=?", [CLAIM.ours, t.id, CLAIM.sent]);
       }
-      const subject = await register(t);
-      const finished = db.run("UPDATE kafka_topic SET state='ready', broker_claim=? WHERE id=? AND state='provisioning'", [CLAIM.ours, t.id]);
-      // The owner deleted the row while this create was in flight. The topic the create made (or
-      // adopted, its claim having been sent) is the portal's, so it is removed here rather than left
-      // with no row to delete it (`formal/Formal/KafkaClaim.lean`, `finishStale`).
+      const subject = topicRow(app, t.id)?.state === "provisioning" ? await register(t) : {};
+      const finished = db.run("UPDATE kafka_topic SET state='ready' WHERE id=? AND state='provisioning' AND broker_claim=?", [t.id, CLAIM.ours]);
       if (finished.changes === 0) {
-        const removed = await broker.deleteTopic(t.name);
-        return { topic: t.name, ...made, ...removed, deletedAfterCreate: true };
+        // DELETE queued topic.delete atomically with the tombstone. Let that event own
+        // all cleanup, including registry and ACL retries, and drain it in the next pass.
+        const pass = passes.get(app);
+        if (pass) pass.again = true;
+        return { topic: t.name, ...made, cleanupQueued: true };
       }
       return {
         topic: t.name,
         ...made,
-        ...(made.replication < t.replication ? { replicationAsked: t.replication } : {}),
+        ...(made && made.replication < t.replication ? { replicationAsked: t.replication } : {}),
         ...subject,
       };
     }
@@ -790,10 +809,21 @@ async function handle(
       // A create that was sent and never confirmed is left too; the row says it was not seen to succeed.
       if (t.broker_claim !== CLAIM.ours)
         return { topic: t.name, skipped: "the broker's topic was not created by this portal, so it is left alone" };
-      const deleted = await broker.deleteTopic(t.name);
-      // The subject goes with the topic, as the predecessor's delete does it; one never registered
-      // is already gone.
-      const subject = registry ? { subjectDeleted: (await registry.deleteSubject(subjectOf(t.name))).existed } : {};
+      // A retry after the registry or ACL service failed must never delete a second
+      // topic of this name. Keep completed steps in the durable event, separate from
+      // result_json, which the retry loop replaces with each attempt's error.
+      const progress = JSON.parse(event.payload_json) as { deleted?: { existed: boolean }; subjectDeleted?: boolean };
+      const save = () => db.run("UPDATE integration_event SET payload_json=? WHERE id=?", [JSON.stringify(progress), event.id]);
+      if (!progress.deleted) {
+        progress.deleted = await broker.deleteTopic(t.name);
+        save();
+      } else if (await broker.topicExists(t.name)) {
+        return { topic: t.name, ...progress.deleted, skipped: "the broker name was reused before cleanup could finish" };
+      }
+      if (registry && progress.subjectDeleted === undefined) {
+        progress.subjectDeleted = (await registry.deleteSubject(subjectOf(t.name))).existed;
+        save();
+      }
       // Kafka keeps a topic's ACLs after the topic is gone, and a topic of the same name created
       // later — by anyone — would inherit them. Every grant was revoked before the delete was
       // allowed; what is left is whatever was bound outside the portal, and its consumer groups.
@@ -805,7 +835,7 @@ async function handle(
         { resourceType: "TOPIC", resourceName: t.name },
         ...groups.map((name) => ({ resourceType: "GROUP" as const, resourceName: name })),
       ]);
-      return { topic: t.name, ...deleted, aclsSwept: swept, ...subject };
+      return { topic: t.name, ...progress.deleted, aclsSwept: swept, subjectDeleted: progress.subjectDeleted };
     }
     case "access.grant": {
       const g = grantRow(app, event.subject);

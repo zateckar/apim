@@ -3,29 +3,29 @@
 
 A Kafka topic row (`kafka_topic`) is provisioned on a real broker by the outbox's `topic.create`
 handler and deleted by `topic.delete` (`control-plane/src/kafka-broker.ts`). The row keeps a claim on
-the broker's topic of its name, `broker_claim` (migration 29): `unsent`, then `sent` once a create is
+the broker's topic of its name, `broker_claim` (migration 28): `unsent`, then `sent` once a create is
 in flight, then `ours` (this portal created it) or `refused` (the name was already the broker's, and
 was not this portal's). The claim is what decides whether a retry may adopt an existing topic and
 whether the portal may delete one (review 2026-12-11 §K1).
 
 The statements this file covers, with their `kafka-broker.ts` `handle` cases:
 
-* `start` — `UPDATE kafka_topic SET broker_claim=sent WHERE … broker_claim=unsent`, written before
-  the create is sent; `adopt` is the claim as it was before that write, which is what
-  `createTopic(…, adopt)` is given.
-* `postCreate` / `postLost` — the POST created the topic; the answer was received, or lost.
-* `postFail` — the POST failed without creating anything; the event retries.
-* `postAdopt` — the POST found the topic and `adopt` is set: it is configured, not created.
-* `postRefuse` — the POST found the topic and `adopt` is not set:
-  `UPDATE kafka_topic SET broker_claim=refused WHERE … broker_claim=sent`; `TopicNotOurs`.
-* `finish` — `UPDATE kafka_topic SET state='ready', broker_claim=ours WHERE … state='provisioning'`.
-* `finishStale` — the owner deleted the row while the create was in flight: the topic this create
-  made or adopted is deleted at once (`deleteTopic` on the broker), so nothing is left unowned.
+* `discoverFail` leaves the claim alone. A first lookup finding a topic gives `existing`.
+  Unverified legacy claims (1) are modelled by `unsent`.
+* `start` records sent (4) just before dispatch, after discovery and the guard on provisioning.
+* `postCreate` / `postAdopt` write ours (2) before registry work, even after deletion.
+* `postLost` is a create with no answer. `postFail` is a definite first rejection.
+* `postRefuse` marks a conflict on the first attempt refused (3).
+* `finish` writes ready only while provisioning with confirmed ownership.
+* `finishStale` leaves the durable delete event in charge. `deleteFail` preserves its claim.
 * `del` — `UPDATE kafka_topic SET state='deleted'` (the owner's delete).
 * `deleteOurs` / `deleteSkip` — `topic.delete` deletes the broker's topic and its ACLs only when the
-  claim is `ours`; otherwise it leaves the broker alone.
+  claim is `ours`; otherwise it leaves the broker alone. `topicGone` and `subjectGone` are the
+  checkpoints written to the event payload before the next external step. A retry preserves these
+  checkpoints. The model starts each checkpoint at its successful SQLite write and assumes no
+  external name reuse during a single call or between that call and its write.
 * `foreign` — the broker comes to hold a topic of this name the portal did not create. It is
-  modelled only while no create is in doubt (claim `unsent`). A create whose answer was lost and a
+  modelled before a create and after a confirmed deletion. A create whose answer was lost and a
   third party creating the same name in that interval is the one case the claim cannot settle; the
   model assumes it does not happen, and the report says so.
 
@@ -51,9 +51,9 @@ inductive Claim where
   | unsent | sent | ours | refused
   deriving DecidableEq, Repr
 
-/-- Where the create handler is: not running, past its POST's start, or past a successful POST. -/
+/-- Create progress, then the two durable checkpoints of the delete event. -/
 inductive Phase where
-  | idle | started | posted
+  | idle | started | posted | topicGone | subjectGone
   deriving DecidableEq, Repr
 
 structure Sys where
@@ -72,44 +72,59 @@ structure Sys where
 def init (foreign : Bool) : Sys := ⟨.provisioning, .unsent, foreign, false, false, .idle⟩
 
 inductive Ev where
-  | start | postCreate | postLost | postFail | postAdopt | postRefuse
-  | finish | finishStale | del | deleteOurs | deleteSkip | foreign
+  | discoverFail | existing | deleteFail | start | postCreate | postLost | postFail | postAdopt | postRefuse
+  | finish | finishStale | del | deleteOurs | deleteSkip | foreign | deleteSubject | sweep
   deriving DecidableEq, Repr
 
 def step (s : Sys) : Ev → Option Sys
+  | .discoverFail =>
+    if s.row = .provisioning ∧ s.ph = .idle then some s else none
+  | .existing =>
+    if s.row = .provisioning ∧ s.ph = .idle ∧ s.claim = .unsent ∧ s.broker then
+      some { s with claim := .refused }
+    else none
+  | .deleteFail =>
+    if s.row = .deleted ∧ s.claim = .ours ∧ s.ph ≠ .posted then some s else none
   | .start =>
-    if s.row = .provisioning ∧ s.ph = .idle ∧ (s.claim = .unsent ∨ s.claim = .sent) then
+    if s.row = .provisioning ∧ s.ph = .idle ∧ ((s.claim = .unsent ∧ s.broker = false) ∨ s.claim = .sent) then
       some { s with adopt := decide (s.claim = .sent), claim := .sent, ph := .started }
     else none
   | .postCreate =>
-    if s.ph = .started ∧ s.broker = false then some { s with broker := true, ours := true, ph := .posted }
+    if s.ph = .started ∧ s.broker = false then some { s with broker := true, ours := true, claim := .ours, ph := .posted }
     else none
   | .postLost =>
     if s.ph = .started ∧ s.broker = false then some { s with broker := true, ours := true, ph := .idle }
     else none
   | .postFail =>
-    if s.ph = .started ∧ s.broker = false then some { s with ph := .idle } else none
+    if s.ph = .started ∧ s.broker = false ∧ !s.adopt then some { s with claim := .unsent, ph := .idle } else none
   | .postAdopt =>
-    if s.ph = .started ∧ s.broker = true ∧ s.adopt = true then some { s with ph := .posted } else none
+    if s.ph = .started ∧ s.broker = true ∧ s.adopt = true then some { s with claim := .ours, ph := .posted } else none
   | .postRefuse =>
-    if s.ph = .started ∧ s.broker = true ∧ s.adopt = false then
-      some { s with claim := .refused, ph := .idle }
+    if s.ph = .started ∧ s.adopt = false ∧ s.row = .provisioning then
+      -- A competing creator won after the lookup and the POST returned a conflict.
+      some { s with broker := true, claim := .refused, ph := .idle }
     else none
   | .finish =>
-    if s.ph = .posted ∧ s.row = .provisioning then some { s with row := .ready, claim := .ours, ph := .idle }
+    if s.ph = .posted ∧ s.row = .provisioning ∧ s.claim = .ours then some { s with row := .ready, ph := .idle }
     else none
   | .finishStale =>
-    if s.ph = .posted ∧ s.row ≠ .provisioning then some { s with broker := false, ours := false, ph := .idle }
+    if s.ph = .posted ∧ s.row = .deleted then some { s with ph := .idle }
     else none
   | .del =>
     if s.row ≠ .deleted then some { s with row := .deleted } else none
   | .deleteOurs =>
-    if s.row = .deleted ∧ s.claim = .ours ∧ s.ph = .idle then some { s with broker := false, ours := false }
+    if s.row = .deleted ∧ s.claim = .ours ∧ s.ph = .idle then some { s with broker := false, ours := false, ph := .topicGone }
     else none
   | .deleteSkip =>
     if s.row = .deleted ∧ s.claim ≠ .ours ∧ s.ph = .idle then some s else none
   | .foreign =>
-    if s.claim = .unsent ∧ s.broker = false then some { s with broker := true, ours := false } else none
+    if (s.claim = .unsent ∨ s.ph = .topicGone ∨ s.ph = .subjectGone) ∧ s.broker = false then
+      some { s with broker := true, ours := false }
+    else none
+  | .deleteSubject =>
+    if s.ph = .topicGone ∧ !s.broker then some { s with ph := .subjectGone } else none
+  | .sweep =>
+    if (s.ph = .topicGone ∨ s.ph = .subjectGone) ∧ !s.broker then some s else none
 
 def run (s : Sys) : List Ev → Option Sys
   | [] => some s
@@ -125,11 +140,12 @@ def inv (s : Sys) : Bool :=
   -- Before a create is sent, nothing is the portal's and no attempt runs.
   (s.claim != .unsent || (!s.ours && s.ph == .idle)) &&
   -- An attempt in progress has sent its create.
-  (s.ph == .idle || s.claim == .sent) &&
+  (s.ph != .started || s.claim == .sent) &&
+  (s.ph != .posted || (s.claim == .ours && s.ours)) &&
   -- The portal's topic is on the broker.
   (!s.ours || s.broker) &&
-  -- A claimed topic's row is out of provisioning.
-  (s.claim != .ours || s.row != .provisioning) &&
+  -- Registration may still be outstanding after ownership is confirmed.
+  (s.claim != .ours || s.row == .deleted || s.ours) &&
   -- A ready row is the portal's topic, claimed.
   (s.row != .ready || (s.ours && s.claim == .ours)) &&
   -- A refused name is not the portal's.
@@ -142,6 +158,8 @@ def inv (s : Sys) : Bool :=
   -- While a create is in doubt, a topic on the broker is the portal's; a non-adopting attempt in
   -- flight is the one that settles it with `postRefuse`.
   (!(s.claim == .sent && !(s.ph == .started && !s.adopt)) || !s.broker || s.ours) &&
+  -- A completed broker delete consumes authority to delete by name.
+  (!(s.ph == .topicGone || s.ph == .subjectGone) || (s.row == .deleted && s.claim == .ours && !s.ours)) &&
   -- A ready row has no attempt in flight.
   (s.ph == .idle || s.row != .ready)
 
@@ -150,8 +168,9 @@ theorem inv_init (f : Bool) : inv (init f) = true := by cases f <;> decide
 theorem inv_step : ∀ (s : Sys) (e : Ev) (t : Sys), inv s = true → step s e = some t → inv t = true := by
   intro s e t hs ht
   rcases s with ⟨row, claim, broker, ours, adopt, ph⟩
-  cases row <;> cases claim <;> cases broker <;> cases ours <;> cases adopt <;> cases ph <;> cases e <;>
-    simp (config := { decide := true }) [step, inv] at hs ht ⊢ <;> subst ht <;> decide
+  cases row <;> cases claim <;> cases broker <;> cases ours <;> cases adopt <;> cases ph <;>
+    simp (config := { decide := true }) at hs <;> cases e <;>
+    simp (config := { decide := true }) [step] at ht <;> subst ht <;> decide
 
 theorem inv_run : ∀ {s t : Sys} (es : List Ev), inv s = true → run s es = some t → inv t = true
   | _, _, [], hs, h => by simp only [run, Option.some.injEq] at h; subst h; exact hs
@@ -176,11 +195,13 @@ theorem ready_is_ours {f : Bool} {s : Sys} (h : Reachable f s) (hr : s.row = .re
 
 /-- A name the broker already held is not deleted when its row is: the claim is `refused`. -/
 theorem foreign_survives_delete :
-    (run (init true) [.start, .postRefuse, .del, .deleteSkip]).map (fun s => (s.row, s.claim, s.broker)) =
+    (run (init true) [.discoverFail, .existing, .del, .deleteSkip]).map (fun s => (s.row, s.claim, s.broker)) =
       some (.deleted, .refused, true) := by decide
 
 /-- A refused name is not adopted by a retry. -/
-theorem refused_never_adopted : run (init true) [.start, .postRefuse, .start] = none := by decide
+theorem refused_never_adopted : run (init true) [.discoverFail, .existing, .start] = none := by decide
+
+theorem conflict_never_adopted : run (init false) [.start, .postRefuse, .start] = none := by decide
 
 /-- A create whose answer was lost is adopted by its retry, which then finishes with the topic. -/
 theorem lost_answer_is_adopted_and_finished :
@@ -189,12 +210,25 @@ theorem lost_answer_is_adopted_and_finished :
 
 /-- The owner deletes the row while its create is in flight: the topic the create made is removed. -/
 theorem deleted_mid_create_leaves_nothing :
-    (run (init false) [.start, .postCreate, .del, .finishStale]).map (fun s => (s.row, s.broker)) =
+    (run (init false) [.start, .del, .postCreate, .finishStale, .deleteFail, .deleteOurs]).map (fun s => (s.row, s.broker)) =
       some (.deleted, false) := by decide
 
 /-- A topic the portal created is deleted on the broker with its row. -/
 theorem created_topic_deleted_with_its_row :
     (run (init false) [.start, .postCreate, .finish, .del, .deleteOurs]).map
       (fun s => (s.row, s.claim, s.broker)) = some (.deleted, .ours, false) := by decide
+
+/-- Name reuse during a registry outage leaves no destructive retry enabled. -/
+theorem replacement_survives_cleanup :
+    let trace := [.start, .postCreate, .finish, .del, .deleteOurs, .deleteFail, .foreign]
+    (run (init false) trace).map (fun s => (s.broker, s.ours)) = some (true, false) ∧
+    run (init false) (trace ++ [.deleteOurs]) = none ∧
+    run (init false) (trace ++ [.deleteSubject]) = none ∧
+    run (init false) (trace ++ [.sweep]) = none := by decide
+
+theorem acl_retry_does_not_repeat_subject_delete :
+    let trace := [.start, .postCreate, .finish, .del, .deleteOurs, .deleteSubject, .deleteFail]
+    (run (init false) (trace ++ [.sweep])).isSome ∧
+    run (init false) (trace ++ [.deleteSubject]) = none := by decide
 
 end KafkaClaim

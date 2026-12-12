@@ -62,6 +62,7 @@ unchanged: a delta finds no base on an empty table).
 The poll's quota report is part of the `process k` tail too, but it is not a document, so it is not
 modelled here. The tail's rule for it is: an answer clears the outstanding report only up to the
 `quotaAck` it carries (`data-plane-rust/src/config.rs` `poll_document`, `QuotaReports::acknowledge`).
+Extraction preserves the admission floor (RustQuota.extraction_preserves_spent).
 A refused or lost answer clears nothing and the report is sent again under the same sequence. The
 counting that makes this safe is `RustQuota.Report`, which proves no report is counted twice and that
 a report is cleared only once it has been counted.

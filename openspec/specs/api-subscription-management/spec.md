@@ -435,6 +435,10 @@ who may see a key, and what each side of the relationship is allowed to do to th
   window resets
 - AND the limit SHALL be the `quota` unit of the API's effective policy in that environment whose
   scope and period match the window, and SHALL be left out rather than guessed when none does
+- AND usage and consumer dashboard alerts SHALL use the same limit, matching the active unit,
+  membership, scope and period. Operation counters SHALL match their own override only.
+  An ambiguous product limit or a removed unit SHALL yield no limit and no exhaustion warning.
+- AND both reads SHALL exclude closed windows before selecting the newest 100 live counters
 - AND each window SHALL name what it is counted for — the API by name, the whole product, or one
   operation — rather than an id
 - AND the figure SHALL be the aggregate across every gateway instance rather than one instance's count

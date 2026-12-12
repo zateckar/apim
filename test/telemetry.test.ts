@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { CONFIG_VERSION } from "../shared/config-doc.ts";
 import { pruneOldRows } from "../control-plane/src/telemetry.ts";
 import {
   addBuckets,
@@ -116,6 +117,47 @@ async function summary(sinceMin = 60) {
 }
 
 describe("the report and the flush", () => {
+  test("a rejected quota report leaves telemetry and the entire sequence untouched", async () => {
+    const delta = { subscriptionId: "sub", scopeKind: "route", scopeId: "res",
+      periodSec: 3600, windowStart: "2026-01-01T00:00:00.000Z", count: 2 };
+    const send = (seq: number, deltas: unknown[]) => poll(cp, {
+      rawBody: JSON.stringify({ wireVersion: CONFIG_VERSION, instance: { runId: "r" },
+        telemetry: report(5), quota: { seq, deltas } }),
+    });
+    for (const invalid of [[0, [delta]], [1, [delta, null]], [1, [{ ...delta, count: 0.5 }]]] as const) {
+      expect((await send(invalid[0], [...invalid[1]])).response.status).toBe(400);
+      expect(cp.app.telemetry.pending).toBe(0);
+      expect(cp.app.quota.stats().pending).toBe(0);
+    }
+    expect((await send(1, [delta])).payload!.quotaAck).toBe(1);
+    expect(cp.app.quota.stats().pending).toBe(1);
+  });
+
+  test("a malformed trailing series rejects the entire window before buffering", async () => {
+    const telemetry = report(5);
+    telemetry.windows[0]!.series.push(seriesOf({ count: 2 }));
+    const rawBody = JSON.stringify({ wireVersion: CONFIG_VERSION, instance: { runId: "r" },
+      telemetry: { ...telemetry, windows: [...telemetry.windows, { windowStart: CLOSED_WINDOW, series: [null] }] } });
+    expect((await poll(cp, { rawBody })).response.status).toBe(400);
+    expect(cp.app.telemetry.pending).toBe(0);
+  });
+
+  test("a failed rollup transaction retains accepted windows", async () => {
+    await poll(cp, { telemetry: report(5) });
+    cp.app.db.exec("CREATE TEMP TRIGGER fail_rollup BEFORE INSERT ON telemetry_rollup BEGIN SELECT RAISE(ABORT,'busy'); END");
+    expect(() => cp.app.telemetry.flushNow()).toThrow("busy");
+    const waiting = await poll(cp, { runId: "later", telemetry: report(2) });
+    expect(waiting.payload!.acceptedWindows).toEqual([]);
+    expect(cp.app.telemetry.pending).toBe(1);
+    cp.app.db.exec("DROP TRIGGER fail_rollup");
+    expect(cp.app.telemetry.flushNow()).toBe(1);
+    expect((await summary()).totals.requests).toBe(5);
+    const retry = await poll(cp, { runId: "later", telemetry: report(2) });
+    expect(retry.payload!.acceptedWindows).toEqual([CLOSED_WINDOW]);
+    cp.app.telemetry.flushNow();
+    expect((await summary()).totals.requests).toBe(7);
+  });
+
   test("a closed window is accepted, flushed, and shows up in the summary", async () => {
     const first = await poll(cp, { telemetry: report(5) });
     expect(first.payload!.acceptedWindows).toEqual([CLOSED_WINDOW]);

@@ -1,6 +1,6 @@
 /-!
 Rust reports one local quota delta per window in a serial control-plane poll. The control response
-replaces the aggregate and admits against the aggregate plus admissions made since extraction.
+raises the aggregate floor and admits against the aggregate plus admissions made since extraction.
 The model covers one live window. Eviction and clocks are outside the invariant.
 
 Two changes since the first version, both from review 2026-12-11:
@@ -25,7 +25,10 @@ def admit (limit : Nat) (w : Window) : Bool × Window :=
   else (false, w)
 
 def extract (w : Window) : Nat × Window :=
-  (w.unreported, { w with unreported := 0 })
+  (w.unreported, { aggregate := w.aggregate + w.unreported, unreported := 0 })
+
+theorem extraction_preserves_spent (w : Window) :
+    (extract w).2.aggregate + (extract w).2.unreported = w.aggregate + w.unreported := rfl
 
 /-- A reply sets the aggregate, but never lowers it within the window (review 2026-12-11 §Q2). -/
 def applyAggregate (count : Nat) (w : Window) : Window :=
@@ -48,7 +51,7 @@ theorem exhausted_does_not_count (w : Window) (limit : Nat)
 
 /-! ## Sequenced reports (review 2026-12-11 §Q3)
 
-One instance's quota reports, as the gateway (`QuotaReports`, `Control::poll_document`) and the
+One instance/run pair's quota reports (each run has its own watermark), as the gateway (`QuotaReports`, `Control::poll_document`) and the
 control plane (`QuotaService.accept`) run them. The gateway's side: `admitted` counts every
 admission, `unreported` those not yet taken into a report, `seq` the last sequence issued,
 `pending` the one report out for acknowledgement (its sequence and count), and `acked` the counts
@@ -194,5 +197,19 @@ theorem acked_le_applied {s : Sys} (h : Reachable s) : s.acked ≤ s.applied := 
   omega
 
 end Report
+
+/- A control-plane window's applied count is split across SQLite and pending deltas.
+   A failed transaction leaves both unchanged. New admissions can join the pending batch. -/
+def flush (committed : Bool) (stored pending : Nat) : Nat × Nat :=
+  if committed then (stored + pending, 0) else (stored, pending)
+
+theorem flush_preserves_applied (committed : Bool) (stored pending : Nat) :
+    (flush committed stored pending).1 + (flush committed stored pending).2 = stored + pending := by
+  cases committed <;> rfl
+
+theorem retry_includes_new_deltas (stored pending more : Nat) :
+    let failed := flush false stored pending
+    flush true failed.1 (failed.2 + more) = (stored + pending + more, 0) := by
+  simp [flush, Nat.add_assoc]
 
 end RustQuota

@@ -11,7 +11,9 @@ reported. Increments made during those awaits land in the structure it is about 
   *its* clock has left it (`control-plane/src/telemetry.ts` `accept`), while the instance files a
   request by *its* clock. And the control plane replaces rather than adds (`accept`'s
   `buffer.set`, and `ON CONFLICT … DO UPDATE SET count = excluded.count` on flush), so a window's
-  report is its whole count.
+  report is its whole count. A failed flush leaves the held batch unchanged. During retry
+  the control plane returns no accepted windows, so the instance keeps those series (a lost
+  acknowledgement in this model).
 
 `data-plane-rust/src/telemetry.rs` implements the same rule with a sealed-minute watermark.
 It sends only closed minutes and intersects each reply with exactly the minutes that poll sent.

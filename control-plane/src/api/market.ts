@@ -229,7 +229,8 @@ export function registerMarketRoutes(router: Router): void {
     if (!can(user, row.app_application)) throw notFound(`no subscription ${ctx.params.id}`);
 
     const now = Date.now();
-    const windows = openWindowsOf(ctx.app.db, row.id, row.environment, now).map((entry) => ({
+    const windows = openWindowsOf(ctx.app.db, row, now).map((entry) => ({
+      ...(entry.limit === null ? {} : { limit: entry.limit }),
       scopeKind: entry.scopeKind,
       scopeId: entry.scopeId,
       periodSec: entry.periodSec,

@@ -100,7 +100,7 @@ struct QuotaWindow {
     fleet: u64,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WireQuota {
     subscription_id: String,
@@ -280,13 +280,18 @@ impl Counters {
                     .ok()?
                     .format(&Rfc3339)
                     .ok()?;
+                // Move spent calls into the lower bound while holding the admission lock.
+                // Retries reuse this report. A reply takes max(floor, aggregate), so neither
+                // losing the answer nor receiving it can spend these calls twice.
+                let count = std::mem::take(&mut counter.local);
+                counter.fleet = counter.fleet.saturating_add(count);
                 Some(WireQuota {
                     subscription_id: key.key.subscription.clone(),
                     scope_kind: key.key.scope,
                     scope_id: key.key.id.clone(),
                     period_sec: key.period,
                     window_start: format!("{}.000Z", iso.strip_suffix('Z')?),
-                    count: std::mem::take(&mut counter.local),
+                    count,
                 })
             })
             .collect()
@@ -480,6 +485,27 @@ mod tests {
     }
 
     #[test]
+    fn report_preserves_spent_calls_until_and_after_ack() {
+        let rule = sample_rule();
+        let subscriber = sample_subscriber();
+        let counters = Counters::default();
+        let mut reports = QuotaReports::default();
+        let check = || counters.check(&rule, &subscriber, "route", None, &mut HeaderMap::new());
+        check().unwrap();
+        check().unwrap();
+        let (_, sent) = reports.outgoing(&counters).unwrap();
+        let reply = sent.to_vec();
+        check().unwrap();
+        assert_eq!(check().unwrap_err().status, StatusCode::FORBIDDEN);
+        assert_eq!(reports.outgoing(&counters).unwrap().1[0].count, 2);
+        assert_eq!(check().unwrap_err().status, StatusCode::FORBIDDEN);
+        reports.acknowledge(1, Some(1));
+        counters.apply_aggregates(reply);
+        assert_eq!(check().unwrap_err().status, StatusCode::FORBIDDEN);
+        assert_eq!(reports.outgoing(&counters).unwrap().1[0].count, 1);
+    }
+
+    #[test]
     fn unacknowledged_report_is_sent_again_under_its_sequence() {
         let rule = sample_rule();
         let subscriber = sample_subscriber();
@@ -530,7 +556,10 @@ mod tests {
         let subscriber = sample_subscriber();
         let counters = Counters::default();
         let mut headers = HeaderMap::new();
-        let start = OffsetDateTime::now_utc().unix_timestamp().div_euclid(31_622_400) * 31_622_400;
+        let start = OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .div_euclid(31_622_400)
+            * 31_622_400;
         let window = |count| WireQuota {
             subscription_id: "subscriber".into(),
             scope_kind: Scope::Route,

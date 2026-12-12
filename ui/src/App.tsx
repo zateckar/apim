@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, onSessionLost, type AuthProviders, type Me, type Meta, type User } from "./api";
+import { api, onSessionLost, signOut, type AuthProviders, type Me, type Meta, type User } from "./api";
 import { Notice, useAsync, usePath } from "./components";
 import { Portal } from "./portal/Portal";
 import { ForcedPasswordChange, LoginView } from "./views/LoginView";
@@ -180,8 +180,9 @@ function PasswordGate({ onChanged }: { onChanged: () => void }) {
         minLength={providers.data?.passwordMinLength ?? 12}
         onChanged={onChanged}
         onSignOut={async () => {
-          await api.post("/api/auth/logout");
-          onChanged();
+          const result = await signOut();
+          if (result.endSessionUrl) location.href = result.endSessionUrl;
+          else onChanged();
         }}
       />
     </>

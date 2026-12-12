@@ -4,7 +4,7 @@ import { ApiError, api } from "../api";
 import { EmptyState, Field, Link, Notice, Panel, Segmented, StatusChip, envLabel, useAction, useAsync } from "../components";
 import { formatDateTime } from "../lib/datetime";
 import {
-  appendHistory,
+  historyWriter,
   certificatesFor,
   historyKey,
   readHistory,
@@ -180,6 +180,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
             maxMessages: readLimit,
           };
     void w.run(async () => {
+      const record = historyWriter(localStorage, storageKey);
       const entry: HistoryEntry = {
         id: crypto.randomUUID(),
         at: new Date().toISOString(),
@@ -222,8 +223,8 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
         throw error;
       } finally {
         // Kept under the key it was sent with, even if the reader has moved on; shown only where it belongs.
-        const next = appendHistory(localStorage, storageKey, entry);
-        if (current.current === storageKey) {
+        const next = record(entry);
+        if (next && current.current === storageKey) {
           setHistory(next);
           setResult(entry);
           setShown(null);

@@ -52,7 +52,7 @@ response says which. Trying a grant is `kafka-playground`'s; producing to a topi
   the broker (review 2026-12-11 §K1)
 - AND adopting an existing broker topic is an administrator's decision that the portal does not take;
   it SHALL be refused, not done on a retry — the only topic the portal adopts is one its own earlier
-  create sent (`broker_claim`, migration 29)
+  create sent (`broker_claim`, migration 28)
 
 #### Scenario: A name is taken
 
@@ -489,7 +489,7 @@ predecessor portal relies on it to.
 - AND while it is granted it SHALL block the topic's deletion, as any grant does, until it is revoked
   (review 2026-12-11 §K2: a standalone DELETE was once neither revocable nor released)
 - AND the flag SHALL be recorded with the grant when it is written, and rows written before the flag
-  were given it by the same rule, applied to the request they were asked for in (migration 29)
+  were given it by the same rule, applied to the request they were asked for in (migration 28)
 
 #### Scenario: A grant written before principals existed
 
@@ -571,9 +571,11 @@ predecessor portal relies on it to.
 - WHEN that stage's Kafka events are delivered
 - THEN they SHALL be delivered to the broker through the Confluent REST Proxy's v3 API by
   `control-plane/src/kafka-broker.ts`, and the simulated integration SHALL leave them alone
-- AND `topic.create` SHALL write the row's `broker_claim` to `sent` before it sends the create, so a
-  retry knows an earlier create of this topic may have reached the broker (`kafka_topic.broker_claim`,
-  migration 29: 0 none sent, 1 sent, 2 ours, 3 refused)
+- AND `topic.create` SHALL complete broker discovery and verify the name is absent before recording
+  a new attempt. A failed lookup SHALL NOT authorize adoption. Legacy unverified claims (1) SHALL
+  undergo the same checks as unsent rows (0). Immediately before POST the worker SHALL record
+  `sent` (4) only if the row is still provisioning. A definite rejection SHALL clear the attempt.
+  An ambiguous outcome retains it for retry, assuming no other creator takes the name in that interval.
 - AND it SHALL create the topic with its partitions, its replication — capped at the broker's broker
   count, the asked figure kept in the event's result — and its retention, retention size, segment size
   and min.insync.replicas
@@ -585,10 +587,11 @@ predecessor portal relies on it to.
   error, and every later attempt SHALL fail with that refusal without calling the broker
 - AND a refused row SHALL leave the broker alone, and SHALL stay `provisioning` until its owner deletes
   it (`topic.delete` then does nothing on the broker)
-- AND if the owner deleted the row while the create was in flight, the topic the create made or
-  finished SHALL be deleted again at once, so nothing is left with no row to remove it
+- AND a confirmed create SHALL persist ownership (2) before registry work, even if the owner has
+  deleted the row. A deleted row SHALL trigger the durable delete event immediately. Failed cleanup
+  SHALL retry through that event, including the registry subject and ACLs.
 - AND `topic.create` SHALL register its schema where the stage has a registry ("A topic's schema is
-  registered where the stage has a registry"); then write `UPDATE kafka_topic SET state='ready', broker_claim=2 WHERE id=? AND state='provisioning'`
+  registered where the stage has a registry"); then write `UPDATE kafka_topic SET state='ready' WHERE id=? AND state='provisioning' AND broker_claim=2`
   (`formal/Formal/KafkaClaim.lean`: a ready topic is one this portal created)
 - AND `topic.configure` SHALL set the retention size before it raises partitions (never lowering
   them), and set or delete retention and min.insync.replicas
@@ -597,6 +600,11 @@ predecessor portal relies on it to.
   `broker_claim` is `ours` — Kafka keeps a deleted topic's ACLs, and the next topic of that name would
   inherit them. A row whose claim is `none`, `sent` or `refused` SHALL leave the broker's topic, its
   ACLs and its subject untouched, because that name may be someone else's (review 2026-12-11 §K1)
+- AND after a successful broker deletion or confirmed absence the worker SHALL record that result
+  on the delete event before registry or ACL work. Retrying cleanup SHALL NOT issue another topic
+  delete. A completed subject deletion SHALL likewise be remembered before ACL cleanup.
+- AND if the broker name has been reused before a cleanup retry, the worker SHALL leave the new
+  topic, subject and grants alone and record the skipped cleanup in the event result
 - AND `access.grant` SHALL create, per grant, `User:<principal>` ALLOW on the topic for its operation,
   for a READ also READ on its consumer group, and DESCRIBE on the cluster (`kafka-cluster`) — which
   SHALL never be revoked, because it is read-only metadata shared by every grant the principal holds

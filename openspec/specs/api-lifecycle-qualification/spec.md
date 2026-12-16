@@ -20,6 +20,42 @@ the qualification covers and the rules it runs by, not those behaviours again.
 
 ## Requirements
 
+### Requirement: Exercise failures and churn on a schedule
+
+The nightly qualification SHALL exercise the disposable database, control and data plane failure suites and a sustained loopback workload.
+
+#### Scenario: Replica replacement and loss of control
+
+- WHEN a second instance restarts while the first receives concurrent traffic
+- THEN authorized requests SHALL reach the expected origin and missing keys SHALL be refused
+- AND the replacement SHALL start serving after convergence
+- AND after stopping the control process, the age-limited pool SHALL reject new requests and fail readiness
+- AND the job SHALL report request counts without treating shared CI hardware as a capacity baseline
+
+#### Scenario: An anonymous request is simulated on a live replica
+
+- WHEN the publisher simulates a call to a protected operation using the management API
+- THEN a converged replica SHALL identify the missing key and its policy origin without a backend request
+
+### Requirement: Qualify both image candidates by digest
+
+The images workflow SHALL promote only the digests whose containers passed smoke checks and whose payloads passed the lifecycle together.
+
+#### Scenario: Either plane fails qualification
+
+- WHEN a smoke test, CI gate or paired lifecycle fails
+- THEN the workflow SHALL leave public release tags unchanged
+- AND a successful run SHALL reuse the tested manifests without rebuilding
+
+### Requirement: Run the isolated lifecycle in CI
+
+CI SHALL exercise the management API through the disposable lifecycle stack.
+
+#### Scenario: A branch changes
+
+- WHEN CI runs on a push or pull request
+- THEN it SHALL run the lifecycle script on Linux with Docker and propagate failures
+
 ### Requirement: Drive the product only through its management API
 
 The suite SHALL set up and change every state through the control plane's HTTP API, signed in as
@@ -70,6 +106,13 @@ first replica when NGINX is installed.
 - AND it SHALL NOT assert on a replica that may still be serving the previous document
 
 ### Requirement: Cover each resource kind's lifecycle
+
+It SHALL exercise at least the following journeys.
+
+#### Scenario: Qualifying a release
+
+- WHEN the lifecycle suite runs
+- THEN it SHALL exercise at least the following journeys
 
 The suite SHALL cover, at minimum:
 

@@ -272,7 +272,7 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
         )}
       </Panel>
 
-      <Panel title="By resource">
+      {!(quiet && resources.data?.items.length === 0) && <Panel title="By resource">
         <Notice kind="error">{resources.error}</Notice>
         {!resources.data ? (
           !resources.error && <Skeleton rows={3} />
@@ -313,9 +313,9 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
             </tbody>
           </table>
         )}
-      </Panel>
+      </Panel>}
 
-      <Panel title="By consumer">
+      {!(quiet && consumers.data?.items.length === 0) && <Panel title="By consumer">
         <Notice kind="error">{consumers.error}</Notice>
         {!consumers.data ? (
           !consumers.error && <Skeleton rows={3} />
@@ -350,7 +350,7 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
             </tbody>
           </table>
         )}
-      </Panel>
+      </Panel>}
 
       <Panel
         title="By replica"

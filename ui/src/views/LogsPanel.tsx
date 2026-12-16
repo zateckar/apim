@@ -21,6 +21,7 @@ import {
 } from "../components";
 import { httpStatusChip } from "../lib/status";
 import { formatDateTime, formatDuration, toDateTimeInput, fromDateTimeInput } from "../lib/datetime";
+import { DECISIONS } from "../lib/request-explanation";
 import { LogsHistogram } from "./LogsHistogram";
 
 /**
@@ -211,7 +212,6 @@ export function LogsPanel({
 
         <div className="logs-range-inputs">
           <RangeInput label="From" value={window.from} onCommit={(ms) => retarget(ms, window.to)} />
-          <span aria-hidden="true">→</span>
           <RangeInput label="To" value={window.to} onCommit={(ms) => retarget(window.from, ms)} />
         </div>
 
@@ -328,37 +328,40 @@ export function LogsPanel({
         />
       ) : (
         <>
-          <table className="logs-table">
-            <thead>
-              <tr>
-                <th scope="col" aria-label="Expand" />
-                <th scope="col">When</th>
-                <th scope="col">Method</th>
-                <th scope="col">Path</th>
-                <th scope="col">Status</th>
-                <th scope="col">Took</th>
-                <th scope="col">Consumer</th>
-              </tr>
-            </thead>
-            <tbody>
-              {items.map((entry) => (
-                <Row
-                  key={entry.id}
-                  entry={entry}
-                  open={expanded === entry.id}
-                  onToggle={() => setExpanded(expanded === entry.id ? null : entry.id)}
-                  onSubscription={
-                    entry.subscriptionId && entry.subscriptionId !== subscriptionId
-                      ? () => {
-                          setSubscriptionId(entry.subscriptionId);
-                          setOffset(0);
-                        }
-                      : undefined
-                  }
-                />
-              ))}
-            </tbody>
-          </table>
+          <div className="diagnostic-scroll" role="region" aria-label="Request log results" tabIndex={0}>
+            <table className="logs-table">
+              <thead>
+                <tr>
+                  <th scope="col" aria-label="Expand" />
+                  <th scope="col">When</th>
+                  <th scope="col">Method</th>
+                  <th scope="col">Path</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Took</th>
+                  <th scope="col">Consumer</th>
+                </tr>
+              </thead>
+              <tbody>
+                {items.map((entry) => (
+                  <Row
+                    key={entry.id}
+                    entry={entry}
+                    simulated={simulated}
+                    open={expanded === entry.id}
+                    onToggle={() => setExpanded(expanded === entry.id ? null : entry.id)}
+                    onSubscription={
+                      entry.subscriptionId && entry.subscriptionId !== subscriptionId
+                        ? () => {
+                            setSubscriptionId(entry.subscriptionId);
+                            setOffset(0);
+                          }
+                        : undefined
+                    }
+                  />
+                ))}
+              </tbody>
+            </table>
+          </div>
 
           <div className="logs-pager">
             <span className="muted small">
@@ -537,11 +540,13 @@ function cursorOf(offset: number): string {
 
 function Row({
   entry,
+  simulated,
   open,
   onToggle,
   onSubscription,
 }: {
   entry: LogEntry;
+  simulated: boolean;
   open: boolean;
   onToggle: () => void;
   /** Narrow the table to this line's subscription; absent when it has none or already is. */
@@ -576,12 +581,20 @@ function Row({
           <td colSpan={7}>
             <div className="log-detail-sections">
               <section className="log-detail-section">
+                <div className="title">{simulated ? "Simulated decision" : "Recorded decision"}</div>
+                <Kv k="Outcome" v={entry.outcome ?? "Unknown"} />
+                <Kv k="Version" v={entry.apiVersion ?? "Unknown"} />
+                <Kv k="Revision" v={entry.revision == null ? "Unknown" : String(entry.revision)} />
+                <Kv k="Backend status" v={entry.backendStatus == null ? "Unknown" : String(entry.backendStatus)} />
+                <p>{entry.outcome ? DECISIONS[entry.outcome] : "This log has no recognized gateway decision. Use the request ID to trace it."}</p>
+              </section>
+              <section className="log-detail-section">
                 <div className="title">Request</div>
                 <div className="kv-list compact">
                   <Kv k="Request id" v={entry.requestId} />
                   <Kv k="Operation" v={entry.operationId ?? "no operation matched"} />
                   <Kv k="Client" v={entry.clientIp ?? "not recorded"} />
-                  <Kv k="Subscription" v={entry.subscriptionId ?? "none — refused before matching"} />
+                  <Kv k="Subscription" v={entry.subscriptionId ?? "Not recorded"} />
                 </div>
                 {onSubscription && (
                   <button type="button" className="btn sm" onClick={onSubscription}>
@@ -641,21 +654,23 @@ function RangeInput({
   const text = draft ?? toDateTimeInput(value);
   const parsed = fromDateTimeInput(text);
   return (
-    <input
-      aria-label={label}
-      aria-invalid={parsed === undefined ? true : undefined}
-      className={parsed === undefined ? "invalid" : undefined}
-      value={text}
-      onChange={(event) => setDraft(event.target.value)}
-      onBlur={() => {
-        if (parsed !== undefined) onCommit(parsed);
-        setDraft(null);
-      }}
-      onKeyDown={(event) => {
-        if (event.key !== "Enter") return;
-        if (parsed !== undefined) onCommit(parsed);
-        setDraft(null);
-      }}
-    />
+    <Field label={label}>
+      <input
+        aria-label={label}
+        aria-invalid={parsed === undefined ? true : undefined}
+        className={parsed === undefined ? "invalid" : undefined}
+        value={text}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={() => {
+          if (parsed !== undefined) onCommit(parsed);
+          setDraft(null);
+        }}
+        onKeyDown={(event) => {
+          if (event.key !== "Enter") return;
+          if (parsed !== undefined) onCommit(parsed);
+          setDraft(null);
+        }}
+      />
+    </Field>
   );
 }

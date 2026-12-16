@@ -366,6 +366,48 @@ describe("migrations", () => {
     }
   });
 
+  // Recreate each historical boundary from the seeded v1 fixture, including its child rows.
+  // Resume with the production upgrader so a skipped or misnumbered step cannot pass unnoticed.
+  for (const boundary of MIGRATIONS.slice(1)) {
+    test(`reopens a seeded v${boundary.version} database`, () => {
+      const dir = mkdtempSync(join(tmpdir(), "apim-boundary-"));
+      const path = join(dir, "snapshot.sqlite");
+      try {
+        copyFileSync(FIXTURE, path);
+        const snapshot = new Database(path);
+        try {
+          for (const step of MIGRATIONS.slice(1, boundary.version)) {
+            snapshot.exec(`PRAGMA foreign_keys = ${step.foreignKeysOff ? "OFF" : "ON"}`);
+            snapshot.transaction(() => {
+              snapshot.exec(readFileSync(join("control-plane/migrations", step.file), "utf8"));
+              snapshot.run("INSERT INTO schema_version VALUES (?, ?)", [step.version, new Date().toISOString()]);
+            })();
+          }
+          if (boundary.version === 33) {
+            snapshot.exec(`
+              INSERT INTO kafka_topic(id,application_id,environment,name,created_at)
+                SELECT 'legacy',id,'test','old.v1','2026-01-01' FROM application LIMIT 1;
+              INSERT INTO kafka_message(topic_id,application_id,value,created_at,partition_no,msg_offset)
+                SELECT id,application_id,'x',created_at,0,23 FROM kafka_topic WHERE id='legacy';
+              INSERT INTO kafka_message(topic_id,application_id,value,created_at,partition_no,msg_offset)
+                SELECT id,application_id,'y',created_at,1,7 FROM kafka_topic WHERE id='legacy';
+            `);
+          }
+        } finally { snapshot.close(); }
+        const upgraded = openDb(path);
+        try {
+          if (boundary.version === 33) {
+            expect(upgraded.query("SELECT next_offset,automatic_writes FROM kafka_partition_offset WHERE topic_id='legacy' ORDER BY partition_no").all())
+              .toEqual([{ next_offset: 24, automatic_writes: 0 }, { next_offset: 8, automatic_writes: 0 }]);
+          }
+          expect(upgraded.query("PRAGMA foreign_key_check").all()).toEqual([]);
+          expect(upgraded.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+          expect(upgraded.query("SELECT COUNT(*) AS n FROM schema_version").get()).toEqual({ n: MIGRATIONS.length });
+        } finally { upgraded.close(); }
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    });
+  }
+
   test("running twice is a no-op", () => {
     const dir = mkdtempSync(join(tmpdir(), "apim-migrate-"));
     const path = join(dir, "v1.sqlite");
@@ -426,10 +468,10 @@ describe("migrations", () => {
 /**
  * The wire contract's version skew (plan §10). Both halves are asserted, because each is useless
  * alone: a control plane that refuses an old instance without recording why leaves a gateway that
- * is still serving stale config looking merely slow, and an instance that notices the refusal but
- * stops serving would turn a version skew into an outage.
+ * running an incompatible build looking merely slow. A current build must stop admission
+ * until the control plane confirms a compatible snapshot.
  */
-describe("wire version 4", () => {
+describe("configuration and poll versions", () => {
   test("the config document carries an empty trust store until an anchor is registered", async () => {
     const cp = makeCp();
     try {
@@ -487,6 +529,6 @@ describe("wire version 4", () => {
     }
   });
 
-  // A gateway speaking the previous version keeps serving and says why: the gateway's half is
-  // data-plane-rust/src/tests/migration.rs (a_gateway_speaking_another_wire_version_keeps_serving_and_says_why).
+  // A gateway speaking the previous version suspends admission: the gateway's half is
+  // data-plane-rust/src/tests/migration.rs (a_gateway_speaking_another_wire_version_blocks_new_requests_until_confirmed).
 });

@@ -99,7 +99,7 @@ describe("loadKek", () => {
   });
 
   test("a missing key file with encrypted contents but no verifier still refuses to start", () => {
-    // An installation from before migration 31: the rows are there and nothing says which key wrote them.
+    // An installation from before migration 29: the rows are there and nothing says which key wrote them.
     const dir = scratch();
     try {
       const first = boot(dir);

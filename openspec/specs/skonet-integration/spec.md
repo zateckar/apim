@@ -8,7 +8,21 @@ decision surface real.
 
 ## Requirements
 
+### Requirement: Reconcile missing integration requests without granting access
+
+The control plane SHALL periodically compare application metadata lookups and pending cross-application approvals with their integration outbox records.
+
+#### Scenario: An administrator repairs a missing request
+
+- WHEN a missing outbox record is reviewed and its fingerprint is confirmed
+- THEN the control plane SHALL recheck current ownership, pending status and absence in the same transaction before recreating that single event and auditing it
+- AND ambiguous Kafka request groups, existing decisions and same-owner requests SHALL be ineligible
+- AND repair SHALL never approve access, mint credentials, modify a broker or replay a delivery
+- AND the administrator view SHALL distinguish local outbox checks from the state of an external service
+
 ### Requirement: Review the access being granted
+
+The platform SHALL review the access being granted.
 
 #### Scenario: Approval history is returned
 
@@ -31,6 +45,8 @@ decision surface real.
 
 ### Requirement: An approval request is an outbox event, not a synchronous call
 
+The platform SHALL request approval through the outbox.
+
 #### Scenario: Access to another application's product is requested
 
 - GIVEN a consumer application and a publisher application
@@ -49,6 +65,8 @@ decision surface real.
 - AND the reason SHALL be that an approval request is not finished when it is sent
 
 ### Requirement: The decision comes back to a real endpoint
+
+The platform SHALL receive approval decisions through an endpoint.
 
 #### Scenario: A publisher decides
 
@@ -86,6 +104,8 @@ decision surface real.
 
 ### Requirement: Both sides are told, by email, through the same outbox
 
+The platform SHALL notify both parties through the email outbox.
+
 #### Scenario: A request is raised
 
 - GIVEN a new approval request
@@ -101,6 +121,8 @@ decision surface real.
 - AND the rejection SHALL be distinguishable from the approval in the feed's own vocabulary
 
 ### Requirement: Show the pending decisions where the publisher works
+
+The platform SHALL show the pending decisions where the publisher works.
 
 #### Scenario: The Approvals section is opened
 
@@ -123,6 +145,8 @@ decision surface real.
 - THEN the empty state SHALL name what the reader can do instead
 
 ### Requirement: Never let the transport lose a decision
+
+The platform SHALL never let the transport lose a decision.
 
 #### Scenario: The transport fails
 

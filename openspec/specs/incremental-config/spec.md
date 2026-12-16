@@ -18,6 +18,8 @@ control plane slower or a gateway later, never a gateway wrong.
 
 ### Requirement: A write re-renders the routes it touched and nothing else
 
+The platform SHALL limit incremental rendering to affected routes.
+
 #### Scenario: A write touches one API
 
 - GIVEN a built document for a gateway
@@ -54,6 +56,8 @@ control plane slower or a gateway later, never a gateway wrong.
 
 ### Requirement: The full build is the definition and the incremental build is checked against it
 
+The platform SHALL check incremental results against the full build.
+
 #### Scenario: Under test
 
 - GIVEN `CONFIG_VERIFY=always`, which every test control plane runs
@@ -81,6 +85,8 @@ control plane slower or a gateway later, never a gateway wrong.
 
 ### Requirement: A gateway can be sent the difference from the document it holds
 
+The platform SHALL support delivering a delta against a known gateway document.
+
 #### Scenario: A gateway asks for a delta
 
 - GIVEN an instance that holds the document named by its `activeDigest`, and sends
@@ -90,7 +96,7 @@ control plane slower or a gateway later, never a gateway wrong.
 - WHEN the poll's current document differs
 - THEN the response MAY carry `delta` instead of `config`: `base` (the held digest), `digest`,
   `generatedAt`, `set` and `unset` for the top-level members that changed, and for `routes` and
-  `subscriptions` the key of every element in document order plus every element that is new or
+  `subscriptions` the explicit or negotiated base order plus every element that is new or
   whose canonical text changed
 - AND the response SHALL carry the whole document instead when more than half of the elements
   changed, when the base is unknown to this process, or when the instance did not ask
@@ -114,6 +120,8 @@ control plane slower or a gateway later, never a gateway wrong.
   whole document, so an instance can rebuild the document's text by joining the bytes it was sent
 
 ### Requirement: A gateway activates only a document that hashes to its stated digest
+
+The platform SHALL verify the digest before activation.
 
 #### Scenario: A delta reproduces its digest
 
@@ -159,3 +167,55 @@ control plane slower or a gateway later, never a gateway wrong.
 - THEN one poll at a time SHALL still be in flight, and `formal/Formal/ConfigClient.lean` SHALL hold
   that the serving document is always one an answer carried whole, in full or rebuilt exactly, and
   that a delta cannot bring back a revoked instance
+
+### Requirement: Deliver oversized generations by digest
+
+The control plane SHALL offer target-authorized immutable chunks, refuse stale generations and leave ordinary small polls compatible.
+
+#### Scenario: Deliver oversized generations by digest
+
+- WHEN a capable instance needs a large full document
+- THEN the control plane SHALL offer target-authorized immutable chunks, refuse stale generations and leave ordinary small polls compatible
+
+#### Scenario: An unrelated environment remains warm
+
+- WHEN a policy entry changes only in DEV
+- THEN a warm TEST projection SHALL remain reusable and DEV SHALL reuse the unaffected subscription list
+- AND cross-environment changes SHALL retain conservative invalidation, transaction bypass and reference verification
+
+#### Scenario: A large replacement or delta
+
+- WHEN a replica advertises `acceptsChunks` and the full document and any proposed delta exceed 4 MiB
+- THEN the response SHALL carry a manifest with exact encoded length, SHA-256 of all bytes and ordered SHA-256 hashes of each 4 MiB part including the shorter last part
+- AND every part request SHALL recheck authorization against that instance's current target and generation
+- AND the server SHALL refuse segmented documents above 512 MiB
+
+#### Scenario: Reuse an unchanged list order
+
+- GIVEN a replica offering `acceptsOrderReuse` and a delta against its active base
+- WHEN the ordered keys of a list are identical
+- THEN the server MAY send `reuseOrder: true` with an empty order and only changed elements
+- AND the gateway SHALL use the base order, reject ambiguous instructions and verify the resulting digest
+- AND changed key sequences or clients without this capability SHALL receive explicit orders
+
+### Requirement: Exclude metadata from route invalidation
+
+Only effective subscription and policy changes SHALL advance their local configuration epochs.
+
+#### Scenario: Exclude metadata from route invalidation
+
+- WHEN only subscription purpose, resource touch time or unchanged policy values are written
+- THEN the writer SHALL preserve the reusable projection and SHALL invalidate both affected locations on an environment move
+- AND confirming an activation or completing a withdrawal with unchanged credentials SHALL preserve the subscription projection
+- AND changing the ordering of eligible platform keys SHALL invalidate that environment
+
+### Requirement: Stream canonical configuration generation
+
+The control plane SHALL hash and segment the canonical document without requiring a joined full-document string for either operation.
+
+#### Scenario: Large multilingual documents are built and transferred
+
+- WHEN the document contains multibyte names or operation indexes spanning transfer boundaries
+- THEN the semantic digest and reconstructed transfer bytes SHALL equal the canonical reference encoding, including every transfer hash
+- AND reuse of decoded operation indexes SHALL be bounded, require exact source equivalence and be scoped to one render
+- AND an independent verification render SHALL remain enabled according to the existing verification setting

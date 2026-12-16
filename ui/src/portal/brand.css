@@ -1213,15 +1213,6 @@ a { color: inherit; text-decoration: none; }
   background: rgba(120, 250, 174, 0.12);
   color: #ffffff;
 }
-.topbar > .notif-btn .notif-badge {
-  /* Replace the white border (anchored to var(--surface)) with the
-     dark-green so the unread count pill blends into the topbar
-     background, not floats on top of an invisible white ring. The
-     same `>` discipline as the icon-btn rule above keeps this
-     override out of any nested popovers. */
-  border-color: var(--brand-dark);
-}
-
 .dialog.changelog-dialog {
   width: 720px;
   max-width: 92vw;
@@ -1372,33 +1363,23 @@ a { color: inherit; text-decoration: none; }
   width: 100%;
 }
 
-/* Notifications bell + popover. The badge is an absolute-positioned
-   pill anchored to the icon button's top-right corner. The popover
-   anchors to the topbar's right edge with a small gutter so it lines
-   up with the bell column on every viewport. */
-.notif-btn { position: relative; }
+/* Keep the unread number beside the bell, including on narrow headers. */
 .notif-badge {
-  position: absolute;
-  top: -2px;
-  right: -2px;
   min-width: 16px;
-  height: 16px;
   padding: 0 4px;
   border-radius: 99px;
   background: var(--err);
   color: #fff;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 16px;
   text-align: center;
-  border: 2px solid var(--surface);
-  box-sizing: content-box;
 }
 .notif-popover {
   position: absolute;
   top: calc(var(--topbar-h) - 4px);
   right: 16px;
-  width: 380px;
+  width: min(380px, calc(100vw - 32px));
   max-height: 70vh;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -1852,8 +1833,10 @@ a { color: inherit; text-decoration: none; }
 .logs-hist-note { font-size: 12px; color: var(--fg-muted, #6b7280); margin-top: 10px; }
 .logs-hist-note.in-plot { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; margin: 0; }
 .logs-hist-skeleton { height: 120px; margin-top: 10px; border-radius: 6px; background: var(--accent-soft, #f3f4f6); opacity: 0.35; }
-.logs-range-inputs { display: inline-flex; align-items: center; gap: 4px; }
-.logs-range-inputs input { font-size: 12px; padding: 4px 6px; width: 168px; }
+.logs-range-inputs { display: grid; width: min(100%, 400px); grid-template-columns: repeat(auto-fit, minmax(min(100%, 184px), 1fr)); gap: 8px; }
+.logs-range-inputs input { width: 100%; min-width: 0; }
+.diagnostic-scroll { overflow-x: auto; max-width: 100%; }
+.diagnostic-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .logs-range-inputs input.invalid { border-color: var(--err); outline-color: var(--err); }
 
 .log-detail-row > td {
@@ -3349,8 +3332,8 @@ a { color: inherit; text-decoration: none; }
 
 /* Marks: bigger than the old in-card strip (18px vs 14px) now that the
    section owns the full page width. */
-.uptime-strip { display: flex; gap: 3px; }
-.uptime-mark { flex: 1; height: 18px; border-radius: 4px; min-width: 3px; }
+.uptime-strip { display: flex; gap: clamp(1px, 0.5%, 3px); }
+.uptime-mark { flex: 1; height: 18px; border-radius: 4px; min-width: 0; }
 .uptime-surface .uptime-mark.up { background: var(--uptime-up); }
 .uptime-surface .uptime-mark.down { background: var(--uptime-down); }
 /* `padding: 0` overrides the unrelated global `.empty` placeholder rule
@@ -3392,7 +3375,11 @@ a { color: inherit; text-decoration: none; }
 .synth-hover-rect:hover { fill: var(--accent-ring); }
 
 .synth-chart-xaxis-row { display: flex; gap: 8px; margin-top: 4px; }
-.synth-chart-xaxis { flex: 1; min-width: 0; position: relative; height: 12px; }
+.synth-chart-xaxis { flex: 1; min-width: 0; position: relative; height: 12px; container: uptime-axis / inline-size; }
+/* Keep both endpoints and two internal times where the six labels would touch. */
+@container uptime-axis (max-width: 320px) {
+  .synth-chart-xlabel:is(:nth-child(2), :nth-last-child(2)):not(:first-child, :last-child) { display: none; }
+}
 .synth-chart-xlabel {
   position: absolute; top: 0;
   font-size: 12px; line-height: 1; color: var(--fg-muted);
@@ -4073,14 +4060,25 @@ a { color: inherit; text-decoration: none; }
 .native-portal .page-trail a { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; color: var(--fg-muted); text-decoration: none; }
 .native-portal .page-trail a:hover { color: var(--accent); }
 .native-portal .topbar-spacer { flex: 1; }
+/* The sidebar still occupies 232px on a 701px tablet. Measure the bar, not the viewport. */
+.native-portal .topbar { container: portal-header / inline-size; }
+.topbar-compact { display: none; }
+@container portal-header (max-width: 620px) {
+  .native-portal .topbar .topbar-full { display: none; }
+  .native-portal .topbar .topbar-compact { display: inline; }
+  .native-portal .topbar .native-actions { gap: 4px; }
+  .native-portal .topbar > .native-actions > :is(.btn, .chip) { padding-inline: 5px; white-space: nowrap; }
+  .native-portal .topbar .native-actions .notif-btn { gap: 3px; }
+}
+@container portal-header (max-width: 340px) {
+  .native-portal .topbar .native-actions { gap: 2px; }
+  .native-portal .topbar > .native-actions > :is(.btn, .chip) { padding-inline: 3px; }
+  .native-portal .topbar .native-actions .topbar-version { --version-padding: 5px; font-size: 11px; }
+}
+.native-portal .dashboard-attention h3 { scroll-margin-top: calc(var(--topbar-h) + 24px); }
 .native-portal .btn.icon-only { padding-inline: 7px; }
 /* The signed-in name is the link to your account. */
 .native-portal .sidebar .user a.info { color: inherit; text-decoration: none; border-radius: var(--r-sm); min-width: 0; }
-.native-portal .sidebar .user a.info:hover strong { text-decoration: underline; }
-/* The bell's badge sat on the button's corner with `overflow: hidden` somewhere above it and lost
-   its top edge; inset it so it is always whole. */
-.native-portal .notif-btn .notif-badge { top: -4px; right: -6px; }
-.native-portal .topbar, .native-portal .topbar .native-actions { overflow: visible; }
 /* FixMe on Health Status. */
 .native-portal .fixme-run { margin-bottom: 16px; align-items: flex-start; }
 .native-portal .fixme-steps { margin: 0; padding-left: 18px; }
@@ -4161,8 +4159,10 @@ dialog.native-modal { margin: auto; }
 }
 .native-portal .sidebar { padding: 0; }
 .native-portal .sidebar .brand { background: var(--brand-dark); }
-.native-portal .sidebar .user { flex-direction: row; text-align: left; }
-.native-portal .sidebar .user .info { flex: 1; }
+.native-portal .sidebar .user { flex-direction: column; align-items: stretch; text-align: left; }
+.native-portal .sidebar .user .info { flex: none; }
+.native-portal .sidebar .user .info :is(.u, .e) { font-size: 12px; }
+.native-portal .sidebar .user a.info:is(:hover, :focus-visible) .n { text-decoration: underline; }
 .native-portal .sidebar .app-picker-btn { padding: 8px; }
 .native-portal .sidebar .app-picker-btn .swatch { display: grid; place-items: center; width: 34px; height: 34px; background: var(--accent-soft); color: var(--accent); }
 .native-portal .health-env-card { padding: 16px; border-radius: var(--r-md); color: var(--fg); gap: 10px; }
@@ -4223,7 +4223,7 @@ dialog.native-modal { margin: auto; }
 .native-portal .topbar > .native-actions > .btn:hover,
 .native-portal .topbar .notif-btn:hover,
 .native-portal .topbar > .mobile-menu:hover { background: var(--chrome-hover); }
-.native-portal .topbar > .native-actions > .topbar-version { border-color: var(--chrome-muted); border-radius: 999px; padding-inline: 12px; }
+.native-portal .topbar > .native-actions > .topbar-version { border-color: var(--chrome-muted); border-radius: 999px; padding-inline: var(--version-padding, 12px); }
 .native-portal .topbar > .native-actions > .has-activity { background: var(--action-bg); color: var(--action-fg); }
 .native-portal .topbar > .native-actions > .has-activity:hover { background: var(--action-hover); }
 .native-portal .topbar .btn:focus-visible { outline-color: var(--brand-light); }
@@ -4416,6 +4416,14 @@ dialog.native-modal { margin: auto; }
 .native-portal .trust-authority-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
 .native-portal .publish-flow .stepper { padding: 16px; background: var(--bg-subtle); border: 1px solid var(--border); border-radius: var(--r-md); margin-bottom: 24px; }
 .native-portal .publish-flow .native-form-grid { gap: 20px; }
+.integration-scroll { overflow-x: auto; }
+.integration-resource { padding: 14px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.integration-resource summary { cursor: pointer; font-weight: 600; }
+.integration-path { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 16px 0; }
+.integration-path a { border-radius: var(--r-md); background: var(--bg-subtle); padding: 8px 12px; }
+.publish-minimum { margin-bottom: 20px; }
+.publish-minimum ol { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px 24px; padding: 0; margin: 10px 0; list-style: none; }
+.publish-minimum li { border-inline-start: 3px solid var(--border); padding-inline-start: 12px; }
 .native-portal .workspace-catalog .catalog-search { position: relative; }
 .native-portal .workspace-catalog .catalog-search > span { position: absolute; top: 50%; left: 12px; transform: translateY(-50%); display: flex; color: var(--fg-subtle); }
 .native-portal .workspace-catalog .catalog-search input { padding-left: 36px; }
@@ -4471,7 +4479,10 @@ dialog.native-modal { margin: auto; }
 .native-portal .playground-request .pg-rows {
   display: grid; gap: 4px 24px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
 }
-.native-portal .playground-request .pg-send { margin-top: 12px; flex-wrap: wrap; gap: 10px 14px; }
+.native-portal .playground-request .pg-send {
+  margin-top: 12px; display: flex; flex-wrap: wrap; max-width: 100%; gap: 10px 14px; white-space: normal;
+}
+.native-portal .pg-send #pg-consequence { flex-basis: 100%; overflow-wrap: anywhere; }
 .native-portal .revision-history td:first-child strong { display: inline-block; padding: 4px 10px; color: var(--accent); background: var(--accent-soft); border-radius: var(--r-sm); }
 .native-portal .subscriber-applications { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; margin: 16px 0; }
 .native-portal .subscriber-applications .check-inline { display: flex; width: 100%; padding: 16px; gap: 10px; cursor: pointer; border: 1px solid var(--border); border-radius: var(--r-md); }
@@ -4506,7 +4517,12 @@ dialog.native-modal { margin: auto; }
   .native-portal .kpi-row { grid-template-columns: 1fr; }
   .native-portal .gateway-settings table { min-width: 620px; }
   .native-portal .page-toolbar { align-items: flex-start; }
-  .native-portal .native-actions .btn { white-space: normal; text-align: left; }
+  .native-portal .native-actions .btn, .native-portal .page-toolbar > .btn { white-space: normal; text-align: left; }
+  .native-portal .danger-zone .action, .native-portal .danger-zone .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+  .native-portal .global-policy-units .unit header { flex-wrap: wrap; overflow-wrap: anywhere; }
+  .native-portal .health-row { grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; }
+  .native-portal .health-label { overflow-wrap: anywhere; }
+  .native-portal .health-row-meta { grid-column: 1 / -1; text-align: left; overflow-wrap: anywhere; }
 }
 
 /* Catalog: one quiet control surface followed by dense, decision-ready rows. The search and type
@@ -4892,3 +4908,16 @@ dialog.native-modal { margin: auto; }
 .native-portal .dash-greeting { margin-bottom: 12px; }
 .native-portal .dash-greeting p { font-size: 14px; }
 .native-portal a.quick-action { color: inherit; text-decoration: none; }
+
+.native-portal .integration-admin { margin-top: 16px; border-top: 1px solid var(--border); padding-top: 12px; }
+.native-portal .logs-range-inputs .native-field { margin-bottom: 0; }
+
+.listing-subscription-scope { flex-basis: 100%; overflow-wrap: anywhere; }
+@media (max-width: 700px) {
+  .native-portal .proxy-table tbody tr { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .native-portal .proxy-table .kafka-topic-name { overflow-wrap: anywhere; }
+  .native-portal .proxy-table td.kafka-topic-where { width: auto; padding-top: 0; white-space: normal; }
+  .native-portal .proxy-table .version-env-picker { flex-wrap: wrap; }
+  .publish-minimum ol { gap: 6px; }
+  .publish-minimum li > div { display: inline; margin-inline-start: 6px; }
+}

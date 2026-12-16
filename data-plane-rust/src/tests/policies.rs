@@ -1832,7 +1832,11 @@ async fn a_caller_with_verified_claims_never_shares_a_cached_answer() {
         .collect();
     assert_eq!(
         seen,
-        [Some("u1".to_owned()), Some("u2".to_owned()), Some("u1".to_owned())]
+        [
+            Some("u1".to_owned()),
+            Some("u2".to_owned()),
+            Some("u1".to_owned())
+        ]
     );
 }
 
@@ -1845,7 +1849,8 @@ async fn a_caller_header_a_template_reads_is_never_shared_from_the_cache() {
     let mut plane = mutated_plane(POLICIES, backend.addr, |document| {
         for route in document["routes"].as_array_mut().unwrap() {
             if route["resourceName"] == "cache-hits" {
-                route["policy"]["headers.request"] = json!({"set": {"X-Who": "${header.x-tenant}"}});
+                route["policy"]["headers.request"] =
+                    json!({"set": {"X-Who": "${header.x-tenant}"}});
             }
         }
     })
@@ -1863,7 +1868,11 @@ async fn a_caller_header_a_template_reads_is_never_shared_from_the_cache() {
         .collect();
     assert_eq!(
         seen,
-        [Some("acme".to_owned()), Some("globex".to_owned()), Some("acme".to_owned())]
+        [
+            Some("acme".to_owned()),
+            Some("globex".to_owned()),
+            Some("acme".to_owned())
+        ]
     );
 }
 

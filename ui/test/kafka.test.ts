@@ -335,6 +335,30 @@ describe("the playground's history, bounded and scoped (review 2026-12-11 §W13)
     response,
   });
 
+  test("keeps the result available when browser storage is blocked", () => {
+    expect(readHistory(null, "k")).toEqual([]);
+    expect(historyWriter(null, "k")(entry("one"))).toEqual([entry("one")]);
+    clearPlaygroundHistory(null);
+  });
+
+  test("ignores malformed history metadata without losing usable entries", () => {
+    const storage = store();
+    storage.setItem("k", JSON.stringify([null, { ...entry("a"), summary: {} }, { ...entry("b"), at: "bad" }, entry("ok")]));
+    expect(readHistory(storage, "k")).toEqual([entry("ok")]);
+  });
+
+  test("distinguishes empty reads, missing records and acknowledged writes in saved responses", () => {
+    const storage = store();
+    const record = { partition: 0, offset: 0, timestamp: null, key: null, value: "x", headers: [] };
+    const write = { ...entry("write", { record }), action: "produce", operation: "write" };
+    storage.setItem("k", JSON.stringify([
+      entry("empty"), entry("missing", {}), entry("bad", {items: [null]}), write,
+      { ...write, id: "missing-ack", response: { items: [] } },
+      { ...write, id: "invalid-ack", response: { record: { ...record, offset: -1 } } },
+    ]));
+    expect(readHistory(storage, "k").map(e => e.ok)).toEqual([true, null, null, true, null, null]);
+  });
+
   test("the key names the signed-in user, the application, the stage and the topic", () => {
     const key = historyKey("u1", "app-a", "test", "orders.v1");
     expect(historyKey("u2", "app-a", "test", "orders.v1")).not.toBe(key);
@@ -358,7 +382,7 @@ describe("the playground's history, bounded and scoped (review 2026-12-11 §W13)
   test("the whole history is capped in bytes too, and the oldest entries go first", () => {
     const storage = store();
     const key = historyKey("u1", "app-a", "test", "t");
-    const big = { items: [{ value: "y".repeat(12 * 1024) }] };
+    const big = { items: [{ partition: 0, offset: 0, timestamp: null, key: null, headers: [], value: "y".repeat(12 * 1024) }] };
     for (let i = 0; i < HISTORY_LIMIT; i++) appendHistory(storage, key, entry(String(i), big));
     const kept = readHistory(storage, key);
     expect(JSON.stringify(kept).length).toBeLessThanOrEqual(HISTORY_BYTES);
@@ -392,10 +416,10 @@ describe("the playground's history, bounded and scoped (review 2026-12-11 §W13)
     const text = source("portal", "kafka-playground.tsx");
     expect(text).toContain("historyKey(s.user.id, s.application, topic.environment, topic.name)");
     expect(text).toContain("current.current === storageKey");
-    expect(text).toContain("historyWriter(localStorage, storageKey)");
+    expect(text).toContain("historyWriter(browserStorage(), storageKey)");
     expect(source("portal", "Portal.tsx")).toContain("await signOut()");
     expect(source("App.tsx")).toContain("await signOut()");
-    expect(source("api.ts")).toContain("clearPlaygroundHistory(localStorage)");
+    expect(source("api.ts")).toContain("clearPlaygroundHistory(browserStorage())");
   });
 });
 

@@ -4,6 +4,8 @@ import { A2A_PROTOCOL_VERSION } from "../shared/a2a.ts";
 import type { TargetDef } from "../control-plane/src/config.ts";
 import { prunePlaygroundHistory } from "../control-plane/src/retention.ts";
 import { FIXTURE_ORIGIN } from "./fixtures.ts";
+import { dueChecks } from "../control-plane/src/checks.ts";
+import { validExpectations } from "../shared/checks.ts";
 import { makeCp, publishApi, type TestCp } from "./helpers.ts";
 
 /**
@@ -1260,4 +1262,43 @@ describe("the form the console draws", () => {
       "replica",
     ]);
   });
+});
+
+test("saved equality assertions must survive JSON storage without changing meaning", () => {
+  expect(validExpectations(JSON.parse('{"status":200,"equals":{"/sample":1e309}}'))).toBe(false);
+  expect(validExpectations({status:200, equals:{"/sample":null}})).toBe(true);
+});
+
+test("saved GET checks isolate the owner, run once per interval, and refuse writes and revoked access", async () => {
+  const w = await world();
+  const { clara, pavel, resourceId } = w.api;
+  const path = "/api/playground/checks";
+  const body = { ...call(w), collection: "Orders", name: "Echo", expected: { status: 200 }, schedule: "hourly" };
+  const save = (extra: object) => w.cp.call("POST", path, { cookie: clara, body: { ...body, ...extra } });
+  expect((await save({operationId:"addPet"})).status).toBe(400);
+  expect((await save({headers: []})).status).toBe(400);
+  expect((await save({pathParams:{unused:"42"}})).status).toBe(400);
+  expect((await save({operationId:"getPetById",pathParams:{petId:".."}})).status).toBe(400);
+  const sample = await save({operationId:"getPetById", pathParams:{petId:"sample-762"}, name:"Sample", schedule:"manual"});
+  expect(sample.status).toBe(201);
+  const example = await sample.json();
+  expect(example.pathParams).toEqual({petId:"sample-762"});
+  expect(JSON.stringify(w.cp.app.db.query("SELECT * FROM saved_check").all())).not.toContain("sample-762");
+  const checked = await w.cp.call("POST",path+"/"+example.id+"/run",{cookie:clara});
+  expect((await checked.json()).failures).toEqual([]);
+  const created = await save({});
+  expect(created.status).toBe(201);
+  const { id } = await created.json();
+  const run = (cookie: string) => w.cp.call("POST", path + "/" + id + "/run", { cookie });
+  expect((await run(pavel)).status).toBe(404);
+  expect((await (await run(clara)).json()).failures).toEqual([]);
+  const read = async (cookie: string) => (await (await w.cp.call("GET",path+"?resourceId="+resourceId,{ cookie })).json()).items;
+  expect(await read(pavel)).toEqual([]);
+  const now = Date.now()+3700000;
+  await Promise.all([dueChecks(w.cp.app,now),dueChecks(w.cp.app,now)]);
+  expect(w.cp.app.db.query("SELECT * FROM audit WHERE action='check.run'").all()).toHaveLength(3);
+  expect((await read(clara))[0].last.status).toBe(200);
+  w.cp.app.db.run("DELETE FROM membership WHERE user_id='clara'");
+  expect((await (await run(clara)).json()).failures).toHaveLength(1);
+  expect((await w.cp.call("DELETE",path+"/"+id,{cookie:clara})).status).toBe(200);
 });

@@ -9,7 +9,25 @@ control plane, so it is the same on every device the reader uses.
 
 ## Requirements
 
+### Requirement: Announce migrations to the affected applications
+
+The publisher's migration announcement SHALL enqueue one email per active consumer application in the chosen environment.
+
+#### Scenario: A publisher repeats the same announcement
+
+- WHEN the latest successor and date are submitted again
+- THEN the platform SHALL reuse the notice without duplicating mail
+
+#### Scenario: An application receives a migration or calendar message
+
+- WHEN the reader opens the bell or Mail
+- THEN the title SHALL show the original message subject without the internal delivery key
+- AND the feed SHALL retain the stage and link a current migration to the recipient application's dashboard
+- AND a superseded migration SHALL remain readable without offering the obsolete link
+
 ### Requirement: Show a subject without a placeholder body
+
+The platform SHALL show a subject without a placeholder body.
 
 #### Scenario: The reader opens it
 
@@ -18,6 +36,8 @@ control plane, so it is the same on every device the reader uses.
 - THEN the subject and delivery information SHALL remain visible with no substitute body text.
 
 ### Requirement: The feed is the email outbox, not a second list
+
+The platform SHALL read the notification feed from the email outbox.
 
 #### Scenario: The feed is built
 
@@ -36,6 +56,8 @@ control plane, so it is the same on every device the reader uses.
 - AND the feed SHALL therefore never silently drop something that was sent
 
 ### Requirement: Name what happened in the reader's terms
+
+The platform SHALL name what happened in the reader's terms.
 
 #### Scenario: A known kind renders
 
@@ -65,6 +87,8 @@ control plane, so it is the same on every device the reader uses.
 - AND a notification with nothing to do but know SHALL carry no link rather than a link to nowhere
 
 ### Requirement: Read state is kept per reader on the control plane
+
+The control plane SHALL persist read state per reader.
 
 Read state is one person's fact, so it is keyed by that person. It is kept on the control plane in
 `mail_read_state` (schema-024), one row per reader and outbox event, so a message read on one device
@@ -132,6 +156,8 @@ means unread, and nothing moves a marker between states.
 
 ### Requirement: The bell counts unread, and answers a different question from the activity count
 
+The platform SHALL count unread notifications independently of activity.
+
 #### Scenario: The topbar renders
 
 - GIVEN unread notifications and operations in flight
@@ -175,6 +201,8 @@ means unread, and nothing moves a marker between states.
 
 ### Requirement: The bell and the mailbox are announced to assistive technology
 
+The portal SHALL expose unread and expanded states to assistive technology.
+
 The unread state and the disclosure are conveyed in the markup, not only by colour or by a CSS
 class.
 
@@ -201,6 +229,8 @@ class.
 
 ### Requirement: Mail is a screen in its own right
 
+The platform SHALL give mail a dedicated screen.
+
 #### Scenario: The Mail section is opened
 
 - GIVEN the sidebar's untitled first group, beside Dashboard and Activity
@@ -224,9 +254,9 @@ class.
 
 - GIVEN the Mail section, while the topbar's chip says the external systems are simulated
 - WHEN its hint renders
-- THEN the hint SHALL say what *Sent* means — handed to the mail transport — and SHALL NOT say
-  again that delivery is simulated, nor SHALL the bell's footer; the chip says it once
-  (ui-review D5)
+- THEN the hint SHALL wait for a successful feed read
+- AND it SHALL name the simulated transport when the feed reports it and explain that *Sent* means handed to that transport
+- AND the bell footer SHALL avoid repeating the standing disclosure
 - AND it SHALL NOT say that no email was sent while a message is marked *Sent*
 
 #### Scenario: The feed has not answered yet
@@ -239,6 +269,8 @@ class.
 
 ### Requirement: Scope the feed to what the caller may read
 
+The platform SHALL scope the feed to what the caller may read.
+
 #### Scenario: The feed is requested
 
 - GIVEN a signed-in user
@@ -247,6 +279,8 @@ class.
 - AND naming an application they may not read SHALL be refused
 
 ### Requirement: Say the transport is simulated, and that the events are not
+
+The platform SHALL say the transport is simulated, and that the events are not.
 
 #### Scenario: An item renders
 

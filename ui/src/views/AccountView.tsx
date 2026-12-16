@@ -17,9 +17,10 @@ import { Panel, EmptyState, Link, Notice, Skeleton, Term, TextField, useAction, 
  * provider's (ui-review, Your account).
  */
 export function sessionsHint(provider: string): string {
+  if (provider === "dev") return "Revoke any session you do not recognise. Development sign-in allows anyone with access to sign in again.";
   return provider === "local"
-    ? "One row per browser. Revoke any you do not recognise, then change your password."
-    : "One row per browser. Revoke any you do not recognise, then change your password where you sign in.";
+    ? "Revoke any session you do not recognise, then change your password."
+    : "Revoke any session you do not recognise, then change your password where you sign in.";
 }
 
 export function AccountView({ me, reload }: { me: Me; reload: () => void }) {

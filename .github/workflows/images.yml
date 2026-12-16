@@ -1,13 +1,4 @@
-# The images are built and pushed separately because the two planes are separate programs that share
-# one document and nothing else. A gateway image that carried the control plane's SQLite code and
-# its SPA would be a gateway whose attack surface included both.
-#
-# The smoke test below is what makes this workflow worth having. Building an image nobody has
-# started proves that the COPY lines are spelled right and nothing else.
-#
-# Publication is NOT gated on the lifecycle suite (scripts/lifecycle.sh), which is the only check that
-# runs the two images together. Each image is pushed when its own smoke test passes; a release is gated
-# by hand, as README.md "Continuous integration" describes (review 2026-12-11 §R4).
+# Push candidates once. Qualify by digest and only then attach the public release tags.
 name: images
 
 on:
@@ -25,6 +16,9 @@ env:
   BUN_VERSION: "1.4.5"
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -60,38 +54,20 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Resolve the lowercase image repository
+        id: repository
+        run: echo "image=$REGISTRY/${GITHUB_REPOSITORY,,}/${{ matrix.plane }}" >> "$GITHUB_OUTPUT"
+
       - name: Tags and labels
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.plane }}
+          images: ${{ steps.repository.outputs.image }}
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,format=short
-
-      # Built for this runner's architecture first and loaded locally, so the smoke test runs
-      # against the image that is about to be published rather than against a rebuild of it.
-      - name: Build for the smoke test
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ${{ matrix.dockerfile }}
-          load: true
-          tags: apim-${{ matrix.plane }}:smoke
-          cache-from: type=gha,scope=${{ matrix.plane }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.plane }}
-
-      - name: Smoke-test the control plane
-        if: matrix.plane == 'control-plane'
-        run: bash .github/scripts/smoke-control-plane.sh apim-control-plane:smoke
-
-      - name: Smoke-test the gateway
-        if: matrix.plane == 'data-plane-rust'
-        env:
-          SMOKE_IMAGE: apim-${{ matrix.plane }}:smoke
-        run: bash .github/scripts/smoke-gateway.sh "$SMOKE_IMAGE"
 
       - name: Build and push
         id: push
@@ -101,7 +77,7 @@ jobs:
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ steps.repository.outputs.image }}:candidate-${{ github.run_id }}-${{ github.run_attempt }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: mode=max
           sbom: true
@@ -111,6 +87,73 @@ jobs:
       - name: Attest
         uses: actions/attest-build-provenance@v2
         with:
-          subject-name: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.plane }}
+          subject-name: ${{ steps.repository.outputs.image }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+
+      - name: Record the exact candidate and requested tags
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          echo "$DIGEST" > digest
+          printf '%s\n' "$TAGS" > tags
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.plane }}
+          path: |
+            digest
+            tags
+
+  qualify:
+    needs: [checks, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*-plane*"
+          path: candidates
+      - name: Smoke and lifecycle checks against candidate payloads
+        run: |
+          set -euo pipefail
+          for plane in control-plane data-plane-rust; do
+            digest=$(cat "candidates/$plane/digest")
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            ref="$REGISTRY/${GITHUB_REPOSITORY,,}/$plane@$digest"
+            docker pull "$ref"
+            if [[ "$plane" == control-plane ]]; then
+              cp_ref="$ref"
+              bash .github/scripts/smoke-control-plane.sh "$ref"
+            else
+              gateway_ref="$ref"
+              bash .github/scripts/smoke-gateway.sh "$ref"
+            fi
+          done
+          docker build --build-arg CONTROL="$cp_ref" --build-arg GATEWAY="$gateway_ref" \
+            -f docker/qualification.Dockerfile -t apim-qualification .
+          docker run --rm apim-qualification
+      - name: Promote the two tested manifests without rebuilding
+        run: |
+          set -euo pipefail
+          for plane in control-plane data-plane-rust; do
+            digest=$(cat "candidates/$plane/digest")
+            image="$REGISTRY/${GITHUB_REPOSITORY,,}/$plane"
+            args=()
+            while read -r tag; do
+              [[ "$tag" == "$image:"* ]]
+              args+=(-t "$tag")
+            done < "candidates/$plane/tags"
+            docker buildx imagetools create "${args[@]}" "$image@$digest"
+            echo "$image@$digest" >> "$GITHUB_STEP_SUMMARY"
+          done

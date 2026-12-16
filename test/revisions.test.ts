@@ -496,6 +496,30 @@ describe("correcting an unfrozen revision", () => {
     return { alice, resourceId: resource.id as string, revisionId: created.id as string, digest: created.versionDigest as string };
   }
 
+  test("a failed audit rolls back both the definition and the search projection", async () => {
+    const { alice, resourceId, revisionId, digest } = await draft();
+    const db = cp.app.db;
+    const state = () => [
+      db.query("SELECT id, version_digest, model, original FROM revision WHERE resource_id=?").all(resourceId),
+      db.query("SELECT rowid, * FROM resource_fts WHERE resource_id=?").all(resourceId),
+      db.query("SELECT digest FROM artifact ORDER BY digest").all(),
+    ];
+    const before = state();
+    db.exec(`CREATE TRIGGER reject_revision BEFORE INSERT ON audit
+      WHEN NEW.action IN ('revision.correct','revision.create') BEGIN SELECT RAISE(ABORT,'audit failure'); END`);
+    const correct = () => cp.call("PUT", "/api/revisions/" + revisionId + "/spec", {
+      cookie: alice, headers: { "if-match": digest }, body: { spec: SPEC_V2 },
+    });
+    expect((await correct()).status).toBe(500);
+    expect(state()).toEqual(before);
+    expect((await cp.call("POST", "/api/resources/" + resourceId + "/revisions", {
+      cookie: alice, body: { spec: SPEC_V2 },
+    })).status).toBe(500);
+    expect(state()).toEqual(before);
+    db.exec("DROP TRIGGER reject_revision");
+    expect((await correct()).status).toBe(200);
+  });
+
   test("replaces the definition in place, keeping the rev number", async () => {
     const { alice, resourceId, revisionId, digest } = await draft();
     const response = await cp.call("PUT", `/api/revisions/${revisionId}/spec`, {

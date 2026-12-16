@@ -513,11 +513,7 @@ export interface Match {
   params: Record<string, string>;
   /** The application the address named, when it named one the reader is allowed to open. */
   applicationId: string | null;
-  /**
-   * The first segment after the application, or `dashboard` for none. What the sidebar highlights:
-   * the workspace for an API opens under APIs, and the same workspace reached from the catalog
-   * opens under Catalog, because that is where the reader came from.
-   */
+  /** Canonical sidebar section, including for aliases. Unmatched addresses have none. */
   section: string;
 }
 
@@ -531,7 +527,7 @@ function literalScore(segments: string[]): number {
 }
 
 function split(path: string): string[] {
-  return path.split("?")[0]!.split("/").filter(Boolean);
+  return path.split(/[?#]/, 1)[0]!.split("/").filter(Boolean);
 }
 
 /**
@@ -556,20 +552,45 @@ export function matchRoute(path: string, applications: ReadonlyArray<{ id: strin
     for (let i = 0; i < pattern.length; i++) {
       const expected = pattern[i]!;
       const actual = rest[i]!;
-      if (expected.startsWith(":")) params[expected.slice(1)] = decodeURIComponent(actual);
-      else if (expected !== actual) {
+      if (expected.startsWith(":")) {
+        try {
+          params[expected.slice(1)] = decodeURIComponent(actual);
+        } catch {
+          // A truncated percent escape is a broken bookmark. Keep the recovery screen usable.
+          ok = false;
+          break;
+        }
+      } else if (expected !== actual) {
         ok = false;
         break;
       }
     }
     if (ok) {
       const section = route.id === "publish"
-        ? resourceSection(new URLSearchParams(path.split("?")[1]).get("kind"))
-        : rest[0] ?? "dashboard";
+        ? resourceSection(new URLSearchParams(path.split("#")[0]!.split("?")[1]).get("kind"))
+        : route.nav ? split(route.patterns[0]!)[0]! : rest[0] ?? "dashboard";
       return { route, params, applicationId: named?.id ?? null, section };
     }
   }
-  return { route: NOT_FOUND, params: {}, applicationId: named?.id ?? null, section: rest[0] ?? "dashboard" };
+  return { route: NOT_FOUND, params: {}, applicationId: named?.id ?? null, section: "" };
+}
+
+/** The platform publishes a shared API but has no entry in the application picker. */
+export function canOpenApplication(
+  session: { applications: readonly { id: string }[]; user: { isAdmin: boolean; applications: readonly string[] } },
+  id: string,
+): boolean {
+  return session.applications.some((app) => app.id === id) &&
+    (session.user.isAdmin || session.user.applications.includes(id));
+}
+
+/** An explicit attention link takes precedence over the current stage, only on scoped pages. */
+export function addressEnvironment(
+  path: string, route: RouteDef, chain: readonly string[], kafkaChain: readonly string[],
+): string | null {
+  if (!route.environmentScoped) return null;
+  const asked = new URLSearchParams(path.split("#")[0]!.split("?")[1]).get("environment");
+  return asked && (onKafkaStages(route) ? kafkaChain : chain).includes(asked) ? asked : null;
 }
 
 /** The canonical address of a screen — the first pattern, which is the one the sidebar writes. */
@@ -620,10 +641,11 @@ export function publisherSubscriptionAddress(application: string, subscription: 
 
 /** The workspace address of one resource, under its kind's listing and, given one, its owner. */
 export function resourceAddress(
-  resource: { id: string; kind?: string | null },
+  resource: { id: string; kind?: string | null; kafkaTopic?: string | null },
   applicationId?: string | null,
 ): string {
-  const path = `/${resourceSection(resource.kind)}/${encodeURIComponent(resource.id)}`;
+  const section = resource.kafkaTopic ? "kafka-proxy" : resourceSection(resource.kind);
+  const path = `/${section}/${encodeURIComponent(resource.id)}`;
   return applicationId ? `/${applicationId}${path}` : path;
 }
 
@@ -639,7 +661,7 @@ export function workspaceAddress(path: string, id: string, kind: string): string
   // `/<section>/<id>…` or `/<application>/<section>/<id>…`: the leading "" is parts[0].
   for (const at of [1, 2]) {
     const section = parts[at];
-    if ((section === "apis" || section === "mcp" || section === "a2a") && decodeURIComponent(parts[at + 1] ?? "") === id) {
+    if ((section === "apis" || section === "mcp" || section === "a2a" || section === "kafka-proxy") && decodeURIComponent(parts[at + 1] ?? "") === id) {
       if (section === want) return null;
       parts[at] = want;
       return parts.join("/");

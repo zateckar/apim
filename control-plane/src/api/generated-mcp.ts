@@ -1,3 +1,4 @@
+import { readSource, type StoredText } from "../revision-source.ts";
 /**
  * An MCP server generated from a REST API (mcp-from-rest).
  *
@@ -41,7 +42,7 @@ function restSource(ctx: Ctx, rest: ResourceRow): RestSource {
     );
   }
   const row = ctx.app.db
-    .query<{ id: string; rev: number; model: string; index_json: string | null; pruned_at: string | null }, [string]>(
+    .query<{ id: string; rev: number; model: StoredText; index_json: StoredText | null; pruned_at: string | null }, [string]>(
       "SELECT id, rev, model, index_json, pruned_at FROM revision WHERE resource_id = ? ORDER BY rev DESC LIMIT 1",
     )
     .get(rest.id);
@@ -55,10 +56,10 @@ function restSource(ctx: Ctx, rest: ResourceRow): RestSource {
     );
   }
   const schemaStates: Record<string, string> = {};
-  for (const operation of (row.index_json ? JSON.parse(row.index_json) : []) as ConfigOperation[]) {
+  for (const operation of (row.index_json ? JSON.parse(readSource(row.index_json)) : []) as ConfigOperation[]) {
     schemaStates[operation.id] = operation.schemaState;
   }
-  return { id: row.id, rev: row.rev, model: JSON.parse(row.model) as ApiModel, schemaStates };
+  return { id: row.id, rev: row.rev, model: JSON.parse(readSource(row.model)) as ApiModel, schemaStates };
 }
 
 /**

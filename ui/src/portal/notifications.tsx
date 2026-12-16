@@ -1,3 +1,4 @@
+import { readLocal, removeLocal } from "../lib/storage";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { api } from "../api";
 import { describe as errorText, EmptyState, Link, Notice, Panel, Skeleton, StatusChip, envLabel, go, useAsync } from "../components";
@@ -62,7 +63,7 @@ let migration: Promise<void> | null = null;
  */
 function migrateLegacyRead(): Promise<void> {
   migration ??= (async () => {
-    const raw = localStorage.getItem(LEGACY_READ_KEY);
+    const raw = readLocal(LEGACY_READ_KEY);
     if (raw === null) return;
     let parsed: unknown = [];
     try {
@@ -76,7 +77,7 @@ function migrateLegacyRead(): Promise<void> {
           .slice(-LEGACY_LIMIT)
       : [];
     if (ids.length > 0) await api.post("/api/notifications/read", { ids });
-    localStorage.removeItem(LEGACY_READ_KEY);
+    removeLocal(LEGACY_READ_KEY);
   })().catch((err) => {
     migration = null;
     throw err;
@@ -326,8 +327,9 @@ export function Mailbox({ session: s, tick }: { session: Session; tick: number }
       className="mailbox-page"
       // The count, not "Mail for <application>": the picker and the page head already name both.
       title={feed.data ? `${unread} unread` : "Messages"}
-      // "Simulated" is the topbar's to say (ui-review D5); what "Sent" means is this screen's.
-      hint="'Sent' means handed to the mail transport."
+      hint={!feed.data ? undefined : feed.data.transport === "simulated"
+        ? "Sent means handed to the simulated mail transport."
+        : "Sent means handed to the mail transport."}
       actions={
         <button
           className="btn sm"

@@ -314,6 +314,29 @@ export function certificatesFor<T extends { subject: string; applicationId: stri
 
 // ------------------------------------------------------------------------------ request history
 
+export interface KafkaRecord {
+  partition: number;
+  offset: number;
+  key: string | null;
+  headers: Array<{ key: string; value: string }>;
+  value: string;
+  /** base64 when the bytes are not UTF-8 — an Avro or Protobuf value with its schema-id frame. */
+  valueEncoding?: "utf8" | "base64";
+  /** The value is longer than the preview the control plane returns. */
+  valueTruncated?: boolean;
+  timestamp: string | null;
+}
+
+export function validKafkaRecord(value: unknown): value is KafkaRecord {
+  const r = value as Partial<KafkaRecord> | null;
+  return !!r && Number.isInteger(r.partition) && r.partition! >= 0 && Number.isInteger(r.offset) && r.offset! >= 0 &&
+    (r.key === null || typeof r.key === "string") && typeof r.value === "string" &&
+    (r.timestamp === null || (typeof r.timestamp === "string" && Number.isFinite(Date.parse(r.timestamp)))) &&
+    (r.valueEncoding === undefined || r.valueEncoding === "utf8" || r.valueEncoding === "base64") &&
+    (r.valueTruncated === undefined || typeof r.valueTruncated === "boolean") &&
+    Array.isArray(r.headers) && r.headers.every(h => typeof h?.key === "string" && typeof h.value === "string");
+}
+
 /**
  * One playground request, as the history keeps it. What was asked and what came back — never a
  * credential: an mTLS test names its certificate by name, and an OAuth one sends nothing secret.
@@ -327,11 +350,27 @@ export interface HistoryEntry {
   principal: string | null;
   operation: string;
   request: Record<string, unknown>;
-  ok: boolean;
+  /** null means the server replied without a usable result. A write may still have reached Kafka. */
+  ok: boolean | null;
   summary: string;
   response: unknown;
   /** The response was too large to keep: the entry says what was asked and what came of it (review 2026-12-11 §W13). */
   omitted?: boolean;
+}
+
+export function kafkaRecords(action: HistoryEntry["action"], response: unknown): KafkaRecord[] | null {
+  const body = response as { record?: unknown; items?: unknown } | null;
+  const records = action === "produce" ? [body?.record] : body?.items;
+  return Array.isArray(records) && records.every(validKafkaRecord) ? records : null;
+}
+
+export function incompleteResult(action: HistoryEntry["action"]) {
+  return {
+    ok: null,
+    summary: action === "produce"
+      ? "No valid acknowledgement. Check the topic before sending another write."
+      : "This response is incomplete. Its records cannot be displayed.",
+  };
 }
 
 export const HISTORY_LIMIT = 25;
@@ -354,7 +393,8 @@ export function historyKey(user: string, application: string, environment: strin
  * Capture the browser's history generation before sending. Sign-out removes the marker along
  * with the entries, so a late reply (also in another tab) cannot recreate a cleared history.
  */
-export function historyWriter(storage: Pick<Storage, "getItem" | "setItem">, key: string) {
+export function historyWriter(storage: Pick<Storage, "getItem" | "setItem"> | null, key: string) {
+  if (!storage) return (entry: HistoryEntry) => [fitEntry(entry)];
   const marker = HISTORY_PREFIX + "generation";
   try {
     let generation = storage.getItem(marker);
@@ -376,7 +416,8 @@ export function historyWriter(storage: Pick<Storage, "getItem" | "setItem">, key
 }
 
 /** Every playground history in this browser goes on sign-out (review 2026-12-11 §W13). */
-export function clearPlaygroundHistory(storage: Pick<Storage, "key" | "length" | "removeItem">): void {
+export function clearPlaygroundHistory(storage: Pick<Storage, "key" | "length" | "removeItem"> | null): void {
+  if (!storage) return;
   try {
     for (let i = storage.length - 1; i >= 0; i--) {
       const key = storage.key(i);
@@ -403,10 +444,24 @@ export function fitEntry(entry: HistoryEntry): HistoryEntry {
   return { ...omitted, request: {} };
 }
 
-export function readHistory(storage: Pick<Storage, "getItem">, key: string): HistoryEntry[] {
+export function readHistory(storage: Pick<Storage, "getItem"> | null, key: string): HistoryEntry[] {
+  if (!storage) return [];
   try {
     const parsed = JSON.parse(storage.getItem(key) ?? "[]");
-    return Array.isArray(parsed) ? parsed.slice(0, HISTORY_LIMIT) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((row): row is HistoryEntry =>
+      typeof row?.id === "string" && typeof row.at === "string" && Number.isFinite(Date.parse(row.at)) &&
+      typeof row.topic === "string" && typeof row.environment === "string" &&
+      (row.action === "consume" || row.action === "produce") && typeof row.operation === "string" &&
+      (row.principal === null || typeof row.principal === "string") &&
+      (typeof row.ok === "boolean" || row.ok === null) && typeof row.summary === "string" &&
+      (row.omitted === undefined || typeof row.omitted === "boolean") &&
+      !!row.request && typeof row.request === "object" && !Array.isArray(row.request)
+    ).slice(0, HISTORY_LIMIT).map(row =>
+      row.ok && !row.omitted && !kafkaRecords(row.action, row.response)
+        ? { ...row, ...incompleteResult(row.action) }
+        : row
+    );
   } catch {
     return [];
   }

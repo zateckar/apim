@@ -121,6 +121,8 @@ pub fn verify(text: &str) -> Result<String, String> {
 #[derive(Deserialize)]
 struct Keyed<'a> {
     order: Vec<String>,
+    #[serde(default, rename = "reuseOrder")]
+    reuse_order: bool,
     #[serde(borrow)]
     upsert: Vec<&'a RawValue>,
 }
@@ -199,12 +201,20 @@ pub fn apply(base: &str, base_digest: &str, delta: &RawValue) -> Result<String, 
     }
 
     for ((member, _), keyed) in KEYED.iter().zip([&delta.routes, &delta.subscriptions]) {
+        if keyed.reuse_order && !keyed.order.is_empty() {
+            return Err("ambiguous delta order".into());
+        }
+        let mut held_order = Vec::new();
         let mut known: HashMap<String, &RawValue> = HashMap::new();
         if let Some(raw) = keyed_base.get(member) {
             let elements: Vec<&RawValue> = serde_json::from_str(raw.get())
                 .map_err(|_| format!("held {member} is not an array"))?;
             for element in elements {
-                known.insert(element_key(member, element)?, element);
+                let key = element_key(member, element)?;
+                if keyed.reuse_order {
+                    held_order.push(key.clone());
+                }
+                known.insert(key, element);
             }
         }
         for element in &keyed.upsert {
@@ -212,7 +222,12 @@ pub fn apply(base: &str, base_digest: &str, delta: &RawValue) -> Result<String, 
         }
         let mut seen = HashSet::new();
         let mut text = String::from("[");
-        for (index, key) in keyed.order.iter().enumerate() {
+        let order = if keyed.reuse_order {
+            &held_order
+        } else {
+            &keyed.order
+        };
+        for (index, key) in order.iter().enumerate() {
             if !seen.insert(key.as_str()) {
                 return Err(format!("it lists {member} {key} twice"));
             }

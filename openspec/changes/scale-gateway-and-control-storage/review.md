@@ -1,0 +1,12 @@
+# Critical review before implementation
+
+The following revisions bind the implementation and supersede any broader interpretation of the design.
+
+1. Requiring all configured targets would make unused standby gateways permanent blockers. Derive required IDs from placements and durable removal markers. Keep the existing never-seen and abandonment tests. Only clear retirement evidence after successful convergence or explicit target decommissioning.
+2. An in-memory sequence cache loses acknowledged deltas across restart. Journal each accepted sequence and payload atomically before ACK, retire the payload with its applied counters and persist the high-water mark. Bound each report, include expiry grace and explicitly mark incomplete aggregate responses. A quota failure must not turn into a false acknowledgement.
+3. Scoping all dependencies by environment would let global policies, product membership or ownership changes go stale. Default to invalidating globally. Only specialize proven local writes, including both OLD and NEW, and compare against a complete build.
+4. A document digest excludes generation time. Pin the exact transmitted bytes by independent hash. Recheck the target on every fetch, tolerate lost chunks and refuse mixed generations. Segment only negotiated full responses, bound both aggregate bytes and cache files, and preserve legacy delta resync. Admission of revocations must not rely on an oversized historical base.
+5. Cross-file transactions under WAL cannot give atomic audit commits. Keep audit in the core file. Permit independent immutable export without deleting evidence. Stream old metrics by restartable idempotent batches. No main-DB write may require the metric disk. Protect core files against path aliasing. Signal degraded evidence even when zero rows survive a cap.
+6. Compress only the original source with a tagged, reversible encoding when it saves space. Keep the normalized model and operation index usable by existing readers. Verify byte fidelity and retain migration compatibility.
+7. Prevent a failed replica or partial drill from expiring a prior copy. Rotate only scheduler-owned completed files. Keep recovery inspection offline, explicitly list external side effects requiring reconciliation, and test the difference between database recovery and end-to-end availability.
+8. The first strict validation found scenario-only requirements. Added explicit normative text. Verify the owning specifications, migration inventory, generated protocol and formal models again after coding.

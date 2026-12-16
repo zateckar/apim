@@ -7,7 +7,7 @@ import {
   type SyntheticsMonitor,
   type SyntheticsSnapshot,
 } from "../api";
-import { EmptyState, envLabel, Link, Notice, Panel, Skeleton, StatusChip, useAsync } from "../components";
+import { EmptyState, envLabel, Link, Notice, Panel, Skeleton, StatusChip, useAsync, usePageTitle } from "../components";
 import { PAUSED_CHIP } from "../lib/status";
 import { Address, EditGatewayButton, PauseControl, Replicas } from "./GatewayParts";
 import { formatValue, fromLayer } from "./GatewaySettingsView";
@@ -41,6 +41,7 @@ export function GatewayDetailView({ environment, gateway }: { environment: strin
   // as a second opinion about the same gateway.
   const uptime = useAsync(() => api.get<SyntheticsSnapshot>("/api/health/synthetics?range=24h"), []);
   const row = gateways.data ? gatewayNamed(gateways.data.items, environment, gateway) : null;
+  usePageTitle(row ? `${gateway} · ${envLabel(environment)}` : null);
   const monitor = uptimeMonitorOf(uptime.data, environment, gateway);
 
   return (

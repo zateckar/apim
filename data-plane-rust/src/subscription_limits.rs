@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Mutex};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-const QUOTA_CAP: usize = 2_000;
+const QUOTA_CAP: usize = 200_000;
+const REPORT_BATCH: usize = 1000;
 
 /// A subscriber limit's refusal: the status, the sentence written as `detail`, and the fields added
 /// to the body (`limit`, `periodSec`, `resetSec`, `scope`), which the caller puts beside the five.
@@ -95,7 +96,6 @@ struct QuotaKey {
 
 #[derive(Default)]
 struct QuotaWindow {
-    visited: i64,
     local: u64,
     fleet: u64,
 }
@@ -113,6 +113,7 @@ pub struct WireQuota {
 
 #[derive(Default)]
 pub struct Counters {
+    pub incomplete: std::sync::atomic::AtomicBool,
     rate: Mutex<HashMap<Key, RateWindow>>,
     quota: Mutex<HashMap<QuotaKey, QuotaWindow>>,
 }
@@ -209,6 +210,12 @@ impl Counters {
             }
         }
         if let Some(quota) = &limits.quota {
+            if self.incomplete.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(Refusal::plain(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Fleet quota information is incomplete",
+                ));
+            }
             let period = quota.period_sec as i64;
             let start = now.div_euclid(period) * period;
             let mut windows = self.quota.lock().unwrap();
@@ -226,7 +233,6 @@ impl Counters {
                     "Subscriber quota state is at capacity",
                 ));
             };
-            counter.visited = now;
             let allowed = counter.fleet.saturating_add(counter.local) < quota.calls;
             counter.local += u64::from(allowed);
             let remaining = quota
@@ -297,20 +303,29 @@ impl Counters {
             .collect()
     }
 
-    pub fn apply_aggregates(&self, reported: Vec<WireQuota>) {
+    pub fn apply_aggregates(&self, reported: Vec<WireQuota>) -> bool {
+        let complete = reported.len() <= QUOTA_CAP;
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        let mut windows = self.quota.lock().unwrap();
+        // Parse away from the admission lock. A malformed entry can never certify a
+        // reusable snapshot, even if every other entry fits.
+        let mut parsed = Vec::with_capacity(reported.len().min(QUOTA_CAP));
         for wire in reported.into_iter().take(QUOTA_CAP) {
-            if !(60..=366 * 86_400).contains(&wire.period_sec) {
-                continue;
+            if !(60..=366 * 86_400).contains(&wire.period_sec)
+                || wire.subscription_id.is_empty()
+                || wire.scope_id.is_empty()
+            {
+                return false;
             }
             let Ok(start) = OffsetDateTime::parse(&wire.window_start, &Rfc3339) else {
-                continue;
+                return false;
             };
+            if start.nanosecond() != 0 || start.unix_timestamp().rem_euclid(wire.period_sec) != 0 {
+                return false;
+            }
             let start = start.unix_timestamp();
             // A window that starts after this gateway's clock is kept: the control plane's clock may be
             // ahead at a window boundary, and the count is stored at once.
-            if start.rem_euclid(wire.period_sec) != 0 || start + wire.period_sec + 60 < now {
+            if start + wire.period_sec <= now || wire.count == 0 {
                 continue;
             }
             let key = Key {
@@ -318,25 +333,27 @@ impl Counters {
                 scope: wire.scope_kind,
                 id: wire.scope_id,
             };
-            let Some(counter) = quota_window(
-                &mut windows,
+            parsed.push((
                 QuotaKey {
                     key,
                     start,
                     period: wire.period_sec,
                 },
-                now,
-            ) else {
-                continue;
+                wire.count,
+            ));
+        }
+        let mut windows = self.quota.lock().unwrap();
+        for (key, count) in parsed {
+            let Some(counter) = quota_window(&mut windows, key, now) else {
+                // No safe eviction. Avoid repeating a full scan for every remaining key.
+                return false;
             };
-            if counter.visited == 0 {
-                counter.visited = now;
-            }
             // Never lowered within the window (review 2026-12-11 §Q2). The fleet count only grows while
             // its window is open, so a lower figure is a stale or mis-summed reply, and taking it would
             // hand back admissions this window has already spent. `RustQuota.lean`, `aggregate_never_lowers`.
-            counter.fleet = counter.fleet.max(wire.count);
+            counter.fleet = counter.fleet.max(count);
         }
+        complete
     }
 }
 
@@ -353,6 +370,7 @@ impl Counters {
 /// in the next report, under the next sequence, so a retransmission never grows.
 #[derive(Default)]
 pub struct QuotaReports {
+    backlog: std::collections::VecDeque<WireQuota>,
     sequence: u64,
     unacknowledged: Option<(u64, Vec<WireQuota>)>,
 }
@@ -362,7 +380,22 @@ impl QuotaReports {
     /// counters hold. `None` when there is nothing to report.
     pub fn outgoing(&mut self, counters: &Counters) -> Option<(u64, &[WireQuota])> {
         if self.unacknowledged.is_none() {
-            let deltas = counters.take_deltas();
+            // Drain the previous collection first. Iterating the same hot prefix each time
+            // would starve less busy subscriptions behind the first batch.
+            if self.backlog.is_empty() {
+                self.backlog = counters.take_deltas().into();
+            }
+            let mut deltas = Vec::new();
+            let mut bytes = 0;
+            while let Some(next) = self.backlog.front() {
+                let size = serde_json::to_vec(next).expect("quota sample").len() + 1;
+                if !deltas.is_empty() && (bytes + size > 256 * 1024 || deltas.len() == REPORT_BATCH)
+                {
+                    break;
+                }
+                bytes += size;
+                deltas.push(self.backlog.pop_front().unwrap());
+            }
             if deltas.is_empty() {
                 return None;
             }
@@ -386,21 +419,21 @@ impl QuotaReports {
 
 // Returns None when the store is full of windows that must not be reset, and the caller denies
 // the new key. A window is evictable only when it holds no unreported admissions and either has no
-// fleet count or has expired, so eviction never resets a live quota. Expired windows go first.
+// fleet count or has expired, so eviction never resets a live quota. At rollover
+// reclaim all safe slots in one pass. The usual 60s housekeeping grace must
+// not block a complete replacement set of live counters.
 fn quota_window(
     windows: &mut HashMap<QuotaKey, QuotaWindow>,
     key: QuotaKey,
     now: i64,
 ) -> Option<&mut QuotaWindow> {
     if windows.len() >= QUOTA_CAP && !windows.contains_key(&key) {
-        let oldest = windows
-            .iter()
-            .filter(|(key, value)| {
-                value.local == 0 && (value.fleet == 0 || key.start + key.period + 60 < now)
-            })
-            .min_by_key(|(key, value)| (key.start + key.period + 60 >= now, value.visited))
-            .map(|(key, _)| key.clone())?;
-        windows.remove(&oldest);
+        windows.retain(|key, value| {
+            value.local > 0 || (value.fleet > 0 && key.start + key.period > now)
+        });
+        if windows.len() >= QUOTA_CAP {
+            return None;
+        }
     }
     Some(windows.entry(key).or_default())
 }
@@ -482,6 +515,51 @@ mod tests {
             application_name: None,
             product_name: None,
         }
+    }
+
+    #[test]
+    fn report_backlog_drains_once_and_incomplete_totals_fail_closed() {
+        let rule = sample_rule();
+        let counters = Counters::default();
+        let mut reports = QuotaReports::default();
+        for i in 0..2500 {
+            let mut subscriber = sample_subscriber();
+            subscriber.id = i.to_string();
+            counters
+                .check(&rule, &subscriber, "route", None, &mut HeaderMap::new())
+                .unwrap();
+        }
+        let mut seen = std::collections::HashSet::new();
+        while let Some((seq, batch)) = reports.outgoing(&counters) {
+            assert!(batch.len() <= REPORT_BATCH);
+            let copy = serde_json::to_vec(batch).unwrap();
+            assert!(copy.len() <= 256 * 1024 + 1);
+            for sample in batch {
+                assert!(seen.insert(sample.subscription_id.clone()));
+            }
+            assert_eq!(
+                copy,
+                serde_json::to_vec(reports.outgoing(&counters).unwrap().1).unwrap()
+            );
+            reports.acknowledge(seq, Some(seq));
+        }
+        assert_eq!(seen.len(), 2500);
+        counters
+            .incomplete
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            counters
+                .check(
+                    &rule,
+                    &sample_subscriber(),
+                    "route",
+                    None,
+                    &mut HeaderMap::new()
+                )
+                .unwrap_err()
+                .status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     #[test]
@@ -571,7 +649,19 @@ mod tests {
                 .unwrap(),
             count,
         };
-        counters.apply_aggregates(vec![window(2)]);
+        for bad in [
+            "invalid",
+            "2026-01-01T00:00:01.000Z",
+            "1970-01-01T00:00:00.001Z",
+        ] {
+            let mut invalid = window(1);
+            invalid.window_start = bad.into();
+            assert!(!counters.apply_aggregates(vec![window(3), invalid]));
+        }
+        let mut invalid = window(1);
+        invalid.period_sec = 0;
+        assert!(!counters.apply_aggregates(vec![invalid]));
+        assert!(counters.apply_aggregates(vec![window(2)]));
         // A lower figure for the same window must not hand back one of the two spent admissions.
         counters.apply_aggregates(vec![window(1)]);
         // Two of three are spent: one more is allowed, and then the third is refused.
@@ -597,11 +687,7 @@ mod tests {
                     start: now,
                     period: 86_400,
                 },
-                QuotaWindow {
-                    visited: 1,
-                    local,
-                    fleet,
-                },
+                QuotaWindow { local, fleet },
             )
         };
         let mut windows: HashMap<QuotaKey, QuotaWindow> =
@@ -620,5 +706,19 @@ mod tests {
         assert_eq!(windows.len(), QUOTA_CAP);
         assert!(!windows.contains_key(&window(1, 0, 0).0));
         assert!(windows.contains_key(&window(0, 0, 0).0));
+
+        // Replace a full period at its exact boundary. Preserve the one slot
+        // still holding local admissions and clear the rest with a single scan.
+        for value in windows.values_mut() {
+            value.fleet = 5;
+            value.local = 0;
+        }
+        windows.get_mut(&window(2, 0, 0).0).unwrap().local = 1;
+        let mut next = window(0, 0, 0).0;
+        next.start += next.period;
+        assert!(quota_window(&mut windows, next.clone(), next.start).is_some());
+        assert_eq!(windows.len(), 2);
+        assert!(windows.contains_key(&window(2, 0, 0).0));
+        assert!(windows.contains_key(&next));
     }
 }

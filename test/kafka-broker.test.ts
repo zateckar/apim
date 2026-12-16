@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { inspectTopic, observation } from "../control-plane/src/topic-observer.ts";
 import { runDueJobs } from "../control-plane/src/jobs.ts";
 import { aclBindingsFor, runKafkaBroker } from "../control-plane/src/kafka-broker.ts";
 import { forgetKafkaCapacity } from "../control-plane/src/kafka-capacity.ts";
@@ -94,6 +95,7 @@ class FakeRestProxy {
       }
     }
     if (path === `${base}/acls`) {
+      if (req.method === "GET" && !this.failAcls) return Response.json({data: this.acls.map(a => ({...a, permission:"ALLOW", pattern_type:"LITERAL", host:"*"}))});
       if (this.failAcls) return Response.json({ error_code: 50002, message: "broker unavailable" }, { status: 500 });
       if (req.method === "POST") {
         const acl = { resource_type: body.resource_type, resource_name: body.resource_name, principal: body.principal, operation: body.operation };
@@ -307,6 +309,20 @@ function stateOf(table: "kafka_topic" | "kafka_access", id: string): string {
 }
 
 describe("a stage with a real broker", () => {
+  test("observation compares partitions and literal ACLs without changing broker state", async () => {
+    const topic = await createTopic(await cp.login("pavel"));
+    await runKafkaBroker(cp.app);
+    broker.topics.get(topic.name)!.partitions = 13;
+    broker.acls.push({ resource_type: "TOPIC", resource_name: topic.name, operation: "WRITE", principal: "User:other" });
+    await inspectTopic(cp.app, topic.id);
+    expect(observation(cp.app, topic.id)).toMatchObject({ existence: "present", partitions: 13, missingGrants: 0, extraGrants: 1 });
+    expect(broker.acls).toHaveLength(1);
+    broker.failAcls = true;
+    await inspectTopic(cp.app, topic.id);
+    expect(observation(cp.app, topic.id)?.extraGrants).toBeNull();
+    cp.app.db.run("UPDATE kafka_topic SET partitions=14 WHERE id=?", [topic.id]);
+    expect(observation(cp.app, topic.id)).toBeNull();
+  });
   test("creates the topic on the broker before calling it ready, capping replication at the cluster", async () => {
     const pavel = await cp.login("pavel");
     const created = await createTopic(pavel);

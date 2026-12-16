@@ -30,7 +30,9 @@ const TITLE: Record<Kind, string> = {
   kproxy: "A Kafka topic reachable over HTTP through the REST proxy",
 };
 
-export function KindBadge({ kind }: { kind: Kind }) {
+export function KindBadge({ kind: protocol, kafkaTopic }: { kind: Kind; kafkaTopic?: string | null }) {
+  // HTTP is the transport. Keep the same identity as the proxy workspace on consumer screens.
+  const kind = kafkaTopic ? "kproxy" : protocol;
   return (
     <span className={`api-kind-badge ${kind}`} title={TITLE[kind]}>
       {kind === "kproxy" && <I.Globe size={12} />}

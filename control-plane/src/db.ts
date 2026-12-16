@@ -77,6 +77,14 @@ export const MIGRATIONS: Migration[] = [
   // The KEK's verifier: a boot that cannot open this database's encrypted contents refuses to start
   // (review 2026-12-11 §R1).
   { version: 29, name: "the key-encryption key's verifier", file: "schema-029-kek-verifier.sql" },
+  { version: 30, name: "integration quality and migrations", file: "schema-030-integration.sql" },
+  { version: 31, name: "saved playground checks", file: "schema-031-checks.sql" },
+  { version: 32, name: "promotion calendar", file: "schema-032-schedule.sql" },
+  { version: 33, name: "diagnostics rollout", file: "schema-033-rollout.sql" },
+  { version: 34, name: "simulated Kafka offsets", file: "schema-034-kafka-offsets.sql" },
+  { version: 35, name: "gateway scale and quota receipts", file: "schema-035-scale.sql" },
+  { version: 36, name: "storage integrity and catalog paths", file: "schema-036-integrity.sql", foreignKeysOff: true },
+  { version: 37, name: "catalog projection keys and smaller indexes", file: "schema-037-catalog.sql" },
 ];
 
 /**
@@ -95,8 +103,14 @@ export function openDb(path: string): DB {
   db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA foreign_keys = ON");
   db.exec("PRAGMA busy_timeout = 5000");
-  migrate(db);
-  return db;
+  try {
+    migrate(db);
+    db.exec("PRAGMA optimize=0x10002");
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 /**
@@ -111,6 +125,34 @@ export function backupDatabase(db: DB, destination: string): void {
   db.run("VACUUM INTO ?", [destination]);
 }
 
+// Abort before any table copy. Report counts and table names without logging credentials.
+function preflight36(db: DB): void {
+  const checks: [string, string][] = [
+    ["subscription", "state NOT IN ('pending','activating','active','revoking','revoked','cancelled','rejected')"],
+    ["product_member", "(SELECT application_id FROM product WHERE id=product_id) IS NOT (SELECT application_id FROM resource WHERE id=resource_id)"],
+    ["usage_counter", "scope_kind NOT IN ('route','operation','product') OR typeof(period_sec)<>'integer' OR period_sec NOT BETWEEN 60 AND 31622400 OR typeof(count)<>'integer' OR count<0"],
+    ["gateway_setting", "(scope='fleet' AND scope_id<>'') OR NOT json_valid(value_json)"],
+    ["policy_entry", "NOT json_valid(value_json)"],
+    ["global_policy_entry", "NOT json_valid(value_json)"],
+    ...["release", "release_plan"].map((t): [string,string] =>
+      [t, `NOT EXISTS(SELECT 1 FROM revision v WHERE v.id=${t}.revision_id AND v.resource_id=${t}.resource_id)`]),
+    ...["route_gateway", "gateway_retirement"].map((t): [string,string] =>
+      [t, `NOT EXISTS(SELECT 1 FROM target g WHERE g.id=${t}.target_id AND g.environment=${t}.environment)`]),
+  ];
+  for (const {tbl, col} of db.query<{tbl:string; col:string}, []>(
+    `SELECT t.name AS tbl, c.name AS col FROM pragma_table_list t JOIN pragma_table_info(t.name) c
+     WHERE t.schema='main' AND t.type='table' AND t.name NOT LIKE 'sqlite_%'
+       AND c.pk>0 AND c.type='TEXT' AND c."notnull"=0`,
+  ).all()) {
+    if (!/^[a-z_]+$/.test(tbl) || !/^[a-z_]+$/.test(col)) throw new Error("Unexpected legacy identity");
+    checks.push([tbl, `${col} IS NULL`]);
+  }
+  for (const [table, predicate] of checks) {
+    const n = db.query<{n:number}, []>(`SELECT count(*) n FROM ${table} WHERE ${predicate}`).get()!.n;
+    if (n) throw new Error(`Migration 36 refused ${n} invalid row(s) in ${table} (${predicate})`);
+  }
+}
+
 export function migrate(db: DB): void {
   const hasVersions = db
     .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'")
@@ -123,6 +165,7 @@ export function migrate(db: DB): void {
     if (migration.version <= current) continue;
 
     const apply = db.transaction(() => {
+      if (migration.version === 36) preflight36(db);
       db.exec(sqlFor(migration.file));
       if (migration.foreignKeysOff) {
         // `query` rather than `prepare`: a prepared statement that is never finalized keeps the

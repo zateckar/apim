@@ -92,7 +92,7 @@ test("a started Kafka topic draft asks before it is left", async ({ page }) => {
   // kafka-workspace, "The wizard is opened": created in the first stage, whatever the switcher says,
   // and a started draft is not dropped by a link.
   await openPortal(page, "/kafka/new");
-  await expect(page.getByRole("heading", { name: /^Create a Kafka topic in / })).toBeVisible();
+  await expect(page.getByRole("heading", { name: /^First stage · / })).toBeVisible();
   await page.getByRole("button", { name: "Blank JSON template", exact: true }).click();
   await expect(page.getByText("Valid JSON", { exact: true })).toBeVisible();
   await page.getByRole("link", { name: "Back to Topics", exact: true }).click();

@@ -1,3 +1,4 @@
+import { readSource, type StoredText } from "../revision-source.ts";
 import {
   activeDocument,
   DISABLED_KEY,
@@ -396,7 +397,7 @@ export function registerPolicyRoutes(router: Router): void {
     // and a fixed contract should leave this list rather than sit in it beside its own fix.
     const unvalidatable = ctx.app.db
       .query<
-        { resource_id: string; resource_name: string; api_version: string; index_json: string },
+        { resource_id: string; resource_name: string; api_version: string; index_json: StoredText },
         []
       >(
         `SELECT v.resource_id, r.name AS resource_name, r.api_version, v.index_json
@@ -409,7 +410,7 @@ export function registerPolicyRoutes(router: Router): void {
       .flatMap((row) => {
         let operations: Array<{ id: string; schemaState: string }>;
         try {
-          operations = JSON.parse(row.index_json);
+          operations = JSON.parse(readSource(row.index_json));
         } catch {
           return [];
         }

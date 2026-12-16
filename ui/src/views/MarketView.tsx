@@ -445,7 +445,7 @@ function ListingCard({
         <div className="catalog-result-copy">
           <div className="catalog-result-title">
             <Link to={`/catalog/${item.id}`}><strong>{item.title}</strong></Link>
-            <KindBadge kind={(item.kafkaTopic ? "kproxy" : item.kind) as Kind} />
+            <KindBadge kind={item.kind as Kind} kafkaTopic={item.kafkaTopic} />
             {/* A generated API is still a REST API; this says what it is for, which the kind cannot. */}
             {item.kafkaTopic && <StatusChip chip={kafkaTopicApiChip(item.kafkaTopic)} />}
             {item.unpublished && <StatusChip chip={unpublishedChip()} />}

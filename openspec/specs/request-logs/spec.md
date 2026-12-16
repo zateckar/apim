@@ -13,7 +13,19 @@ every request, and never sample.
 
 ## Requirements
 
+### Requirement: Explain recorded request decisions
+
+The expanded log row SHALL explain the gateway outcome and suggest an investigation step using the recorded event.
+
+#### Scenario: An older index has no decision
+
+- WHEN the outcome or revision is unavailable
+- THEN the missing evidence SHALL be unknown and the portal SHALL NOT infer a failure stage from status or an absent subscription
+- AND the portal SHALL identify simulated decisions separately
+
 ### Requirement: Offer only available log follow-up actions
+
+The platform SHALL offer only available log follow-up actions.
 
 #### Scenario: The logs are displayed
 
@@ -24,6 +36,8 @@ every request, and never sample.
 
 ### Requirement: Keep log results tied to their filters
 
+The platform SHALL keep log results tied to their filters.
+
 #### Scenario: The query or page changes
 
 - GIVEN displayed log rows and a histogram
@@ -31,6 +45,8 @@ every request, and never sample.
 - THEN the previous query's result SHALL NOT be shown as the new query's result while it loads
 
 ### Requirement: The control plane queries logs; it never stores them
+
+The platform SHALL query logs without persisting them in the control plane.
 
 #### Scenario: The Logs tab is opened
 
@@ -44,6 +60,8 @@ every request, and never sample.
 
 ### Requirement: Two reads over the index, and nothing else
 
+The platform SHALL restrict index access to the two documented reads.
+
 #### Scenario: The endpoints are enumerated
 
 - GIVEN the log surface
@@ -56,6 +74,8 @@ every request, and never sample.
   a future line contains and never touches a line that exists
 
 ### Requirement: Authorize by resolving the caller into a list of resource ids
+
+The platform SHALL authorize by resolving the caller into a list of resource ids.
 
 #### Scenario: A query is built
 
@@ -72,6 +92,8 @@ every request, and never sample.
 - THEN it SHALL return no results rather than an error
 
 ### Requirement: Validate and bound the query window
+
+The platform SHALL validate and bound the query window.
 
 #### Scenario: A window is given
 
@@ -104,13 +126,15 @@ every request, and never sample.
 
 ### Requirement: Answer with this system's vocabulary, not the index's
 
+The platform SHALL answer with this system's vocabulary, not the index's.
+
 #### Scenario: A log line is returned
 
 - GIVEN a document in the log index
 - WHEN it is returned
 - THEN it SHALL carry `at`, `environment`, `gateway`, `instance`, `resourceId`, `resourceName`,
   `operationId`, `method`, `path`, `status`, `durationMs`, `backendMs`, `subscriptionId`,
-  `consumerApplicationId`, `clientIp`, `requestId` and `error`
+  `consumerApplicationId`, `clientIp`, `requestId`, `error`, `outcome`, `apiVersion`, `revision` and `backendStatus`
 - AND `operationId` SHALL be allowed to be `null`, which is a real answer: a `404` on an unmatched
   path is exactly the line somebody is looking for
 - AND `requestId` SHALL be the `x-request-id` the gateway assigned, which is what a consumer quotes
@@ -127,6 +151,8 @@ every request, and never sample.
 
 ### Requirement: Query the real index safely
 
+The platform SHALL query the real index safely.
+
 #### Scenario: The `elk` provider runs a search
 
 - GIVEN `LOGS_PROVIDER=elk`
@@ -142,7 +168,7 @@ every request, and never sample.
 - WHEN a query is built or a document is read
 - THEN the fields SHALL be the keys the line writes — `environment`, `gateway`, `instance`,
   `resourceId`, `resourceName`, `operationId`, `method`, `path`, `status`, `durationMs`,
-  `backendMs`, `subscriptionId`, `applicationId`, `clientIp`, `requestId`, `error` — with the
+  `backendMs`, `subscriptionId`, `applicationId`, `clientIp`, `requestId`, `error`, `outcome`, `apiVersion`, `rev`, `backendStatus` — with the
   shipper's `@timestamp` as the time, falling back to the line's own `ts`
 - AND `ELK_FIELD_PREFIX` SHALL be prepended to every field but `@timestamp`, for a shipper that
   nests the line (`json.`, or the estate's on-prem `vwg.structured_data.`), and a document SHALL be
@@ -180,6 +206,8 @@ every request, and never sample.
 
 ### Requirement: Simulate traffic deterministically when there is no cluster
 
+The platform SHALL simulate traffic deterministically when there is no cluster.
+
 #### Scenario: The `mock` provider answers
 
 - GIVEN `LOGS_PROVIDER=mock`, the default
@@ -200,6 +228,8 @@ every request, and never sample.
 
 ### Requirement: Read logs from where the question is asked
 
+The platform SHALL read logs from where the question is asked.
+
 #### Scenario: The Logs panel is opened in a workspace
 
 - GIVEN an API workspace
@@ -216,6 +246,7 @@ every request, and never sample.
   calls") and shown as a removable chip, because a subscription id is nothing anybody types
 - AND a failure of the timeline SHALL be shown once, in the timeline, and a failure of the lines
   once, above the lines
+- AND From and To SHALL have visible labels, stacking when necessary, and the results SHALL scroll independently of filters and paging
 - AND while the first page loads the table SHALL show a skeleton rather than an empty state
 - AND every status SHALL be the shared HTTP status chip, and every environment its display label
 
@@ -244,6 +275,8 @@ every request, and never sample.
   the ones that were counted; without it the window SHALL be the last hour
 
 ### Requirement: Open a body capture window per API, per environment, for at most an hour
+
+The platform SHALL limit capture to one API and environment for at most an hour.
 
 Bodies are not logged. A window is the deliberate, temporary exception, for the bug that cannot be
 reproduced from status codes and timings.

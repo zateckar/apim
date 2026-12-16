@@ -134,7 +134,9 @@ function GatewaySection({
           }
         />
       ) : (
-        <ReplicaTable digest={gateway.configDigest} instances={instances} />
+        <div className="diagnostic-scroll" role="region" aria-label={`Replicas for ${gateway.name} in ${envLabel(environment)}`} tabIndex={0}>
+          <ReplicaTable digest={gateway.configDigest} instances={instances} />
+        </div>
       )}
       {/* Said under the table, not only in the header's tooltip, which a keyboard or a touch screen
           never shows — and the counts are cumulative, so two replicas started a month apart are not

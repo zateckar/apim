@@ -312,7 +312,7 @@ describe("MCP passthrough", () => {
       passthrough: { sse: true, streamIdleTimeoutSec: 30 },
       errorFormat: { shape: "jsonrpc" },
     })) {
-      await publisher.put(`/api/resources/${resource.id}/policy/units/${encodeURIComponent(unit)}?environment=dev`, { value });
+      await setUnit(world, resource.id, unit, value);
     }
     const product = await publisher.post<{ id: string }>("/api/products", {
       name: "pets-mcp-product", applicationId: "application_platform", resourceIds: [resource.id],

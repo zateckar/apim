@@ -77,7 +77,7 @@ export function SubscribeWizard({ resourceId, session }: { resourceId: string; s
       {!done && (
         <p className="muted">
           Subscribing as <strong>{application.name}</strong> to a product containing{" "}
-          <Link to={`/catalog/${resourceId}`}>{api_.title} {api_.apiVersion}</Link> <KindBadge kind={api_.kind as Kind} />
+          <Link to={`/catalog/${resourceId}`}>{api_.title} {api_.apiVersion}</Link> <KindBadge kind={api_.kind as Kind} kafkaTopic={api_.kafkaTopic} />
         </p>
       )}
 

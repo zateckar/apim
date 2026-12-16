@@ -1,6 +1,6 @@
 # The control plane, alone.
 #
-# This is the plane that holds state: one SQLite writer, one volume, one process. It is deliberately
+# This is the plane that holds state: one core SQLite writer plus an independent rollup volume and worker. It is deliberately
 # a separate file from the gateway's, because in any real deployment the two live on different hosts
 # — the portal beside its backup schedule, the gateways beside the traffic. A single compose file
 # implies they scale and move together, and they do not.
@@ -267,6 +267,15 @@ services:
       # size S topics can be created.
       KAFKA_CAPACITY_INDEX: ${KAFKA_CAPACITY_INDEX:-}
 
+      # Private mounted directories inside this container. Empty disables scheduling.
+      CONTROL_PLANE_STANDBY: ${CONTROL_PLANE_STANDBY:-0}
+      CONTROL_PLANE_RECOVERY_ONLY: ${CONTROL_PLANE_RECOVERY_ONLY:-0}
+      TELEMETRY_DB_PATH: ${TELEMETRY_DB_PATH:-/metrics/telemetry.sqlite}
+      BACKUP_KEEP: ${BACKUP_KEEP:-48}
+      BACKUP_DIR: ${BACKUP_DIR:-}
+      BACKUP_REPLICA_DIR: ${BACKUP_REPLICA_DIR:-}
+      BACKUP_INTERVAL_SEC: ${BACKUP_INTERVAL_SEC:-3600}
+
       # Set by the image and deliberately not repeated here: PORT, DB_PATH, KEK_PATH, UI_DIST,
       # INTEGRATIONS_FILE, TARGETS_FILE. Each names a path *inside* the container that the volume
       # and the mount below already fix, so a copy in this file could only ever disagree with them.
@@ -276,6 +285,7 @@ services:
       # the database without the KEK yields no subscription key and no certificate, and the KEK
       # without the database is a file of random bytes.
       - control-plane-data:/data
+      - control-plane-metrics:/metrics
       # Read-only, and not baked into the image: the repository's copies allow egress to loopback
       # so the local stack works, which is not a default anybody should inherit. Deploying without
       # a checkout, take the samples out of the image first and point APIM_CONFIG_DIR at them:
@@ -298,6 +308,7 @@ services:
     # instead; README.md, "What a Kubernetes chart would have to get right", has the argument in full.
 
 volumes:
+  control-plane-metrics:
   control-plane-data:
 
 networks:

@@ -10,6 +10,8 @@ an order. See *Release States* in `openspec/project.md`.
 
 ### Requirement: Copy catalog metadata from the version selected in the workspace
 
+The platform SHALL copy catalog metadata from the version selected in the workspace.
+
 #### Scenario: An owner publishes another version through the portal
 
 - GIVEN a saved source version, including one older than the latest
@@ -23,6 +25,8 @@ an order. See *Release States* in `openspec/project.md`.
 
 ### Requirement: Use the saved source for a new version
 
+The platform SHALL use the saved source for a new version.
+
 #### Scenario: The owner opens New version
 
 - GIVEN a workspace holding edits
@@ -32,6 +36,8 @@ an order. See *Release States* in `openspec/project.md`.
 - AND A page boundary SHALL NOT be described as the first revision until history is exhausted.
 
 ### Requirement: Keep version and revision previews attached to the chosen source
+
+The platform SHALL keep version and revision previews attached to the chosen source.
 
 #### Scenario: A new version is published from the workspace
 
@@ -63,6 +69,8 @@ an order. See *Release States* in `openspec/project.md`.
   target environment through the unsaved-edits question, never around it
 
 ### Requirement: Two versions of an API are two resources
+
+The platform SHALL represent distinct API versions as separate resources.
 
 #### Scenario: A new version is created
 
@@ -116,6 +124,8 @@ an order. See *Release States* in `openspec/project.md`.
 
 ### Requirement: A revision is immutable; a release points at one
 
+The platform SHALL point releases at immutable revisions.
+
 #### Scenario: A definition changes
 
 - GIVEN an edited definition or an edited set of properties
@@ -167,6 +177,8 @@ an order. See *Release States* in `openspec/project.md`.
 
 ### Requirement: Promote only along the chain, and only what has already reached the fleet
 
+The platform SHALL promote only along the chain, and only what has already reached the fleet.
+
 #### Scenario: A promotion is planned
 
 - GIVEN a revision and a target environment
@@ -196,9 +208,8 @@ an order. See *Release States* in `openspec/project.md`.
 
 ### Requirement: Merge policy per unit on promotion, by where each target unit came from
 
-A target unit is `origin = 'local'` when it was set on that stage — by configuring it with a value of
-its own, editing the unit, or copying from another stage — and `'seeded'` when a promotion carried it
-there and nobody on the stage has changed it since. The rule below is the only one: the release plan
+The merger SHALL treat units configured, edited or copied on the target as `local` and unchanged
+units carried by promotion as `seeded`. The release plan
 (`POST /api/resources/:id/releases`), the operation spine's promotion (`POST /api/resources/:id/promote`)
 and the promotion preview all compute it with one function (`mergePromotedPolicy`).
 
@@ -277,6 +288,8 @@ and the promotion preview all compute it with one function (`mergePromotedPolicy
 
 ### Requirement: Confirm a promotion against the plan that was shown
 
+The platform SHALL confirm a promotion against the plan that was shown.
+
 #### Scenario: A plan is reviewed and confirmed
 
 - GIVEN a dry-run plan
@@ -315,7 +328,31 @@ and the promotion preview all compute it with one function (`mergePromotedPolicy
 - THEN **no policy SHALL have changed**, because the seeded units are written inside the same
   transaction that moves `release.state`
 
+### Requirement: Explain the three levels of publication
+
+The revisions panel SHALL explain version, revision and release together.
+
+#### Scenario: A publisher opens revision history
+
+- WHEN the revision table appears
+- THEN its introduction SHALL distinguish a public address, a definition and a release to an environment
+
+### Requirement: Restore compatible operating limits independently of definition rollback
+
+A publisher SHALL preview a completed change's operational settings and confirm against the live configuration.
+
+#### Scenario: An owner confirms the preview
+
+- WHEN a completed operation is submitted to `POST /api/operations/:id/restore` with `preview: true`
+- THEN the server SHALL show differences for historical timeout, concurrency and circuit breaker units outside the global tier
+- AND the action SHALL keep current backend, gateways, revision, certificates, authentication and access decisions
+- AND confirmation SHALL require the reviewed digest, If-Match, an idempotency key and current ownership
+- AND normal configuration checks SHALL apply before enqueueing an audited configure operation
+- AND a change of publisher, an unsettled change, generated Kafka routing or a withdrawal SHALL prevent restoration
+
 ### Requirement: Roll back by releasing an earlier revision again
+
+The platform SHALL roll back by releasing an earlier revision again.
 
 #### Scenario: A rollback is planned
 
@@ -341,6 +378,8 @@ and the promotion preview all compute it with one function (`mergePromotedPolicy
 
 ### Requirement: Never let an earlier release overtake one that reached the fleet after it
 
+The platform SHALL never let an earlier release overtake one that reached the fleet after it.
+
 #### Scenario: An earlier release's retry comes due after a later one went live
 
 - GIVEN a release whose reconcile failed and is waiting to retry — a paused environment, a missing
@@ -365,6 +404,15 @@ and the promotion preview all compute it with one function (`mergePromotedPolicy
 - AND in particular a superseded or withdrawn release SHALL NOT be converged again, and none of the
   three SHALL become `stale`, because the promotion gate would then read a revision that reached the
   fleet as one that never did
+
+#### Scenario: A withdrawal overtakes an operation or a scheduled promotion
+
+- WHEN an owner requests withdrawal from a stage
+- THEN the same transaction SHALL supersede unsettled operations there, promotions captured from those operations and later unsettled changes based on those promotions
+- AND pending schedules into or directly from that stage SHALL be cancelled and their encrypted commands cleared
+- AND while removal is pending the control plane SHALL reject a release into that stage, configuration, restore and promotion involving that stage for this API
+- AND completed commands SHALL remain in history without providing a current snapshot after withdrawal
+- AND once operations have settled the editor and promotion preview SHALL use the converged release and current binding, route and effective policy
 
 #### Scenario: A withdrawal overtakes a release still waiting to apply
 
@@ -392,6 +440,8 @@ and the promotion preview all compute it with one function (`mergePromotedPolicy
 
 ### Requirement: Show the difference between two environments
 
+The platform SHALL show the difference between two environments.
+
 #### Scenario: Divergence is read
 
 - GIVEN a resource live in more than one environment
@@ -399,8 +449,11 @@ and the promotion preview all compute it with one function (`mergePromotedPolicy
 - THEN it SHALL report which revision each environment serves, and how their per-environment state —
   route, binding, policy units, gateways — differs
 - AND the reader SHALL be able to see this before deciding to promote
+- AND a reader outside the publisher without administrative authority SHALL receive revision, gateway, route and difference categories without backend bindings, policy values or editor identities
 
 ### Requirement: Show what a promotion changes before it is confirmed
+
+The platform SHALL show what a promotion changes before it is confirmed.
 
 #### Scenario: The preview is read
 
@@ -411,6 +464,8 @@ and the promotion preview all compute it with one function (`mergePromotedPolicy
   backend and the gateways
 - AND it SHALL write nothing: no release, operation, plan or policy row
 - AND every application SHALL be able to read it, as any API can be read
+- AND only the publisher and administrators SHALL receive subscriber impact from `integration-operations`
+- AND other readers SHALL receive the diff without either backend URL list or the confirmation digest
 - AND a target that is the first link SHALL be refused with a reason, and so SHALL a predecessor that
   does not serve the API; the promotion's own refusals (a route another API holds, a pending path
   reservation) are answered when the promotion is sent, not repeated here
@@ -470,6 +525,8 @@ and the promotion preview all compute it with one function (`mergePromotedPolicy
 
 ### Requirement: Delete forward-first
 
+The platform SHALL delete forward-first.
+
 #### Scenario: A resource is deleted while a later environment still serves it
 
 - GIVEN a resource live in a later environment of the chain
@@ -479,6 +536,8 @@ and the promotion preview all compute it with one function (`mergePromotedPolicy
   environment serving something nothing can explain
 
 ### Requirement: Promotion is invisible to the gateway
+
+The platform SHALL resolve promotion entirely in the control plane.
 
 #### Scenario: A gateway receives a promoted configuration
 
@@ -490,6 +549,8 @@ and the promotion preview all compute it with one function (`mergePromotedPolicy
 
 ### Requirement: Use positive integer version identifiers
 
+The platform SHALL use positive integer version identifiers.
+
 #### Scenario: A version is written
 
 - GIVEN a new resource, a publish, a version clone or an explicit version edit
@@ -498,3 +559,13 @@ and the promotion preview all compute it with one function (`mergePromotedPolicy
 - AND dates, arbitrary words, v0, leading zeroes, uppercase V and decimal versions SHALL be refused by both the portal and control plane
 - AND versions stored before this rule SHALL remain readable and SHALL NOT be renamed automatically
 - AND the next-version suggestion SHALL choose a free valid identifier without losing precision for large numbers
+
+### Requirement: Publish revision storage and search together
+
+Revision creation, regeneration and correction SHALL commit the contract, compiled artifact, search projection and audit in one transaction.
+
+#### Scenario: Audit storage rejects the revision
+
+- WHEN a write fails after the definition has been compiled
+- THEN the prior revision list, definitions, search results and artifacts SHALL remain intact
+- AND retrying with the original correction precondition SHALL be possible if no concurrent decision has intervened

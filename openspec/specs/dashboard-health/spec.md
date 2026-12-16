@@ -10,7 +10,21 @@ them read from.
 
 ## Requirements
 
+### Requirement: Match dashboard links to their destinations
+
+The portal SHALL describe the wizard it opens and retain the environment of a health finding.
+
+#### Scenario: A reader follows a dashboard shortcut
+
+- GIVEN the general Publish API quick action
+- WHEN a reader inspects the supported formats
+- THEN it SHALL name REST with OpenAPI and SOAP with WSDL
+- AND an explicit environment in a Health Status link SHALL open that environment's uptime strip when available without choosing a repair target
+- AND observations under half a second old SHALL read as just now
+
 ### Requirement: Describe dashboard totals and recovery actions accurately
+
+The platform SHALL describe dashboard totals and recovery actions accurately.
 
 #### Scenario: The reader inspects totals or initiates recovery
 
@@ -22,6 +36,8 @@ them read from.
 - AND Health Status SHALL name Telemetry and the diagnose and repair action and calculate rate limits only for answering replicas.
 
 ### Requirement: Keep displayed metrics tied to the selected window
+
+The platform SHALL keep displayed metrics tied to the selected window.
 
 #### Scenario: A time range changes
 
@@ -40,6 +56,8 @@ them read from.
   status page it carried the weight of the thing somebody came to read
 
 ### Requirement: Probe each component on its own timer
+
+The platform SHALL probe each component on its own timer.
 
 #### Scenario: The Health screen is opened
 
@@ -75,6 +93,8 @@ them read from.
 
 ### Requirement: `disabled` is a third state, and it is not `down`
 
+The platform SHALL distinguish disabled systems from unreachable systems.
+
 #### Scenario: A gateway has no address registered
 
 - GIVEN a gateway nobody has given a public address
@@ -84,6 +104,8 @@ them read from.
 - AND the reason SHALL be that rolling it into "down" produces a red environment nobody can fix
 
 ### Requirement: Roll each environment up into one verdict
+
+The platform SHALL roll each environment up into one verdict.
 
 #### Scenario: An environment is summarised
 
@@ -102,6 +124,8 @@ them read from.
 - AND `unknown` SHALL be understood as the honest answer rather than a failure to compute
 
 ### Requirement: Name components in the estate's own vocabulary
+
+The platform SHALL name components in the estate's own vocabulary.
 
 #### Scenario: The component matrix renders
 
@@ -135,6 +159,8 @@ them read from.
 - AND the reason SHALL be that a gateway answering in over a second is not down, and is not fine
 
 ### Requirement: Open Health Status to everybody, and gate only the error text
+
+The platform SHALL open Health Status to everybody, and gate only the error text.
 
 #### Scenario: A non-administrator opens Health Status
 
@@ -179,6 +205,8 @@ them read from.
 
 ### Requirement: Show availability over a window, and say when it is simulated
 
+The platform SHALL show availability over a window, and say when it is simulated.
+
 #### Scenario: The uptime panel renders
 
 - GIVEN a chosen environment and a range of `1h`, `6h`, `24h` or `48h`
@@ -215,6 +243,23 @@ them read from.
   administrator adds one, with no action they cannot take
 
 ### Requirement: Serve the application dashboard from one endpoint
+
+The platform SHALL serve the application dashboard from one endpoint.
+
+#### Scenario: Explore dependencies
+
+- WHEN a reader opens Integrations on demand
+- THEN the separate management view SHALL show the application map, quality and migrations for the selected environment
+- AND administrators SHALL also be able to select the estate and configure its checks
+- AND selecting the estate SHALL keep dependencies first and SHALL NOT load upgrade controls or outbox repair
+
+#### Scenario: The dashboard identifies work
+
+- WHEN an owned resource has a revision
+- THEN the never-released warning SHALL require no release in any environment, irrespective of the selected stage
+- AND a failed release SHALL keep its own stage-specific diagnostic
+- AND a nonzero attention count SHALL focus the attention heading below the sticky bar, before traffic detail and integrations
+- AND a zero or unread count SHALL offer no jump
 
 #### Scenario: The dashboard is loaded
 
@@ -257,6 +302,8 @@ them read from.
   publishes its first API
 
 ### Requirement: Make traffic drillable
+
+The platform SHALL make traffic drillable.
 
 #### Scenario: A traffic row is followed
 
@@ -305,6 +352,8 @@ them read from.
 
 ### Requirement: Serve per-API health for one application's list
 
+The platform SHALL serve per-API health for one application's list.
+
 #### Scenario: The APIs list asks for its health
 
 - GIVEN an application and one environment
@@ -351,6 +400,8 @@ them read from.
 
 ### Requirement: Aggregate telemetry on the control plane, bounded
 
+The platform SHALL aggregate telemetry on the control plane, bounded.
+
 #### Scenario: Instances report
 
 - GIVEN telemetry arriving on the gateway poll
@@ -382,6 +433,7 @@ them read from.
   and failed upstream, with breakdowns by resource, by consumer and by instance
 - AND the window SHALL be chosen with the shared segmented control above everything it governs, and
   a window with no traffic SHALL say so with an action rather than draw an empty chart
+- AND a quiet window SHALL omit confirmed empty resource and consumer breakdowns while retaining replica evidence and independent read errors
 - AND the chart's time labels SHALL be in the reader's local time, as every other time in the portal
   is, rather than cut out of the UTC timestamp
 - AND the per-instance breakdown SHALL be titled **By replica** and give each replica's gateway,
@@ -420,6 +472,8 @@ them read from.
 
 ### Requirement: Diagnose and repair a deployment from Health Status
 
+The platform SHALL diagnose and repair a deployment from Health Status.
+
 #### Scenario: Health Status renders its FixMe section
 
 - GIVEN any signed-in user on Health Status
@@ -450,6 +504,8 @@ them read from.
 
 ### Requirement: Keep dashboard and telemetry context consistent with the shell
 
+The platform SHALL keep dashboard and telemetry context consistent with the shell.
+
 #### Scenario: A person belongs to several applications
 
 - GIVEN a selected application in the portal
@@ -465,3 +521,27 @@ them read from.
 - WHEN the shell environment changes
 - THEN its summary and all breakdowns SHALL query that environment
 - AND the page SHALL have no independent environment picker that could disagree with the shell
+
+### Requirement: Filter traffic before bounding it
+
+Resource ownership SHALL restrict the scan before its ceiling and unavailable or incomplete evidence SHALL be signalled.
+
+#### Scenario: Filter traffic before bounding it
+
+- WHEN a member requests traffic for a time range
+- THEN resource ownership SHALL restrict the scan before its ceiling and unavailable or incomplete evidence SHALL be signalled
+
+#### Scenario: The earlier comparison period is incomplete
+
+- WHEN either period exceeds its scan bound or metrics are migrating or unavailable
+- THEN the response SHALL flag partial coverage even when no authorized samples remain
+
+### Requirement: Count visible subscriptions before limiting the dashboard
+
+The dashboard SHALL count every subscription in the selected scope and apply its active-state attention limit independently.
+
+#### Scenario: An active subscription behind terminal history
+
+- GIVEN one active subscription behind 220 newer revoked subscriptions for the same consumer
+- WHEN the consumer reads the dashboard
+- THEN the subscription list SHALL show 50 rows, report 171 more and still evaluate the active subscription for attention

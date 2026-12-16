@@ -1,8 +1,9 @@
+import { chunks, PART_BYTES } from "../control-plane/src/config-chunks.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { buildConfig } from "../control-plane/src/config-build.ts";
 import { canonicalDeltaText, canonicalDocumentText, documentDigest } from "../control-plane/src/config-text.ts";
 import { GatewayConfigCache } from "../control-plane/src/gateway-config-cache.ts";
-import { canonicalJson, digestOf } from "../shared/canonical.ts";
+import { canonicalJson, digestOf, sha256Hex } from "../shared/canonical.ts";
 import { applyConfigDelta, type ConfigDelta } from "../shared/config-delta.ts";
 import type { GatewayConfig } from "../shared/config-doc.ts";
 import { denyRule, makeCp, poll, publishApi, type TestCp } from "./helpers.ts";
@@ -74,6 +75,27 @@ describe("the incremental build", () => {
     const { digest: _digest, generatedAt: _at, ...body } = document;
     expect(documentDigest(body)).toBe(digestOf(body));
     expect(document.digest).toBe(digestOf(body));
+  });
+
+  test("multibyte documents hash and segment at byte boundaries across many batches", async () => {
+    await publishSome(1);
+    const config = full(devTarget());
+    const route = config.routes[0]!;
+    // Include surrogate pairs and escaped characters inside and between parts.
+    const name = "Příliš 🦊 \\ \" ".repeat(512);
+    config.routes = Array.from({length: 1100}, (_, i) => ({
+      ...route, resourceId: "id_" + i, resourceName: name + i,
+    }));
+    const expected = Buffer.from(canonicalJson(config));
+    const {parts,manifest} = chunks(config);
+    expect(parts.length).toBeGreaterThan(2);
+    expect(parts.slice(0,-1).every(p=>p.length===PART_BYTES)).toBeTrue();
+    expect(Buffer.concat(parts).equals(expected)).toBeTrue();
+    expect(manifest.bytes).toBe(expected.length);
+    expect(manifest.hashes).toEqual(parts.map(p=>sha256Hex(p)));
+    expect(manifest.generation).toBe(sha256Hex(expected));
+    expect(documentDigest(config)).toBe(digestOf(config));
+    expect(documentDigest(config,false)).toBe(digestOf(config));
   });
 
   test("a write re-renders the route it touched and reuses every other", async () => {
@@ -246,6 +268,11 @@ describe("the delta", () => {
     expect(delta.routes.upsert.map((r) => (r as { resourceId: string }).resourceId)).toEqual([second!.resourceId]);
     expect(delta.routes.order).toEqual(after.routes.map((r) => r.resourceId));
     expect(delta.routes.order).toContain(first!.resourceId);
+    const compact=cp.app.gatewayConfig.deltaFor("dev",target,before.digest,after,true)!;
+    expect(compact.routes.reuseOrder).toBeTrue();
+    expect(compact.subscriptions.order).toEqual([]);
+    expect(canonicalDeltaText(compact)).toBe(canonicalJson(compact));
+    expect(applyConfigDelta(before,JSON.parse(canonicalDeltaText(compact)))).toEqual({config:JSON.parse(canonicalJson(after))});
     expect(canonicalDeltaText(delta)).toBe(canonicalJson(delta));
 
     const applied = applyConfigDelta(JSON.parse(canonicalJson(before)), JSON.parse(canonicalDeltaText(delta)));

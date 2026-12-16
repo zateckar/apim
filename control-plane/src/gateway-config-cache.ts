@@ -1,6 +1,7 @@
+import { canonicalJson } from "../../shared/canonical.ts";
 import { DELTA_KEYS, UNDIGESTED_MEMBERS, type ConfigDelta, type DeltaMember } from "../../shared/config-delta.ts";
 import type { ConfigLimits, ConfigRoute, GatewayConfig } from "../../shared/config-doc.ts";
-import { buildConfig, renderRoutes, routeMembers, type BuildInput, type RouteRender } from "./config-build.ts";
+import { buildSubscriptions, buildConfig, buildRoutes, renderRoutes, routeMembers, type BuildInput, type RouteRender } from "./config-build.ts";
 import { hashOf, textOf } from "./config-text.ts";
 import type { DB } from "./db.ts";
 import type { DenyRule } from "./egress.ts";
@@ -8,6 +9,7 @@ import { resolveSecret } from "./egress.ts";
 
 interface CachedConfig {
   config: GatewayConfig;
+  local: number;
   builtAt: number;
   expiresAt: number;
   fileSecrets: Map<string, string | null>;
@@ -119,6 +121,7 @@ function deepFreeze<T>(value: T): T {
  */
 export class GatewayConfigCache {
   private epoch: number | undefined;
+  private subscriptions = new Map<string,{generation:number; list:GatewayConfig['subscriptions']}>();
   private entries = new Map<string, CachedConfig>();
   /** environment → resource id → its last render. Shared by every gateway of the environment. */
   private routes = new Map<string, Map<string, CachedRoute>>();
@@ -170,11 +173,12 @@ export class GatewayConfigCache {
     return this.db.transaction(() => {
       // On a miss, the epoch, the marks and all of the document's inputs must come from the same
       // SQLite snapshot.
-      const { epoch } = this.db.query<{ epoch: number }, []>(
-        "SELECT epoch FROM gateway_config_epoch WHERE singleton = 1",
-      ).get()!;
+      const {epoch,local,subscriptions} = this.db.query<{epoch:number;local:number;subscriptions:number},[string]>(
+        "SELECT g.epoch,coalesce(l.epoch,0) local,coalesce(l.subscriptions,0) subscriptions FROM gateway_config_epoch g LEFT JOIN gateway_local_epoch l ON l.environment=? WHERE singleton=1",
+      ).get(environment)!;
       if (epoch !== this.epoch) {
         this.entries.clear();
+        this.subscriptions.clear();
         this.epoch = epoch;
       }
 
@@ -190,7 +194,7 @@ export class GatewayConfigCache {
         if (typeof source?.file === "string" && typeof source.value !== "string") fileSecrets.set(ref, value);
         return value;
       };
-      if (entry && now >= entry.builtAt && now < entry.expiresAt &&
+      if (entry && entry.local === local && now >= entry.builtAt && now < entry.expiresAt &&
         [...entry.fileSecrets].every(([ref, value]) => secretForRef(ref) === value)) {
         this.entries.delete(key);
         this.entries.set(key, entry);
@@ -200,13 +204,19 @@ export class GatewayConfigCache {
       // Keep only files the new document actually uses, even if a stale entry referenced more.
       fileSecrets.clear();
       this.absorbMarks();
+      let slice = this.subscriptions.get(environment);
+      if (!slice || slice.generation !== subscriptions) {
+        slice = { generation: subscriptions, list: buildSubscriptions(this.db,this.kek,environment) };
+        this.subscriptions.set(environment,slice);
+      }
       let config = buildConfig(
         this.db, this.kek, environment, this.input, targetId, at, secretForRef,
         (limits, denyRules) => this.incrementalRoutes(environment, targetId, limits, denyRules, at),
+        slice.list,
       );
       config = this.verified(config, environment, targetId, at, secretForRef);
       this.entries.delete(key);
-      this.entries.set(key, { config, builtAt: now, expiresAt: expiryOf(config), fileSecrets });
+      this.entries.set(key, { config, local, builtAt: now, expiresAt: expiryOf(config), fileSecrets });
       if (this.entries.size > MAX_CACHED_TARGETS) this.entries.delete(this.entries.keys().next().value!);
       return config;
     })();
@@ -310,7 +320,19 @@ export class GatewayConfigCache {
     }
     this.lastVerifiedAt.set(key, now);
     this.verification.checks += 1;
-    const full = buildConfig(this.db, this.kek, environment, this.input, targetId, at, secretForRef);
+    // Render independently from SQLite, including policy validation and ordering.
+    // Once the new bytes are proven identical, keep just one immutable copy of
+    // that route. Retain every differing route for the full fallback and diagnostics.
+    const full = buildConfig(
+      this.db, this.kek, environment, this.input, targetId, at, secretForRef,
+      (limits, denyRules) => buildRoutes(
+        this.db, environment, limits, denyRules, targetId, at, undefined,
+        (fresh, index) => {
+          const candidate = config.routes[index];
+          return candidate && canonicalJson(fresh) === textOf(candidate) ? candidate : fresh;
+        },
+      ),
+    );
     if (full.digest === config.digest) return config;
 
     const detail = describeDifference(full, config);
@@ -324,6 +346,7 @@ export class GatewayConfigCache {
     // too: otherwise the other gateways keep serving the stale route until the next write.
     this.routes.clear();
     this.entries.clear();
+    this.subscriptions.clear();
     this.lastVerifiedAt.clear();
     if (mode === "always") throw new Error(message);
     console.error(`[config] ${message}. Serving the full build and forgetting every cached route.`);
@@ -335,7 +358,7 @@ export class GatewayConfigCache {
    * that one to this gateway recently and the difference is worth sending; otherwise `null`, and the
    * caller sends the whole document. See `shared/config-delta.ts` for why that is always safe.
    */
-  deltaFor(environment: string, targetId: string, baseDigest: string, config: GatewayConfig): ConfigDelta | null {
+  deltaFor(environment: string, targetId: string, baseDigest: string, config: GatewayConfig, reuseOrder = false): ConfigDelta | null {
     const base = this.history.get(JSON.stringify([environment, targetId]))?.get(baseDigest);
     if (!base || baseDigest === config.digest) return null;
     const members = config as unknown as Record<string, unknown>;
@@ -349,7 +372,7 @@ export class GatewayConfigCache {
 
     let changed = 0;
     let total = 0;
-    const keyed = {} as Record<DeltaMember, { order: string[]; upsert: unknown[] }>;
+    const keyed = {} as Record<DeltaMember, { order: string[]; upsert: unknown[]; reuseOrder?: boolean }>;
     for (const member of Object.keys(DELTA_KEYS) as DeltaMember[]) {
       const field = DELTA_KEYS[member];
       const before = base[member];
@@ -362,7 +385,10 @@ export class GatewayConfigCache {
       }
       changed += upsert.length;
       total += order.length;
-      keyed[member] = { order, upsert };
+      // Map iteration preserves the order in which the fingerprint was recorded.
+      const unchanged = reuseOrder && before.size === order.length &&
+        [...before.keys()].every((id,i)=>order[i]===id);
+      keyed[member] = unchanged ? { order: [], reuseOrder:true, upsert } : { order, upsert };
     }
     if (total > 0 && changed > total * DELTA_MAX_SHARE) return null;
     return {

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { canonicalJson, sha256Hex } from "../../shared/canonical.ts";
 
 /**
@@ -51,17 +52,39 @@ export const KEYED_MEMBERS = new Set(["routes", "subscriptions"]);
  * members are dropped as it drops them.
  */
 export function canonicalDocumentText(doc: object): string {
-  const members = doc as Record<string, unknown>;
   const parts: string[] = [];
+  writeCanonicalDocument(doc, part => parts.push(part));
+  return parts.join("");
+}
+
+// A digest and a segmented transfer consume the same canonical stream. Flush
+// between complete JSON values so UTF-16 surrogate pairs are never split.
+export function writeCanonicalDocument(doc: object, write: (part: string) => void, memoize = true): void {
+  const members = doc as Record<string, unknown>;
+  const encode = memoize ? textOf : canonicalJson;
+  let batch = "{";
+  let separator = "";
   for (const key of Object.keys(members).sort()) {
     const value = members[key];
     if (value === undefined) continue;
-    const text = KEYED_MEMBERS.has(key) && Array.isArray(value)
-      ? `[${value.map((element) => (element === undefined ? "null" : textOf(element))).join(",")}]`
-      : textOf(value);
-    parts.push(`${JSON.stringify(key)}:${text}`);
+    batch += separator + JSON.stringify(key) + ":";
+    separator = ",";
+    if (KEYED_MEMBERS.has(key) && Array.isArray(value)) {
+      batch += "[";
+      for (let i = 0; i < value.length; i++) {
+        if (i) batch += ",";
+        batch += value[i] === undefined ? "null" : encode(value[i]);
+        if (batch.length >= 128 * 1024) {
+          write(batch);
+          batch = "";
+        }
+      }
+      batch += "]";
+    } else {
+      batch += encode(value);
+    }
   }
-  return `{${parts.join(",")}}`;
+  write(batch + "}");
 }
 
 /** `canonicalJson` of an object whose members are each memoised — a delta's `set`, for one. */
@@ -87,8 +110,8 @@ export function canonicalDeltaText(delta: object): string {
     if (value === undefined) continue;
     let text: string;
     if (KEYED_MEMBERS.has(key) && value !== null && typeof value === "object") {
-      const { order, upsert } = value as { order: unknown; upsert: unknown[] };
-      text = `{"order":${canonicalJson(order)},"upsert":[${upsert.map((element) => textOf(element)).join(",")}]}`;
+      const { order, upsert, reuseOrder } = value as { order: unknown; reuseOrder?: boolean; upsert: unknown[] };
+      text = `{"order":${canonicalJson(order)},${reuseOrder===undefined?'':'"reuseOrder":'+reuseOrder+','}"upsert":[${upsert.map((element) => textOf(element)).join(",")}]}`;
     } else if (key === "set" && value !== null && typeof value === "object") {
       text = memberwiseText(value as Record<string, unknown>);
     } else {
@@ -100,6 +123,8 @@ export function canonicalDeltaText(delta: object): string {
 }
 
 /** `digestOf(doc)`, from the parts. */
-export function documentDigest(doc: object): string {
-  return "sha256:" + sha256Hex(canonicalDocumentText(doc));
+export function documentDigest(doc: object, memoize = true): string {
+  const hash = createHash("sha256");
+  writeCanonicalDocument(doc, part => hash.update(part), memoize);
+  return "sha256:" + hash.digest("hex");
 }

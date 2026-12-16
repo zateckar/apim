@@ -32,7 +32,7 @@ HOST=${RW_HOST:-epsilon.northeurope.cloudapp.azure.com}
 CP_IMAGE=${CP_IMAGE:-ghcr.io/zateckar/apim/control-plane:main}
 GW_IMAGE=${GW_IMAGE:-ghcr.io/zateckar/apim/data-plane-rust:main}
 BUN_IMAGE=docker.io/oven/bun:1.4.5
-NGINX_IMAGE=${NGINX_IMAGE:-docker.io/library/nginx:stable}
+NGINX_IMAGE=${NGINX_IMAGE:-docker.io/library/nginx:stable-alpine}
 # name environment port tls
 REPLICAS=("dev-1 dev 18101 0" "dev-2 dev 18102 0" "dev-3 dev 18103 0" "edge-1 dev 8443 1" "test-1 test 18111 0" "prod-1 prod 18121 0")
 
@@ -157,7 +157,7 @@ gateways() {
       # one listener serves both the mTLS route and the key-only ones (data-plane-rust direct TLS).
       [[ -n ${EDGE_CLIENT_CA:-} ]] && extra+=(-e DP_TLS_CLIENT_CA_FILE=/pki/ca.pem -e DP_TLS_CLIENT_CERT="${EDGE_CLIENT_CERT:-optional}")
     else
-      extra=(-e DP_BIND_IP=127.0.0.1)
+      extra=(-e DP_BIND_IP=127.0.0.1 -e TRUSTED_PROXY_CIDRS=127.0.0.1/32)
     fi
     run "rw-gw-$name" --ulimit nofile=65536:65536 \
       -v "$RW/secrets/$name:/run/secrets/gateway-token:ro" -v "rw-gw-$name:/var/lib/apim" \
@@ -171,7 +171,10 @@ gateways() {
 
 # Before provisioning: the harness reaches the portal the way its people do, through :443.
 front() {
-  run rw-edge-nginx -v "$RW/config/edge-nginx.conf:/etc/nginx/nginx.conf:ro" -v "$RW/pki:/pki:ro" "$NGINX_IMAGE"
+  mkdir -p "$RW/state/drain"
+  run rw-edge-nginx -v "$RW/config/edge-nginx.conf:/etc/nginx/edge-template.conf:ro" \
+    -v "$RW/repo/realworld/edge-readiness.sh:/edge-readiness.sh:ro" \
+    -v "$RW/state/drain:/drain:ro" -v "$RW/pki:/pki:ro" "$NGINX_IMAGE" sh /edge-readiness.sh
   wait_ok https://127.0.0.1/readyz "the portal through NGINX"
 }
 

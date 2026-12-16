@@ -12,6 +12,8 @@ the broker is simulated. Every response says which.
 
 ### Requirement: Give each read one message limit
 
+The platform SHALL give each read one message limit.
+
 #### Scenario: The reader switches between Latest and another position
 
 - GIVEN a grant that permits reads
@@ -22,6 +24,8 @@ the broker is simulated. Every response says which.
 
 ### Requirement: Distinguish failures from a policy decision
 
+The platform SHALL distinguish failures from a policy decision.
+
 #### Scenario: The result or its history entry renders
 
 - GIVEN a failed request including a timeout or broker error
@@ -29,6 +33,8 @@ the broker is simulated. Every response says which.
 - THEN the status SHALL say Failed and preserve the available error summary.
 
 ### Requirement: The playground is a tab of the topic
+
+The platform SHALL embed the playground in the topic workspace.
 
 #### Scenario: The playground is opened
 
@@ -41,6 +47,8 @@ the broker is simulated. Every response says which.
 - AND a subscribed row of the topic list SHALL open this tab directly (*Test in Playground*)
 
 ### Requirement: Operate only as an active grant, with its credential
+
+The platform SHALL operate only as an active grant, with its credential.
 
 #### Scenario: A request names its grant
 
@@ -113,6 +121,8 @@ the broker is simulated. Every response says which.
 
 ### Requirement: Write one record, bounded
 
+The platform SHALL write one record, bounded.
+
 #### Scenario: A record is written
 
 - GIVEN a write
@@ -122,9 +132,12 @@ the broker is simulated. Every response says which.
 - AND the request body SHALL be capped at 64 KiB
 - AND it SHALL land on the partition asked for, else on the key's hash, else round-robin, at that
   partition's next offset, and the response SHALL say which partition and offset
+- AND the simulated broker SHALL advance rotation only on automatic unkeyed writes. Evicting records from its 100-record window SHALL neither restart rotation nor reuse offsets, even for an emptied partition
 - AND a partition outside the topic SHALL be refused with `400` naming the range
 - AND the portal SHALL ask for an explicit confirmation before a write to Kafka's last stage, PROD,
   where real consumers read
+- AND a confirmation SHALL cover only one attempt with that grant and the displayed record. Changing credentials, grant or record SHALL require a fresh confirmation
+- AND changing grant, topic, application or environment SHALL clear the entered OAuth secret
 
 #### Scenario: A record is written to a real broker
 
@@ -135,6 +148,8 @@ the broker is simulated. Every response says which.
   key's records land where a real producer's would
 - AND the response SHALL carry the partition and offset the broker answered with, the time it took,
   and `simulated: false`
+- AND the portal SHALL mark a write without a valid record acknowledgement as unconfirmed, even on HTTP success
+- AND it SHALL NOT suggest repeating a write to recover a missing or omitted response
 
 #### Scenario: The topic's stored records accumulate
 
@@ -144,6 +159,8 @@ the broker is simulated. Every response says which.
 - AND the reason SHALL be that this is a console's scratch buffer, not a broker
 
 ### Requirement: Read without a group, bounded by the server
+
+The platform SHALL read without a group, bounded by the server.
 
 #### Scenario: Records are read
 
@@ -175,8 +192,9 @@ the broker is simulated. Every response says which.
   newest N of the records read across the partitions, newest first, approximate across several
   partitions in that each is asked for its newest share of N, rounded up, before the answer is cut to N
 - AND a value SHALL be shown as text when it is text, and as base64 — saying so — when it starts with
-  the schema registry's magic byte or holds a NUL; only its first 64 KiB SHALL be returned, with
-  `valueTruncated` saying when there was more
+  the schema registry's magic byte, holds a NUL or contains invalid UTF-8. At most the first
+  64 KiB SHALL be returned, ending text at a complete character, with `valueTruncated` saying
+  when there was more
 
 ### Requirement: A read holds a bounded amount
 
@@ -215,7 +233,22 @@ allocate without limit (review 2026-12-11 §W5).
 - WHEN it is submitted
 - THEN it SHALL be refused with `400` naming both legal values
 
+### Requirement: Check a Kafka read without replaying it
+
+The playground SHALL let a user save named assertions for reads scoped to the same user, application, environment and topic as history.
+
+#### Scenario: An operator selects a read
+
+- WHEN a completed or historical read is selected
+- THEN checks SHALL compare the minimum number of records and optional required header and JSON field types across every returned record
+- AND missing, failed, omitted or incomplete data SHALL never pass an assertion that depends on it
+- AND missing records or malformed header lists in browser history SHALL fail the check without interrupting the playground
+- AND at most 25 checks SHALL be kept in the browser and cleared with that user's history on sign-out
+- AND a check SHALL store no record, credentials or producer input, send no request and never replay a write
+
 ### Requirement: Keep a request history in the browser
+
+The platform SHALL keep a request history in the browser.
 
 #### Scenario: A request is sent
 
@@ -232,6 +265,9 @@ allocate without limit (review 2026-12-11 §W5).
 - WHEN it is kept or shown
 - THEN it SHALL be kept under the signed-in user, the application, the stage and the topic, so one
   person's requests never show for another user, nor for another application
+- AND when browser storage is inaccessible the playground SHALL still open and show the current result without persisting it
+- AND it SHALL ignore malformed history metadata and show an incomplete response as unavailable without hiding other entries
+- AND a read with missing or malformed records SHALL be identified as incomplete. An explicit empty list SHALL count as a successful empty read
 - AND when the application or the user changes, the tab SHALL show that one's history and not the
   one it was showing, and a request that completes after the change SHALL be kept under the key it
   was sent with, and shown nowhere else
@@ -253,6 +289,8 @@ allocate without limit (review 2026-12-11 §W5).
 - AND a request started before sign-out SHALL NOT restore history when it completes, even in another tab
 
 ### Requirement: Say whether every result is simulated
+
+The platform SHALL say whether every result is simulated.
 
 #### Scenario: Any playground response is returned
 

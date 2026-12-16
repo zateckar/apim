@@ -158,7 +158,9 @@ export async function bundle(world: World, name: string, apis: RestApi[]): Promi
 }
 
 export async function setUnit(world: World, resourceId: string, unit: string, value: unknown, environment = "dev") {
-  return world.publisher.put(
+  // The step path starts with no key policy. Only an administrator can enable it.
+  const actor = unit === "auth.subscriptionKey" ? world.admin : world.publisher;
+  return actor.put(
     `/api/resources/${resourceId}/policy/units/${encodeURIComponent(unit)}?environment=${environment}`,
     { value },
   );
@@ -224,10 +226,13 @@ export async function subscribe(world: World, productId: string, environment = "
     await publisher.post(`/api/integration-events/${event.id}/decision`, { decision: "approved" });
   }
   await waitFor("the subscription to become active", async () => {
+    // Include the last observed state if convergence stalls. No key material is logged.
     const list = await consumer.get<{ items: Array<{ id: string; state: string }> }>(
       `/api/subscriptions?product=${productId}&application=${CONSUMER_APP}&environment=${environment}`,
     );
-    return list.items.find((item) => item.id === subscription.id)?.state === "active";
+    const state = list.items.find((item) => item.id === subscription.id)?.state;
+    if (state !== "active") throw new Error(`subscription state ${state ?? "absent"}`);
+    return true;
   });
   const keys = await consumer.post<{ primaryKey: string; secondaryKey: string }>(
     `/api/subscriptions/${subscription.id}/reveal`,

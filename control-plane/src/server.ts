@@ -1,3 +1,7 @@
+import { registerReconciliation, startReconciliation } from "./reconciliation.ts";
+import { registerCalendar, startCalendar } from "./promotion-calendar.ts";
+import { acquireWriter } from "./writer.ts";
+import { startBackups } from "./backup-schedule.ts";
 import { registerKafkaRoutes } from "./kafka.ts";
 import { registerKafkaProxyRoutes } from "./api/kafka-proxy.ts";
 import { registerOperationRoutes } from "./operations.ts";
@@ -11,6 +15,7 @@ import {
   assertLeanIxUrlAllowed,
   assertLogsUrlAllowed,
   loadConfig,
+  recoveryInputs,
   type CpConfig,
   type TargetDef,
 } from "./config.ts";
@@ -27,6 +32,10 @@ import { registerAdminRoutes } from "./api/admin.ts";
 import { registerAuthRoutes } from "./api/auth.ts";
 import { registerCatalogRoutes } from "./api/catalog.ts";
 import { registerCredentialRoutes } from "./api/credentials.ts";
+import { registerChecks, startChecks } from "./checks.ts";
+import { startTopicObserver } from "./topic-observer.ts";
+import { registerObjectives } from "./api/objectives.ts";
+import { registerManagementRoutes } from "./api/management.ts";
 import { registerDashboardRoutes } from "./api/dashboard.ts";
 import { registerFleetRoutes } from "./api/fleet.ts";
 import { registerGatewayRoutes } from "./api/gateway.ts";
@@ -64,6 +73,9 @@ export function createRouter(): Router {
   registerPolicyRoutes(router);
   registerPlaygroundRoutes(router);
   registerDashboardRoutes(router);
+  registerManagementRoutes(router);
+  registerObjectives(router);
+  registerChecks(router);
   registerLogRoutes(router);
   registerHealthRoutes(router);
   registerTrustRoutes(router);
@@ -71,6 +83,8 @@ export function createRouter(): Router {
   registerIntegrationRoutes(router);
   registerNotificationRoutes(router);
   registerOperationRoutes(router);
+  registerCalendar(router);
+  registerReconciliation(router);
   registerKafkaRoutes(router);
   registerKafkaProxyRoutes(router);
   return router;
@@ -227,9 +241,10 @@ function serveStatic(pathname: string, uiDist: string): Response {
   );
 }
 
-export function startServer(app: App, router = createRouter()) {
+export function startServer(app: App, router = createRouter(), hostname?: string) {
   const server = Bun.serve({
     port: app.config.port,
+    ...(hostname ? { hostname } : {}),
     idleTimeout: 60,
     /**
      * The runtime's development mode answers an uncaught error with the source around each frame and the file paths. Every
@@ -259,6 +274,13 @@ export function startServer(app: App, router = createRouter()) {
 }
 
 if (import.meta.main) {
+  const recovery = recoveryInputs();
+  if (recovery) {
+    // No listener, migrations on the source, external calls, workers or standby takeover.
+    const { inspectRecovery } = await import("./recovery.ts");
+    console.log(JSON.stringify(inspectRecovery(recovery.dbPath, recovery.kekPath)));
+    process.exit(0);
+  }
   const config = loadConfig();
   assertAuthConfig(config);
   // The playground's targets and the identity provider are both admin configuration, so they are
@@ -272,7 +294,11 @@ if (import.meta.main) {
   await assertIssuerAllowed(config);
   await assertLogsUrlAllowed(config);
   await assertLeanIxUrlAllowed(config);
+  const writer = await acquireWriter(config);
   const app = createApp(config);
+  app.telemetry.separate(config.telemetryPath ?? config.dbPath + '.telemetry.sqlite',
+    [config.kekPath, ...[config.dbPath, config.dbPath+'.writer.sqlite'].flatMap(file =>
+      [file, file+'-wal', file+'-shm', file+'-journal'])]);
   await ensureBootstrapAdmin(app);
   const server = startServer(app);
   const jobs = startJobRunner(app);
@@ -282,24 +308,31 @@ if (import.meta.main) {
   // merely opens a database must not start probing gateway addresses on a timer.
   const uptime = uptimeMonitorFor(app);
   uptime.start();
+  const stopChecks = startChecks(app);
+  const stopObserver = startTopicObserver(app);
+  const stopBackups = startBackups(app);
+  const stopCalendar = startCalendar(app);
+  const stopReconciliation = startReconciliation(app);
   /**
    * Without this the runtime never receives SIGTERM at all — see `shared/shutdown.ts` for the
    * PID 1 rule that makes an unhandled signal disappear.
    *
-   * The two flushes are the reason this plane needs a handler as much as the gateway does. Both
-   * aggregators buffer for their configured interval, and losing that interval is the RPO a crash
-   * costs. A stop somebody asked for should not also pay it, and until now every deploy did.
+   * The two flushes are the reason this plane needs a handler as much as the gateway does. Telemetry and legacy quota reports can still be buffered at shutdown.
+   * Sequenced quota reports have a durable inbox before they are acknowledged.
    */
   onShutdown("cp", async () => {
     await drain(server, DEFAULT_DRAIN_MS);
     clearInterval(jobs);
+    stopReconciliation();
+    await Promise.all([stopChecks(), stopObserver(), stopBackups(), stopCalendar()]);
     uptime.stop();
     app.telemetry.stop();
     app.quota.stop();
-    app.telemetry.flushNow();
+    await app.telemetry.close();
     app.quota.flush();
     // Last: a checkpoint of the WAL, and nothing left holding the file when the container goes.
     app.db.close();
+    writer.close();
   });
   console.log(
     `[cp] control plane on http://localhost:${server.port} — db ${config.dbPath}, ` +
@@ -307,7 +340,7 @@ if (import.meta.main) {
       `sign-in ${config.authProviders.join("+")}` +
       `${config.oidc ? ` (${config.oidc.issuer})` : ""}, ` +
       `telemetry flush ${config.telemetryFlushIntervalSec}s / retain ${config.telemetryRetentionHours}h, ` +
-      `quota flush ${config.usageFlushIntervalSec}s (the quota RPO), ` +
+      `quota consolidation ${config.usageFlushIntervalSec}s, ` +
       `logs from ${config.logs.provider === "elk" ? `${config.logs.url} index ${config.logs.index}` : "a simulated index"}`,
   );
   // Said once, for the same reason the sign-in bypass is: a screen full of plausible request logs

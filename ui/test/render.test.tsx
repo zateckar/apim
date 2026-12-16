@@ -290,7 +290,7 @@ describe("how this works", () => {
     "Publish an API",
     "Promote it to the next environment",
     "Publish a new version",
-    "Subscribe to a resource",
+    "Subscribe to a product",
     "Call it from here",
   ];
   const ADMIN_JOURNEYS = ["Run the platform", "Let somebody in"];

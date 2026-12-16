@@ -493,6 +493,17 @@ describe("an API that cannot serve traffic yet", () => {
     expect(stale.href).toBe(`/apis/${api.resourceId}/revisions`);
   });
 
+  test("a later stage without a release does not make an already published API a draft", async () => {
+    const api = await publishApi(cp, { backendUrl: backend.url });
+    const draft = makeResource("still-a-draft");
+    addRevision(draft);
+    for (const environment of ["dev", "test", "prod", "all"]) {
+      const dash = await dashboard(api.pavel, "?environment=" + environment);
+      expect(rows(dash).filter(r => r.code === "never-released").map(r => r.href))
+        .toEqual([`/apis/${draft}/publish`]);
+    }
+  });
+
   test("a release that failed, and one that was overtaken", async () => {
     const pavel = await cp.login("pavel");
     const id = makeResource("wobbly");
@@ -663,6 +674,19 @@ describe("a subscription's own health", () => {
       [subscriptionId, resourceId, iso(-60_000), count, iso(0)],
     );
   }
+
+  test("subscription totals include history without crowding active quota checks out", async () => {
+    const api = await subscribed();
+    spend(api.subscriptionId!, api.resourceId, 20);
+    cp.app.db.run(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<220)
+      INSERT INTO subscription(id,product_id,application_id,environment,state,primary_key_enc,created_at)
+      SELECT 'old'||i,product_id,application_id,environment,'revoked',primary_key_enc,'2099-01-01'
+      FROM subscription,n WHERE id=?`, [api.subscriptionId!]);
+    const dash = await dashboard(api.clara, "?environment=dev");
+    expect(dash.consumer.subscriptions).toHaveLength(50);
+    expect(dash.consumer.subscriptionsTruncated).toBe(171);
+    expect(codes(dash)).toContain("quota-exhausted");
+  });
 
   test("a previous period, scope or removed operation override cannot exhaust today's quota", async () => {
     const api = await subscribed(10);

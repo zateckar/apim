@@ -9,6 +9,8 @@ root, parsed once, rendered in the portal, and the **only** place the version nu
 
 ### Requirement: The newest heading in `CHANGELOG.md` is the portal's version
 
+The platform SHALL derive the portal version from the latest changelog heading.
+
 #### Scenario: The portal states its version
 
 - GIVEN the change log
@@ -26,6 +28,8 @@ root, parsed once, rendered in the portal, and the **only** place the version nu
 
 ### Requirement: Keep the change log by hand, not from git
 
+The platform SHALL keep the change log by hand, not from git.
+
 #### Scenario: A release is prepared
 
 - GIVEN a set of merged changes
@@ -36,6 +40,8 @@ root, parsed once, rendered in the portal, and the **only** place the version nu
   can write the second one
 
 ### Requirement: Parse exactly one format, and fail the build on anything else
+
+The platform SHALL parse exactly one format, and fail the build on anything else.
 
 #### Scenario: A version heading is read
 
@@ -90,6 +96,8 @@ root, parsed once, rendered in the portal, and the **only** place the version nu
 
 ### Requirement: One module reads the file
 
+The platform SHALL centralize changelog parsing.
+
 #### Scenario: The change log is needed
 
 - GIVEN any consumer — the portal shell, the modal, a test
@@ -100,6 +108,8 @@ root, parsed once, rendered in the portal, and the **only** place the version nu
 - AND the parse SHALL be memoised, because the file does not change while the portal is open
 
 ### Requirement: Reach the change log from the topbar
+
+The platform SHALL reach the change log from the topbar.
 
 #### Scenario: The version is pressed
 

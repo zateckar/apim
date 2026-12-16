@@ -112,6 +112,8 @@ The Rust gateway SHALL offer direct TLS when supplied local server credentials a
 
 ### Requirement: Charge gzip response inspection for retained bytes
 
+The platform SHALL charge gzip response inspection for retained bytes.
+
 #### Scenario: A blocking response carries gzip
 
 - **GIVEN** the gzip wire body and decoded body both fit the route's inspection limit
@@ -513,7 +515,7 @@ quota counts in the v6 poll. Applicable operation limits SHALL apply in addition
 - **THEN** the gateway SHALL enforce that aggregate plus admissions made since its last report
 - **AND** shall return HTTP 403 at exhaustion without incrementing quota for refused calls
 - **AND** transfers of a local delta SHALL be sent once even when the outcome of a poll is unknown
-- **AND** a poll the control plane refuses before applying it SHALL return its unsent deltas to the local count for the next poll, while a poll whose outcome is unknown SHALL NOT resend them
+- **AND** the gateway SHALL retry an unacknowledged sequenced quota report unchanged until a compatible acknowledgement arrives
 
 #### Scenario: A fleet count for a window that starts after this gateway's clock is kept
 
@@ -665,7 +667,7 @@ The gateway SHALL refuse a request whose declared length exceeds its ceiling, or
 - **THEN** the gateway SHALL answer HTTP 204 without contacting the backend
 - **AND** it SHALL NOT send a `Content-Length` header on the 204, which RFC 9110 section 8.6 forbids and which the runtime removes; a `content-length: 0` on the same answer is therefore not sent
 
-### Requirement: Select SOAP operations before streaming#### Scenario: A WebSocket tunnel ends
+#### Scenario: A WebSocket tunnel ends
 
 - **GIVEN** an admitted WebSocket tunnel
 - **WHEN** the backend closes the tunnel
@@ -1121,6 +1123,8 @@ than served, so the two planes never disagree about what is allowed.
 
 
 ### Requirement: Keep the Rust gateway's stricter forwarding, token and cache rules
+
+Qualification SHALL check the stricter Rust forwarding, token and cache rules.
 
 The Rust gateway holds to the reference gateway's answers except where this requirement records a stricter rule
 it keeps on purpose. Each rule below is a contract: a change to it is a change to this requirement and to its

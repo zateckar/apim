@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { makeCp, type TestCp, MINI_SPEC } from "./helpers.ts";
 import { runDueJobs } from "../control-plane/src/jobs.ts";
 import { buildConfig } from "../control-plane/src/config-build.ts";
+import { duePromotions } from "../control-plane/src/promotion-calendar.ts";
 import { runOperations } from "../control-plane/src/operations.ts";
 import { hashToken } from "../control-plane/src/crypto.ts";
 import { CONFIG_VERSION } from "../shared/config-doc.ts";
@@ -187,6 +188,45 @@ describe("native application workflows", () => {
       ["application_platform"],
     );
   });
+  test("a reviewed restore applies historical limits to the current backend and rejects stale confirmations", async () => {
+    setup();
+    const op = await publish();
+    runDueJobs(cp.app);
+    await ack("dev");
+    const resource = `/api/resources/${op.resourceId}`;
+    async function configure(timeoutMs: number) {
+      const etag = (await call("GET", resource, "pavel")).headers.get("etag")!;
+      const response = await call("POST", resource + "/configure", "pavel",
+        { environment: "dev", backendUrl: `http://127.0.0.1:${timeoutMs}`, policy: { timeoutMs } },
+        { "if-match": etag, "idempotency-key": "limits-" + timeoutMs });
+      expect(response.status).toBe(202);
+      runDueJobs(cp.app);
+      await ack("dev");
+      return response.json();
+    }
+    const first = await configure(7000);
+    await configure(8000);
+    const path = `/api/operations/${first.id}/restore`;
+    const preview = async () => (await call("POST", path, "pavel", { preview: true })).json();
+    const plan = await preview();
+    expect(plan.changes).toEqual([{ unit: "timeoutMs", before: 8000, after: 7000 }]);
+    expect((await call("POST", path, "clara", { preview: true })).status).toBe(403);
+    const confirm = (p: typeof plan) => call("POST", path, "pavel", { digest: p.digest },
+      { "if-match": p.etag, "idempotency-key": "restore" });
+    await configure(9000);
+    expect((await confirm(plan)).status).toBe(409);
+    const current = await preview();
+    const saved = await confirm(current);
+    expect(saved.status).toBe(202);
+    expect((await (await confirm(current)).json()).id).toBe((await saved.json()).id);
+    runDueJobs(cp.app);
+    await ack("dev");
+    const editor = await (await call("GET", resource + "/editor?environment=dev", "pavel")).json();
+    expect(editor.settings.policy.timeoutMs).toBe(7000);
+    expect(editor.settings.backend.pool[0].url).toContain(":9000");
+    expect(editor.settings.policy["auth.subscriptionKey"]).toBeDefined();
+  });
+
   test("publish is atomic, idempotent and completes only after both gateways acknowledge", async () => {
     setup();
     const op = await publish();
@@ -204,6 +244,14 @@ describe("native application workflows", () => {
     await ack("dev");
     row = await (await call("GET", `/api/operations/${op.id}`, "pavel")).json();
     expect(row.state).toBe("complete");
+    const path = `/api/operations/${op.id}/timeline`;
+    const timeline = await (await call("GET", path, "pavel")).json();
+    expect(timeline.events.map((e: { source: string }) => e.source)).toEqual(expect.arrayContaining(["Operation", "Release", "email"]));
+    expect(timeline.events.some((e: { source: string }) => e.source === "Audit")).toBe(false);
+    expect(timeline.fleet).toMatchObject([{ expectedReplicas: 2, behindReplicas: 0, inSync: true }]);
+    expect((await call("GET", path, "clara")).status).toBe(403);
+    const audit = await (await call("GET", path, "alice")).json();
+    expect(audit.events.some((e: { source: string }) => e.source === "Audit")).toBe(true);
     const bad = await call(
       "POST",
       "/api/publish",
@@ -919,4 +967,187 @@ describe("native application workflows", () => {
       ).status,
     ).toBe(412);
   });
+});
+
+test("a publisher must still own the application when a remote definition finishes loading", async () => {
+  setup();
+  const pavel = await cp.login("pavel");
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const upstream = Bun.serve({hostname:"127.0.0.1", port:0, async fetch() {
+    started.resolve();
+    await finish.promise;
+    return Response.json(MINI_SPEC);
+  }});
+  try {
+    const request = cp.call("POST", "/api/publish", {
+      cookie:pavel, headers:{"idempotency-key":"slow-definition"},
+      body:{applicationId:"application_platform", name:"slow-definition", domain:"IT", subdomain:"Solution",
+        backendUrl:"http://127.0.0.1:9999", specUrl:`http://127.0.0.1:${upstream.port}/spec`},
+    });
+    await Promise.race([started.promise, request.then(async res => { throw new Error(await res.text()); })]);
+    expect((await call("DELETE","/api/users/pavel/applications/application_platform","alice")).status).toBe(200);
+    finish.resolve();
+    expect((await request).status).toBe(403);
+    expect(cp.app.db.query("SELECT id FROM resource WHERE name='slow-definition'").get()).toBeNull();
+  } finally { finish.resolve(); await upstream.stop(true); }
+});
+
+test("concurrent retries of a configure command return one accepted operation", async () => {
+  setup();
+  const op = await publish();
+  const path = `/api/resources/${op.resourceId}`;
+  const cookie = await cp.login("pavel");
+  const etag = (await cp.call("GET",path,{cookie})).headers.get("etag")!;
+  const send = () => cp.call("POST", path + "/configure", {
+    cookie, headers:{"idempotency-key":"double-click","if-match":etag},
+    body:{environment:"dev", description:"Updated"},
+  });
+  const [a,b] = await Promise.all([send(), send()]);
+  expect([a.status,b.status]).toEqual([202,202]);
+  expect((await a.json()).id).toBe((await b.json()).id);
+  expect(cp.app.db.query("SELECT id FROM operation WHERE kind='configure'").all()).toHaveLength(1);
+});
+
+test("a transfer cannot carry an unapplied publisher command into the receiving application", async () => {
+  setup();
+  const op = await publish();
+  const path = `/api/resources/${op.resourceId}`;
+  const transfer = async () => call("POST", path + "/owner", "alice", {applicationId:"application_orders"},
+    {"if-match":(await call("GET",path,"alice")).headers.get("etag")!});
+  expect((await transfer()).status).toBe(409);
+  runOperations(cp.app);
+  await ack("dev");
+  expect((await transfer()).status).toBe(200);
+});
+
+test("a full batch waiting on an earlier command cannot starve an unrelated publisher", async () => {
+  setup();
+  const first = await publish("waiting");
+  runOperations(cp.app);
+  expect(stateOf(first.id)).toBe("waiting-for-gateways");
+  for (let i=0; i<30; i++) {
+    cp.app.db.run(`INSERT INTO operation(id, application_id, actor, kind, resource_id, environment,
+        input_json, created_at, updated_at, idempotency_key)
+      SELECT ?, application_id, actor, 'configure', resource_id, environment, input_json, created_at, updated_at, ?
+      FROM operation WHERE id=?`, ["held-"+i, "batch-"+i, first.id]);
+  }
+  const unrelated = await publish("unrelated");
+  runOperations(cp.app);
+  expect(stateOf(unrelated.id)).toBe("waiting-for-gateways");
+  expect(stateOf("held-0")).toBe("queued");
+});
+
+test("withdrawal retires queued snapshots and their dependent promotions across restart", async () => {
+  setup();
+  const op = await publish();
+  const resource = `/api/resources/${op.resourceId}`;
+  const promote = await call("POST", resource + "/promote", "pavel",
+    { environment: "test", backendUrl: "http://127.0.0.1:9998" }, { "idempotency-key": "child" });
+  expect(promote.status).toBe(202);
+  const child = await promote.json();
+  expect((await call("DELETE", resource + "/releases?environment=dev", "pavel")).status).toBe(202);
+  cp.restart();
+  runDueJobs(cp.app);
+  await ack("dev");
+  await ack("test");
+  expect([stateOf(op.id), stateOf(child.id)]).toEqual(["superseded", "superseded"]);
+  expect((await (await call("GET", resource + "/environments", "pavel")).json()).environments).toEqual([]);
+  expect(releasesIn(op.resourceId,"test")).toHaveLength(0);
+});
+
+test("a completed operation is history after withdrawal, even for an already reviewed schedule", async () => {
+  setup();
+  const op = await publish();
+  runDueJobs(cp.app);
+  await ack("dev");
+  const resource = `/api/resources/${op.resourceId}`;
+  const preview = () => call("GET",resource + "/promotion-preview?to=test","pavel");
+  const due = Date.now() + 120000;
+  const schedule = await call("POST",resource + "/promotion-schedules","pavel", {
+    environment:"test", backendUrl:"http://127.0.0.1:9998", dueAt:new Date(due).toISOString(),
+    reviewDigest:(await (await preview()).json()).reviewDigest,
+  }, {"idempotency-key":"before-withdrawal"});
+  expect(schedule.status).toBe(202);
+  cp.app.db.run("UPDATE target SET paused=1 WHERE environment='dev'");
+  expect((await call("DELETE", resource + "/releases?environment=dev", "pavel")).status).toBe(202);
+  expect((await preview()).status).toBe(409);
+  expect((await call("POST", resource + "/releases", "pavel", {environment:"dev",revision:1})).status).toBe(409);
+  expect((await call("POST", `/api/operations/${op.id}/restore`, "pavel", {preview:true})).status).toBe(409);
+  cp.app.db.run("UPDATE target SET paused=0 WHERE environment='dev'");
+  cp.app.db.run("UPDATE job SET next_attempt_at=NULL WHERE kind='reconcile'");
+  runDueJobs(cp.app);
+  await duePromotions(cp.app,due);
+  expect(stateOf(op.id)).toBe("complete");
+  expect(cp.app.db.query("SELECT id FROM operation WHERE kind='promote'").all()).toHaveLength(0);
+  expect((await preview()).status).toBe(409);
+  expect((await (await call("GET", resource + "/environments", "pavel")).json()).environments).toEqual([]);
+  expect(cp.app.db.query("SELECT state,command_enc FROM promotion_schedule").get()).toEqual({state:"cancelled",command_enc:null});
+});
+
+test("calendar rechecks a reviewed promotion and dispatches once across restarts", async () => {
+  setup();
+  const op = await publish();
+  runDueJobs(cp.app);
+  await ack("dev");
+  const path = `/api/resources/${op.resourceId}/promotion-schedules`;
+  const due = Date.now() + 120000;
+  const preview = async () => (await (await call("GET",`/api/resources/${op.resourceId}/promotion-preview?to=test`,"pavel")).json()).reviewDigest;
+  const body = { environment: "test", backendUrl: "http://127.0.0.1:9998", dueAt: new Date(due).toISOString(), reviewDigest: await preview() };
+  expect((await call("POST",path,"pavel",{...body,reviewDigest:"stale"},{"idempotency-key":"stale"})).status).toBe(409);
+  const submit = (key: string) => call("POST", path, "pavel", body, { "idempotency-key": key });
+  const latest = async () => (await (await call("GET",path+"?environment=test","pavel")).json()).latest;
+  expect((await call("POST",path,"clara",body)).status).toBe(403);
+  const first = await submit("later");
+  expect(first.status).toBe(202);
+  const id = (await first.json()).id;
+  expect((await (await submit("later")).json()).id).toBe(id);
+  expect((await submit("other")).status).toBe(409);
+  expect((await call("DELETE",path+"/"+id,"pavel")).status).toBe(200);
+  await duePromotions(cp.app,due);
+  expect((await latest()).state).toBe("cancelled");
+  expect((await submit("second")).status).toBe(202);
+  cp.restart();
+  await duePromotions(cp.app,due-1);
+  expect((await latest()).state).toBe("pending");
+  await Promise.all([duePromotions(cp.app,due), duePromotions(cp.app,due)]);
+  expect((await latest()).state).toBe("queued");
+  expect(cp.app.db.query("SELECT id FROM operation WHERE kind='promote'").all()).toHaveLength(1);
+  expect(cp.app.db.query("SELECT id FROM promotion_schedule WHERE command_enc IS NOT NULL").all()).toHaveLength(0);
+  body.reviewDigest = await preview();
+  expect((await submit("third")).status).toBe(202);
+  cp.app.db.run("UPDATE resource SET updated_at='changed' WHERE id=?",[op.resourceId]);
+  await duePromotions(cp.app,due);
+  expect((await latest()).state).toBe("refused");
+  expect(cp.app.db.query("SELECT id FROM operation WHERE kind='promote'").all()).toHaveLength(1);
+});
+
+test("reconciliation repairs one missing outbox event without granting access or replaying a decision", async () => {
+  setup();
+  const op = await publish();
+  runDueJobs(cp.app);
+  await ack("dev");
+  const db = cp.app.db;
+  const product = db.query<{product_id:string},string[]>("SELECT product_id FROM product_member WHERE resource_id=?").get(op.resourceId)!;
+  const sub = await (await call("POST","/api/subscriptions","clara",{
+    applicationId:"application_orders",productId:product.product_id,environment:"dev",purpose:"Example",
+  })).json();
+  const path = "/api/management/admin/reconciliation";
+  expect((await call("GET",path,"pavel")).status).toBe(403);
+  const review = async () => (await (await call("GET",path+"?refresh=1","alice")).json()).items
+    .find((item: {subject:string}) => item.subject === sub.id);
+  expect(await review()).toBeUndefined();
+  db.run("DELETE FROM integration_event WHERE subject=? AND integration='skonet'",[sub.id]);
+  const pending = await review();
+  expect(pending.kind).toBe("subscription.request");
+  const repair = (user: string) => call("POST",path,user,{digest:pending.digest});
+  expect((await repair("pavel")).status).toBe(403);
+  db.run("UPDATE subscription SET purpose='Change' WHERE id=?",[sub.id]);
+  expect((await repair("alice")).status).toBe(409);
+  db.run("UPDATE subscription SET purpose='Example' WHERE id=?",[sub.id]);
+  expect((await repair("alice")).status).toBe(200);
+  expect((await repair("alice")).status).toBe(409);
+  expect(await review()).toBeUndefined();
+  expect(db.query("SELECT state FROM subscription WHERE id=?").get(sub.id)).toEqual({state:"pending"});
+  expect(db.query("SELECT id FROM integration_event WHERE subject=? AND integration='skonet'").all(sub.id)).toHaveLength(1);
 });

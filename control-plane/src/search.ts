@@ -1,3 +1,4 @@
+import { readIndex, type StoredText } from "./revision-source.ts";
 import type { ApiModel } from "../../shared/types.ts";
 import type { DB } from "./db.ts";
 
@@ -39,7 +40,7 @@ interface ResourceIndexInput {
   summary: string | null;
   description: string | null;
   tags_json: string;
-  model: string | null;
+  model: StoredText | null;
 }
 
 /**
@@ -48,7 +49,7 @@ interface ResourceIndexInput {
  * skills are the only names those variants have.
  */
 export function indexRowFor(input: ResourceIndexInput): IndexRow {
-  const model = parseModel(input.model);
+  const model = parseModel(readIndex(input.model));
   const words: string[] = [];
 
   for (const operation of model?.operations ?? []) {
@@ -94,6 +95,10 @@ export function indexRowFor(input: ResourceIndexInput): IndexRow {
 
 /** Re-projects one resource. Cheap enough to call from every write that touches it. */
 export function reindexResource(db: DB, resourceId: string): void {
+  db.transaction(() => insertProjection(db, resourceId))();
+}
+
+function insertProjection(db: DB, resourceId: string): void {
   const row = db
     .query<ResourceIndexInput, [string]>(
       `SELECT r.id, r.name, r.summary, r.description, r.tags_json,
@@ -103,13 +108,17 @@ export function reindexResource(db: DB, resourceId: string): void {
     )
     .get(resourceId);
 
-  db.run("DELETE FROM resource_fts WHERE resource_id = ?", [resourceId]);
   if (!row) return;
   const index = indexRowFor(row);
   db.run(
-    `INSERT INTO resource_fts (resource_id, name, title, summary, description, tags, operations)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    "INSERT INTO resource_search_key(resource_id) VALUES (?) ON CONFLICT(resource_id) DO NOTHING",
+    [resourceId],
+  );
+  db.run(
+    `INSERT OR REPLACE INTO resource_fts (rowid, resource_id, name, title, summary, description, tags, operations)
+     VALUES ((SELECT docid FROM resource_search_key WHERE resource_id=?), ?, ?, ?, ?, ?, ?, ?)`,
     [
+      resourceId,
       index.resourceId,
       index.name,
       index.title,
@@ -123,13 +132,12 @@ export function reindexResource(db: DB, resourceId: string): void {
 
 /** Rebuilds the whole index. Used by the migration and by `bun run seed`. */
 export function reindexAll(db: DB): number {
-  const rows = db.query<{ id: string }, []>("SELECT id FROM resource").all();
-  const write = db.transaction(() => {
+  return db.transaction(() => {
+    const rows = db.query<{ id: string }, []>("SELECT id FROM resource").all();
     db.run("DELETE FROM resource_fts");
-    for (const row of rows) reindexResource(db, row.id);
-  });
-  write();
-  return rows.length;
+    for (const row of rows) insertProjection(db, row.id);
+    return rows.length;
+  })();
 }
 
 /**

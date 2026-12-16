@@ -7,11 +7,11 @@ use crate::config::WIRE_VERSION;
 const BASELINE: &str = include_str!("../testdata/data_plane.json");
 const REFUSAL: &str = include_str!("../testdata/migration_refusal.json");
 
-/// A control plane that refuses this build's wire version keeps serving what it has, names both
+/// A control plane that refuses this build's wire version suspends admission, names both
 /// versions in `lastError` and `activationBlocked` on `/healthz`, and sends the same reason on every
 /// poll until the refusal is lifted (`activationBlocked`).
 #[tokio::test]
-async fn a_gateway_speaking_another_wire_version_keeps_serving_and_says_why() {
+async fn a_gateway_speaking_another_wire_version_blocks_new_requests_until_confirmed() {
     let backend = Backend::echo().await;
     let mut plane = Plane::start(&[BASELINE], backend.addr).await;
     assert!(plane.poll().await.unwrap());
@@ -48,19 +48,19 @@ async fn a_gateway_speaking_another_wire_version_keeps_serving_and_says_why() {
         reason.contains(&format!("which speaks {speaks}")),
         "{reason}"
     );
-    assert!(reason.contains("keeps serving"), "{reason}");
+    assert!(reason.contains("suspended"), "{reason}");
     assert_eq!(health["activationBlocked"], health["lastError"]);
     assert_eq!(health["configDigest"], plane.digest(0));
 
-    // It serves the document it activated, and it did not throw trying.
+    // A direct call is refused even before a load balancer drains this replica.
     assert_eq!(
         plane
             .get("/petstore/x", &[("X-Api-Key", &held)])
             .await
             .status,
-        StatusCode::OK
+        StatusCode::SERVICE_UNAVAILABLE
     );
-    assert_eq!(health["ok"], true);
+    assert_eq!(health["ok"], false);
 
     // The reason travels on the poll that follows the refusal, not just on /healthz.
     eventually(async || {
@@ -76,5 +76,13 @@ async fn a_gateway_speaking_another_wire_version_keeps_serving_and_says_why() {
     plane.fake.resume();
     eventually(async || plane.health().await["lastError"].is_null()).await;
     assert_eq!(plane.health().await["activationBlocked"], Value::Null);
+    eventually(async || plane.health().await["ok"] == true).await;
+    assert_eq!(
+        plane
+            .get("/petstore/x", &[("X-Api-Key", &held)])
+            .await
+            .status,
+        StatusCode::OK
+    );
     poller.abort();
 }

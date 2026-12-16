@@ -22,3 +22,25 @@ export function integerError(value: number, min: number, max?: number): string |
   return Number.isInteger(value) && value >= min && (max === undefined || value <= max)
     ? null : `Enter a whole number ${max === undefined ? `of at least ${min}` : `from ${min} to ${max}`}.`;
 }
+
+/** datetime-local has no offset. Send the instant the reader chose in their local time.
+ * A local clock can skip an hour in spring. Reject normalization into a different slot. */
+export function promotionTimeError(value: string, now = Date.now()): string | null {
+  if (!value) return null; // Immediate promotion.
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime()) ||
+      new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16) !== value) {
+    return "Choose an existing local date and time.";
+  }
+  const delay = date.getTime() - now;
+  if (delay < 60_000) return "Choose a time at least one minute ahead or clear the field to promote now.";
+  if (delay > 30 * 86_400_000) return "Choose a time within the next 30 days.";
+  return null;
+}
+
+export function migrationDateError(value: string, now = Date.now()): string | null {
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value &&
+    value > new Date(now).toISOString().slice(0, 10)
+    ? null : "Choose a date after today in UTC.";
+}

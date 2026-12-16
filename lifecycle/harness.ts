@@ -44,9 +44,11 @@ export async function waitFor<T>(
   check: () => Promise<T | undefined | null | false>,
   { timeoutMs = 20_000, intervalMs = 100 } = {},
 ): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
+  // Elapsed deadlines must survive wall-clock changes in a VM or on the host.
+  const started = performance.now();
+  const deadline = started + timeoutMs;
   let last: unknown;
-  while (Date.now() < deadline) {
+  while (performance.now() < deadline) {
     try {
       const value = await check();
       if (value) return value;
@@ -55,7 +57,7 @@ export async function waitFor<T>(
     }
     await Bun.sleep(intervalMs);
   }
-  throw new Error(`timed out after ${timeoutMs} ms waiting for ${what}${last ? `: ${last}` : ""}`);
+  throw new Error(`timed out after ${Math.round(performance.now()-started)} ms waiting for ${what}${last ? `: ${last}` : ""}`);
 }
 
 /** A child process whose output is kept, so a failing test can say what the process said. */
@@ -93,6 +95,11 @@ export class Proc {
 
   output(): string {
     return this.tail;
+  }
+
+  async crash(): Promise<void> {
+    if (!this.exited) this.child.kill("SIGKILL");
+    await this.child.exited;
   }
 
   async stop(): Promise<void> {
@@ -184,7 +191,18 @@ export class ControlPlane {
     // portal itself denies the PUBLIC_URL host on every port, so upstreams use 127.0.0.1 and stay
     // reachable (see the memory note on local upstreams).
     const publicUrl = `http://localhost:${port}`;
-    const proc = Proc.spawn("cp", ["bun", "run", "control-plane/src/server.ts"], {
+    const proc = ControlPlane.launch(dir, port, publicUrl, options.env);
+    const cp = new ControlPlane(`http://127.0.0.1:${port}`, publicUrl, dir, proc);
+    await cp.ready();
+    return cp;
+  }
+
+  standby() {
+    return ControlPlane.launch(this.dir, Number(new URL(this.url).port), this.publicUrl, { CONTROL_PLANE_STANDBY: "1" });
+  }
+
+  private static launch(dir: string, port: number, publicUrl: string, env?: Record<string, string>) {
+    return Proc.spawn("cp", ["bun", "run", "control-plane/src/server.ts"], {
       AUTH_PROVIDERS: "dev",
       PORT: String(port),
       PUBLIC_URL: publicUrl,
@@ -197,18 +215,19 @@ export class ControlPlane {
       TELEMETRY_FLUSH_INTERVAL_SEC: "1",
       USAGE_FLUSH_INTERVAL_SEC: "1",
       INSTANCE_STALE_AFTER_SEC: "10",
-      ...options.env,
+      ...env,
     });
-    const cp = new ControlPlane(`http://127.0.0.1:${port}`, publicUrl, dir, proc);
+  }
+
+  async ready(proc = this.proc) {
     await waitFor(
       "the control plane to answer /readyz",
       async () => {
         if (proc.exited) throw new Error(`control plane exited:\n${proc.output()}`);
-        return (await fetch(`${cp.url}/readyz`)).ok;
+        return (await fetch(`${this.url}/readyz`)).ok;
       },
       { timeoutMs: 30_000 },
     );
-    return cp;
   }
 
   async login(user: string): Promise<Client> {
@@ -250,7 +269,7 @@ export class Gateway {
     return `http://127.0.0.1:${this.port}`;
   }
 
-  static async start(cp: ControlPlane, options: GatewayOptions): Promise<Gateway> {
+  static async start(cp: Pick<ControlPlane, 'url'>, options: GatewayOptions): Promise<Gateway> {
     const dir = tempDir(`gw-${options.name}`);
     const port = freePort();
     const tokenFile = join(dir, "token");
@@ -341,7 +360,7 @@ http {
     }
     server {
         listen 127.0.0.1:${port};
-        http2 on;
+        # Loopback tests use HTTP/1.1 and WebSocket upgrade. Older nginx requires a dedicated h2c listener.
         client_max_body_size 48m;
         client_body_timeout 180s;
         client_body_buffer_size 1m;

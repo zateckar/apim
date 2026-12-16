@@ -28,6 +28,7 @@ use crate::{
     validation::{SoapVersion, Validation, Xsd},
     warning::{Sampler, Sampling, Warnings},
 };
+use futures_util::{StreamExt, stream};
 use hyper::{
     HeaderMap, Method, Request, StatusCode, Uri,
     header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue},
@@ -46,12 +47,138 @@ use std::{
 };
 
 #[derive(Deserialize)]
+struct QuotaPatch<'a> {
+    base: &'a str,
+    checksum: &'a str,
+    gzip: &'a str,
+}
+
+fn quota_bytes(data: &str, max: usize) -> Result<Vec<u8>, ControlError> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::io::Read;
+    if data.len() > max * 2 {
+        return Err(ControlError::retry("oversized encoded quota data"));
+    }
+    let gz = STANDARD.decode(data).map_err(ControlError::retry)?;
+    let mut raw = Vec::new();
+    let mut decoder = flate2::bufread::GzDecoder::new(gz.as_slice());
+    decoder
+        .by_ref()
+        .take(max as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(ControlError::retry)?;
+    if raw.len() > max || !decoder.into_inner().is_empty() {
+        return Err(ControlError::retry("invalid quota data length"));
+    }
+    Ok(raw)
+}
+
+// A receipt is held only by this Control and only after the in-memory counters
+// accepted every window. Never persist it in the configuration cache.
+fn quota_snapshot(
+    held: Option<&str>,
+    digest: Option<&str>,
+    encoded: Option<&str>,
+    patch: Option<&RawValue>,
+    legacy: Vec<WireQuota>,
+) -> Result<Vec<WireQuota>, ControlError> {
+    match (digest, encoded, patch) {
+        (None, None, None) => Ok(legacy),
+        (Some(id), None, None) if legacy.is_empty() && held == Some(id) => Ok(Vec::new()),
+        (Some(id), Some(data), None) if legacy.is_empty() => {
+            let raw = quota_bytes(data, 64 << 20)?;
+            if format!("{:x}", Sha256::digest(&raw)) != id {
+                return Err(ControlError::retry("invalid quota snapshot"));
+            }
+            serde_json::from_slice(&raw).map_err(ControlError::retry)
+        }
+        (Some(id), None, Some(value)) if legacy.is_empty() => {
+            let patch: QuotaPatch =
+                serde_json::from_str(value.get()).map_err(ControlError::retry)?;
+            if Some(patch.base) != held
+                || id == patch.base
+                || id.len() != 64
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                return Err(ControlError::retry("invalid quota patch base or receipt"));
+            }
+            let raw = quota_bytes(patch.gzip, 4 << 20)?;
+            let checksum = Sha256::new()
+                .chain_update(patch.base)
+                .chain_update(b"\n")
+                .chain_update(id)
+                .chain_update(b"\n")
+                .chain_update(&raw)
+                .finalize();
+            if format!("{checksum:x}") != patch.checksum {
+                return Err(ControlError::retry("corrupt quota patch"));
+            }
+            // Absolute floors. A catch-up may contain the same key more than once.
+            serde_json::from_slice(&raw).map_err(ControlError::retry)
+        }
+        _ => Err(ControlError::retry("missing or ambiguous quota baseline")),
+    }
+}
+
+#[test]
+fn quota_receipt_requires_complete_verified_baseline() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::io::Read;
+    let bytes = b"[]";
+    let id = format!("{:x}", Sha256::digest(bytes));
+    let mut gzip = Vec::new();
+    flate2::read::GzEncoder::new(&bytes[..], flate2::Compression::fast())
+        .read_to_end(&mut gzip)
+        .unwrap();
+    let data = STANDARD.encode(gzip);
+    assert!(quota_snapshot(None, Some(&id), Some(&data), None, vec![]).is_ok());
+    assert!(quota_snapshot(None, Some("bad"), Some(&data), None, vec![]).is_err());
+    assert!(quota_snapshot(None, Some(&id), None, None, vec![]).is_err());
+    assert!(quota_snapshot(Some(&id), Some(&id), None, None, vec![]).is_ok());
+    assert!(quota_snapshot(Some(&id), Some(&id), Some("!"), None, vec![]).is_err());
+    let next = "a".repeat(64);
+    let checksum = Sha256::digest(format!("{id}\n{next}\n[]"));
+    let patch = serde_json::value::to_raw_value(&json!({
+        "base":id, "checksum":format!("{checksum:x}"), "gzip": data
+    }))
+    .unwrap();
+    let receive = |held: Option<&str>, target: &str, full: Option<&str>| {
+        quota_snapshot(held, Some(target), full, Some(&patch), vec![])
+    };
+    assert!(receive(Some(&id), &next, None).is_ok());
+    assert!(receive(None, &next, None).is_err());
+    assert!(receive(Some("wrong"), &next, None).is_err());
+    assert!(receive(Some(&id), &"b".repeat(64), None).is_err());
+    assert!(receive(Some(&id), &next, Some(&data)).is_err());
+    assert!(quota_bytes(&data, 1).is_err());
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    generation: String,
+    bytes: usize,
+    hashes: Vec<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Envelope<'a> {
+    manifest: Option<Manifest>,
+    #[serde(default)]
+    quota_incomplete: bool,
+    quota_snapshot: Option<String>,
+    quota_gzip: Option<String>,
+    #[serde(borrow)]
+    quota_patch: Option<&'a RawValue>,
     /// The wire version the control plane speaks. An answer that does not state this is refused
     /// build's version, so an answer that does not is not applied and no telemetry is taken back.
     #[serde(default)]
     wire_version: Option<u64>,
+    digest: Option<String>,
+    simulation: Option<crate::simulation::Simulation>,
     #[serde(default)]
     unchanged: bool,
     #[serde(borrow)]
@@ -2196,7 +2323,7 @@ impl Snapshot {
 /// The wire version this build speaks, in the poll body. The control plane refuses any other with a
 /// `400` naming the version it speaks (`wire_mismatch`). It is also the only `configVersion` a document
 /// is activated under — shared/config-doc.ts `CONFIG_VERSION`, one number for both.
-pub const WIRE_VERSION: u64 = 8;
+pub use crate::wire::WIRE_VERSION;
 
 #[derive(Debug)]
 pub enum ControlError {
@@ -2230,8 +2357,7 @@ fn wire_mismatch(content_type: &str, body: &[u8]) -> Option<String> {
     problem.get("received").and_then(Value::as_u64)?;
     Some(format!(
         "wire version {WIRE_VERSION} is not supported by the control plane, which speaks \
-         {expected}. This instance keeps serving the config it has; nothing new will be \
-         activated until this build is upgraded"
+         {expected}. New traffic is suspended until a compatible poll succeeds"
     ))
 }
 
@@ -2253,6 +2379,9 @@ fn asset_refusal(error: ControlError) -> ControlError {
 /// error to report, and only a document this gateway refused is a block the poll carries.
 #[derive(Default)]
 pub struct PollStatus {
+    pub persisted: Mutex<Option<String>>,
+    pub persistence_failed: AtomicBool,
+    pub admission: crate::admission::Admission,
     last_poll_at: Mutex<Option<time::OffsetDateTime>>,
     last_error: Mutex<Option<String>>,
     refusal: Mutex<Option<String>>,
@@ -2361,6 +2490,8 @@ impl PollStatus {
 }
 
 pub struct Control {
+    simulation: Option<crate::simulation::Simulation>,
+    simulation_result: Option<Value>,
     pub url: String,
     pub token: HeaderValue,
     pub name: String,
@@ -2380,6 +2511,7 @@ pub struct Control {
     counters: Arc<Counters>,
     /// The quota report outstanding at the control plane, sent again until it is acknowledged.
     quota_reports: QuotaReports,
+    quota_snapshot: Option<String>,
     cache: Option<SnapshotCache>,
     telemetry: Option<(Arc<Telemetry>, Arc<Warnings>)>,
     report_bytes: usize,
@@ -2429,6 +2561,7 @@ impl Control {
             client_certificates_configured: false,
             counters: Arc::default(),
             quota_reports: QuotaReports::default(),
+            quota_snapshot: None,
             cache: None,
             telemetry: None,
             report_bytes: DEFAULT_REPORT_BYTES,
@@ -2436,7 +2569,15 @@ impl Control {
             held: None,
             want_full: false,
             status: Arc::default(),
+            simulation: None,
+            simulation_result: None,
             answered: false,
+        }
+    }
+
+    pub fn simulate(&mut self, snapshot: &Snapshot) {
+        if let Some(job) = self.simulation.take() {
+            self.simulation_result = Some(json!({"id":job.id, "decision":job.evaluate(snapshot)}));
         }
     }
 
@@ -2487,6 +2628,7 @@ impl Control {
                 "saved gateway configuration lacks full coverage",
             ));
         }
+        *self.status.persisted.lock().unwrap() = Some(digest.clone());
         self.held = Some(Held {
             digest,
             text: saved.config.to_owned(),
@@ -2495,6 +2637,7 @@ impl Control {
     }
 
     pub async fn invalidate_cache(&mut self) {
+        *self.status.persisted.lock().unwrap() = None;
         self.held = None;
         if let Some(cache) = &self.cache
             && let Err(error) = cache.invalidate().await
@@ -2686,11 +2829,62 @@ impl Control {
             Err(ControlError::Resync(reason)) => self.status.delta_refused(reason),
             // Another wire version: nothing this build could activate, so a block carried on every
             // poll until a side is upgraded, naming both versions.
-            Err(ControlError::Skew(reason)) => self.status.refused(reason),
+            Err(ControlError::Skew(reason)) => {
+                self.status.admission.block();
+                self.status.refused(reason);
+            }
             Err(ControlError::Retry(reason)) if self.answered => self.status.refused(reason),
             Err(ControlError::Retry(reason)) => self.status.unreachable(reason),
         }
         outcome
+    }
+
+    async fn assemble(&self, manifest: Manifest) -> Result<Box<RawValue>, ControlError> {
+        const PART: usize = 4 << 20;
+        let Manifest {
+            generation,
+            bytes,
+            hashes,
+        } = manifest;
+        if bytes == 0
+            || bytes > crate::snapshot_cache::CONFIG_LIMIT
+            || hashes.len() != bytes.div_ceil(PART)
+            || generation.len() != 64
+            || !generation.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(ControlError::retry("invalid configuration manifest"));
+        }
+        let mut document = Vec::with_capacity(bytes);
+        let mut reads = stream::iter(hashes.into_iter().enumerate())
+            .map(|(index, hash)| {
+                let path = format!("/api/gateway/chunks/{generation}/{index}");
+                async move {
+                    let part = self
+                        .request(
+                            Method::GET,
+                            &path,
+                            full(bytes::Bytes::new()),
+                            PART,
+                            ASSET_TIMEOUT,
+                        )
+                        .await?;
+                    if part.len() != PART.min(bytes - index * PART)
+                        || format!("{:x}", Sha256::digest(&part)) != hash
+                    {
+                        return Err(ControlError::retry("configuration chunk mismatch"));
+                    }
+                    Ok(part)
+                }
+            })
+            .buffered(4);
+        while let Some(part) = reads.next().await {
+            document.extend_from_slice(&part?);
+        }
+        if format!("{:x}", Sha256::digest(&document)) != generation {
+            return Err(ControlError::retry("configuration generation mismatch"));
+        }
+        RawValue::from_string(String::from_utf8(document).map_err(ControlError::retry)?)
+            .map_err(ControlError::retry)
     }
 
     async fn poll_document(
@@ -2702,17 +2896,28 @@ impl Control {
         // A delta only while the document `activeDigest` names is the one held to apply it to.
         let accepts_delta =
             !self.want_full && self.held.as_ref().is_some_and(|held| held.digest == digest);
-        let mut body = json!({"wireVersion":WIRE_VERSION, "instance":{
+        let mut body = json!({"wireVersion":WIRE_VERSION,
+            "acceptsQuotaGzip":true, "acceptsQuotaPatch":true,
+            "acceptsChunks":true,"acceptsOrderReuse":true, "acceptsPollVersion":crate::wire::DIAGNOSTIC_POLL_VERSION, "instance":{
             "name":self.name, "runId":self.run_id, "activeDigest":digest, "process":process_stats(),
             "startedAt":self.started_at, "requestsTotal":requests_total, "activationBlocked":blocked,
             "acceptsDelta":accepts_delta
         }});
+        if let Some(id) = &self.quota_snapshot {
+            body["quotaSnapshot"] = json!(id);
+        }
+        if let Some(result) = &self.simulation_result {
+            body["simulationResult"] = result.clone();
+        }
         // The outstanding report goes again unchanged if the control plane has not acknowledged it;
         // otherwise a new one takes what the counters hold (`QuotaReports`, review 2026-12-11 §Q3).
-        let sent_quota = self.quota_reports.outgoing(&self.counters).map(|(seq, deltas)| {
-            body["quota"] = json!({"deltas": deltas, "seq": seq});
-            seq
-        });
+        let sent_quota = self
+            .quota_reports
+            .outgoing(&self.counters)
+            .map(|(seq, deltas)| {
+                body["quota"] = json!({"deltas": deltas, "seq": seq});
+                seq
+            });
         // The validation counters are reported as what was counted since the last accepted poll. They
         // are taken back only when this report is accepted, after the round trip (below), so a count
         // made during the poll is in the next report and none is lost or sent twice.
@@ -2756,14 +2961,39 @@ impl Control {
         let envelope: Envelope<'_> = serde_json::from_slice(&bytes).map_err(ControlError::retry)?;
         // Refused before anything in the answer is applied, so the report's counts are sent again and
         // the fleet's counts are not taken in.
-        if envelope.wire_version != Some(WIRE_VERSION) {
-            return Err(ControlError::retry(format!(
+        let diagnostics = envelope.wire_version == Some(crate::wire::DIAGNOSTIC_POLL_VERSION);
+        if !diagnostics && envelope.wire_version != Some(WIRE_VERSION) {
+            return Err(ControlError::Skew(format!(
                 "wire version {} is not supported (this build speaks {WIRE_VERSION})",
                 envelope
                     .wire_version
                     .map_or_else(|| "absent".to_owned(), |version| version.to_string())
             )));
         }
+        if diagnostics && envelope.unchanged && envelope.digest.as_deref() != Some(digest) {
+            return Err(ControlError::retry(
+                "poll did not confirm the active digest",
+            ));
+        }
+        let aggregates = quota_snapshot(
+            self.quota_snapshot.as_deref(),
+            envelope.quota_snapshot.as_deref(),
+            envelope.quota_gzip.as_deref(),
+            envelope.quota_patch,
+            envelope.quota_aggregates,
+        )
+        .inspect_err(|_| {
+            self.quota_snapshot = None;
+            self.counters
+                .incomplete
+                .store(true, std::sync::atomic::Ordering::Release);
+        })?;
+        self.simulation_result = None;
+        self.simulation = if diagnostics && envelope.unchanged {
+            envelope.simulation
+        } else {
+            None
+        };
         // Accepted: what this report carried is taken back, and no more (
         // `acknowledge(sentValidation)`).
         if let (Some((telemetry, _)), Some(counted)) = (&self.telemetry, validation_sent) {
@@ -2777,12 +3007,32 @@ impl Control {
         if let Some(seq) = sent_quota {
             self.quota_reports.acknowledge(seq, envelope.quota_ack);
         }
-        self.counters.apply_aggregates(envelope.quota_aggregates);
+        let complete = self.counters.apply_aggregates(aggregates);
+        let incomplete = envelope.quota_incomplete || !complete;
+        self.quota_snapshot = if incomplete {
+            None
+        } else {
+            envelope.quota_snapshot
+        };
+        self.counters
+            .incomplete
+            .store(incomplete, std::sync::atomic::Ordering::Release);
         if envelope.unchanged && !digest.is_empty() {
             return Ok(None);
         }
         let rebuilt;
-        let raw = match (envelope.delta, envelope.config) {
+        let assembled;
+        let config = match envelope.manifest {
+            Some(manifest) if envelope.config.is_none() && envelope.delta.is_none() => {
+                assembled = tokio::time::timeout(Duration::from_secs(120), self.assemble(manifest))
+                    .await
+                    .map_err(ControlError::retry)??;
+                Some(&*assembled)
+            }
+            Some(_) => return Err(ControlError::retry("ambiguous configuration manifest")),
+            None => envelope.config,
+        };
+        let raw = match (envelope.delta, config) {
             (Some(delta), _) => {
                 // Rebuilt from the held text and digest-checked there; refused, it changes nothing
                 // serving and the next poll asks for the whole document (incremental-config).
@@ -2803,17 +3053,35 @@ impl Control {
                 &*rebuilt
             }
             (None, Some(config)) => config,
-            (None, None) => return Err(ControlError::retry("missing v6 gateway document")),
+            (None, None) => return Err(ControlError::retry("missing gateway document")),
         };
         // Whichever way it arrived, the document activates only if it hashes to its own digest.
         let verified = crate::config_delta::verify(raw.get())
             .map_err(|reason| ControlError::retry(format!("gateway document refused: {reason}")))?;
+        if raw.get().len() > crate::snapshot_cache::CONFIG_LIMIT
+            || envelope
+                .digest
+                .as_ref()
+                .is_some_and(|digest| digest != &verified)
+        {
+            return Err(ControlError::retry(
+                "configuration length or digest mismatch",
+            ));
+        }
         let (snapshot, assets) = self.compile(raw, None).await?;
         if let Some(cache) = &self.cache
             && snapshot.complete()
-            && let Err(error) = cache.write(raw.to_owned(), assets).await
         {
-            eprintln!("could not persist the gateway snapshot: {error}");
+            match cache.write(raw.to_owned(), assets).await {
+                Ok(()) => {
+                    self.status.persistence_failed.store(false, Relaxed);
+                    *self.status.persisted.lock().unwrap() = Some(verified.clone());
+                }
+                Err(error) => {
+                    self.status.persistence_failed.store(true, Relaxed);
+                    eprintln!("could not persist the gateway snapshot: {error}");
+                }
+            }
         }
         self.held = Some(Held {
             digest: verified,
@@ -2829,13 +3097,18 @@ impl Control {
         saved: Option<&Saved<'_>>,
     ) -> Result<(Snapshot, Assets), ControlError> {
         let mut doc: Document = serde_json::from_str(raw.get()).map_err(ControlError::retry)?;
-        if doc.config_version != WIRE_VERSION as u32
-            || doc.digest.is_empty()
+        if doc.config_version != WIRE_VERSION as u32 {
+            return Err(ControlError::Skew(format!(
+                "unsupported configuration version {} (expected {WIRE_VERSION})",
+                doc.config_version
+            )));
+        }
+        if doc.digest.is_empty()
             || doc.settings.max_body_bytes == 0
             || doc.settings.blocking_buffer_budget_bytes == 0
             || doc.settings.max_concurrent_requests == 0
         {
-            return Err(ControlError::retry("invalid v6 gateway document"));
+            return Err(ControlError::retry("invalid gateway document"));
         }
         let mut assets = Assets::new();
         let mut routes = HashMap::<String, HashMap<String, Route>>::new();
@@ -2870,23 +3143,48 @@ impl Control {
                 }
             }
         }
-        for route in &doc.routes {
-            let mut rules = match (
+        // Only fetch assets for eligible routes, once per digest. Bound the outstanding
+        // downloads so a large cold start cannot open a connection per route.
+        let prepared: Vec<_> = doc
+            .routes
+            .iter()
+            .map(|route| {
                 route.prerequisites(
                     &doc,
                     self.client_certificates_configured,
                     &mut tokens,
                     &mut jwks,
-                ),
-                route.artifacts.as_slice(),
-            ) {
+                )
+            })
+            .collect();
+        {
+            let mut seen = HashSet::new();
+            let refs: Vec<_> = doc
+                .routes
+                .iter()
+                .zip(&prepared)
+                .filter_map(|(route, pre)| {
+                    let [reference] = route.artifacts.as_slice() else {
+                        return None;
+                    };
+                    (pre.is_ok() && seen.insert(&reference.digest)).then_some(reference)
+                })
+                .collect();
+            for batch in refs.chunks(4) {
+                let downloads = batch
+                    .iter()
+                    .map(|reference| self.artifact(reference, saved));
+                for (reference, result) in batch
+                    .iter()
+                    .zip(futures_util::future::join_all(downloads).await)
+                {
+                    used.insert(reference.digest.clone(), result?);
+                }
+            }
+        }
+        for (route, pre) in doc.routes.iter().zip(prepared) {
+            let mut rules = match (pre, route.artifacts.as_slice()) {
                 (Ok(pre), [reference]) => {
-                    if !used.contains_key(&reference.digest) {
-                        used.insert(
-                            reference.digest.clone(),
-                            self.artifact(reference, saved).await?,
-                        );
-                    }
                     let artifact = &used[&reference.digest].parsed;
                     if artifact.kind != reference.kind {
                         return Err(ControlError::retry("inconsistent artifact kind"));

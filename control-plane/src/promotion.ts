@@ -1,3 +1,4 @@
+import { readIndex, type StoredText } from "./revision-source.ts";
 import { digestOf } from "../../shared/canonical.ts";
 import { activeDocument, operationsFromIndex } from "../../shared/policy.ts";
 import type { Blocker, PolicyPlanEntry, ReleasePlan } from "../../shared/promotion.ts";
@@ -229,7 +230,7 @@ export function computePlan(app: App, input: PlanInput): ReleasePlan {
   const own: Record<string, unknown> = Object.fromEntries([...units].map(([unit, entry]) => [unit, entry.value]));
   // The operations the release carries: the policy is checked against the API it is released with.
   const revisionIndex = db
-    .query<{ index_json: string | null }, [string]>("SELECT index_json FROM revision WHERE id = ?")
+    .query<{ index_json: StoredText | null }, [string]>("SELECT index_json FROM revision WHERE id = ?")
     .get(input.revision.id);
   // The plan judges what the gateway will be given: the destination's globals under the carried units,
   // with the platform's units laid over them, as a configuration build does. Judging the rows alone
@@ -244,7 +245,7 @@ export function computePlan(app: App, input: PlanInput): ReleasePlan {
       ownerApplicationId: input.resource.application_id,
       environment: to,
       kind: input.resource.kind,
-      operations: operationsFromIndex(revisionIndex?.index_json),
+      operations: operationsFromIndex(readIndex(revisionIndex?.index_json)),
       own,
       managed,
       served: null,

@@ -583,6 +583,19 @@ describe("copy-from and divergence (design section 6.3, 6.4)", () => {
     const pendingAuth = prod.units.find((u: { unit: string }) => u.unit === "auth.subscriptionKey");
     expect(pendingAuth.category).toBe("pending");
     expect(pendingAuth.warning).toContain("less protected");
+    const reader = await cp.call("GET", `/api/resources/${api.resourceId}/divergence`, {
+      cookie: await cp.login("clara"),
+    });
+    expect(reader.status).toBe(200);
+    const publicReport = await reader.json();
+    expect(JSON.stringify(publicReport)).not.toContain(BACKEND);
+    expect(test_.binding.here).toBeDefined();
+    expect(test_.units.some((u: {here?:number}) => u.here === 4321)).toBe(true);
+    const stage = publicReport.environments.find((e: {environment:string}) => e.environment === "test");
+    expect(stage).toMatchObject({ redacted:true, binding:null, liveRev:1, gateways:test_.gateways });
+    expect(stage.units.find((u: {unit:string}) => u.unit === "timeoutMs")).toEqual({
+      unit:"timeoutMs", category:"value-drift",
+    });
   });
 
   test("the promotion view reports what is live where and how far a revision has travelled", async () => {
@@ -703,6 +716,13 @@ describe("what a promotion changes, before it is confirmed (api-versioning-and-s
     expect(body.policy).toEqual({ added: [], removed: [], changed: [] });
     expect(body.routing.host.current).toBe(body.routing.host.after);
     expect(body.differs).toBe(false);
+    expect(body.routing.backend.current).toContain(BACKEND);
+    const outsider = await preview(await cp.login("clara"), api.resourceId, "test");
+    expect(outsider.status).toBe(200);
+    expect(await outsider.json()).toMatchObject({
+      impact: null, reviewDigest: null,
+      routing: {backend: {current: null, after: null, redacted: true}},
+    });
   });
 
   test("DEV has no predecessor, so there is nothing to preview into it", async () => {

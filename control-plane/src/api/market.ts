@@ -1,3 +1,5 @@
+import { readSource, type StoredText } from "../revision-source.ts";
+import { metricsDb } from "../metrics-store.ts";
 import { RESOURCE_KINDS, type ApiModel, type ApiOperation } from "../../../shared/types.ts";
 import { can } from "../auth.ts";
 import { mcpDescription } from "../normalize-mcp.ts";
@@ -26,26 +28,18 @@ import { openWindowsOf } from "../quota.ts";
  *    switch that also makes an A2A agent's card private (`[R1-17]`), so it is one decision.
  */
 
-/**
- * A ceiling on how many rows are ranked in memory. The catalog is an estate of APIs, not a web
- * index, so this is far above any real one — but it is stated and reported rather than silently
- * truncating a result set.
- */
-const RANK_CEILING = 2000;
+// Leave headroom for several versions of each family. Probe one extra eligible row.
+const RANK_CEILING = 50_000;
 
 type Sort = "relevance" | "name" | "newest" | "popular";
 
+type RankingRow = Pick<ResourceRow, "id" | "kind" | "name" | "created_at" | "domain" | "application_id">;
+
 interface Candidate {
-  row: ResourceRow;
+  row: RankingRow;
   score: number;
 }
 
-/**
- * Ranked candidates, plus whether the *candidate* query hit `RANK_CEILING` — which is not the same
- * question as whether the answer is long. The filters below run after the ceiling, so a search that
- * fetched 2000 rows and kept 40 of them has still lost everything past the 2000th, and reporting
- * truncation from the surviving count would say "no" in exactly that case.
- */
 interface Ranked {
   items: Candidate[];
   ceilingHit: boolean;
@@ -57,8 +51,15 @@ export function registerMarketRoutes(router: Router): void {
     const filters = readFilters(ctx);
     const ranked = rank(ctx, filters);
     const slice = ranked.items.slice(page.offset, page.offset + page.limit);
+    const ids = slice.map(c => c.row.id);
+    // Only the requested page needs descriptions and other presentation fields.
+    const details = new Map(ctx.app.db.query<ResourceRow, [string]>(
+      "SELECT * FROM resource WHERE id IN (SELECT value FROM json_each(?))",
+    ).all(JSON.stringify(ids)).map(row => [row.id, row]));
+    const subscribers = subscribersFor(ctx, ids);
+    const tags = tagsByResource(ctx, ids);
     return json({
-      items: slice.map((candidate) => cardFor(ctx, candidate.row)),
+      items: slice.map(({ row }) => cardFor(ctx, details.get(row.id)!, subscribers.get(row.id), tags.get(row.id) ?? [])),
       total: ranked.items.length,
       truncated: ranked.ceilingHit,
       cursor: nextCursor(page, slice.length),
@@ -68,27 +69,32 @@ export function registerMarketRoutes(router: Router): void {
   // Before `/:resourceId`, because the router is first-match-wins and `facets` is not an id.
   router.add("GET", "/api/catalog/facets", READ, (ctx) => {
     const { rows: visible, ceilingHit } = visibleResources(ctx);
-    const kinds: Record<string, number> = {};
-    const tags: Record<string, number> = {};
-    const applications: Record<string, number> = {};
+    const kinds: Record<string, number> = Object.create(null);
+    const tags: Record<string, number> = Object.create(null);
+    const applications: Record<string, number> = Object.create(null);
     // Counted over the visible set rather than over `release`, so every facet answers the same
     // question the filter it drives does. A `GROUP BY` over the whole table would count an
     // unlisted resource's release for a caller who cannot see the resource — a count that is both
     // a small leak and a number the filter then contradicts.
-    const environments: Record<string, number> = {};
-    const domains: Record<string, number> = {};
+    const environments: Record<string, number> = Object.create(null);
+    const domains: Record<string, number> = Object.create(null);
+    const ids = visible.map(row => row.id);
+    const resourceTags = tagsByResource(ctx, ids);
+    // release_live enforces one converged release per resource and environment.
+    for (const row of ctx.app.db.query<{ environment: string; n: number }, [string]>(
+      `SELECT environment, count(*) n FROM release
+       WHERE state='converged' AND resource_id IN (SELECT value FROM json_each(?))
+       GROUP BY environment`,
+    ).iterate(JSON.stringify(ids))) environments[row.environment] = row.n;
     for (const row of visible) {
       kinds[row.kind] = (kinds[row.kind] ?? 0) + 1;
       applications[row.application_id] = (applications[row.application_id] ?? 0) + 1;
       domains[row.domain ?? UNCLASSIFIED] = (domains[row.domain ?? UNCLASSIFIED] ?? 0) + 1;
-      for (const tag of tagsFor(ctx, row.id)) tags[tag] = (tags[tag] ?? 0) + 1;
-      for (const environment of liveEnvironments(ctx, row.id)) {
-        environments[environment] = (environments[environment] ?? 0) + 1;
-      }
+      for (const tag of resourceTags.get(row.id) ?? []) tags[tag] = (tags[tag] ?? 0) + 1;
     }
     // Topics are catalog items in the same taxonomy, and the Catalog screen counts them beside the
     // APIs — a domain that reads "11 APIs" while holding four topics is describing half an estate.
-    const topics: Record<string, number> = {};
+    const topics: Record<string, number> = Object.create(null);
     for (const row of ctx.app.db
       .query<{ domain: string | null }, []>(
         "SELECT domain FROM kafka_topic WHERE state != 'deleted'",
@@ -134,7 +140,7 @@ export function registerMarketRoutes(router: Router): void {
     if (!row || !isVisible(ctx, row)) throw notFound(`no listing ${ctx.params.resourceId}`);
 
     const model = latestModel(ctx, row.id);
-    const card = cardFor(ctx, row);
+    const card = cardFor(ctx, row, subscribersFor(ctx, [row.id]).get(row.id), tagsByResource(ctx, [row.id]).get(row.id) ?? [], model);
     const routes = ctx.app.db
       .query<{ environment: string; host: string; base_path: string }, [string]>(
         "SELECT environment, host, base_path FROM route WHERE resource_id = ?",
@@ -166,10 +172,13 @@ export function registerMarketRoutes(router: Router): void {
       // requires — an example that does not work is worse than none.
       example: exampleFor(ctx, row, model, routes),
       versions: ctx.app.db
-        .query<{ id: string; api_version: string; lifecycle: string }, [string, string]>(
-          "SELECT id, api_version, lifecycle FROM resource WHERE application_id = ? AND name = ? ORDER BY api_version",
+        .query<{ id: string; api_version: string; lifecycle: string }, [string, string, number]>(
+          `SELECT id, api_version, lifecycle FROM resource r
+            WHERE application_id = ? AND name = ?
+              AND (? OR ${PUBLIC_LISTING})
+            ORDER BY api_version, id`,
         )
-        .all(row.application_id, row.name),
+        .all(row.application_id, row.name, Number(can(ctx.user, row.application_id))),
       traffic: trafficFor(ctx, row.id),
       ...(model?.mcp ? { mcp: { protocolVersion: model.mcp.protocolVersion, serverInfo: model.mcp.serverInfo } } : {}),
       ...(model?.a2a
@@ -241,7 +250,7 @@ export function registerMarketRoutes(router: Router): void {
       resetsInSec: Math.max(0, Math.round((entry.endsAt - now) / 1000)),
     }));
 
-    const rejections = ctx.app.db
+    const rejections = metricsDb(ctx.app.db)
       .query<{ outcome: string; n: number }, [string]>(
         `SELECT outcome, SUM(count) AS n FROM telemetry_rollup
           WHERE subscription_id = ? AND outcome IN ('rate-limited', 'quota-exceeded')
@@ -312,55 +321,52 @@ function readFilters(ctx: Ctx): Filters {
 }
 
 /**
- * Candidates, scored and ordered. The full-text half runs in SQLite; the ordering half runs here,
- * because `popular` and the relevance boost both need counts that live in other tables and a
- * catalog is an estate rather than a corpus.
+ * Scope before limiting. Hidden rows must neither consume a place nor signal truncation.
+ * Popularity and relevance use counts from both the core and the optional rollup database.
  */
+const PUBLIC_LISTING = `(r.visibility <> 'unlisted' AND EXISTS (
+  SELECT 1 FROM release l WHERE l.resource_id=r.id AND l.state='converged'))`;
+
+function eligible(ctx: Ctx, proxies: boolean, match?: string | null, filters?: Filters) {
+  const conditions = ["1=1"];
+  const args: (string | number)[] = [];
+  if (!ctx.user?.isAdmin) {
+    conditions.push(`(r.application_id IN (SELECT value FROM json_each(?))
+      OR ${PUBLIC_LISTING})`);
+    args.push(JSON.stringify(ctx.user?.applications ?? []));
+  }
+  if (!proxies) conditions.push("coalesce(r.kafka_topic,'')=''");
+  if (match) {
+    conditions.push("resource_fts MATCH ?");
+    args.push(match);
+  }
+  if (filters?.kind) { conditions.push("r.kind=?"); args.push(filters.kind); }
+  if (filters?.application) { conditions.push("r.application_id=?"); args.push(filters.application); }
+  if (filters?.environment) {
+    conditions.push("EXISTS (SELECT 1 FROM release l WHERE l.resource_id=r.id AND l.environment=? AND l.state='converged')");
+    args.push(filters.environment);
+  }
+  if (filters?.domain === UNCLASSIFIED) conditions.push("coalesce(r.domain,'')=''");
+  else if (filters?.domain) { conditions.push("r.domain=?"); args.push(filters.domain); }
+
+  const rows = ctx.app.db.query<RankingRow & { score: number }, (string | number)[]>(
+    `SELECT r.id, r.name, r.kind, r.application_id, r.domain, r.created_at, ${match ? bm25Expression() : "0"} AS score
+       FROM resource r ${match ? "JOIN resource_fts ON r.id=resource_fts.resource_id" : ""}
+      WHERE ${conditions.join(" AND ")}
+      ORDER BY ${match ? "score," : ""} r.name, r.id LIMIT ?`,
+  ).all(...args, RANK_CEILING + 1);
+  const ceilingHit = rows.length > RANK_CEILING;
+  if (ceilingHit) rows.pop();
+  return { rows, ceilingHit };
+}
+
 function rank(ctx: Ctx, filters: Filters): Ranked {
   const match = buildMatch(filters);
   if (match === "impossible") return { items: [], ceilingHit: false };
-  let candidates: Candidate[];
-
-  if (match) {
-    const rows = ctx.app.db
-      .query<ResourceRow & { score: number }, [string, number]>(
-        `SELECT r.*, ${bm25Expression()} AS score
-           FROM resource_fts JOIN resource r ON r.id = resource_fts.resource_id
-          WHERE resource_fts MATCH ?
-          ORDER BY score
-          LIMIT ?`,
-      )
-      .all(match, RANK_CEILING);
-    // bm25 is negative and more negative is better, so it is flipped into "higher is better" here
-    // and nowhere else.
-    candidates = rows.map((row) => ({ row, score: -row.score }));
-  } else {
-    const rows = ctx.app.db
-      .query<ResourceRow, [number]>("SELECT * FROM resource ORDER BY name LIMIT ?")
-      .all(RANK_CEILING);
-    candidates = rows.map((row) => ({ row, score: 0 }));
-  }
-
-  // Read before the filters run: afterwards there is no way to tell a short answer from a
-  // truncated one.
-  const ceilingHit = candidates.length >= RANK_CEILING;
-
-  candidates = candidates.filter((candidate) => isVisible(ctx, candidate.row));
-  if (!filters.kafkaProxies) candidates = candidates.filter((c) => !c.row.kafka_topic);
-  if (filters.kind) candidates = candidates.filter((c) => c.row.kind === filters.kind);
-  if (filters.application) candidates = candidates.filter((c) => c.row.application_id === filters.application);
-  if (filters.environment) {
-    candidates = candidates.filter((c) =>
-      liveEnvironments(ctx, c.row.id).includes(filters.environment!),
-    );
-  }
-  if (filters.domain) {
-    candidates = candidates.filter((c) =>
-      filters.domain === UNCLASSIFIED ? !c.row.domain : c.row.domain === filters.domain,
-    );
-  }
-
-  const popularity = popularityMap(ctx);
+  const { rows, ceilingHit } = eligible(ctx, filters.kafkaProxies, match, filters);
+  const candidates = rows.map((row) => ({ row, score: -row.score }));
+  const popularity = filters.sort === "popular" || filters.sort === "relevance"
+    ? popularityMap(ctx) : new Map<string, { subscribers: number; requests: number }>();
   const scored = candidates.map((candidate) => ({
     ...candidate,
     score: candidate.score + boostOf(popularity.get(candidate.row.id)),
@@ -443,7 +449,7 @@ function popularityMap(ctx: Ctx): Map<string, { subscribers: number; requests: n
     .all();
   for (const entry of subscribers) map.set(entry.resource_id, { subscribers: entry.n, requests: 0 });
 
-  const requests = ctx.app.db
+  const requests = metricsDb(ctx.app.db)
     .query<{ resource_id: string; n: number }, []>(
       "SELECT resource_id, SUM(count) AS n FROM telemetry_rollup GROUP BY resource_id",
     )
@@ -468,16 +474,8 @@ function isVisible(ctx: Ctx, row: ResourceRow): boolean {
  * The same ceiling as `rank`, and the same reason for reporting it separately: a facet count over a
  * truncated estate is a wrong number, and a wrong number nobody flags is worse than a missing one.
  */
-function visibleResources(ctx: Ctx): { rows: ResourceRow[]; ceilingHit: boolean } {
-  const all = ctx.app.db
-    .query<ResourceRow, [number]>("SELECT * FROM resource ORDER BY name LIMIT ?")
-    .all(RANK_CEILING);
-  // The same opt-in as the list, so a facet never counts a proxy the list it drives leaves out.
-  const proxies = ctx.url.searchParams.get("includeKafkaProxies") === "true";
-  return {
-    rows: all.filter((row) => isVisible(ctx, row) && (proxies || !row.kafka_topic)),
-    ceilingHit: all.length >= RANK_CEILING,
-  };
+function visibleResources(ctx: Ctx): { rows: RankingRow[]; ceilingHit: boolean } {
+  return eligible(ctx, ctx.url.searchParams.get("includeKafkaProxies") === "true");
 }
 
 /**
@@ -505,8 +503,34 @@ function liveEnvironments(ctx: Ctx, resourceId: string): string[] {
 
 // --------------------------------------------------------------------------- projections
 
-function cardFor(ctx: Ctx, row: ResourceRow) {
-  const model = latestModel(ctx, row.id);
+interface Subscribers { id: string; n: number; mine: number }
+
+// A consumer may hold several products containing the same API. Drive from the
+// page even before ANALYZE, when a consumer-first plan can scan the entire estate.
+function subscribersFor(ctx: Ctx, ids: string[]) {
+  const rows = ctx.app.db.query<Subscribers, [string, string]>(
+    `SELECT pm.resource_id AS id, count(DISTINCT s.application_id) AS n,
+            max(s.application_id IN (SELECT value FROM json_each(?))) AS mine
+       FROM product_member pm CROSS JOIN subscription s ON s.product_id=pm.product_id
+      WHERE pm.resource_id IN (SELECT value FROM json_each(?)) AND s.state='active'
+      GROUP BY pm.resource_id`,
+  ).all(JSON.stringify(ctx.user?.applications ?? []), JSON.stringify(ids));
+  return new Map(rows.map(row => [row.id, row]));
+}
+
+// Seek the explicit FTS rowid even for a single listing or a very small page.
+function tagsByResource(ctx: Ctx, ids: string[]) {
+  const tags = new Map<string, string[]>();
+  for (const row of ctx.app.db.query<{resource_id:string;tags:string},[string]>(
+    `SELECT k.resource_id, f.tags FROM resource_search_key k CROSS JOIN resource_fts f
+       ON f.rowid=k.docid WHERE k.resource_id IN (SELECT value FROM json_each(?))`,
+  ).iterate(JSON.stringify(ids))) {
+    tags.set(row.resource_id, [...new Set((row.tags ?? "").split(/\s+/).filter(Boolean))]);
+  }
+  return tags;
+}
+
+function cardFor(ctx: Ctx, row: ResourceRow, subscribers: Subscribers | undefined, tags: string[], model = latestModel(ctx, row.id)) {
   const environments = liveEnvironments(ctx, row.id);
   const products = ctx.app.db
     .query<{ id: string; name: string; lifecycle: string; summary: string | null }, [string]>(
@@ -515,30 +539,6 @@ function cardFor(ctx: Ctx, row: ResourceRow) {
         WHERE pm.resource_id = ?`,
     )
     .all(row.id);
-  const subscribers = ctx.app.db
-    .query<{ n: number }, [string]>(
-      `SELECT COUNT(DISTINCT s.application_id) AS n FROM subscription s
-         JOIN product_member pm ON pm.product_id = s.product_id
-        WHERE pm.resource_id = ? AND s.state = 'active'`,
-    )
-    .get(row.id);
-  // "Do I already have a key for this" — asked of the caller's own applications, so the answer is about
-  // them rather than about the estate. Placeholders are generated from the application count, never
-  // interpolated values.
-  const mineApplications = ctx.user?.applications ?? [];
-  const subscribed =
-    mineApplications.length === 0
-      ? 0
-      : (ctx.app.db
-          .query<{ n: number }, string[]>(
-            `SELECT COUNT(*) AS n FROM subscription s
-               JOIN product_member pm ON pm.product_id = s.product_id
-               JOIN application a ON a.id = s.application_id
-              WHERE pm.resource_id = ? AND s.state = 'active'
-                AND a.id IN (${mineApplications.map(() => "?").join(", ")})`,
-          )
-          .get(row.id, ...mineApplications)?.n ?? 0);
-
   return {
     id: row.id,
     kind: row.kind,
@@ -559,7 +559,7 @@ function cardFor(ctx: Ctx, row: ResourceRow) {
     apiVersion: row.api_version,
     icon: row.icon,
     summary: row.summary ?? firstSentence(model?.description) ?? null,
-    tags: tagsFor(ctx, row.id),
+    tags,
     // The taxonomy, so a card can be filed under its domain without a second request. `null` for a
     // row published before domains existed — the catalog files those under "Other" rather than
     // dropping them, because a catalog that hides what it cannot classify is not an inventory.
@@ -577,7 +577,7 @@ function cardFor(ctx: Ctx, row: ResourceRow) {
     unpublished: environments.length === 0,
     operationCount: countFor(row.kind, model),
     subscriberCount: subscribers?.n ?? 0,
-    subscribed: subscribed > 0,
+    subscribed: !!subscribers?.mine,
     products: products.map((product) => ({
       id: product.id,
       name: product.name,
@@ -588,14 +588,6 @@ function cardFor(ctx: Ctx, row: ResourceRow) {
   };
 }
 
-/** The effective tag set: the owner's tags plus whatever the contract implied (A2A skill tags). */
-function tagsFor(ctx: Ctx, resourceId: string): string[] {
-  const row = ctx.app.db
-    .query<{ tags: string }, [string]>("SELECT tags FROM resource_fts WHERE resource_id = ?")
-    .get(resourceId);
-  if (!row?.tags) return [];
-  return [...new Set(row.tags.split(/\s+/).filter(Boolean))];
-}
 
 function countFor(kind: string, model: ApiModel | null): number {
   if (!model) return 0;
@@ -744,7 +736,7 @@ function exampleFor(
 
 /** The sparkline the telemetry rollup already has: requests per window, oldest first. */
 function trafficFor(ctx: Ctx, resourceId: string) {
-  return ctx.app.db
+  return metricsDb(ctx.app.db)
     .query<{ window_start: string; n: number }, [string]>(
       `SELECT window_start, SUM(count) AS n FROM telemetry_rollup
         WHERE resource_id = ? GROUP BY window_start ORDER BY window_start DESC LIMIT 60`,
@@ -756,13 +748,13 @@ function trafficFor(ctx: Ctx, resourceId: string) {
 
 function latestModel(ctx: Ctx, resourceId: string): ApiModel | null {
   const row = ctx.app.db
-    .query<{ model: string }, [string]>(
+    .query<{ model: StoredText }, [string]>(
       "SELECT model FROM revision WHERE resource_id = ? ORDER BY rev DESC LIMIT 1",
     )
     .get(resourceId);
   if (!row) return null;
   try {
-    const model = JSON.parse(row.model) as ApiModel;
+    const model = JSON.parse(readSource(row.model)) as ApiModel;
     // Older revisions froze the generated sentence with plural nouns even for one item.
     // Rebuild only that fallback from the frozen capabilities, leaving publisher text alone.
     if (model.mcp && model.description?.startsWith("MCP server speaking protocol ")) {

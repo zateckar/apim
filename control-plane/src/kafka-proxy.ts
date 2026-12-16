@@ -241,7 +241,7 @@ export function platformKafkaKey(db: DB, kek: Buffer, environment: string): stri
          JOIN resource r        ON r.id = pm.resource_id
         WHERE r.platform_role = ? AND s.application_id = ? AND s.environment = ?
           AND s.state IN ('activating','active') AND s.primary_key_expired_at IS NULL
-        ORDER BY s.created_at LIMIT 1`,
+        ORDER BY s.created_at, s.id LIMIT 1`,
     )
     .get(KAFKA_PROXY_ROLE, PLATFORM_APPLICATION_ID, environment);
   return row ? decrypt(row.primary_key_enc, kek) : null;
@@ -267,18 +267,21 @@ export function rotatePlatformKeys(app: App, warnDays: number, now = Date.now())
   for (const row of rows) {
     const minted = Date.parse(row.primary_key_at ?? row.created_at);
     if (Number.isNaN(minted) || now - minted < warnDays * 86_400_000) continue;
-    app.db.run(
-      "UPDATE subscription SET primary_key_enc = ?, primary_key_at = ?, primary_key_expired_at = NULL WHERE id = ?",
-      [encrypt(mintSubscriptionKey(row.environment), app.kek), new Date(now).toISOString(), row.id],
-    );
-    writeAudit(app.db, {
-      actor: PLATFORM_APPLICATION_ID,
-      action: "subscription.rotate",
-      subject: `subscription:${row.id}`,
-      outcome: "ok",
-      detail: { environment: row.environment, platform: true },
-    });
-    rotated++;
+    rotated += app.db.transaction(() => {
+      const updated = app.db.run(
+        "UPDATE subscription SET primary_key_enc = ?, primary_key_at = ?, primary_key_expired_at = NULL WHERE id = ? AND state IN ('activating','active') AND application_id = ? AND primary_key_at IS ?",
+        [encrypt(mintSubscriptionKey(row.environment), app.kek), new Date(now).toISOString(), row.id, PLATFORM_APPLICATION_ID, row.primary_key_at],
+      );
+      if (!updated.changes) return 0;
+      writeAudit(app.db, {
+        actor: PLATFORM_APPLICATION_ID,
+        action: "subscription.rotate",
+        subject: `subscription:${row.id}`,
+        outcome: "ok",
+        detail: { environment: row.environment, platform: true },
+      });
+      return 1;
+    })();
   }
   return rotated;
 }

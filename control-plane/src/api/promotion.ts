@@ -1,8 +1,11 @@
+import { readSource, type StoredText } from "../revision-source.ts";
 import { UNIT_CATALOGUE, validateDocument, validateUnit, POLICY_UNITS } from "../../../shared/policy.ts";
 import type { ReleaseDryRun, ReleasePlan } from "../../../shared/promotion.ts";
 import { diffModels } from "../../../shared/diff.ts";
 import { digestOf } from "../../../shared/canonical.ts";
 import type { ApiModel } from "../../../shared/types.ts";
+import { can } from "../auth.ts";
+import { impact, evidenceStart } from "../integration-map.ts";
 import { writeAudit } from "../audit.ts";
 import { policyFor } from "../config-build.ts";
 import { newId, nowIso } from "../db.ts";
@@ -32,7 +35,9 @@ import {
 } from "../router.ts";
 import { assertEnvironment, getResource, resourceOwner, type ResourceRow } from "./common.ts";
 import { latestOperations } from "./resources.ts";
-import { currentSnapshot } from "../operations.ts";
+import { currentSnapshot, promotionFingerprint } from "../operations.ts";
+import { assertNoWithdrawal } from "../withdrawal.ts";
+import { boundGatewayNames } from "./fleet.ts";
 import { managedUnitsFor, topicApiBinding } from "../kafka-proxy.ts";
 import {
   effectiveDocument,
@@ -143,7 +148,7 @@ export function promotionPreview(ctx: Ctx, row: ResourceRow, environment: string
   // The definition: the predecessor's revision is what gets carried, so that is the "after" side.
   const revisionOf = (id: string) =>
     db
-      .query<{ id: string; rev: number; model: string; pruned_at: string | null }, [string]>(
+      .query<{ id: string; rev: number; model: StoredText; pruned_at: string | null }, [string]>(
         "SELECT id, rev, model, pruned_at FROM revision WHERE id = ?",
       )
       .get(id);
@@ -166,8 +171,8 @@ export function promotionPreview(ctx: Ctx, row: ResourceRow, environment: string
   } else {
     // A stage that has never had the API compares with nothing, so every operation arrives.
     const diff = diffModels(
-      servedRevision ? (JSON.parse(servedRevision.model) as ApiModel) : EMPTY_MODEL,
-      JSON.parse(carriedRevision.model) as ApiModel,
+      servedRevision ? (JSON.parse(readSource(servedRevision.model)) as ApiModel) : EMPTY_MODEL,
+      JSON.parse(readSource(carriedRevision.model)) as ApiModel,
     );
     definition = {
       comparable: true,
@@ -215,14 +220,19 @@ export function promotionPreview(ctx: Ctx, row: ResourceRow, environment: string
     routing.basePath.current !== routing.basePath.after ||
     (!backend.enteredBelow && digestOf(backend.current) !== digestOf(backend.after));
 
+  const managed = can(ctx.user, row.application_id);
   return {
     environment,
     from: sourceEnvironment,
+    reviewDigest: managed ? promotionFingerprint(ctx,row.id,sourceEnvironment,environment) : null,
+    impact: managed ? impact(db, row.id, environment, evidenceStart(ctx.app)) : null,
     firstPromotion: first,
     rev: { current: servedRevision?.rev ?? null, after: carriedRevision.rev },
     definition,
     policy,
-    routing,
+    routing: managed ? routing : {
+      ...routing, backend: { enteredBelow: backend.enteredBelow, current: null, after: null, redacted: true },
+    },
     // The picker below decides the gateways, so the server only says where the API is now.
     gateways: { current: target?.gateways ?? null },
     // Whether anything the server can see differs. The dialog adds a backend URL typed on it and a
@@ -330,12 +340,29 @@ export function registerPromotionRoutes(router: Router): void {
 
   router.add("GET", "/api/resources/:id/divergence", READ, (ctx) => {
     const row = getResource(ctx, ctx.params.id!);
-    return json({ resourceId: row.id, environments: divergence(ctx.app, row.id) });
+    const managed = can(ctx.user, row.application_id);
+    const db = ctx.app.db;
+    const revision = db.query<{rev:number},[string,string]>(`
+      SELECT v.rev FROM release r JOIN revision v ON v.id=r.revision_id
+      WHERE r.resource_id=? AND r.environment=? AND r.state='converged'`);
+    const environments = divergence(ctx.app, row.id).map(stage => {
+      const { environment, predecessor, route, units } = stage;
+      const address = {
+        environment, predecessor, route,
+        liveRev: revision.get(row.id,environment)?.rev ?? null,
+        gateways: boundGatewayNames(db,row.id,environment),
+      };
+      if (managed) return { ...stage, ...address };
+      // Keep classification useful without leaking a pool or a full header/credential policy
+      // through the comparison when the individual reads are redacted.
+      return { ...address, redacted: true, binding: null,
+        units: units.map(({ unit, category, warning }) => ({ unit, category, warning })) };
+    });
+    return json({ resourceId: row.id, environments });
   });
 
   router.add("POST", "/api/resources/:id/releases", owner("publish this resource", resourceOwner), async (ctx) => {
     const user = ctx.user;
-    const row = getResource(ctx, ctx.params.id!);
 
     const body = await readJson<{
       revision?: number;
@@ -348,6 +375,8 @@ export function registerPromotionRoutes(router: Router): void {
       ctx.app.config,
       body.environment ?? ctx.url.searchParams.get("environment") ?? ctx.app.config.promotionChain[0]!,
     );
+    const row = getResource(ctx, ctx.params.id!);
+    assertNoWithdrawal(ctx.app.db, row.id, environment);
     const revision = revisionFor(ctx, row.id, body.revision);
     const db = ctx.app.db;
 

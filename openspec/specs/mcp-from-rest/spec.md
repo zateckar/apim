@@ -13,6 +13,8 @@ derived rather than uploaded, and it follows its source only when someone asks f
 
 ### Requirement: An MCP server is generated from a REST API the caller can change
 
+The platform SHALL require write access to the source API for generation.
+
 #### Scenario: A server is created from a REST API
 
 - GIVEN a REST API the caller's application owns, with a stored revision that is not pruned
@@ -63,6 +65,8 @@ derived rather than uploaded, and it follows its source only when someone asks f
 
 ### Requirement: Each operation becomes a tool with one argument object
 
+The platform SHALL map each operation to a tool taking one object.
+
 #### Scenario: A tool's name is derived from its operation
 
 - GIVEN an operation with an `operationId`
@@ -108,6 +112,8 @@ derived rather than uploaded, and it follows its source only when someone asks f
 
 ### Requirement: The derived definition is not uploaded and not edited
 
+The platform SHALL reject uploads and edits to derived definitions.
+
 #### Scenario: An upload is refused for a generated server
 
 - GIVEN a generated server
@@ -124,6 +130,8 @@ derived rather than uploaded, and it follows its source only when someone asks f
 - AND none of them SHALL make a consumer able to call the server, because a subscription still gates it
 
 ### Requirement: Regeneration follows the REST API, and says what it dropped
+
+The platform SHALL report removals when regenerating from the source.
 
 #### Scenario: The REST API changed
 
@@ -150,6 +158,8 @@ derived rather than uploaded, and it follows its source only when someone asks f
 - AND the server's current revision SHALL stay as it was
 
 ### Requirement: The gateway answers the protocol itself and makes one REST request per tool call
+
+The platform SHALL terminate the protocol at the gateway and issue one REST request per tool call.
 
 #### Scenario: A generated route is served by the Rust gateway
 

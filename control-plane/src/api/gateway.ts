@@ -1,5 +1,10 @@
+import { windowStart } from "../../../shared/quota.ts";
+import {metricsPartial} from "../metrics-store.ts";
+import { chunks, hasArtifact, MAX_DOCUMENT_BYTES, PART_BYTES } from "../config-chunks.ts";
 import { canonicalJson } from "../../../shared/canonical.ts";
-import { CONFIG_VERSION } from "../../../shared/config-doc.ts";
+import { offerDiagnostics } from "../poll-rollout.ts";
+import { exchangeSimulation } from "../simulation.ts";
+import { CONFIG_VERSION, DIAGNOSTIC_POLL_VERSION } from "../../../shared/config-doc.ts";
 import type { PollRequest, PollResponse } from "../../../shared/telemetry.ts";
 import { readArtifact } from "../artifacts.ts";
 import { buildConfig } from "../config-build.ts";
@@ -95,7 +100,7 @@ export function pollBody(response: PollResponse): string {
 
 function artifactReachableFrom(ctx: Ctx, digest: string): boolean {
   const config = ctx.app.gatewayConfig.forTarget(ctx.instance!.environment, ctx.instance!.targetId);
-  return config.routes.some((route) => route.artifacts.some((ref) => ref.digest === digest));
+  return hasArtifact(config,digest);
 }
 
 /**
@@ -146,6 +151,7 @@ function validateCounters({ quota, telemetry }: PollRequest): void {
           !["route", "operation", "product"].includes(d.scopeKind) ||
           !Number.isSafeInteger(d.periodSec) || d.periodSec < 60 || d.periodSec > 366 * 86400 ||
           typeof d.windowStart !== "string" || !Number.isFinite(Date.parse(d.windowStart)) ||
+          d.windowStart !== windowStart(d.periodSec, Date.parse(d.windowStart)) ||
           !Number.isSafeInteger(d.count) || d.count <= 0)
         throw badRequest("quota.deltas: invalid quota counter");
     }
@@ -169,6 +175,18 @@ function validateCounters({ quota, telemetry }: PollRequest): void {
 }
 
 export function registerGatewayRoutes(router: Router): void {
+  router.add("GET", "/api/gateway/chunks/:generation/:part", INSTANCE, (ctx) => {
+    const { environment, targetId } = ctx.instance!;
+    const config = ctx.app.gatewayConfig.forTarget(environment, targetId);
+    const {manifest,parts} = chunks(config);
+    const part = Number(ctx.params.part);
+    if (ctx.params.generation !== manifest.generation || !Number.isSafeInteger(part) || !parts[part])
+      throw notFound("Configuration generation unavailable");
+    return new Response(new Uint8Array(parts[part]), { headers: {
+      "content-type":"application/octet-stream", "cache-control":"no-store",
+    } });
+  });
+
   router.add("POST", "/api/gateway/poll", INSTANCE, async (ctx) => {
     const instance = ctx.instance!;
     const body = await readReport(ctx);
@@ -188,8 +206,7 @@ export function registerGatewayRoutes(router: Router): void {
         ctx,
         instance.id,
         `the instance speaks wire version ${body.wireVersion}; this control plane speaks ` +
-          `${CONFIG_VERSION}. It is serving the last config it accepted and will activate nothing ` +
-          "new until it is upgraded",
+          `${CONFIG_VERSION}. Drain this replica until a compatible poll succeeds.`,
       );
       throw badRequest(
         `wireVersion ${body.wireVersion} is not supported (this control plane speaks ${CONFIG_VERSION})`,
@@ -207,6 +224,7 @@ export function registerGatewayRoutes(router: Router): void {
     // The environment comes from the instance's target, never from the report: an instance
     // cannot report traffic for an environment it does not belong to.
     const environment = instance.environment;
+    const diagnostics = body.acceptsPollVersion === DIAGNOSTIC_POLL_VERSION && offerDiagnostics(ctx.app.db,environment,instance.id);
     const accepted = ctx.app.telemetry.accept(
       environment,
       instance.id,
@@ -234,6 +252,9 @@ export function registerGatewayRoutes(router: Router): void {
         body.instance?.activeDigest ?? null,
         JSON.stringify({
           ...(body.instance?.process ?? {}),
+          acceptsChunks: body.acceptsChunks === true,
+          acceptsQuotaGzip: body.acceptsQuotaGzip === true,
+          offeredPollVersion: diagnostics ? DIAGNOSTIC_POLL_VERSION : CONFIG_VERSION,
           requestsTotal: body.instance?.requestsTotal ?? 0,
           droppedSeries: body.telemetry?.droppedSeries ?? 0,
           droppedWindows: body.telemetry?.droppedWindows ?? 0,
@@ -264,31 +285,49 @@ export function registerGatewayRoutes(router: Router): void {
     // a control plane since restarted, holds it without this process ever having served it.
     const delta =
       !unchanged && body.instance?.acceptsDelta === true && typeof activeDigest === "string"
-        ? ctx.app.gatewayConfig.deltaFor(environment, instance.targetId, activeDigest, config)
+        ? ctx.app.gatewayConfig.deltaFor(environment, instance.targetId, activeDigest, config, body.acceptsOrderReuse===true)
         : null;
     ctx.app.gatewayConfig.remember(environment, instance.targetId, config);
-    const quotaAggregates = ctx.app.quota.aggregatesFor(environment);
+    const totals = ctx.app.quota.pollTotals(
+      environment, body.acceptsQuotaGzip === true, body.quotaSnapshot, body.acceptsQuotaPatch === true,
+    );
+    // A matching digest alone does not establish that the replica can serve the snapshot.
+    const simulation = unchanged && diagnostics && !body.instance?.activationBlocked
+      ? exchangeSimulation(ctx.app, instance.id, environment, config, body.simulationResult) : undefined;
     const response: PollResponse = {
-      wireVersion: CONFIG_VERSION,
+      wireVersion: diagnostics ? DIAGNOSTIC_POLL_VERSION : CONFIG_VERSION,
+      ...(simulation ? { simulation } : {}),
       unchanged,
       digest: config.digest,
       acceptedWindows: accepted,
       ...(unchanged ? {} : delta ? { delta } : { config }),
       // Sent even when nothing changed: an idle instance still needs the fleet's counts, because
       // the other instances have been counting.
-      ...(quotaAggregates.length > 0 ? { quotaAggregates } : {}),
+      ...totals,
       // The gateway clears its report only up to this, so it is present exactly when one was sent.
       ...(quotaAck !== undefined ? { quotaAck } : {}),
     };
     // Canonical body, so the bytes served and the digest inside them always agree.
+    // A delta also contains order vectors. Fall back to the same segmented full transfer
+    // if a large edit exceeds a part. Old clients retain their original envelope.
+    if (!unchanged && body.acceptsChunks === true &&
+        (!delta || Buffer.byteLength(canonicalDeltaText(delta)) > PART_BYTES)) {
+      const {manifest} = chunks(config);
+      if (manifest.bytes > MAX_DOCUMENT_BYTES) throw new HttpError(503,"Unavailable","Gateway document exceeds the negotiated limit");
+      if (manifest.bytes > PART_BYTES) {
+        delete response.config;
+        delete response.delta;
+        response.manifest = manifest;
+      }
+    }
     const text = pollBody(response);
     const { delivery } = ctx.app.gatewayConfig;
-    if (delta) {
+    if (response.delta) {
       delivery.delta += 1;
-      delivery.deltaBytes += text.length;
+      delivery.deltaBytes += Buffer.byteLength(text);
     } else if (!unchanged) {
       delivery.full += 1;
-      delivery.fullBytes += text.length;
+      delivery.fullBytes += Buffer.byteLength(text) + (response.manifest?.bytes ?? 0);
     }
     return new Response(text, {
       headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
@@ -407,6 +446,7 @@ export function registerGatewayRoutes(router: Router): void {
       wireVersion: CONFIG_VERSION,
       configVerification: { mode, checks, mismatches, lastMismatchAt },
       configDelivery: ctx.app.gatewayConfig.delivery,
+      telemetryPartial: metricsPartial(ctx.app.db),
     });
   });
 }

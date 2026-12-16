@@ -124,6 +124,23 @@ describe("REST lifecycle", () => {
     }
   });
 
+  test("anonymous simulation consults the active replica without contacting the backend", async () => {
+    const endpoint = `/api/management/applications/${PUBLISHER_APP}/resources/${api.resourceId}/simulations`;
+    const before = origin.requests.length;
+    const job = await world.publisher.post<{id: string}>(endpoint + "?environment=dev", {
+      method: "GET", path: "/orders/42", ip: "192.0.2.1",
+    });
+    const answer = await waitFor("simulation on a confirmed digest", async () => {
+      const result = await world.publisher.get<{pending?: boolean; decision?: string; sources?: Record<string, string>}>(
+        endpoint + "/" + job.id + "?environment=dev",
+      );
+      return result.pending ? undefined : result;
+    });
+    expect(answer.decision).toBe("subscription");
+    expect(answer.sources?.["auth.subscriptionKey"]).toBe("local");
+    expect(origin.requests).toHaveLength(before);
+  });
+
   test("a consumer subscribes, is approved, and calls through NGINX and each replica", async () => {
     key = await subscribe(world, api.productId);
     for (const base of [world.entry("dev"), ...world.gateways.dev!.map((g) => g.url)]) {

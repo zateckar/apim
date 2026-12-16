@@ -10,6 +10,8 @@ presents. Backends live in `binding`, per environment, **never in policy**.
 
 ### Requirement: Backends live in the binding, not in policy
 
+The platform SHALL configure backends in bindings.
+
 #### Scenario: A backend is configured
 
 - GIVEN an API in an environment
@@ -38,6 +40,8 @@ presents. Backends live in `binding`, per environment, **never in policy**.
 
 ### Requirement: One reader for both shapes a binding may have
 
+The platform SHALL read both binding formats through the same function.
+
 #### Scenario: An older binding is read
 
 - GIVEN a binding stored as a plain list of URLs
@@ -49,6 +53,8 @@ presents. Backends live in `binding`, per environment, **never in policy**.
 - AND the next write SHALL store the current shape
 
 ### Requirement: Select a backend by a stated rule
+
+The platform SHALL select a backend by a stated rule.
 
 #### Scenario: The rule is `failover`
 
@@ -74,6 +80,8 @@ presents. Backends live in `binding`, per environment, **never in policy**.
 
 ### Requirement: Break a failing backend per instance, and report it
 
+The platform SHALL break a failing backend per instance, and report it.
+
 #### Scenario: A backend keeps failing
 
 - GIVEN a `circuitBreaker` unit and a backend that exceeds its failure threshold
@@ -98,6 +106,8 @@ presents. Backends live in `binding`, per environment, **never in policy**.
 - THEN the open backend SHALL be visible with the reason and when it will next be probed
 
 ### Requirement: Retry and time out on stated terms
+
+The platform SHALL retry and time out on stated terms.
 
 #### Scenario: A request is retried
 
@@ -221,6 +231,8 @@ through the administrator-registered integrations file.
 
 ### Requirement: Strip the inbound credential before adding the outbound one
 
+The platform SHALL strip the inbound credential before adding the outbound one.
+
 #### Scenario: A route has both an inbound auth unit and a backend-auth unit
 
 - GIVEN a request carrying a subscription key or a bearer token
@@ -230,6 +242,8 @@ through the administrator-registered integrations file.
 - AND a route SHALL therefore be unable to forward the inbound credential alongside the outbound one
 
 ### Requirement: Present a client certificate the owning application registered
+
+The platform SHALL present a client certificate the owning application registered.
 
 #### Scenario: A binding names a client certificate
 
@@ -258,6 +272,8 @@ through the administrator-registered integrations file.
 
 ### Requirement: Refuse an SA-Key-Lite key that is not base64 when the operator writes it
 
+The platform SHALL refuse an SA-Key-Lite key that is not base64 when the operator writes it.
+
 #### Scenario: The operator's scheme names a key that is not base64
 
 - GIVEN an `hmacSchemes` entry whose `appKeyRef` resolves to a value that is not canonical base64
@@ -268,6 +284,8 @@ through the administrator-registered integrations file.
   (app-credentials)
 
 ### Requirement: Verify the backend's own certificate by default
+
+The platform SHALL verify the backend's own certificate by default.
 
 #### Scenario: No exception exists
 
@@ -284,6 +302,8 @@ through the administrator-registered integrations file.
 - AND the exception SHALL expire on the gateway's own clock
 
 ### Requirement: Show the backend surface where somebody edits it
+
+The platform SHALL show the backend surface where somebody edits it.
 
 #### Scenario: The workspace shows the backend
 

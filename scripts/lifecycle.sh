@@ -18,5 +18,5 @@ for arg in "${@:-./lifecycle}"; do
   if [[ "$arg" != -* && "$arg" != ./* && -e "$arg" ]]; then arg="./$arg"; fi
   args+=("$arg")
 done
-exec docker run --rm -v "$PWD":/repo -w /repo -e LIFECYCLE_VERBOSE apim-lifecycle \
+exec docker run --rm -v "$PWD":/repo -w /repo -e LIFECYCLE_VERBOSE -e LIFECYCLE_LOAD_SEC apim-lifecycle \
   bun test --timeout 60000 "${args[@]}"

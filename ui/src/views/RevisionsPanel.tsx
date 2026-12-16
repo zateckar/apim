@@ -124,7 +124,7 @@ export function RevisionsPanel({
       <Panel
         title="Revisions"
         className="revision-history"
-        hint="One upload of the definition each, newest first. A revision cannot change once it has been released."
+        hint="A version has its own public address. A revision records one definition within that version. A release selects a revision for an environment and freezes its definition."
       >
         <table>
           <thead>

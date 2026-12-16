@@ -11,6 +11,10 @@
 
 /** One access-log line, in this system's vocabulary rather than the index's. */
 export interface LogEntry {
+  outcome: import("./telemetry.ts").Outcome | null;
+  apiVersion: string | null;
+  revision: number | null;
+  backendStatus: number | null;
   id: string;
   /** ISO-8601, UTC. */
   at: string;

@@ -190,6 +190,17 @@ describe("where a read starts", () => {
 });
 
 describe("what the console is shown", () => {
+  test("invalid text stays lossless and a preview never splits a UTF-8 character", () => {
+    const invalid = Buffer.from([0x22, 0xff, 0x22]);
+    expect(previewValue(invalid)).toEqual({ value: invalid.toString("base64"), valueEncoding: "base64", valueTruncated: false });
+    const prefix = "a".repeat(VALUE_PREVIEW_BYTES - 1);
+    const text = previewValue(Buffer.from(prefix + "🌱"));
+    expect(text.valueEncoding).toBe("utf8");
+    expect(text.valueTruncated).toBe(true);
+    expect(text.value.length).toBe(prefix.length);
+    expect(previewValue(Buffer.from(prefix + "bc\0")).valueEncoding).toBe("base64");
+  });
+
   test("text stays text; a schema-registry frame or a NUL is base64; a long value is cut and says so", () => {
     expect(previewValue(Buffer.from('{"a":1}'))).toEqual({ value: '{"a":1}', valueEncoding: "utf8", valueTruncated: false });
     expect(previewValue(Buffer.from([0, 0, 0, 0, 7, 2]))).toMatchObject({ valueEncoding: "base64", value: "AAAAAAcC" });

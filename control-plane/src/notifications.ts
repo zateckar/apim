@@ -110,7 +110,7 @@ const TITLES: Record<string, { title: string; tone: NotificationTone; act: boole
 };
 
 /**
- * Resolve the subjects of a page of events in three statements rather than one per row: a mailbox
+ * Resolve the subjects of a page of events in batches rather than one query per row: a mailbox
  * of fifty messages should not be fifty round trips through the query planner.
  */
 function subjectsOf(app: App, rows: Row[]): Map<string, Subject> {
@@ -118,6 +118,27 @@ function subjectsOf(app: App, rows: Row[]): Map<string, Subject> {
   const ids = [...new Set(rows.map((row) => row.subject))];
   if (ids.length === 0) return out;
   const marks = ids.map(() => "?").join(",");
+
+  // Delivery ids are scoped to one recipient. Retain the original headline in Mail even
+  // after a replacement or withdrawal, but link only while this recipient can still act.
+  const notices = rows.filter(row => row.kind === "migration.announced");
+  if (notices.length) {
+    const active = app.db.query<{subject: string; environment: string; recipient: string},string[]>(`
+      SELECT DISTINCT e.subject, n.environment, e.application_id recipient
+      FROM integration_event e
+      JOIN migration_notice n ON n.id=substr(e.subject,1,instr(e.subject,':')-1)
+      JOIN resource r ON r.id=n.resource_id AND r.application_id=n.publisher
+      JOIN resource successor ON successor.id=n.successor_id AND successor.lifecycle='active'
+        AND successor.application_id=n.publisher
+      JOIN release l ON l.resource_id=successor.id AND l.environment=n.environment AND l.state='converged'
+      JOIN product_member m ON m.resource_id=n.resource_id
+      JOIN subscription s ON s.product_id=m.product_id AND s.environment=n.environment AND s.state='active'
+      WHERE s.application_id=e.application_id AND e.id IN (${notices.map(() => "?").join(",")})`)
+      .all(...notices.map(row => row.id));
+    for (const row of active) {
+      out.set(row.subject, { what: "", environment: row.environment, href: `/${row.recipient}/dashboard` });
+    }
+  }
 
   for (const row of app.db
     .query<
@@ -240,7 +261,8 @@ export function notificationsFor(
   const subjects = subjectsOf(app, rows);
 
   return rows.map((row) => {
-    const payload = JSON.parse(row.payload_json) as { subject?: string; body?: string };
+    const payload = JSON.parse(row.payload_json) as { subject?: string; body?: string; environment?: string };
+    const announcement = row.kind === "migration.announced" || row.kind.startsWith("promotion.");
     const result = row.result_json ? (JSON.parse(row.result_json) as { to?: string[]; body?: string; subject?: string }) : null;
     const known = TITLES[row.kind];
     const subject = subjects.get(row.subject);
@@ -252,12 +274,13 @@ export function notificationsFor(
       kind: row.kind,
       // An unknown kind still says something true — the outbox subject line and what it is about —
       // rather than being dropped on the floor for not being in the table above.
-      title: known ? known.title.replace("%s", what) : `${payload.subject ?? row.kind}: ${what}`,
+      title: announcement ? payload.subject ?? row.kind :
+        known ? known.title.replace("%s", what) : `${payload.subject ?? row.kind}: ${what}`,
       body: result?.body ?? payload.body ?? null,
       to: result?.to ?? [],
       state: row.state,
       at: row.created_at,
-      environment: subject?.environment ?? null,
+      environment: subject?.environment ?? (announcement ? payload.environment ?? null : null),
       tone: known?.tone ?? "info",
       href: known?.act ? `/${row.application_id}/approvals` : (subject?.href ?? null),
       simulated: true,

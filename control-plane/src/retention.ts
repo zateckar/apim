@@ -97,15 +97,14 @@ export function pruneRevisions(app: App): RevisionPruneResult {
     keepDays: config.revisionKeepDays,
     planRetentionHours: config.jobRetentionHours,
   });
-  if (doomed.length === 0) return { tombstoned: 0, artifactsDropped: 0 };
 
   const at = nowIso();
-  const result = db.transaction(() => {
+  return db.transaction(() => {
     for (const revision of doomed) {
       // `model` and `original` are NOT NULL, so a tombstone carries the empty string. `''` reads
       // as "there was a document here and it is gone", which is what the UI renders greyed.
       db.run(
-        "UPDATE revision SET model = '', original = '', index_json = NULL, pruned_at = ? WHERE id = ?",
+        "UPDATE revision SET model = '', original = '', original_bytes = 0, index_json = NULL, pruned_at = ? WHERE id = ?",
         [at, revision.id],
       );
     }
@@ -116,23 +115,23 @@ export function pruneRevisions(app: App): RevisionPruneResult {
            WHERE artifact_digest IS NOT NULL AND artifact_digest <> '' AND pruned_at IS NULL
         )`,
     );
-    return { tombstoned: doomed.length, artifactsDropped: artifacts.changes };
+    const result = { tombstoned: doomed.length, artifactsDropped: artifacts.changes };
+    if (!result.tombstoned && !result.artifactsDropped) return result;
+    writeAudit(db, {
+      actor: "system",
+      action: "revision.prune",
+      subject: "retention",
+      outcome: "ok",
+      detail: {
+        tombstoned: result.tombstoned,
+        artifactsDropped: result.artifactsDropped,
+        keepCount: config.revisionKeepCount,
+        keepDays: config.revisionKeepDays,
+        revisions: doomed.slice(0, 20).map((revision) => `${revision.resource_id}#${revision.rev}`),
+      },
+    });
+    return result;
   })();
-
-  writeAudit(db, {
-    actor: "system",
-    action: "revision.prune",
-    subject: "retention",
-    outcome: "ok",
-    detail: {
-      tombstoned: result.tombstoned,
-      artifactsDropped: result.artifactsDropped,
-      keepCount: config.revisionKeepCount,
-      keepDays: config.revisionKeepDays,
-      revisions: doomed.slice(0, 20).map((revision) => `${revision.resource_id}#${revision.rev}`),
-    },
-  });
-  return result;
 }
 
 /**

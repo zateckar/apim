@@ -1209,9 +1209,10 @@ pub(crate) fn log_lines(path: &std::path::Path) -> Vec<Value> {
 
 /// A file under the system temp directory, unique to this test run, for a log or a cache.
 pub(crate) fn scratch_path(name: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!("apim-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&path);
-    path
+    // Process ids repeat in disposable namespaces. Never append to an old log or remove a
+    // previous run's directory just because the process id happens to match.
+    let stamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+    std::env::temp_dir().join(format!("apim-{}-{stamp}-{name}", std::process::id()))
 }
 
 /// The compiled artifacts a fixture set holds (`<name>_artifacts.json`, written by `test/fixtures.ts`

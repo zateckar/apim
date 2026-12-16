@@ -1,0 +1,23 @@
+## Context
+
+Three environments share 15,000 versioned resources and 45,000 revisions. Each serves 15,000 routes and 45,000 subscriptions. Acceptance covers both ten and sixty operations per version. Measure encoded bytes and elapsed time independently.
+
+## Decisions
+
+1. Keep authoritative decisions in one WAL database. Capture removed placements by trigger until acknowledgement. Apply freshness per required gateway in addition to the abandoned-replica rule. Commit fleet changes and audit in one transaction. Commit sequenced quota increments and their replay watermark together. Bound Rust reports, retain unsent work and refuse unsafe enforcement when fleet totals exceed the supported ceiling.
+2. Use partial indexes for empty queues and expiry due dates. Cache projections using scoped dependency counters with a global fallback for cross-environment inputs. Keep the existing incremental versus full-build comparison. Preserve transaction bypass.
+3. Negotiate chunks independently of diagnostic wire upgrades. Serve canonical UTF-8 bytes under the current target's digest. Pin a generation for a poll, bound part count, verify chunk hashes and the reconstructed digest, retain one activation point and the previous cache on failure. Keep legacy small-document and delta support. Expose delivery limits and cache health. Use explicit proxy trust and readiness-aware ingress membership.
+4. Give traffic rollups an independent WAL file and writer. Move historical rows idempotently and leave a compatibility path. Bound retries, apply authorization before the scan cap, mark partial data, batch deletion. Compress immutable source when profitable without changing logical digests. Preserve audit locally and offer independent export.
+5. Rotate only recognized verified snapshot generations after successful backup and any requested replication. Keep the KEK separate. Provide offline recovery inspection and an explicit fence before workers. Test a cold gateway, incremental change, quota pressure, telemetry loss, backup under WAL and a restore rehearsal.
+
+## Implementation sequence and acceptance
+
+1. Apply migration 035 atomically. Record removals by target and gate the operation runner on fresh coverage, the existing replica guards and the correct per-target digest. Enclose token generation and administrative mutations with audit. Exercise rollback at the audit and quota inbox inserts, both sides of counter consolidation and interleaved gateway runs.
+2. Select work using partial queue indexes. Use indexed slot timestamps for expiry and scope invalidation to the affected environments. Ignore an isolated resource timestamp touch. Preserve full builds inside transactions. Before a promotion, check the source outside the write transaction and retry if SQLite reports an intervening external commit. Verify results against reference projections and measure empty work with 135,000 subscriptions.
+3. Ship the server capability before the gateway. Negotiate exact-byte segmented full documents and independent list order reuse. Leave explicit orders on changed sequences and old clients. Verify the base, reconstructed document, authorized assets and cache before reporting persistence. Confirm through the next poll. Reject malformed or stale generations. Run the ingress drain test and the lifecycle suite before qualifying the estate.
+4. Isolate rollups after writer acquisition. Copy by primary key before deleting a legacy batch, refuse aliased paths and degrade explicitly when the volume is missing. Filter on allowed resource IDs before bounding both trend periods. Exercise a 200,001-row competing scope, compressed import, clone, correction, export, and audited cleanup with no new tombstones.
+5. Verify the new primary and optional replica before rotation. Track file identity and count only extant verified generations. Export audit independently. Exercise the offline inspection entry point without sign-in configuration. Require both reference runs to deliver and persist the intended digest, authorize traffic, apply a delta below 64 KiB, verify all encrypted slots and serve again with the control plane offline. See [qualification results](qualification.md).
+
+## Migration and rollback
+
+Deploy a compatible control plane first, then drain and upgrade replicas. Keep documents within legacy limits until all replicas have upgraded. Back up the DB and separately escrow its matching key before migration. Roll back using matching software and the prior verified snapshot on a fenced host. Reconcile revocations and external side effects before admission. Treat telemetry as independently disposable.

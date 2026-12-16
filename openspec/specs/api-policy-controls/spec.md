@@ -10,6 +10,8 @@ tier and the resource's own — and the form that edits it. See *Policy Vocabula
 
 ### Requirement: Name the full population affected by global units
 
+The platform SHALL name the full population affected by global units.
+
 #### Scenario: An environment contains several resource kinds
 
 - GIVEN REST, SOAP, MCP or A2A resources
@@ -17,6 +19,8 @@ tier and the resource's own — and the form that edits it. See *Policy Vocabula
 - THEN the screen SHALL refer to resources and SHALL report an empty downgrade list without claiming that every request was validated.
 
 ### Requirement: Invalidate a copy preview when its source changes
+
+The platform SHALL invalidate a copy preview when its source changes.
 
 #### Scenario: A different source environment is selected
 
@@ -32,6 +36,8 @@ tier and the resource's own — and the form that edits it. See *Policy Vocabula
 - THEN it SHALL NOT claim there are zero policies or that no route is downgraded
 
 ### Requirement: Policy is a closed vocabulary, not a language
+
+The platform SHALL restrict policies to the native vocabulary.
 
 #### Scenario: A policy document is written
 
@@ -65,6 +71,8 @@ tier and the resource's own — and the form that edits it. See *Policy Vocabula
 
 ### Requirement: Merge two tiers by whole unit, with the resource winning
 
+The platform SHALL merge two tiers by whole unit, with the resource winning.
+
 #### Scenario: The effective document is computed
 
 - GIVEN an environment's global units and a resource's own units
@@ -92,6 +100,13 @@ tier and the resource's own — and the form that edits it. See *Policy Vocabula
 - THEN it SHALL be refused, because an operation id means nothing outside the API that declares it
 
 ### Requirement: Only an administrator may override a global unit, and nobody may remove one
+
+The server SHALL refuse removal and require an administrator for overrides.
+
+#### Scenario: Editing effective policy
+
+- WHEN an API inherits a global unit
+- THEN the server SHALL refuse removal and require an administrator for overrides
 
 Attaching a unit to the environment is a decision about the environment, undone in the one place it
 was made. Two different rules meet on one API's workspace, and they are not the same rule.
@@ -204,6 +219,8 @@ and the raw-document editor beside the cards has no locks at all.
 
 ### Requirement: Turning a policy off is not deleting it
 
+The platform SHALL preserve the configuration of disabled policies.
+
 #### Scenario: A unit is switched off
 
 - GIVEN a configured unit
@@ -231,6 +248,8 @@ and the raw-document editor beside the cards has no locks at all.
   on a screen and another at the gateway
 
 ### Requirement: The gateway's base path is the gateway's, and comes off before the backend is called
+
+The gateway SHALL strip the published base path before forwarding.
 
 The route base path is the address this platform publishes an API at. The backend has its own base,
 which is what `binding` holds. Concatenating both would send a backend a path built from the
@@ -261,6 +280,13 @@ has never served.
   only when `stripBasePath` is `false`
 
 ### Requirement: Produce to Kafka through the Confluent REST Proxy
+
+The gateway SHALL use the Confluent REST Proxy contract.
+
+#### Scenario: Handling a produce operation
+
+- WHEN the shared proxy receives a batch
+- THEN the gateway SHALL use the Confluent REST Proxy contract
 
 `kafkaProduce` exists for the platform's shared Kafka proxy API, whose backend is a Confluent REST
 Proxy. Per-topic APIs call that one route at `POST <base path>/topics/<topic>` with a JSON body,
@@ -340,6 +366,8 @@ produces only for a topic's writers"), which nobody writes.
   (rust-gateway-qualification, "A Kafka produce operation without a topic")
 
 ### Requirement: Edit policy as units, not as a document
+
+The platform SHALL edit policy as units, not as a document.
 
 #### Scenario: Global policy values are inspected
 
@@ -453,6 +481,8 @@ produces only for a topic's writers"), which nobody writes.
 
 ### Requirement: Validate a policy document against the resource's kind
 
+The platform SHALL validate a policy document against the resource's kind.
+
 #### Scenario: A unit does not apply to the kind
 
 - GIVEN an MCP or A2A resource
@@ -469,6 +499,8 @@ produces only for a topic's writers"), which nobody writes.
 
 ### Requirement: Never serve a route whose policy does not validate
 
+The platform SHALL never serve a route whose policy does not validate.
+
 #### Scenario: An effective document is invalid at build time
 
 - GIVEN a route whose merged document fails validation
@@ -478,6 +510,8 @@ produces only for a topic's writers"), which nobody writes.
 - AND the error SHALL be visible on the estate's screens rather than only in a log
 
 ### Requirement: Report the exceptions somebody has to decide about
+
+The platform SHALL report the exceptions somebody has to decide about.
 
 #### Scenario: Validation is downgraded
 
@@ -502,6 +536,8 @@ produces only for a topic's writers"), which nobody writes.
 
 ### Requirement: Attach policy to a whole environment, and say what it affects
 
+The platform SHALL attach policy to a whole environment, and say what it affects.
+
 #### Scenario: A global unit is written
 
 - GIVEN an administrator attaching a unit to an environment
@@ -523,6 +559,8 @@ produces only for a topic's writers"), which nobody writes.
 
 ### Requirement: Do not lose an unsaved policy edit
 
+The platform SHALL do not lose an unsaved policy edit.
+
 #### Scenario: The reader navigates away mid-edit
 
 - GIVEN unsaved policy changes
@@ -537,6 +575,13 @@ produces only for a topic's writers"), which nobody writes.
 - THEN it SHALL NOT silently refresh underneath the editor, which would discard what is being typed
 
 ### Requirement: Refuse a header name that belongs to the hop
+
+The validator SHALL reject reserved transport headers.
+
+#### Scenario: Checking transport headers
+
+- WHEN a policy names a header
+- THEN the validator SHALL reject reserved transport headers
 
 A policy that names a header SHALL NOT name one of the hop's own framing or encoding headers, and the
 control plane SHALL refuse the document when it does. The names are `Connection`, `Keep-Alive`, `TE`,
@@ -565,6 +610,13 @@ is `header`), `backendAuth` (`name` of an `api-key` in a header, and `dateHeader
 - THEN it SHALL be accepted, because the backend reads those headers and the gateway forwards them
 
 ### Requirement: Refuse a passthrough combination the gateway cannot serve
+
+The validator SHALL reject incompatible policy combinations.
+
+#### Scenario: Checking stream compatibility
+
+- WHEN a route enables passthrough
+- THEN the validator SHALL reject incompatible policy combinations
 
 A `passthrough` unit SHALL be refused, at write time and at activation, in the combinations that would
 either never run or would run in a way no caller can rely on:
@@ -597,6 +649,13 @@ The combinations that run are these, and SHALL NOT be refused:
 
 ### Requirement: Refuse two authentication units that no request can both satisfy
 
+The validator SHALL reject mutually exclusive credentials.
+
+#### Scenario: Checking credential compatibility
+
+- WHEN more than one authentication unit applies
+- THEN the validator SHALL reject mutually exclusive credentials
+
 Every attached authentication unit SHALL pass for a request to be served, and a request carries one
 `Authorization` value. `auth.basic` reads it as `Basic`; `auth.introspection` always reads it as a
 bearer token, and `auth.jwt` does unless its `headerName` names another header. The effective
@@ -625,6 +684,8 @@ bearer token twice and SHALL be accepted.
 
 ### Requirement: Say when a cache can never answer
 
+The editor SHALL flag cache policies that cannot serve a hit.
+
 The gateway bypasses its cache for an exchange carrying `Authorization` or a verified client
 certificate, and for a subscription key it forwards (`data-plane-gateway`, "An exchange requires
 private handling…"). A `cache` unit beside `auth.basic`, `auth.introspection`, `auth.jwt` on the
@@ -640,6 +701,13 @@ never serves a hit.
 
 ### Requirement: Accept a transform that changes nothing
 
+The validator SHALL accept the identity transform.
+
+#### Scenario: Validating an empty transform
+
+- WHEN no edits are configured
+- THEN the validator SHALL accept the identity transform
+
 A `transform` unit whose `request` and `response` are each absent or `none`, and which carries no
 `reshape`, SHALL be accepted on every kind of API, and changes nothing: `{}` and `{"response":"none"}`
 are as valid as the explicit form. The gateway reads only the response side, and only `soap-to-json`
@@ -654,6 +722,13 @@ any request-side value other than `none` SHALL be refused.
 - AND the gateway SHALL serve the route with no transform
 
 ### Requirement: Carry a migrated policy without code
+
+The platform SHALL use native policy units.
+
+#### Scenario: Representing migrated policy
+
+- WHEN an upstream policy requires request or response edits
+- THEN the platform SHALL use native policy units
 
 The predecessor estate wrote policy as code over the request and response. What that code did in the
 estate brought across is a short list, and each item SHALL have a declarative form in the closed
@@ -724,6 +799,13 @@ validation, and answers 400 where the predecessor's code threw and answered 500.
 - AND a per-operation `rewrite` beside `kafkaProduce` SHALL be refused, as the route's is
 
 ### Requirement: Reshape a JSON response
+
+The gateway SHALL resolve edits using JSON Pointer.
+
+#### Scenario: Editing a JSON response
+
+- WHEN reshape is configured
+- THEN the gateway SHALL resolve edits using JSON Pointer
 
 `transform.reshape` edits a JSON answer by JSON Pointer (RFC 6901), in place of the predecessor's
 code that picked one element out of an envelope, stamped constants into it, shortened a field and

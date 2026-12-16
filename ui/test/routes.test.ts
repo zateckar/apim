@@ -116,7 +116,7 @@ describe("the route table", () => {
     // Already right, or not the workspace of this resource: left alone, so it cannot loop.
     expect(workspaceAddress("/application_platform/a2a/res_1", "res_1", "a2a")).toBeNull();
     expect(workspaceAddress("/apis/res_1", "res_1", "rest")).toBeNull();
-    expect(workspaceAddress("/kafka-proxy/res_1", "res_1", "rest")).toBeNull();
+    expect(workspaceAddress("/kafka-proxy/res_1", "res_1", "rest")).toBe("/apis/res_1");
     expect(workspaceAddress("/apis/res_2", "res_1", "a2a")).toBeNull();
   });
 
@@ -227,4 +227,15 @@ describe("the sidebar, as the table describes it", () => {
   test("a member is offered no Administration group at all", () => {
     expect(navigation(false).map((group) => group.title)).not.toContain("Admin");
   });
+});
+
+test("each portal address matches its route in the project map", async () => {
+  const spec = await Bun.file(new URL("../../openspec/project.md", import.meta.url)).text();
+  const tokens = (s: string) => Array.from(s.matchAll(/`([^`]+)`/g), m => m[1]!);
+  const rows = spec.split("| Route | Addresses |")[1]!.split("## Control-Plane Endpoint Map")[0]!.split("\n");
+  for (const route of ROUTES) {
+    const row = rows.find(line => line.startsWith("| `" + route.id + "` |"));
+    expect(row, route.id).toBeDefined();
+    expect(tokens(row!.split("|")[2]!).filter(path => path.startsWith("/")), route.id).toEqual([...route.patterns]);
+  }
 });

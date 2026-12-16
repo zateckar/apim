@@ -29,6 +29,8 @@ wrote down. Packet-level guarantees are network egress policy and live outside t
 
 ### Requirement: Keep a host preview tied to the submitted draft
 
+The platform SHALL keep a host preview tied to the submitted draft.
+
 #### Scenario: A preview starts or fails
 
 - GIVEN a host rule preview
@@ -171,6 +173,8 @@ have no portal surface that edits it.
 
 ### Requirement: Make a deny rule an administrator object with a reason and a dated removal
 
+The platform SHALL make a deny rule an administrator object with a reason and a dated removal.
+
 #### Scenario: A rule is created
 
 - GIVEN an administrator
@@ -280,6 +284,8 @@ A rule SHALL take effect on what is **already running**, not only on what is wri
 
 ### Requirement: Show what a rule would block before it is saved
 
+The platform SHALL show what a rule would block before it is saved.
+
 #### Scenario: A rule is being composed
 
 - GIVEN a draft host pattern, scheme, ports and environment
@@ -302,6 +308,8 @@ A rule SHALL take effect on what is **already running**, not only on what is wri
 
 ### Requirement: List every blocked route and every rule in one place
 
+The platform SHALL list every blocked route and every rule in one place.
+
 #### Scenario: The governance report is read
 
 - GIVEN an administrator
@@ -322,6 +330,8 @@ A rule SHALL take effect on what is **already running**, not only on what is wri
   and is exactly what a rule written ahead of an incident looks like
 
 ### Requirement: State the limit rather than imply a guarantee
+
+The platform SHALL state the limit rather than imply a guarantee.
 
 #### Scenario: The control's reach is described
 

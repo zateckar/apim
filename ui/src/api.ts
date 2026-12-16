@@ -1,3 +1,4 @@
+import { browserStorage } from "./lib/storage";
 import { clearPlaygroundHistory } from "./lib/kafka";
 import type { AttentionRow } from "../../shared/attention.ts";
 import type { BlockedRoute } from "../../shared/deny-rules.ts";
@@ -152,7 +153,7 @@ export const api = {
 
 /** Both the portal and the forced password change screen end the same session. */
 export async function signOut() {
-  clearPlaygroundHistory(localStorage);
+  clearPlaygroundHistory(browserStorage());
   return api.post<{ endSessionUrl?: string }>("/api/auth/logout");
 }
 
@@ -309,6 +310,7 @@ export interface ApplicationDetail {
 }
 
 export interface Resource {
+  kafkaTopic?: string | null;
   id: string;
   kind: string;
   name: string;

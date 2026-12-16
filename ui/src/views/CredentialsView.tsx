@@ -250,7 +250,7 @@ export function CredentialsView({ session: s }: { session: Session }) {
         </Notice>
       )}
       <Panel
-        title={`${held.items.length} in ${envLabel(s.environment)}`}
+        title={held.loading || held.error ? `Credentials in ${envLabel(s.environment)}` : `${held.items.length} in ${envLabel(s.environment)}`}
         // "Never shown again" is the upload dialog's to say, where a secret is typed (ui-review D5).
         // Only once something is held: when nothing is, the empty state's "Add a credential" is
         // the same act, and the two sat side by side (ui-review D6).

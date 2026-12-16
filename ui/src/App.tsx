@@ -1,3 +1,4 @@
+import { readLocal } from "./lib/storage";
 import { useEffect, useState } from "react";
 import { api, onSessionLost, signOut, type AuthProviders, type Me, type Meta, type User } from "./api";
 import { Notice, useAsync, usePath } from "./components";
@@ -85,7 +86,7 @@ export function App() {
     [ready, me.data?.user?.id],
   );
   const [environment, setEnvironment] = useState<string | null>(null);
-  const [application, setApplication] = useState<string | null>(() => localStorage.getItem("portal-application"));
+  const [application, setApplication] = useState<string | null>(() => readLocal("portal-application"));
 
   if (me.loading) return <div className="main">Loading…</div>;
   // Ahead of all three gates below. Ahead of the password gate and the sign-in screen because

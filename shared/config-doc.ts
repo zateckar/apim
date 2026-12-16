@@ -52,6 +52,8 @@ export interface ConfigTool {
  * is a wrong answer rather than a refusal, and so the version moves.
  */
 export const CONFIG_VERSION = 8;
+// Optional poll envelope only. Older gateways still consume the same v8 document.
+export const DIAGNOSTIC_POLL_VERSION = 9;
 
 /**
  * The most of any one body that reaches an access-log line, while `logBodiesUntil` is open.

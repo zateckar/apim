@@ -73,7 +73,7 @@ export function formatAgo(iso: string | null | undefined): string {
   const date = parse(iso);
   if (!date) return "n/a";
   const seconds = Math.round((Date.now() - date.getTime()) / 1000);
-  if (seconds < 0) return "just now";
+  if (seconds <= 0) return "just now";
   const units: Array<[number, string]> = [
     [60, "second"],
     [3600, "minute"],

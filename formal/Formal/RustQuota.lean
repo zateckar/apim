@@ -1,7 +1,7 @@
 /-!
 Rust reports one local quota delta per window in a serial control-plane poll. The control response
 raises the aggregate floor and admits against the aggregate plus admissions made since extraction.
-The model covers one live window. Eviction and clocks are outside the invariant.
+The model covers one live window. The capacity lemmas assume the supplied clock classifies window expiry correctly.
 
 Two changes since the first version, both from review 2026-12-11:
 
@@ -211,5 +211,86 @@ theorem retry_includes_new_deltas (stored pending more : Nat) :
     let failed := flush false stored pending
     flush true failed.1 (failed.2 + more) = (stored + pending + more, 0) := by
   simp [flush, Nat.add_assoc]
+
+/-- A single run's committed replay watermark and outstanding usage. Restart reloads
+    the same durable state, including the inbox if the last flush failed. -/
+structure Journal where
+  seq : Nat
+  inbox : Nat
+  stored : Nat
+
+def receive (s : Journal) (seq count : Nat) : Journal :=
+  if seq ≤ s.seq then s else ⟨seq, s.inbox + count, s.stored⟩
+
+def consolidate (s : Journal) : Journal := ⟨s.seq, 0, s.stored + s.inbox⟩
+
+theorem retry_once (s : Journal) (seq count : Nat) :
+    receive (receive s seq count) seq count = receive s seq count := by
+  by_cases h : seq ≤ s.seq <;> simp [receive, h]
+
+theorem retry_after_flush (s : Journal) (seq count : Nat) :
+    receive (consolidate (receive s seq count)) seq count =
+    consolidate (receive s seq count) := by
+  by_cases h : seq ≤ s.seq <;> simp [receive, consolidate, h]
+
+theorem flush_preserves_total (s : Journal) :
+    (consolidate s).stored + (consolidate s).inbox = s.stored + s.inbox := by
+  simp [consolidate]
+
+/-- The selected prefix is frozen until acknowledged. Keeping the suffix in the
+    backlog, rather than scanning the hottest keys again, loses no increments. -/
+theorem queue_split (counts : List Nat) (size : Nat) :
+    counts.take size ++ counts.drop size = counts := List.take_append_drop size counts
+
+/-- A receipt may stand in for the fleet snapshot only after complete
+    installation in this process. Restart begins with no receipt. -/
+def receipt (id : Nat) (complete : Bool) : Option Nat :=
+  if complete then some id else none
+
+theorem reuse_requires_install (id requested : Nat) (ok : Bool)
+    (h : receipt id ok = some requested) : ok = true ∧ id = requested := by
+  cases ok <;> simp_all [receipt]
+
+/-- A malformed identity rejects the batch before admission counters change.
+    A valid batch can still fail when local capacity is exhausted. -/
+def batchReceipt (id : Nat) (valid fits withinBounds : Bool) : Option Nat :=
+  receipt id (valid && fits && withinBounds)
+
+theorem malformed_never_certified (id : Nat) (fits withinBounds : Bool) :
+    batchReceipt id false fits withinBounds = none := by
+  simp [batchReceipt, receipt]
+
+/-- At pressure, keep every outstanding increment and every live fleet floor. -/
+def retainAtCapacity (w : Window) (live : Bool) : Bool :=
+  decide (w.unreported > 0) || (live && decide (w.aggregate > 0))
+
+theorem dropped_has_no_delta (w : Window) (live : Bool)
+    (h : retainAtCapacity w live = false) : w.unreported = 0 := by
+  simp [retainAtCapacity] at h
+  omega
+
+theorem dropped_live_has_no_floor (w : Window)
+    (h : retainAtCapacity w true = false) : w.aggregate = 0 := by
+  simp [retainAtCapacity] at h
+  omega
+
+/-- A patch certifies a new head only after checking the held base,
+    transport checksum and complete installation. -/
+def patchReceipt (held : Option Nat) (base target : Nat) (verified complete : Bool) : Option Nat :=
+  if held = some base ∧ verified then receipt target complete else none
+
+theorem patch_requires_verified_base (held : Option Nat) (base target : Nat)
+    (verified complete : Bool)
+    (h : patchReceipt held base target verified complete = some target) :
+    held = some base ∧ verified = true ∧ complete = true := by
+  unfold patchReceipt at h
+  split at h
+  · rename_i valid
+    exact ⟨valid.1, valid.2, (reuse_requires_install target target complete h).1⟩
+  · contradiction
+
+theorem absolute_patch_replay (w : Window) (count : Nat) :
+    applyAggregate count (applyAggregate count w) = applyAggregate count w := by
+  simp [applyAggregate, Nat.max_assoc]
 
 end RustQuota

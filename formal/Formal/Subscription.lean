@@ -153,4 +153,14 @@ theorem into_active (s : State) (e : Event) (h : step s e = .active) :
     s = .active ∨ (s = .activating ∧ e = .converge) := by
   cases s <;> cases e <;> simp_all [step]
 
+/-- The product cascade may remove only terminal rows. The withdrawal, its
+    durable delivery and audit are one transaction. Failure preserves the row. -/
+def deletable : State → Bool
+  | .cancelled | .rejected | .revoked => true
+  | _ => false
+
+theorem deletion_waits (s : State) (h : deletable s) :
+    s = .cancelled ∨ s = .rejected ∨ s = .revoked := by
+  cases s <;> simp_all [deletable]
+
 end Subscription

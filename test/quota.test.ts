@@ -202,7 +202,7 @@ describe("the control-plane aggregate", () => {
     expect(left).toEqual(["open", "recent"]);
   });
 
-  test("the payload is bounded in both directions, and the truncation is counted", () => {
+  test("an oversized batch is retained and incomplete aggregate delivery is explicit", () => {
     const service = new QuotaService(cp.app.db, 2);
     const deltas = [1, 2, 3, 4].map((n) => ({
       subscriptionId: `sub_${n}`,
@@ -213,9 +213,10 @@ describe("the control-plane aggregate", () => {
       count: 1,
     }));
     service.accept("dev", deltas);
-    expect(service.stats().pending).toBe(2);
-    // Silent truncation would read as "that traffic did not happen".
-    expect(service.stats().droppedDeltas).toBe(2);
+    expect(service.stats().pending).toBe(4);
+    expect(service.aggregatesFor("dev")).toHaveLength(2);
+    expect(service.incomplete).toBe(true);
+    expect(service.flush()).toBe(4);
   });
 });
 

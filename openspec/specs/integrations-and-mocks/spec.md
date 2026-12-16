@@ -10,6 +10,8 @@ durable outbox. Plus the rule that a simulated result is always labelled as one.
 
 ### Requirement: There are exactly six outbound systems, plus log search
 
+The platform SHALL limit outbound integrations to the six listed systems and log search.
+
 #### Scenario: The list of systems is read
 
 - GIVEN any signed-in user
@@ -44,6 +46,8 @@ durable outbox. Plus the rule that a simulated result is always labelled as one.
 
 ### Requirement: Deliver through one durable outbox
 
+The platform SHALL deliver through one durable outbox.
+
 #### Scenario: A business decision needs to reach another system
 
 - GIVEN any decision that must be communicated
@@ -75,6 +79,8 @@ durable outbox. Plus the rule that a simulated result is always labelled as one.
 - AND each SHALL be processed in its own transaction
 
 ### Requirement: Each system has a defined simulated behaviour
+
+The platform SHALL define simulation separately for each integration.
 
 #### Scenario: An email is delivered
 
@@ -165,6 +171,8 @@ durable outbox. Plus the rule that a simulated result is always labelled as one.
 
 ### Requirement: Approval fans out to five events, once
 
+The platform SHALL emit the five approval events exactly once.
+
 #### Scenario: Access is requested from another application
 
 - GIVEN a consumer application and a publisher application
@@ -177,6 +185,8 @@ durable outbox. Plus the rule that a simulated result is always labelled as one.
 
 ### Requirement: Read integration history scoped to what the caller may see
 
+The platform SHALL read integration history scoped to what the caller may see.
+
 #### Scenario: The history is read
 
 - GIVEN a signed-in user
@@ -186,6 +196,8 @@ durable outbox. Plus the rule that a simulated result is always labelled as one.
 - AND the list SHALL be bounded, newest first
 
 ### Requirement: Mark every simulated result, everywhere
+
+The platform SHALL mark every simulated result, everywhere.
 
 #### Scenario: A simulated result is produced
 
@@ -205,6 +217,8 @@ durable outbox. Plus the rule that a simulated result is always labelled as one.
   real one is an audit trail nobody can use afterwards
 
 ### Requirement: A mock is not a fallback
+
+The platform SHALL use mocks only when explicitly selected.
 
 #### Scenario: A real implementation is configured and fails
 

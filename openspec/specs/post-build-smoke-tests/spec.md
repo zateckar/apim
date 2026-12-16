@@ -8,7 +8,34 @@ something belongs in `test/`, against a control plane the test owns.
 
 ## Requirements
 
+### Requirement: Check the landed navigation context
+
+The read-only suite SHALL check destination context and direct links where their kind is known.
+
+#### Scenario: A reader follows a portal link
+
+- GIVEN an alias, glossary fragment, stage link, invalid bookmark, restricted roster, mismatched workspace or proxy journey
+- WHEN the browser opens the destination
+- THEN checks SHALL cover the selected sidebar entry, parent trail and kind badge where applicable, including the absence of unrelated navigation
+- AND the checks SHALL require no change to the estate
+
+### Requirement: Exercise management changes in a disposable browser fixture
+
+The isolated browser test SHALL start its own loopback server and temporary database, independent of the shared read-only smoke suite.
+
+#### Scenario: A publisher, consumer and administrator use the integration map
+
+- WHEN the disposable test runs against the built SPA
+- THEN it SHALL exercise keyboard navigation, mobile minimum inputs, switching contract kind, an owner migration announcement, workspace tab focus, an anonymous simulation and promotion scheduling and cancellation
+- AND a consumer SHALL acknowledge the announcement and follow the successor subscription link without gaining access from the acknowledgement
+- AND an administrator SHALL repair a missing metadata request, pause poll negotiation and roll it back
+- AND a simulated Kafka form SHALL exercise grant isolation and write confirmation without contacting a broker
+- AND a browser denied local storage SHALL still open the playground, change theme and log out
+- AND it SHALL close the server and discard its database without delivering external events
+
 ### Requirement: Verify dependent choices and draft scope without changing the estate
+
+The platform SHALL verify dependent choices and draft scope without changing the estate.
 
 #### Scenario: Logical workflow regressions are checked
 
@@ -20,6 +47,8 @@ something belongs in `test/`, against a control plane the test owns.
 
 ### Requirement: Verify list controls without changing the estate
 
+The platform SHALL verify list controls without changing the estate.
+
 #### Scenario: Page actions are checked
 
 - GIVEN a running portal
@@ -28,6 +57,8 @@ something belongs in `test/`, against a control plane the test owns.
 - AND they SHALL make no publishing, configuration, subscription or deletion requests
 
 ### Requirement: Check detail layouts as well as navigation pages
+
+The platform SHALL check detail layouts as well as navigation pages.
 
 #### Scenario: Workspace tabs render on a phone or desktop
 
@@ -43,6 +74,8 @@ something belongs in `test/`, against a control plane the test owns.
 - THEN populated domains SHALL be immediately available, and empty domains SHALL be reachable by opening their disclosure
 
 ### Requirement: The suite runs against a stack that is already up
+
+The platform SHALL run smoke tests against an existing stack.
 
 #### Scenario: The suite starts
 
@@ -61,6 +94,8 @@ something belongs in `test/`, against a control plane the test owns.
 
 ### Requirement: The suite is read-only
 
+The platform SHALL restrict smoke tests to read-only journeys.
+
 #### Scenario: A test is written
 
 - GIVEN any spec in `e2e/`
@@ -76,6 +111,8 @@ something belongs in `test/`, against a control plane the test owns.
 - THEN it SHALL leave the estate exactly as it found it, because no save is ever pressed
 
 ### Requirement: Sign in without the identity provider
+
+The platform SHALL sign in without the identity provider.
 
 #### Scenario: Global setup runs
 
@@ -95,6 +132,8 @@ something belongs in `test/`, against a control plane the test owns.
 
 ### Requirement: Fail on a thrown render, not only on a missing element
 
+The platform SHALL fail on a thrown render, not only on a missing element.
+
 #### Scenario: A React tree throws during a fetch or a render
 
 - GIVEN a page that leaves an empty panel behind
@@ -113,6 +152,8 @@ something belongs in `test/`, against a control plane the test owns.
   directly
 
 ### Requirement: Open every screen
+
+The platform SHALL open every screen.
 
 #### Scenario: The shell is exercised
 
@@ -154,6 +195,8 @@ something belongs in `test/`, against a control plane the test owns.
 
 ### Requirement: Assert what the portal actually renders
 
+The platform SHALL assert what the portal actually renders.
+
 #### Scenario: A screen's title is asserted
 
 - GIVEN any screen
@@ -180,6 +223,8 @@ something belongs in `test/`, against a control plane the test owns.
 
 ### Requirement: Keep the suite alongside the other two
 
+The platform SHALL keep the suite alongside the other two.
+
 #### Scenario: The test layers are described
 
 - GIVEN the repository
@@ -190,6 +235,8 @@ something belongs in `test/`, against a control plane the test owns.
   beside the source
 
 ### Requirement: Verify shared layouts at desktop, tablet and phone widths
+
+The platform SHALL verify shared layouts at desktop, tablet and phone widths.
 
 #### Scenario: A visual-system change ships
 

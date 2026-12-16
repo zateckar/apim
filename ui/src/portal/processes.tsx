@@ -38,11 +38,13 @@ import { command } from "./client";
 import { KindBadge } from "./components/KindBadge";
 import { VersionEnvPicker } from "./components/VersionEnvPicker";
 import { NewHttpProxyDialog } from "./kafka";
-import { PLATFORM_APPLICATION_ID, topicApiTitle } from "../../../shared/kafka-proxy";
+import { PLATFORM_APPLICATION_ID } from "../../../shared/kafka-proxy";
 import type { OperationState } from "../../../shared/types";
 
-export function Activity({ items, loading = false }: { items: any[]; loading?: boolean }) {
+export function Activity({ items, loading = false }: { items: any[] | null; loading?: boolean }) {
   const [scope, setScope] = useState<"all" | "active">("all");
+  // The shell owns the error and retry. Filter counts need a successful inventory too.
+  if (!items) return loading ? <Skeleton rows={4} /> : null;
   // The same definition as the topbar's count (portal-shell-navigation, "Activity is opened").
   const active = items.filter(item => !["complete", "superseded"].includes(item.state));
   // No title of its own: the page head already says "Activity", and a panel head reading "Changes
@@ -58,9 +60,7 @@ export function Activity({ items, loading = false }: { items: any[]; loading?: b
       ]}
     />
   }>
-    {/* The shell's first read of the operations is still in flight: "No changes yet" here would be
-        a claim about the application, made before anything had been asked. */}
-    {loading ? <Skeleton rows={4} /> : scope === "active" && active.length === 0
+    {scope === "active" && active.length === 0
       ? <EmptyState title="No changes in progress" detail="Every change has reached the gateways." action={<button className="btn sm" onClick={() => setScope("all")}>Show all changes</button>} />
       : <OperationList items={scope === "active" ? active : items} />}
   </Panel>;
@@ -462,11 +462,10 @@ export function Approvals({
           {/* Waiting first and apart. The list was one run in outbox order, so the requests that
               needed somebody were interleaved with every decision ever made. */}
           <h4>Awaiting a decision · {awaiting.length}</h4>
-          {awaiting.length ? (
-            awaiting.map(row)
-          ) : (
-            <p className="muted">
-              Nothing {environment === "all" ? "" : `in ${envLabel(environment)} `}is waiting on a decision.
+          {awaiting.map(row)}
+          {shown.length === 0 && (
+            <p className="muted">No requests in {envLabel(environment)}.{" "}
+              <button className="btn sm" onClick={() => setEnvironment("all")}>Show all requests</button>
             </p>
           )}
           {decided.length > 0 && (
@@ -598,6 +597,10 @@ export function sharedProxyAction(
       ? { label: "Publish the shared proxy", blocked: null }
       : { label: "Publish the shared proxy", blocked: `It starts in ${envLabel(first)}; set it up there first.` };
   if (here?.published) return { label: "Save", blocked: null };
+  if (index === 0) return {
+    label: "Publish the shared proxy",
+    blocked: `The existing shared proxy has no release in ${envLabel(first)}. An administrator must restore its first release before promotion.`,
+  };
   const previous = status.environments[index - 1];
   return previous?.published
     ? { label: `Promote to ${envLabel(environment)}`, blocked: null }
@@ -870,7 +873,7 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
   const kafka = `/${s.application}/kafka`;
   const open = (row: ProxyRow, environment: string) => {
     s.setEnvironment(environment);
-    go(`/${s.application}/kafka-proxy/${row.apiResourceId}`);
+    go(resourceAddress({ id: row.apiResourceId, kafkaTopic: row.topic }, s.application));
   };
 
   const sharedFields = s.user.isAdmin && (
@@ -1010,7 +1013,7 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
             }
           />
         ) : (
-          <table className="tbl kafka-topic-table">
+          <table className="tbl kafka-topic-table proxy-table">
             <thead>
               <tr>
                 <th>Proxy</th>
@@ -1026,10 +1029,9 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
                     <div className="api-name-cell">
                       <KindBadge kind="kproxy" />
                       <div className="kafka-topic-name">
-                        <Link className="di-name" to={`/${s.application}/kafka-proxy/${row.apiResourceId}`}>
-                          {topicApiTitle(row.topic)}
+                        <Link className="di-name" to={resourceAddress({ id: row.apiResourceId, kafkaTopic: row.topic }, s.application)}>
+                          {row.topic}
                         </Link>
-                        {/* No second line with the topic's name: the title ends with it (ui-review D7). */}
                       </div>
                     </div>
                   </td>

@@ -11,6 +11,7 @@ import {
   EmptyState,
   TextField,
   Link,
+  RosterLink,
   go,
   Notice,
   Skeleton,
@@ -48,7 +49,7 @@ export function ApplicationsView({ user, unmappedGroups }: { user: User; unmappe
         actions={user.isAdmin && creating === null && <button className="btn primary" onClick={() => setCreating("")}><I.Plus /> Create an application</button>}
       >
         <Notice kind="error">{list.error}</Notice>
-        <div className="directory-toolbar"><TextField label="Find an application" value={query} onChange={setQuery} placeholder="Name, ID or directory group" /><span className="muted small">{plural(rows.length, "application")}</span></div>
+        <div className="directory-toolbar"><TextField label="Find an application" value={query} onChange={setQuery} placeholder="Name, ID or directory group" /><span className="muted small">{list.data && plural(rows.length, "application")}</span></div>
         {user.isAdmin && creating !== null && (
           <CreateApplication
             key={creating}
@@ -87,10 +88,10 @@ export function ApplicationsView({ user, unmappedGroups }: { user: User; unmappe
               {rows.map((application) => (
                 <tr key={application.id}>
                   <td>
-                    <Link to={`/applications/${application.id}`}>
+                    <RosterLink id={application.id}>
                       <strong>{application.name}</strong>
-                    </Link>
-                    {application.mine && <span className="chip">Yours</span>}
+                    </RosterLink>
+                    {user.applications.includes(application.id) && <span className="chip">Yours</span>}
                   </td>
                   <td>{application.members}</td>
                   {user.isAdmin && (

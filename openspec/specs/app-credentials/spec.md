@@ -17,6 +17,8 @@ certificate is and how it is renewed, this capability owns where its owner finds
 
 ### Requirement: Name both rotation choices
 
+The platform SHALL name both rotation choices.
+
 #### Scenario: Its actions render
 
 - GIVEN a credential rotation dialog
@@ -24,6 +26,8 @@ certificate is and how it is renewed, this capability owns where its owner finds
 - THEN the actions SHALL be Rotate and Cancel, with Cancel closing the dialog without a write.
 
 ### Requirement: Split references by whether resolving one reaches a URL
+
+The validator SHALL distinguish credentials that require outbound calls.
 
 The line is not who is trusted, it is what resolving the reference makes the gateway do. A password
 is compared or presented; an issuer is fetched from. Only the second is a decision about what the
@@ -51,6 +55,8 @@ estate believes.
 
 ### Requirement: Name an application's own credential in the reference itself
 
+The platform SHALL name an application's own credential in the reference itself.
+
 #### Scenario: A policy names an application credential
 
 - GIVEN an application `app_x` with a credential `backend` in an environment
@@ -72,6 +78,8 @@ estate believes.
 - AND anything else SHALL be refused naming the field
 
 ### Requirement: A credential belongs to one application and one environment
+
+The platform SHALL scope credentials by application and environment.
 
 #### Scenario: A credential is created
 
@@ -113,6 +121,8 @@ estate believes.
 
 ### Requirement: A route names only its own application's credentials
 
+The platform SHALL restrict routes to credentials owned by their application.
+
 #### Scenario: An owner names another application's credential
 
 - GIVEN an API owned by one application and an `app:<other>:<name>` reference on one of its units
@@ -143,6 +153,8 @@ estate believes.
 
 ### Requirement: A stored secret is never readable again
 
+The platform SHALL prevent readback of stored secrets.
+
 #### Scenario: A credential is read back
 
 - GIVEN any portal endpoint
@@ -160,6 +172,8 @@ estate believes.
 - AND it SHALL never contain the secret
 
 ### Requirement: Rotate a credential in place
+
+The platform SHALL rotate a credential in place.
 
 #### Scenario: A credential is rotated
 
@@ -180,6 +194,8 @@ estate believes.
 
 ### Requirement: Delete a credential only when no policy names it
 
+The platform SHALL delete a credential only when no policy names it.
+
 #### Scenario: A credential is deleted
 
 - GIVEN a credential no policy names
@@ -196,6 +212,8 @@ estate believes.
   503 with nothing on the route to say why
 
 ### Requirement: Choose a reference, never type one
+
+The platform SHALL choose a reference, never type one.
 
 #### Scenario: A policy unit with a reference is edited
 
@@ -231,12 +249,15 @@ estate believes.
 
 ### Requirement: Show what an application holds, per environment
 
+The platform SHALL show what an application holds, per environment.
+
 #### Scenario: The Credentials screen renders
 
 - GIVEN a selected application and environment
 - WHEN the screen opens
 - THEN each credential SHALL show its name, kind, principal, note, reference, whether it has been
   rotated and when, and every route that names it
+- AND a total SHALL appear only after both credentials and certificates have been read successfully for this application and environment
 - AND the list SHALL hold everything the application has to prove who it is in that environment —
   its passwords, single secrets, HMAC pairs and client certificates — rather than splitting them
   across screens by what kind of secret they are

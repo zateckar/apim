@@ -63,8 +63,8 @@ export function UsersView({ user, canCreate }: { user: User; canCreate: boolean 
   return (
     <>
       <Panel
-        title="Everybody this portal knows"
-        hint="Directory accounts appear on first sign-in. Local accounts are created here."
+        title="User directory"
+        hint={canCreate ? "Directory accounts appear on first sign-in. Local accounts are created here." : undefined}
         actions={canCreate && <button className={creating ? "btn" : "btn primary"} onClick={() => setCreating(open => !open)}>{creating ? <I.X /> : <I.Plus />}{creating ? "Cancel" : "Create a local account"}</button>}
       >
         <Notice kind="error">{list.error}</Notice>
@@ -88,7 +88,7 @@ export function UsersView({ user, canCreate }: { user: User; canCreate: boolean 
           {/* A page, not the directory: the read asks for 200 and says when there are more. Showing
               "200 people" for an estate of 900 was a count that looked complete. */}
           <span className="muted small">
-            {list.data?.nextCursor
+            {!list.data ? null : list.data.nextCursor
               ? `The first ${rows.length} — search to narrow it`
               : `${rows.length} ${rows.length === 1 ? "person" : "people"}`}
           </span>
@@ -282,7 +282,8 @@ export function UserView({ userId, me }: { userId: string; me: User }) {
             {accountChips(row).map((chip) => (
               <StatusChip key={chip.label} chip={chip} />
             ))}
-            {managed && (
+            {row.provider === "dev" && <span className="muted"> — no password is required.</span>}
+            {row.provider === "oidc" && (
               <span className="muted"> — name, email and password belong to that directory.</span>
             )}
           </dd>

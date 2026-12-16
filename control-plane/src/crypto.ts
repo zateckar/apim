@@ -19,6 +19,8 @@ const ENCRYPTED_COLUMNS: ReadonlyArray<readonly [table: string, column: string]>
   ["subscription", "primary_key_enc"],
   ["subscription", "secondary_key_enc"],
   ["app_credential", "secret_enc"],
+  ["saved_check", "expected_enc"],
+  ["promotion_schedule", "command_enc"],
 ];
 
 /** What the verifier row encrypts. Fixed, and not secret: its only job is to fail under another key. */
@@ -35,7 +37,7 @@ const VERIFIER_PLAINTEXT = "apim key-encryption key verifier v1";
  *    is written under it;
  *  - a missing key file on an installation that has either refuses to start, naming the file;
  *  - a key file that does not open the verifier refuses to start;
- *  - an installation that predates the verifier (migration 31) gets one on the first boot — but only
+ *  - an installation that predates the verifier (migration 29) gets one on the first boot — but only
  *    if the key opens an encrypted value that is already there. A key that opens nothing is refused,
  *    because writing a verifier under it would bless the wrong key.
  */
@@ -103,6 +105,33 @@ function writeVerifier(db: DB, kek: Buffer): void {
     encrypt(VERIFIER_PLAINTEXT, kek),
     new Date().toISOString(),
   ]);
+}
+
+/** Read-only check on the exact file before any rehearsal migrations. */
+export function verifyBackupKey(db: DB, kekPath: string): Buffer {
+  const verifier = db.query<{ check_enc: string }, []>("SELECT check_enc FROM kek_verifier WHERE id=1").get();
+  const key = readKek(kekPath);
+  if (!verifier || decryptOrNull(verifier.check_enc, key) !== VERIFIER_PLAINTEXT) {
+    throw new Error("Missing verifier or incorrect backup key");
+  }
+  return key;
+}
+
+/** Recovery verifies every ciphertext, including those a normal startup never needs to open. */
+export function verifyContents(db: DB, kekPath: string): number {
+  const key = verifyBackupKey(db, kekPath);
+  let checked = 0;
+  for (const [table, column] of ENCRYPTED_COLUMNS) {
+    // A snapshot taken before schema 31 has no checks until the drill migrates its copy.
+    if (table === "promotion_schedule" && !db.query("SELECT 1 FROM schema_version WHERE version=32").get()) continue;
+    if (table === "saved_check" && !db.query("SELECT 1 FROM schema_version WHERE version=31").get()) continue;
+    const rows = db.query<{ v: string }, []>(`SELECT ${column} AS v FROM ${table} WHERE ${column} IS NOT NULL`);
+    for (const row of rows.iterate()) {
+      if (decryptOrNull(row.v, key) === null) throw new Error(`Invalid encrypted value in ${table}.${column}`);
+      checked++;
+    }
+  }
+  return checked;
 }
 
 /** One stored encrypted value, if the installation has any. */

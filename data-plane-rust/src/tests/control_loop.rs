@@ -43,6 +43,38 @@ async fn a_poll_answer_must_state_this_builds_wire_version() {
     assert!(control.poll("sha256:0", 0, None).await.unwrap().is_none());
 }
 
+#[tokio::test]
+async fn incomplete_or_oversized_manifest_is_not_an_activation() {
+    for body in [
+        r#"{"wireVersion":8,"digest":"bad","manifest":{"generation":"bad","bytes":2,"hashes":[]}}"#,
+        r#"{"wireVersion":8,"digest":"bad","manifest":{"generation":"bad","bytes":536870913,"hashes":["bad"]}}"#,
+        r#"{"wireVersion":8,"digest":"bad","manifest":{"generation":"bad","bytes":1,"hashes":["bad"]},"config":{}}"#,
+    ] {
+        let fake = FakeControl::start(Vec::new()).await;
+        fake.refuse(200, "application/json", body);
+        let mut control = fake.control("data-plane");
+        assert!(control.poll("active", 0, None).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn diagnostic_confirmation_must_match_the_active_digest() {
+    let fake = FakeControl::start(Vec::new()).await;
+    fake.refuse(
+        200,
+        "application/json",
+        r#"{"wireVersion":9,"unchanged":true,"digest":"other"}"#,
+    );
+    let mut control = fake.control("data-plane");
+    assert!(control.poll("active", 0, None).await.is_err());
+    fake.refuse(
+        200,
+        "application/json",
+        r#"{"wireVersion":9,"unchanged":true,"digest":"active"}"#,
+    );
+    assert!(control.poll("active", 0, None).await.unwrap().is_none());
+}
+
 /// Row 30 (timeouts): a poll is abandoned after ten seconds and an artifact or certificate after thirty, the
 /// limits the fetches carried.
 #[test]

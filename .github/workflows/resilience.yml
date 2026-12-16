@@ -1,0 +1,47 @@
+name: Scheduled resilience
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: scheduled-resilience
+  cancel-in-progress: false
+
+jobs:
+  faults:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+      - run: bun install --frozen-lockfile
+      - name: Recovery, migration, interrupted changes, integration outages and acknowledgement replay
+        run: |
+          bun test ./test/recovery.test.ts ./test/migration.test.ts ./test/native-workflows.test.ts \
+            ./test/promotion.test.ts ./test/certificate-renewal.test.ts ./test/kafka-broker.test.ts \
+            ./test/quota.test.ts ./test/telemetry.test.ts ./test/scale.test.ts
+      - name: Clock, certificate, poll, stream and cache failures
+        working-directory: data-plane-rust
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 test --locked --release
+
+  endurance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - name: Thirty minutes of loopback traffic with repeated replica replacement and control loss
+        run: bash scripts/lifecycle.sh lifecycle/resilience.test.ts
+        env:
+          LIFECYCLE_LOAD_SEC: "1800"
+      - name: Qualify both contract sizes, cache recovery and edge drain
+        run: |
+          bash scripts/test-edge.sh
+          for operations in 10 60; do
+            docker run --rm -v "$PWD":/repo:ro -w /repo apim-lifecycle bun scripts/qualify-scale.ts 5000 "$operations"
+          done

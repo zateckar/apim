@@ -11,6 +11,8 @@ variant uses and letting the rest of the spine work unchanged.
 
 ### Requirement: An MCP server and an A2A agent are resource kinds, not a separate product
 
+The platform SHALL treat MCP servers and A2A agents as resource kinds.
+
 #### Scenario: A resource kind is chosen
 
 - GIVEN the publish wizard
@@ -29,6 +31,8 @@ variant uses and letting the rest of the spine work unchanged.
 - AND opening one SHALL list only that kind
 
 ### Requirement: Discover the contract rather than asking a publisher to describe it
+
+The platform SHALL discover the contract rather than asking a publisher to describe it.
 
 #### Scenario: An MCP server is published
 
@@ -55,6 +59,8 @@ variant uses and letting the rest of the spine work unchanged.
   definition import is (`egress-governance`)
 
 ### Requirement: Protocol methods are operations like any other
+
+The platform SHALL represent protocol methods as operations.
 
 #### Scenario: Generated MCP descriptions count capabilities
 
@@ -95,6 +101,8 @@ variant uses and letting the rest of the spine work unchanged.
 
 ### Requirement: Name a refusal in JSON-RPC's own terms
 
+The platform SHALL name a refusal in JSON-RPC's own terms.
+
 #### Scenario: The gateway refuses an RPC call
 
 - GIVEN a single-endpoint route whose error format is `jsonrpc`
@@ -120,6 +128,8 @@ variant uses and letting the rest of the spine work unchanged.
 
 ### Requirement: The gateway serves the agent card itself, rewritten
 
+The platform SHALL serve the rewritten agent card from the gateway.
+
 #### Scenario: A consumer fetches the agent card
 
 - GIVEN a published A2A agent
@@ -141,6 +151,8 @@ variant uses and letting the rest of the spine work unchanged.
 
 ### Requirement: Streaming methods need an explicit passthrough
 
+The platform SHALL require explicit passthrough for streaming.
+
 #### Scenario: A streaming method is published
 
 - GIVEN an A2A method that answers with a server-sent-event stream
@@ -152,6 +164,8 @@ variant uses and letting the rest of the spine work unchanged.
 
 ### Requirement: An RPC route always requires a subscription
 
+The platform SHALL require a subscription on every RPC route.
+
 #### Scenario: An MCP or A2A route is published
 
 - GIVEN a new `mcp` or `a2a` resource
@@ -160,6 +174,8 @@ variant uses and letting the rest of the spine work unchanged.
 - AND removing that requirement SHALL remain an administrator's decision
 
 ### Requirement: Derive an RPC route's address the same way as any other
+
+The platform SHALL derive an RPC route's address the same way as any other.
 
 #### Scenario: An MCP or A2A path is derived
 
@@ -171,6 +187,8 @@ variant uses and letting the rest of the spine work unchanged.
   shape is a JSON-RPC call rather than a path and a method
 
 ### Requirement: Show what was discovered, in the workspace and the catalogue
+
+The platform SHALL show what was discovered, in the workspace and the catalogue.
 
 #### Scenario: An MCP workspace is opened
 
@@ -198,6 +216,8 @@ variant uses and letting the rest of the spine work unchanged.
 
 ### Requirement: Count an RPC error as an outcome, without judging the contract
 
+The platform SHALL count an RPC error as an outcome, without judging the contract.
+
 #### Scenario: A JSON-RPC response carries an error
 
 - GIVEN a response from an MCP server or A2A agent
@@ -208,6 +228,8 @@ variant uses and letting the rest of the spine work unchanged.
   response validation, which has its own state and its own counters
 
 ### Requirement: An MCP server may be generated from a REST API instead of discovered
+
+The platform SHALL support generating an MCP server from a REST API.
 
 #### Scenario: A generated MCP server is published
 

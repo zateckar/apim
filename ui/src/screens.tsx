@@ -48,7 +48,7 @@ export interface ScreenContext {
   /** The session, with `application` already resolved to the one the address named. */
   session: Session;
   /** Operations for the selected application, polled once by the shell and shared. */
-  operations: any[];
+  operations: any[] | null;
   /** True until the shell's first read of those operations has answered, so a screen can tell
    *  "nothing yet" from "not asked yet". */
   operationsLoading: boolean;
@@ -64,7 +64,7 @@ export const SCREENS: Record<string, (context: ScreenContext) => ReactNode> = {
   apis: ({ session, tick }) => <Catalog session={session} section="apis" tick={tick} />,
   mcp: ({ session, tick }) => <Catalog session={session} section="mcp" tick={tick} />,
   a2a: ({ session, tick }) => <Catalog session={session} section="a2a" tick={tick} />,
-  api: ({ match, session, operations, tick }) => (
+  api: ({ match, session, operations, operationsLoading, tick }) => (
     <Editor
       // Remounted per API and per environment: everything on the workspace is per environment, and
       // a form that kept its state across the switch would show one environment's values under the
@@ -75,6 +75,7 @@ export const SCREENS: Record<string, (context: ScreenContext) => ReactNode> = {
       unprefixed={match.applicationId === null}
       session={session}
       operations={operations}
+      operationsLoading={operationsLoading}
       tick={tick}
     />
   ),
@@ -90,13 +91,15 @@ export const SCREENS: Record<string, (context: ScreenContext) => ReactNode> = {
   ),
   "kafka-proxy": ({ session, tick }) => <KafkaProxy session={session} tick={tick} />,
   // The same workspace in its proxy mode, which it takes from the resource itself.
-  "kafka-proxy-edit": ({ match, session, operations, tick }) => (
+  "kafka-proxy-edit": ({ match, session, operations, operationsLoading, tick }) => (
     <Editor
+      unprefixed={match.applicationId === null}
       key={`${match.params.resourceId}:${session.environment}`}
       id={match.params.resourceId!}
       tab={match.params.tab}
       session={session}
       operations={operations}
+      operationsLoading={operationsLoading}
       tick={tick}
     />
   ),
@@ -161,9 +164,18 @@ export const SCREENS: Record<string, (context: ScreenContext) => ReactNode> = {
   applications: ({ session }) => (
     <ApplicationsView user={session.user} unmappedGroups={session.me.unmappedGroups ?? []} />
   ),
-  application: ({ match, session }) => (
-    <ApplicationView applicationId={match.params.applicationId!} user={session.user} />
-  ),
+  application: ({ match, session }) =>
+    session.user.isAdmin || session.user.applications.includes(match.params.applicationId!) ? (
+      <ApplicationView applicationId={match.params.applicationId!} user={session.user} />
+    ) : (
+      <Panel>
+        <EmptyState
+          title={session.applicationName(match.params.applicationId!)}
+          detail="Only application members and administrators can open this roster."
+          action={<Link to="/applications">View applications</Link>}
+        />
+      </Panel>
+    ),
   users: ({ session }) =>
     session.user.isAdmin ? (
       <UsersView user={session.user} canCreate={session.meta.authProviders.includes("local")} />

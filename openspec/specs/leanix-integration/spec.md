@@ -12,6 +12,8 @@ ported and never wired are not part of this capability.
 
 ### Requirement: Quote LeanIX, never copy it
 
+The platform SHALL quote LeanIX, never copy it.
+
 #### Scenario: An application's metadata is read
 
 - GIVEN an application
@@ -29,6 +31,8 @@ ported and never wired are not part of this capability.
 - AND the id SHALL be a convenience for a human eye, never something a decision rests on
 
 ### Requirement: Ask once, per application
+
+The platform SHALL ask once, per application.
 
 #### Scenario: The estate is started
 
@@ -57,6 +61,8 @@ ported and never wired are not part of this capability.
 
 ### Requirement: Show the LeanIX id where it identifies an application
 
+The platform SHALL show the LeanIX id where it identifies an application.
+
 #### Scenario: An application card renders in the picker
 
 - GIVEN an application with a known LeanIX id
@@ -74,6 +80,8 @@ ported and never wired are not part of this capability.
 - AND they SHALL be read-only here, because this portal does not own them
 
 ### Requirement: Read the real pathfinder API when it is configured
+
+The platform SHALL read the real pathfinder API when it is configured.
 
 #### Scenario: The provider is `leanix`
 
@@ -120,6 +128,8 @@ ported and never wired are not part of this capability.
 
 ### Requirement: Mark every simulated LeanIX result as simulated
 
+The platform SHALL mark every simulated LeanIX result as simulated.
+
 #### Scenario: A metadata result is produced
 
 - GIVEN the mocked LeanIX implementation (`LEANIX_PROVIDER=mock`)
@@ -129,6 +139,8 @@ ported and never wired are not part of this capability.
 - AND every screen that shows them SHALL say they are simulated
 
 ### Requirement: LeanIX is never on the path of a decision
+
+The platform SHALL keep LeanIX outside the decision path.
 
 #### Scenario: LeanIX is unavailable
 

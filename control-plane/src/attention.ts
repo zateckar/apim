@@ -227,8 +227,8 @@ export function ownerAttention(app: App, scope: Scope): AttentionRow[] {
     );
   }
 
-  // Never released anywhere in scope. Not per environment: "not in PROD yet" is the promotion
-  // screen's job, and saying it here for every API in every environment would drown the list.
+  // Publication history spans the chain. A DEV release rules out "never" even on a TEST dashboard.
+  // Failed releases have a separate, stage-specific diagnostic below.
   const neverReleased = db
     .query<ResourceRow, string[]>(
       `SELECT r.id, r.name, r.api_version, r.application_id
@@ -236,11 +236,11 @@ export function ownerAttention(app: App, scope: Scope): AttentionRow[] {
         WHERE EXISTS (SELECT 1 FROM revision v WHERE v.resource_id = r.id)
           AND NOT EXISTS (
                 SELECT 1 FROM release rel
-                 WHERE rel.resource_id = r.id AND rel.environment IN (${placeholders(envs)})
+                 WHERE rel.resource_id = r.id
               )${owner.sql}
         ORDER BY r.name LIMIT ${RULE_LIMIT}`,
     )
-    .all(...envs, ...owner.args);
+    .all(...owner.args);
   for (const r of neverReleased) {
     rows.push(
       row(
@@ -554,7 +554,7 @@ interface SubscriptionRow {
   key_rotated_at: string | null;
   primary_key_at: string | null;
   secondary_key_at: string | null;
-  secondary_key_enc: string | null;
+  has_secondary: number;
   primary_key_expired_at: string | null;
   secondary_key_expired_at: string | null;
   application_name: string;
@@ -564,23 +564,33 @@ interface SubscriptionRow {
 /** ≤ this many of the caller's subscriptions are examined; the list is bounded everywhere. */
 const MAX_SUBSCRIPTIONS = 200;
 
-export function consumerSubscriptions(app: App, scope: Scope): SubscriptionRow[] {
+export function consumerSubscriptionCount(app: App, scope: Scope): number {
+  const apps = scope.applications;
+  if (apps?.length === 0) return 0;
+  const filter = apps === null ? "" : ` AND application_id IN (${placeholders(apps)})`;
+  return app.db.query<{ n: number }, string[]>(
+    `SELECT count(*) n FROM subscription WHERE environment IN (${placeholders(scope.environments)})${filter}`,
+  ).get(...scope.environments, ...(apps ?? []))!.n;
+}
+
+export function consumerSubscriptions(app: App, scope: Scope, activeOnly = false, limit = MAX_SUBSCRIPTIONS): SubscriptionRow[] {
   const applications = scope.applications;
   if (applications !== null && applications.length === 0) return [];
   const applicationSql = applications === null ? "" : ` AND a.id IN (${placeholders(applications)})`;
   return app.db
-    .query<SubscriptionRow, string[]>(
+    .query<SubscriptionRow, (string | number)[]>(
       `SELECT s.id, s.environment, s.state, s.product_id, s.created_at, s.key_rotated_at,
-              s.primary_key_at, s.secondary_key_at, s.secondary_key_enc,
+              s.primary_key_at, s.secondary_key_at, s.secondary_key_enc IS NOT NULL AS has_secondary,
               s.primary_key_expired_at, s.secondary_key_expired_at,
               a.name AS application_name, p.name AS product_name
          FROM subscription s
          JOIN application a ON a.id = s.application_id
          JOIN product p     ON p.id = s.product_id
         WHERE s.environment IN (${placeholders(scope.environments)})${applicationSql}
-        ORDER BY s.created_at DESC LIMIT ${MAX_SUBSCRIPTIONS}`,
+        ${activeOnly ? "AND s.state='active'" : ""}
+        ORDER BY s.created_at DESC, s.id LIMIT ?`,
     )
-    .all(...scope.environments, ...(applications ?? []));
+    .all(...scope.environments, ...(applications ?? []), limit);
 }
 
 export function subscriptionLabel(subscription: SubscriptionRow): string {
@@ -625,7 +635,7 @@ export function quotaFor(app: App, subscription: SubscriptionRow, now: number): 
 export function consumerAttention(app: App, scope: Scope): AttentionRow[] {
   const now = scope.now ?? Date.now();
   const rows: AttentionRow[] = [];
-  const subscriptions = consumerSubscriptions(app, scope).filter((s) => s.state === "active");
+  const subscriptions = consumerSubscriptions(app, scope, true);
 
   for (const subscription of subscriptions) {
     const subject: AttentionSubject = {
@@ -665,7 +675,7 @@ export function consumerAttention(app: App, scope: Scope): AttentionRow[] {
     const warnDays = app.config.subscriptionKeyWarnDays;
     for (const which of ["primary", "secondary"] as const) {
       const present =
-        which === "primary" ? true : subscription.secondary_key_enc !== null;
+        which === "primary" ? true : subscription.has_secondary !== 0;
       if (!present) continue;
       const expiredAt =
         which === "primary"

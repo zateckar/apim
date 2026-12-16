@@ -198,14 +198,14 @@ export function ProductCard({
   const dirty =
     members.length !== product.members.length ||
     members.some((id) => !product.members.some((member) => member.id === id));
-  // The control plane refuses a product with active subscriptions (api-subscription-management,
+  // The control plane refuses a product with open subscriptions (api-subscription-management,
   // "A product is deleted"); said on the control before the attempt rather than as a 409 after it.
-  const active = subscriptions.filter((row) => row.state === "active").length;
+  const openCount = subscriptions.filter((row) => ["pending", "activating", "active", "revoking"].includes(row.state)).length;
   const canDelete = first(
     permit("delete", product.capabilities, { application: product.applicationId }),
     blockedBecause(
-      active > 0,
-      `${active} active subscription${active === 1 ? "" : "s"} still use${active === 1 ? "s" : ""} it. Revoke ${active === 1 ? "it" : "them"} first — their next call would become an unexplained 404.`,
+      openCount > 0,
+      `${openCount} open subscription${openCount === 1 ? '' : 's'}. Cancel or revoke them and wait for confirmation to avoid an unexplained 404.`,
     ),
   );
 
@@ -225,7 +225,7 @@ export function ProductCard({
           const resource = resources.find((row) => row.id === member.id);
           // Under the listing of its kind: a product bundles A2A agents and MCP servers too, and a
           // bare `/apis/` link opened an agent under APIs.
-          return <Link key={member.id} to={resourceAddress({ id: member.id, kind: resource?.kind }, product.applicationId)}>{resource?.name ?? member.id}{resource?.apiVersion ? ` · ${resource.apiVersion}` : ""}</Link>;
+          return <Link key={member.id} to={resourceAddress(resource ?? { id: member.id }, product.applicationId)}>{resource?.name ?? member.id}{resource?.apiVersion ? ` · ${resource.apiVersion}` : ""}</Link>;
         })}
       </p>
       <details className="product-editor">
@@ -257,14 +257,9 @@ export function ProductCard({
         </Action>
       </details>
 
-      <h4 className="section-sub">Who has subscribed</h4>
-      {!subscriptionsKnown ? <p className="muted">Subscriptions have not been loaded.</p> : subscriptions.length === 0 ? (
-        <p className="muted small">
-          Nobody yet. It appears in the <Link to="/catalog">Catalog</Link> for anybody allowed to see
-          what is in it.
-        </p>
-      ) : (
+      {subscriptionsKnown && subscriptions.length > 0 && (
         <>
+          <h4 className="section-sub">Who has subscribed</h4>
           <table>
             <thead>
               <tr>
@@ -334,7 +329,7 @@ function NewProduct({
   return (
     <Panel
       title="Create a product"
-      hint="Bundle what a consumer would want together. One subscription, one key, everything in it."
+      hint="A subscription gives access to every resource in this product in the requested environment."
     >
       <Notice kind="error">{action.error}</Notice>
       <TextField

@@ -61,6 +61,8 @@ authenticates me with" depend on what kind of thing it was.
 
 ### Requirement: Distinguish an unread certificate list from an empty one
 
+The platform SHALL distinguish an unread certificate list from an empty one.
+
 #### Scenario: Certificates are loading or unavailable
 
 - GIVEN a certificate list that has not loaded or has failed
@@ -68,6 +70,8 @@ authenticates me with" depend on what kind of thing it was.
 - THEN it SHALL show loading or the read failure instead of offering to add the first certificate
 
 ### Requirement: A certificate belongs to one application and one environment
+
+The platform SHALL scope certificates by application and environment.
 
 #### Scenario: A certificate is registered
 
@@ -160,6 +164,8 @@ password and a certificate for the same backend does not have to learn two words
 
 ### Requirement: Warn before a certificate expires
 
+The platform SHALL warn before a certificate expires.
+
 #### Scenario: A certificate is approaching expiry
 
 - GIVEN a certificate whose `notAfter` is near
@@ -176,6 +182,8 @@ password and a certificate for the same backend does not have to learn two words
 
 ### Requirement: Refuse to use a certificate that is not the API's own
 
+The platform SHALL refuse to use a certificate that is not the API's own.
+
 #### Scenario: A binding names a certificate
 
 - GIVEN a `clientCertRef`
@@ -191,6 +199,8 @@ password and a certificate for the same backend does not have to learn two words
   certificate trusts the application it was issued to
 
 ### Requirement: Delete a certificate only when nothing depends on it
+
+The platform SHALL delete a certificate only when nothing depends on it.
 
 #### Scenario: A certificate is deleted
 

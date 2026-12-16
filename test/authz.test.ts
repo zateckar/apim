@@ -60,6 +60,8 @@ describe("list visibility", () => {
     // it — but he is now on neither side of this subscription, and the rule is about the applications the
     // two objects belong to today rather than about who did the work. This is the case that would
     // otherwise widen quietly into "any publisher sees any subscription".
+    // A standalone product may move only after detaching the old owner's APIs.
+    cp.app.db.run("DELETE FROM product_member WHERE product_id=?", [published.productId]);
     cp.app.db.run("UPDATE product SET application_id = 'application_orders' WHERE id = ?", [published.productId]);
 
     const asPavel = await (

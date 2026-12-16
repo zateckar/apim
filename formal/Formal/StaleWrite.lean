@@ -14,6 +14,9 @@ rest from the row it read — `WHERE id = ?`:
   does not name it;
 * `api/trust.ts` certificate renew, where "must extend `not_after`" is checked against the row.
 
+For resource metadata the update, audit and search changes are one synchronous transaction.
+A failed transaction leaves the row and its ETag unchanged.
+
 The model is generic in the row. `read i` is everything up to the await; `write i f` is the rest,
 with `f` the body's edit and `ok` the handler's own validation of the new row against the row it
 read. `guarded = true` is the code: a write goes through only against the version it was computed

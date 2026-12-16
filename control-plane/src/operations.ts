@@ -1,3 +1,4 @@
+import { readSource, readIndex, type StoredText } from "./revision-source.ts";
 import { API_VERSION_PATTERN, RESOURCE_KINDS } from "../../shared/types.ts";
 import type { ConfigOperation } from "../../shared/config-doc.ts";
 import type { App, Ctx } from "./router.ts";
@@ -28,6 +29,10 @@ import {
   type ResourceRow,
 } from "./api/common.ts";
 import { assertNotGenerated, revisionSource, writeRevision } from "./api/resources.ts";
+import { reauthorize } from "./router.ts";
+import { restorePlan } from "./restore-plan.ts";
+import { assertNoWithdrawal } from "./withdrawal.ts";
+import { timeline } from "./api/activity.ts";
 import { activationBlockedIn } from "./api/fleet.ts";
 import { newId, nowIso, retryAt, type DB } from "./db.ts";
 import { operationsFromIndex, type PolicyDocument, type PolicyOperation } from "../../shared/policy.ts";
@@ -105,6 +110,8 @@ interface OperationRow {
   updated_at: string;
 }
 export interface PublishInput extends PoolInput {
+  /** Optional for legacy immediate promotions. Required by the calendar. */
+  reviewDigest?: string;
   /** New version only. The saved sibling whose catalog metadata to copy. */
   sourceResourceId?: string;
   applicationId?: string;
@@ -180,6 +187,8 @@ function env(ctx: Ctx, value?: string): string {
  * a release may contain.
  */
 export interface SpineOptions {
+  /** The calendar either records the reviewed plan or checks it again inside the enqueue transaction. */
+  reviewPromotion?: (fingerprint: string, commit: () => Response) => Response;
   /**
    * The idempotency key when the request that caused this operation is not itself the command — a
    * topic's schema edit that regenerates its API. Such a caller has no `Idempotency-Key` of its own
@@ -210,6 +219,15 @@ function key(ctx: Ctx, options?: SpineOptions): string {
     throw badRequest("Idempotency-Key is required (up to 160 characters)");
   return `${requireUser(ctx).id}:${value}`;
 }
+// A definition fetch or backend check can outlive a session or membership. An administrator
+// who is also a member may still satisfy the owner rule after losing policy privileges.
+function confirmAuthority(ctx: Ctx, publisher: string, reviewedAsAdmin: boolean) {
+  if (!ctx.sessionId) return; // The calendar rechecks its actor at dispatch.
+  reauthorize(ctx);
+  assertCan(ctx.user, publisher, "apply this change");
+  if (reviewedAsAdmin && !ctx.user?.isAdmin) throw forbidden("Administrator access changed during validation");
+}
+
 function repeated(ctx: Ctx, requestDigest: string, options?: SpineOptions): Response | null {
   const row = ctx.app.db
     .query<OperationRow, [string]>(
@@ -296,9 +314,9 @@ function operationsOfModel(model: { operations: Array<{ operationId: string; met
 
 /** The operation index a revision was compiled to, or null when it has none. */
 function revisionIndexOf(db: DB, revisionId: string): string | null {
-  return (
+  return readIndex(
     db
-      .query<{ index_json: string | null }, [string]>("SELECT index_json FROM revision WHERE id = ?")
+      .query<{ index_json: StoredText | null }, [string]>("SELECT index_json FROM revision WHERE id = ?")
       .get(revisionId)?.index_json ?? null
   );
 }
@@ -535,7 +553,7 @@ export function currentSnapshot(
 ): Snapshot | null {
   const pending = ctx.app.db
     .query<OperationRow, string[]>(
-      "SELECT * FROM operation WHERE resource_id=? AND environment=? AND state<>'superseded' ORDER BY rowid DESC LIMIT 1",
+      "SELECT * FROM operation WHERE resource_id=? AND environment=? AND state IN ('queued','retrying','blocked') ORDER BY rowid DESC LIMIT 1",
     )
     .get(id, environment);
   if (pending) return JSON.parse(pending.input_json);
@@ -676,6 +694,7 @@ export async function publishResource(
   // Required on a new API, with no "unclassified" escape: a catalog you cannot browse by domain
   // is a list, and one API without a domain is enough to make the grouping incomplete.
   const taxonomy = readTaxonomy(body, { domain: null, subdomain: null }, true);
+  const reviewedAsAdmin = user.isAdmin;
   const source = await revisionSource(ctx, { kind }, body);
   const config = await settings(
     ctx,
@@ -690,6 +709,7 @@ export async function publishResource(
     options?.columns?.kafka_topic ?? null,
   );
   return ctx.app.db.transaction(() => {
+    confirmAuthority(ctx, applicationId, reviewedAsAdmin);
     const duplicate = repeated(ctx, requestDigest, options);
     if (duplicate) return duplicate;
     const id = newId("res"),
@@ -804,6 +824,7 @@ export async function configureResource(
   options?: SpineOptions,
 ): Promise<Response> {
   assertCan(ctx.user, row.application_id, "configure this API");
+  const reviewedAsAdmin = Boolean(ctx.user?.isAdmin);
   const environment = env(ctx, body.environment);
   const requestDigest = digestOf({ path: ctx.url.pathname, body });
   const again = repeated(ctx, requestDigest, options);
@@ -835,6 +856,7 @@ export async function configureResource(
   const previous = currentSnapshot(ctx, row.id, environment);
   if (!previous)
     throw conflict("publish or promote to this environment first");
+  assertNoWithdrawal(ctx.app.db, row.id, environment);
   // Required from here on, including for a row published before domains existed: the save that
   // classifies it is also the save that moves its path, so both happen at once or neither does.
   const taxonomy = readTaxonomy(
@@ -861,7 +883,14 @@ export async function configureResource(
     row.kafka_topic,
   );
   return ctx.app.db.transaction(() => {
-    if (!options?.generated) assertIfMatch(ctx, getResource(ctx, row.id));
+    confirmAuthority(ctx, row.application_id, reviewedAsAdmin);
+    const current = getResource(ctx, row.id);
+    if (current.application_id !== row.application_id) throw conflict("The publisher has changed");
+    const duplicate = repeated(ctx, requestDigest, options);
+    if (duplicate) return duplicate;
+    if (!options?.generated) assertIfMatch(ctx, current);
+    assertNoWithdrawal(ctx.app.db, row.id, environment);
+    if (!currentSnapshot(ctx, row.id, environment)) throw conflict("This stage was withdrawn");
     assertRouteFree(ctx, row.id, environment, config.host, config.basePath);
     let revisionId = previous.revisionId;
     if (source) {
@@ -895,6 +924,24 @@ export async function configureResource(
   })();
 }
 
+function confirmPlan(reviewed: unknown, current: string) {
+  if (reviewed !== current) throw conflict("Configuration changed. Refresh the preview and confirm again.");
+}
+
+export function promotionFingerprint(ctx: Ctx, id: string, from: string, to: string) {
+  const db = ctx.app.db;
+  assertNoWithdrawal(db,id,from);
+  assertNoWithdrawal(db,id,to);
+  return digestOf({
+    resource: getResource(ctx,id),
+    stages: [from,to].map(stage => {
+      const snapshot = currentSnapshot(ctx,id,stage);
+      const revision = snapshot && db.query("SELECT version_digest,pruned_at FROM revision WHERE id=?").get(snapshot.revisionId);
+      return {stage, snapshot, revision, local:[...unitsWithOrigin(db,id,stage)], inherited:[...inheritedUnits(db,stage)]};
+    }),
+  });
+}
+
 /**
  * `POST /api/resources/:id/promote`: the previous stage's snapshot, carried one stage on.
  *
@@ -910,9 +957,11 @@ export async function promoteResource(
   options?: SpineOptions,
 ): Promise<Response> {
   assertCan(ctx.user, row.application_id, "promote this API");
+  const reviewedAsAdmin = Boolean(ctx.user?.isAdmin);
   const environment = env(ctx, requested.environment);
   const requestDigest = digestOf({ path: ctx.url.pathname, body: requested });
   const again = repeated(ctx, requestDigest, options);
+  if (again && options?.reviewPromotion) throw conflict("Scheduled command key already used");
   if (again) return again;
   const index = ctx.app.config.promotionChain.indexOf(environment);
   if (index < 1) throw badRequest("promote to TEST or PROD");
@@ -967,6 +1016,9 @@ export async function promoteResource(
   // not to one environment's route, so it is never re-asked here and never differs across the
   // chain. A row published before domains existed promotes unchanged rather than being blocked
   // — it gets classified on its next edit, which is where the path can move safely.
+  const reviewState = () => promotionFingerprint(ctx, row.id, sourceEnvironment, environment);
+  const reviewed = reviewState();
+  if (requested.reviewDigest !== undefined || options?.reviewPromotion) confirmPlan(requested.reviewDigest, reviewed);
   const config = await settings(
     ctx,
     { ...body, applicationId: row.application_id, name: row.name },
@@ -980,22 +1032,31 @@ export async function promoteResource(
     row.kafka_topic,
   );
   return ctx.app.db.transaction(() => {
+    confirmAuthority(ctx, row.application_id, reviewedAsAdmin);
+    const duplicate = repeated(ctx, requestDigest, options);
+    if (duplicate && options?.reviewPromotion) throw conflict("Scheduled command key already used");
+    if (duplicate) return duplicate;
+    confirmPlan(reviewed, reviewState());
     assertRouteFree(ctx, row.id, environment, config.host, config.basePath);
-    arrived(ctx.app, row, environment);
-    return queue(ctx, row.application_id, row.id, environment, "promote", {
-      ...config,
-      revisionId: source.revisionId,
-      // Unless the caller sent a document, which is then this stage's own.
-      ...(body.policy !== undefined
-        ? {}
-        : {
-            seededFrom: sourceEnvironment,
-            seededUnits: [...merge.units].filter(([, entry]) => entry.origin === "seeded").map(([unit]) => unit),
-          }),
-      sourceEnvironment,
-      sourceOperationId: sourceOp?.id,
-      requestDigest,
-    }, options);
+    const commit = () => {
+      arrived(ctx.app, row, environment);
+      return queue(ctx, row.application_id, row.id, environment, "promote", {
+        ...config,
+        revisionId: source.revisionId,
+        // Unless the caller sent a document, which is then this stage's own.
+        ...(body.policy !== undefined
+          ? {}
+          : {
+              seededFrom: sourceEnvironment,
+              seededUnits: [...merge.units].filter(([, entry]) => entry.origin === "seeded").map(([unit]) => unit),
+            }),
+        sourceEnvironment,
+        sourceOperationId: sourceOp?.id,
+        requestDigest,
+      }, options);
+    };
+    if (!options?.reviewPromotion) return commit();
+    return options.reviewPromotion(digestOf({ reviewed, config, requestDigest, source: sourceOp?.id ?? null }), commit);
   })();
 }
 
@@ -1053,6 +1114,49 @@ export function registerOperationRoutes(router: Router) {
       .all(...(scope ?? []));
     return json({ items: rows.map(operationView) });
   });
+  router.add("POST", "/api/operations/:id/restore", owner("restore operating limits", operationOwner), async ctx => {
+    const body = await readJson<{ digest?: string; preview?: boolean }>(ctx, 4096);
+    const preview = body?.preview === true;
+    const digest = body?.digest;
+    if (!preview && typeof digest !== "string") throw badRequest("Preview the restore and confirm its digest");
+    const requestDigest = digestOf({ path: ctx.url.pathname, digest: digest ?? null });
+    if (!preview) {
+      const existing = repeated(ctx, requestDigest);
+      if (existing) return existing;
+    }
+    const plan = restorePlan(ctx);
+    const { row, snapshot } = plan;
+    const environment = assertEnvironment(ctx.app.config, plan.preview.environment);
+    if (!preview) {
+      if (!plan.preview.changes.length) throw conflict("Refresh the restore preview");
+      confirmPlan(digest, plan.preview.digest);
+      assertIfMatch(ctx, row);
+    }
+    const reviewedAsAdmin = ctx.user.isAdmin;
+    const config = await settings(ctx, { ...plan.body, applicationId: row.application_id, name: row.name },
+      row.kind, environment, { domain: row.domain, subdomain: row.subdomain }, row.api_version, snapshot,
+      managedUnitsFor(row), operationsFromIndex(revisionIndexOf(ctx.app.db, snapshot.revisionId)));
+    return ctx.app.db.transaction(() => {
+      confirmAuthority(ctx, row.application_id, reviewedAsAdmin);
+      if (!preview) {
+        const duplicate = repeated(ctx, requestDigest);
+        if (duplicate) return duplicate;
+      }
+      const refreshed = restorePlan(ctx);
+      confirmPlan(plan.preview.digest, refreshed.preview.digest);
+      assertRouteFree(ctx, row.id, environment, config.host, config.basePath);
+      if (preview) return json(plan.preview);
+      assertIfMatch(ctx, refreshed.row);
+      ctx.app.db.run("UPDATE resource SET updated_at=? WHERE id=?", [nowIso(), row.id]);
+      const response = queue(ctx, row.application_id, row.id, environment, "configure", {
+        ...config, revisionId: snapshot.revisionId, requestDigest,
+      });
+      writeAudit(ctx.app.db, { actor: ctx.user.id, action: "configuration.restore", subject: "resource:" + row.id,
+        outcome: "ok", detail: { source: ctx.params.id, environment, units: plan.preview.changes.map(c => c.unit) } });
+      return response;
+    })();
+  });
+  router.add("GET", "/api/operations/:id/timeline", owner("read this operation history", operationOwner), ctx => json(timeline(ctx)));
   router.add("GET", "/api/operations/:id", owner("read this operation", operationOwner), (ctx) => {
     const row = ctx.app.db
       .query<OperationRow, [string]>("SELECT * FROM operation WHERE id=?")
@@ -1084,19 +1188,19 @@ export function registerOperationRoutes(router: Router) {
     const canEdit = can(ctx.user, row.application_id);
     const revision = snapshot
       ? ctx.app.db
-          .query<{ original: string; index_json: string | null }, [string]>(
+          .query<{ original: string | Uint8Array; index_json: StoredText | null }, [string]>(
             "SELECT original, index_json FROM revision WHERE id=?",
           )
           .get(snapshot.revisionId)
       : null;
-    const definition = revision?.original ?? null;
+    const definition = revision ? readSource(revision.original) : null;
     // Whether each operation of the definition in force is validated, and when not, why
     // (api-edit-properties, "Show the operations the definition declares"). The index already
     // carries it — computed once, when the revision was compiled — so this is a read, not a
     // recompile. Routing fields only; the schemas stay in the artifact.
     let validation: Array<{ id: string; method: string; template: string; selector?: string; schemaState: string }> = [];
     try {
-      validation = (JSON.parse(revision?.index_json ?? "[]") as ConfigOperation[]).map((op) => ({
+      validation = (JSON.parse(readIndex(revision?.index_json) ?? "[]") as ConfigOperation[]).map((op) => ({
         id: op.id,
         method: op.method,
         template: op.template,
@@ -1215,18 +1319,19 @@ export function registerOperationRoutes(router: Router) {
     "POST",
     "/api/resources/:id/configure",
     owner("configure this API", resourceOwner),
-    async (ctx) =>
-      configureResource(
-        ctx,
-        getResource(ctx, ctx.params.id!),
-        await readJson<PublishInput>(ctx, ctx.app.config.maxSpecBytes + 32768),
-      ),
+    async (ctx) => {
+      const body = await readJson<PublishInput>(ctx, ctx.app.config.maxSpecBytes + 32768);
+      return configureResource(ctx, getResource(ctx, ctx.params.id!), body);
+    },
   );
   router.add(
     "POST",
     "/api/resources/:id/promote",
     owner("promote this API", resourceOwner),
-    async (ctx) => promoteResource(ctx, getResource(ctx, ctx.params.id!), await readJson<PublishInput>(ctx)),
+    async (ctx) => {
+      const body = await readJson<PublishInput>(ctx);
+      return promoteResource(ctx, getResource(ctx, ctx.params.id!), body);
+    },
   );
 }
 
@@ -1283,6 +1388,10 @@ export function fleetApplied(app: App, environment: string): boolean {
   const digests = new Map(
     targets.map((t) => [t.id, app.gatewayConfig.forTarget(environment, t.id).digest]),
   );
+  const freshAfter = Date.now() - app.config.instanceStaleAfterSec * 1000;
+  const required = app.db.query<{ target_id: string }, [string,string]>(
+    "SELECT DISTINCT target_id FROM route_gateway WHERE environment=? UNION SELECT target_id FROM gateway_retirement WHERE environment=?",
+  ).all(environment, environment);
   const abandonedBefore = Date.now() - app.config.instanceAbandonedAfterSec * 1000;
   const counted = app.db
     .query<
@@ -1310,6 +1419,8 @@ export function fleetApplied(app: App, environment: string): boolean {
   // the fleet must not complete on it — the gateway's own `/readyz` answers 503 for that replica.
   return (
     counted.length > 0 &&
+    required.every(({target_id}) => counted.some(i => i.target_id === target_id &&
+      i.last_seen_at !== null && Date.parse(i.last_seen_at) >= freshAfter)) &&
     counted.every(
       (i) =>
         i.config_digest === digests.get(i.target_id) &&
@@ -1320,15 +1431,43 @@ export function fleetApplied(app: App, environment: string): boolean {
 }
 export function runOperations(app: App): void {
   const db = app.db;
-  const pending = db
-    .query<OperationRow, [string]>(
-      "SELECT * FROM operation WHERE state IN ('queued','retrying','blocked') AND (next_attempt_at IS NULL OR next_attempt_at<=?) ORDER BY rowid LIMIT 30",
-    )
-    .all(nowIso());
+  // Select eligible heads before limiting the batch. Thirty followers waiting for the
+  // same acknowledgement otherwise keep every later resource out of the runner forever.
+  // Finish reading before the first write and keep the guards in the apply transaction.
+  const candidates = db.query<OperationRow, [string]>(`
+    SELECT o.* FROM operation o
+    WHERE o.state IN ('queued','retrying','blocked') AND (o.next_attempt_at IS NULL OR o.next_attempt_at<=?)
+      AND NOT EXISTS (SELECT 1 FROM operation earlier
+        WHERE earlier.resource_id=o.resource_id AND earlier.environment=o.environment
+          AND earlier.rowid<o.rowid AND earlier.state NOT IN ('complete','superseded'))
+      AND (json_extract(o.input_json,'$.sourceOperationId') IS NULL OR EXISTS (
+        SELECT 1 FROM operation parent WHERE parent.id=json_extract(o.input_json,'$.sourceOperationId')
+          AND parent.state='complete'))
+    ORDER BY o.rowid`);
+  const pending: OperationRow[] = [];
+  const unconfirmedSources = new Set<string>();
+  for (const candidate of candidates.iterate(nowIso())) {
+    const { sourceEnvironment, sourceOperationId } = JSON.parse(candidate.input_json) as Snapshot;
+    if (sourceEnvironment && !sourceOperationId &&
+        (unconfirmedSources.has(sourceEnvironment) || !fleetApplied(app, sourceEnvironment))) {
+      unconfirmedSources.add(sourceEnvironment);
+      continue;
+    }
+    pending.push(candidate);
+    if (pending.length === 30) break;
+  }
   for (const operation of pending) {
     try {
+      const snapshot = JSON.parse(operation.input_json) as Snapshot;
+      // Do expensive projection work before opening the write transaction. There is
+      // no await between the check and the write. Reject a concurrent external commit
+      // by comparing SQLite's per-connection data_version in the transaction snapshot.
+      const source = snapshot.sourceOperationId ? undefined : snapshot.sourceEnvironment;
+      const version = () => db.query<{data_version:number},[]>("PRAGMA data_version").get()!.data_version;
+      const observed = source ? version() : undefined;
+      if (source && !fleetApplied(app,source)) continue;
       db.transaction(() => {
-        const snapshot = JSON.parse(operation.input_json) as Snapshot;
+        if (source && version()!==observed) return;
         // Preserve captured promotions: a source operation cannot be skipped while a child waits for it.
         const earlier = db
           .query<{ id: string }, string[]>(
@@ -1343,11 +1482,7 @@ export function runOperations(app: App): void {
             )
             .get(snapshot.sourceOperationId);
           if (parent?.state !== "complete") return;
-        } else if (
-          snapshot.sourceEnvironment &&
-          !fleetApplied(app, snapshot.sourceEnvironment)
-        )
-          return;
+        }
         // Which gateways this operation puts the API on. Names, resolved here rather than at
         // request time, because the row it writes has to be the one that exists now — a gateway
         // could have been removed while the operation sat in the queue.
@@ -1538,6 +1673,7 @@ export function runOperations(app: App): void {
     db
       .query<{ environment: string }, []>(
         `SELECT environment FROM operation WHERE state='waiting-for-gateways'
+         UNION SELECT environment FROM gateway_retirement
          UNION SELECT environment FROM subscription WHERE state IN ('activating','revoking')`,
       )
       .all()
@@ -1547,6 +1683,7 @@ export function runOperations(app: App): void {
     if (!waiting.has(environment)) continue;
     if (!fleetApplied(app, environment)) continue;
     db.transaction(() => {
+      db.run("DELETE FROM gateway_retirement WHERE environment=?", [environment]);
       const done = db
         .query<OperationRow, [string]>(
           "SELECT * FROM operation WHERE environment=? AND state='waiting-for-gateways'",

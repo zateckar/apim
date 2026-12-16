@@ -1,5 +1,7 @@
 # Portal UI review — every screen, element by element
 
+**14–16 December 2026** · [Latest review](#j-14-december-2026-review) · [Patterns and decisions](#k-patterns-and-decisions)
+
 **Update, 12 December 2026.** [Current results](#g-current-results) supersede the earlier status column and backlog. Sections A–E preserve the original inventory and decisions. Section F records the follow-up inventory.
 
 Date: 2026-12-11 · Stack: local (`http://localhost:8080`), portal v1.4.1 · Readers: `alice` (administrator,
@@ -979,3 +981,559 @@ The [final index](ui-review/current-after/index.tsv) records addresses, headings
 3. **Put explanations where they change a decision.** Domain guidance belongs at the field, Save blockers appear with edits, and key ownership belongs beside the application. Purpose sentences still support the guide.
 4. **Prefer one action per outcome.** Refresh retries the dashboard. One count determines a Latest read. A disabled action needs a reason readers can reach without relying on a mouse.
 5. **Keep drafts, saved state and live state distinct.** Version creation, stage selection, schema refresh and previews each need an explicit source. No success notice or address should describe another version or stage.
+
+
+## J. 14 December 2026 review
+
+Completed browser rechecks on 16 December. This inventory covers the 36 route definitions and the fallback. Sections A–I are historical. The earlier review already moved purpose sentences to How this works, removed the repeated owner and URL box from ordinary workspace heads, and retained disabled-stage reasons on controls. The new review recorded the inventory before changes. A second dashboard finding was added before correcting the shared proxy path.
+
+[All 473 screenshot and accessibility tree pairs](ui-review/14-inventory.md) · [Controls by screen](ui-review/14-controls.md) · [Link and button observations](ui-review/14-interactions.md) · [Regression proof](ui-review/14-checks.md)
+
+### Evidence and limits
+
+- The portal ran at http://localhost:8080 with a production UI build and a local control plane on a disposable SQLite snapshot. Alice is an administrator in both applications, Pavel publishes for Platform APIs and Clara belongs to Orders. Fresh cases used a second disposable control plane with valid TEST publication. No gateway or real broker was started.
+- Captures pair 1440-pixel-wide screenshots with Playwright accessibility snapshots of the body. Some files also include visible text above the tree. Before captures used the original UI bundle. Error, delayed, empty, single-item, pending operation and selected exceptional states include browser fixtures. A separate predecessor screenshot archive was unavailable. The requirements recorded in OpenSpec remain in force.
+- The crawl followed 294 distinct reader and internal address combinations from selected states. Every one reached a titled page without an unexpected alert, missing destination or page exception. Repeated links share a check. Sampled button outcomes appear in the interaction log. The 426 button cases include 25 checks using an isolated clipboard stub and two blocked non-GET requests. The 75 read-only browser tests assert particular journeys and destinations. Clicks and screenshots alone do not prove every action.
+- This is route coverage with sampled combinations of role, stage, object and data. Unavailable stages, mutations, external calls, live delivery, broker operations, and every possible combination of controls have not been independently verified. Setup of disposable fixtures was separate from the read-only suite. No release, key, membership or approval was changed on the source estate.
+- The second table on each screen records the result. Only the changes and pending decisions listed there apply. A link removed for lack of access leaves the name in place. Counts hidden during failed or pending reads return on success. D12–D16 remain proposals.
+
+### Shell across all routes
+
+| Element | Finding | Change and retained information | Variant and evidence |
+|---|---|---|---|
+| Simulation link | Broken. The fragment was parsed as a route or lost. | The guide opens at the focused definition on click and reload. | [Before](ui-review/14-before/probe-glossary.png) · [tree](ui-review/14-before/probe-glossary.txt) → [After](ui-review/14-after/probe-glossary.png) · [tree](ui-review/14-after/probe-glossary.txt) |
+| Sidebar, title and trail | Wrong. Legacy list aliases lost their highlight. Unmatched paths borrowed unrelated actions. | The matched route supplies the canonical entry. Unknown paths offer Dashboard. | [Before](ui-review/14-before/alias-certificates.png) · [tree](ui-review/14-before/alias-certificates.txt) → [After](ui-review/14-after/alias-certificates.png) · [tree](ui-review/14-after/alias-certificates.txt) · [Before](ui-review/14-before/probe-missing.png) · [tree](ui-review/14-before/probe-missing.txt) → [After](ui-review/14-after/probe-missing.png) · [tree](ui-review/14-after/probe-missing.txt) |
+| Environment | Wrong. The saved stage silently overrode a valid link. | Scoped reads start on the linked stage. Manual switching updates the address. Unsupported values leave the selection alone. | [Before](ui-review/14-before/extra-stage.png) · [tree](ui-review/14-before/extra-stage.txt) → [After](ui-review/14-after/extra-stage.png) · [tree](ui-review/14-after/extra-stage.txt) |
+| Application picker and roster links | Broken. A membership, a visible publisher and a selectable application were treated as equivalent. | Preserve names and offer only reachable rosters. Platform resources open in the current application. | [Before](ui-review/14-before/more14-shared.png) · [tree](ui-review/14-before/more14-shared.txt) → [After](ui-review/14-after/more14-shared.png) · [tree](ui-review/14-after/more14-shared.txt) |
+| Account, theme, release notes, live operation count, bell and mobile drawer | Retain. They provide distinct identity, display, feedback and navigation functions. | Kept the predecessor identity block and one title. Purpose sentences still support the guide. | [Before](ui-review/14-before/extra-bell.png) · [tree](ui-review/14-before/extra-bell.txt) → [After](ui-review/14-after/extra-bell.png) · [tree](ui-review/14-after/extra-bell.txt) |
+
+### Dashboard (`dashboard`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Greeting, Refresh, window, traffic and ownership cards, attention and recent activity | **Wrong / broken**. Quick action promises MCP and A2A in the REST/SOAP wizard. A DEV dependency can open a nonexistent Kafka topic. Map rows say “1 partitions”. All applications builds invalid roster, API and product links for the platform-owned shared proxy. | Correct the subtitle, show off-chain records as text, pluralize counts and target proxy workspaces directly. Keep platform names as text and open its shared API under the selected application. Keep separate attention and rollout counts. | Admin and member, expanded map, legacy DEV |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Publish, dependency map and shared proxy | Publish now names REST and SOAP. The map links managed topic proxies directly, shows unavailable Kafka records as text and uses singular “partition” for one. The platform’s shared API opens under the selected application. Its publisher and product names remain beside it without invalid roster and product links. | [Before](ui-review/14-before/more14-shared.png) · [tree](ui-review/14-before/more14-shared.txt) → [After](ui-review/14-after/more14-shared.png) · [tree](ui-review/14-after/more14-shared.txt) |
+
+[All 35 cases](ui-review/14-inventory.md#dashboard) · [Controls](ui-review/14-controls.md#dashboard) · [Before](ui-review/14-before/dashboard-dev.png) · [tree](ui-review/14-before/dashboard-dev.txt) → [After](ui-review/14-after/dashboard-dev.png) · [tree](ui-review/14-after/dashboard-dev.txt)
+
+Additional before captures include [probe-map](ui-review/14-before/probe-map.png) · [clara-map-DEV](ui-review/14-before/clara-map-DEV.png) · [extra-migration](ui-review/14-before/extra-migration.png) · [extra-bell](ui-review/14-before/extra-bell.png). The case index pairs each with its recheck.
+
+### APIs (`apis`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Search, kind, owner, health, version, stage chevrons, manage and Publish | **Retain**. The count is a family count. Version and live stages distinguish otherwise identical rows. | Keep stage-specific drill-down and one Publish action. Check the listing under partial reads. | Owner, consumer, multi-version |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Stage and version controls | Kept both. A family can have multiple versions and a version can be live in multiple stages. Health still opens the relevant logs. Explicit environment links now set the selected stage before loading. | [Before](ui-review/14-before/apis-TEST.png) · [tree](ui-review/14-before/apis-TEST.txt) → [After](ui-review/14-after/apis-TEST.png) · [tree](ui-review/14-after/apis-TEST.txt) |
+
+[All 12 cases](ui-review/14-inventory.md#apis) · [Controls](ui-review/14-controls.md#apis) · [Before](ui-review/14-before/apis.png) · [tree](ui-review/14-before/apis.txt) → [After](ui-review/14-after/apis.png) · [tree](ui-review/14-after/apis.txt)
+
+Additional before captures include [orders-apis](ui-review/14-before/orders-apis.png). The case index pairs each with its recheck.
+
+### MCP Servers (`mcp`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Server badge, search, health, stage, transfer, publish | **Retain**. The single server still needs version and stage context. Generic Publish from Dashboard overpromises. | Keep dedicated wizard and name MCP Servers as the start for this kind. | One server, empty Orders |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Server list and Publish | Kept the server identity, version and dedicated Publish path. The dashboard no longer promises server publishing in the general wizard. | [Before](ui-review/14-before/more-publish-mcp.png) · [tree](ui-review/14-before/more-publish-mcp.txt) → [After](ui-review/14-after/more-publish-mcp.png) · [tree](ui-review/14-after/more-publish-mcp.txt) |
+
+[All 9 cases](ui-review/14-inventory.md#mcp) · [Controls](ui-review/14-controls.md#mcp) · [Before](ui-review/14-before/mcp.png) · [tree](ui-review/14-before/mcp.txt) → [After](ui-review/14-after/mcp.png) · [tree](ui-review/14-after/mcp.txt)
+
+### A2A Agents (`a2a`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Agent badge, family name, quick search, version, health and publish | **Retain**. The product path now agrees with the agent listing. DEV-only shelter has unavailable later stages. | Keep the A2A wizard entry and stage reasons. Do not restore explanatory prose. | Single agent and empty list |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Agent list and Publish | Kept the agent entry point. A wrong proxy prefix now recovers this sidebar entry, the agent trail and requested panel. | [Before](ui-review/14-before/probe-different.png) · [tree](ui-review/14-before/probe-different.txt) → [After](ui-review/14-after/probe-different.png) · [tree](ui-review/14-after/probe-different.txt) |
+
+[All 10 cases](ui-review/14-inventory.md#a2a) · [Controls](ui-review/14-controls.md#a2a) · [Before](ui-review/14-before/a2a.png) · [tree](ui-review/14-before/a2a.txt) → [After](ui-review/14-after/a2a.png) · [tree](ui-review/14-after/a2a.txt)
+
+Additional before captures include [more-publish-a2a](ui-review/14-before/more-publish-a2a.png) · [orders-a2a](ui-review/14-before/orders-a2a.png). The case index pairs each with its recheck.
+
+### Resource (`api`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Title, owner, kind, release, version, Promote, tab strip, Save, Copy and guard | **Wrong / redundant**. A valid agent under a proxy URL keeps Kafka context. PROD bookmarks load DEV. A reader in both apps loses the real owner. The summary repeats the version and the unpublished panel repeats its title. | Repair the route and stage, compare owner with picker, retain guard and scoped addresses. D12 and D13 below. | REST, SOAP, MCP, A2A, multi-member, no deployments |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Workspace head, address and unavailable stages | The owner appears when it differs from the picker, including for members of both applications. An existing read-only notice can supply it. The heading and stage follow the resolved object and bookmark. The release controls and guard remain. The repeated version and first-stage copy await D12 and D13. | [Before](ui-review/14-before/probe-foreign.png) · [tree](ui-review/14-before/probe-foreign.txt) → [After](ui-review/14-after/probe-foreign.png) · [tree](ui-review/14-after/probe-foreign.txt) |
+| Definition and Properties | Kept the contract editor, declared operations, tools or skills, backend and network settings. The callable address remains in Properties and Playground. | [Before](ui-review/14-before/ws-a2a-properties.png) · [tree](ui-review/14-before/ws-a2a-properties.txt) → [After](ui-review/14-after/ws-a2a-properties.png) · [tree](ui-review/14-after/ws-a2a-properties.txt) |
+| Logs and Subscriptions | Logs explain runtime results. Access records identify consumers. Neither replaces the other. | [Before](ui-review/14-before/ws-a2a-logs.png) · [tree](ui-review/14-before/ws-a2a-logs.txt) → [After](ui-review/14-after/ws-a2a-logs.png) · [tree](ui-review/14-after/ws-a2a-logs.txt) · [Before](ui-review/14-before/ws-a2a-subscriptions.png) · [tree](ui-review/14-before/ws-a2a-subscriptions.txt) → [After](ui-review/14-after/ws-a2a-subscriptions.png) · [tree](ui-review/14-after/ws-a2a-subscriptions.txt) |
+| Policies, Revisions and History | Keep rule editing, saved revisions and deployment history distinct. A saved revision can be unpublished. | [Before](ui-review/14-before/ws-a2a-policies.png) · [tree](ui-review/14-before/ws-a2a-policies.txt) → [After](ui-review/14-after/ws-a2a-policies.png) · [tree](ui-review/14-after/ws-a2a-policies.txt) · [Before](ui-review/14-before/ws-a2a-revisions.png) · [tree](ui-review/14-before/ws-a2a-revisions.txt) → [After](ui-review/14-after/ws-a2a-revisions.png) · [tree](ui-review/14-after/ws-a2a-revisions.txt) · [Before](ui-review/14-before/ws-a2a-history.png) · [tree](ui-review/14-before/ws-a2a-history.txt) → [After](ui-review/14-after/ws-a2a-history.png) · [tree](ui-review/14-after/ws-a2a-history.txt) |
+| Playground | Kept the request target and inputs beside the test. No calls were sent to a gateway. | [Before](ui-review/14-before/ws-a2a-playground.png) · [tree](ui-review/14-before/ws-a2a-playground.txt) → [After](ui-review/14-after/ws-a2a-playground.png) · [tree](ui-review/14-after/ws-a2a-playground.txt) |
+| Wrong section and first publication | Repaired the section and retained the requested tab. The unpublished panel still has its original copy awaiting D13. | [Before](ui-review/14-before/probe-different.png) · [tree](ui-review/14-before/probe-different.txt) → [After](ui-review/14-after/probe-different.png) · [tree](ui-review/14-after/probe-different.txt) · [Before](ui-review/14-before/live-undeployed-workspace.png) · [tree](ui-review/14-before/live-undeployed-workspace.txt) → [After](ui-review/14-after/live-undeployed-workspace.png) · [tree](ui-review/14-after/live-undeployed-workspace.txt) |
+
+[All 71 cases](ui-review/14-inventory.md#api) · [Controls](ui-review/14-controls.md#api) · [Before](ui-review/14-before/ws-a2a-definition.png) · [tree](ui-review/14-before/ws-a2a-definition.txt) → [After](ui-review/14-after/ws-a2a-definition.png) · [tree](ui-review/14-after/ws-a2a-definition.txt)
+
+Additional before captures include [probe-different](ui-review/14-before/probe-different.png) · [extra-stage](ui-review/14-before/extra-stage.png) · [extra-corrected](ui-review/14-before/extra-corrected.png) · [live-undeployed-workspace](ui-review/14-before/live-undeployed-workspace.png) · [extra-promotion](ui-review/14-before/extra-promotion.png) · [ws-a2a-properties](ui-review/14-before/ws-a2a-properties.png) · [ws-a2a-logs](ui-review/14-before/ws-a2a-logs.png) · [ws-a2a-subscriptions](ui-review/14-before/ws-a2a-subscriptions.png) · [ws-a2a-policies](ui-review/14-before/ws-a2a-policies.png) · [ws-a2a-revisions](ui-review/14-before/ws-a2a-revisions.png) · [ws-a2a-history](ui-review/14-before/ws-a2a-history.png) · [ws-a2a-playground](ui-review/14-before/ws-a2a-playground.png) · [ws-soap](ui-review/14-before/ws-soap.png) · [ws-mcp](ui-review/14-before/ws-mcp.png) · [ws-rest-3stages-prod](ui-review/14-before/ws-rest-3stages-prod.png). The case index pairs each with its recheck.
+
+### Publish an API (`publish`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Minimum requirements, Identify, Define, Route, duplicate link, gateways and submit | **Retain**. The general wizard has REST and SOAP. Fixed-kind links require a badge and matching trail. | Keep validation beside the affected inputs and preserve the fixed-kind entrance. | Empty, duplicate check error, MCP, A2A |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Contract and validation | Kept the wizard steps and inline requirements. The dashboard now names the two choices on the general entry. Server and agent publishing retain their own paths and badges. | [Before](ui-review/14-before/more14-soapPublish.png) · [tree](ui-review/14-before/more14-soapPublish.txt) → [After](ui-review/14-after/more14-soapPublish.png) · [tree](ui-review/14-after/more14-soapPublish.txt) |
+
+[All 10 cases](ui-review/14-inventory.md#publish) · [Controls](ui-review/14-controls.md#publish) · [Before](ui-review/14-before/publish.png) · [tree](ui-review/14-before/publish.txt) → [After](ui-review/14-after/publish.png) · [tree](ui-review/14-after/publish.txt)
+
+Additional before captures include [more-publish-a2a](ui-review/14-before/more-publish-a2a.png) · [more-publish-mcp](ui-review/14-before/more-publish-mcp.png). The case index pairs each with its recheck.
+
+### Products (`products`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Member links, create, edit, subscriber counts, open subscriber and delete | **Wrong**. Kafka HTTP members link under APIs first. The form says one key although a subscription has two key slots. | Use the proxy address directly. Explain that one subscription covers the product in one environment. Keep typed deletion. | Owner, mixed kinds, creation |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Membership and subscriber navigation | The member link now targets the correct Kafka proxy directly. The creation form describes one product subscription per environment. The two key slots remain on subscription detail. | [Before](ui-review/14-before/extra-newproduct.png) · [tree](ui-review/14-before/extra-newproduct.txt) → [After](ui-review/14-after/extra-newproduct.png) · [tree](ui-review/14-after/extra-newproduct.txt) |
+
+[All 11 cases](ui-review/14-inventory.md#products) · [Controls](ui-review/14-controls.md#products) · [Before](ui-review/14-before/products.png) · [tree](ui-review/14-before/products.txt) → [After](ui-review/14-after/products.png) · [tree](ui-review/14-after/products.txt)
+
+Additional before captures include [probe-product](ui-review/14-before/probe-product.png). The case index pairs each with its recheck.
+
+### Subscriptions (`subscriptions`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Search, status, key disclosure, previous requests and repeat action | **Retain**. Current and historical access are distinct. A proxy loses its badge on the next screen. | Preserve filters, stage and repeat-product context. Correct the destination badge. | Consumer, active and past |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Status and historical access | Retained the active and past groupings so a reader can request access again. Repeat requests use the corrected badge on the destination. | [Before](ui-review/14-before/orders-subscriptions.png) · [tree](ui-review/14-before/orders-subscriptions.txt) → [After](ui-review/14-after/orders-subscriptions.png) · [tree](ui-review/14-after/orders-subscriptions.txt) |
+
+[All 15 cases](ui-review/14-inventory.md#subscriptions) · [Controls](ui-review/14-controls.md#subscriptions) · [Before](ui-review/14-before/subscriptions.png) · [tree](ui-review/14-before/subscriptions.txt) → [After](ui-review/14-after/subscriptions.png) · [tree](ui-review/14-after/subscriptions.txt)
+
+### Subscription (`subscription`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Identity, key owner, reveal, rotate, limits, usage, products and call targets | **Wrong**. The HTTP proxy call target says REST, even under the publisher trail. | Use the Catalog proxy badge. Keep keys scoped to the consumer and separate product members. | Publisher and consumer |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Call targets | A proxy member now carries the same badge as its Catalog card. Product and stage remain in the title. Key ownership stays beside the subscription. | [Before](ui-review/14-before/extra-request.png) · [tree](ui-review/14-before/extra-request.txt) → [After](ui-review/14-after/extra-request.png) · [tree](ui-review/14-after/extra-request.txt) |
+
+[All 13 cases](ui-review/14-inventory.md#subscription) · [Controls](ui-review/14-controls.md#subscription) · [Before](ui-review/14-before/subscription.png) · [tree](ui-review/14-before/subscription.txt) → [After](ui-review/14-after/subscription.png) · [tree](ui-review/14-after/subscription.txt)
+
+Additional before captures include [live-publisher-subscription](ui-review/14-before/live-publisher-subscription.png). The case index pairs each with its recheck.
+
+### Approvals (`approvals`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| All stages, stage totals, awaiting decisions, review and decided history | **Retain**. The stage labels are meaningful because this list spans environments. A single filtered request still needs the decision state. | Retain the distinction and the review step. Do not submit a decision during smoke testing. | Pending, decided, empty, single |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Decision controls | Kept stage totals, pending review and the history together. A publisher needs the environment and prior decision before acting. No approvals were submitted. | [Before](ui-review/14-before/clara-full-approvals.png) · [tree](ui-review/14-before/clara-full-approvals.txt) → [After](ui-review/14-after/clara-full-approvals.png) · [tree](ui-review/14-after/clara-full-approvals.txt) |
+
+[All 7 cases](ui-review/14-inventory.md#approvals) · [Controls](ui-review/14-controls.md#approvals) · [Before](ui-review/14-before/approvals.png) · [tree](ui-review/14-before/approvals.txt) → [After](ui-review/14-after/approvals.png) · [tree](ui-review/14-after/approvals.txt)
+
+### Kafka Topics (`kafka`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Refresh, publish, request, search, published/subscribed, version, stages and delete | **Retain**. The stage chevrons and schema identify what can be opened. Legacy DEV records are absent here as required. | Keep predecessor labels and the grant dialog. Align dashboard links with the supported chain. | Publisher, consumer and access failure |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Topic list | Kept the predecessor’s stage chevrons, schema and ownership tabs. Invalid DEV topic links were removed from the dashboard. Names remain in the dependency map. | [Before](ui-review/14-before/probe-map.png) · [tree](ui-review/14-before/probe-map.txt) → [After](ui-review/14-after/probe-map.png) · [tree](ui-review/14-after/probe-map.txt) |
+
+[All 9 cases](ui-review/14-inventory.md#kafka) · [Controls](ui-review/14-controls.md#kafka) · [Before](ui-review/14-before/kafka.png) · [tree](ui-review/14-before/kafka.txt) → [After](ui-review/14-after/kafka.png) · [tree](ui-review/14-after/kafka.txt)
+
+Additional before captures include [extra-newtopic](ui-review/14-before/extra-newtopic.png) · [live-topic-access-error](ui-review/14-before/live-topic-access-error.png). The case index pairs each with its recheck.
+
+### Create Kafka Topic (`kafka-create`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| First stage, schema type, compatibility, upload, template, validation, topic and review | **Vague**. The registry constraint matters. “How the registry holds a new version to the ones before it” does not explain compatibility. | Say which schema versions must remain compatible. Keep the TEST start and separate review. | New JSON topic, delayed topic list |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Schema compatibility | Changed the hint to distinguish older messages from older readers. The initial TEST stage, validation and review remain visible before publishing. | [Before](ui-review/14-before/more14-topic.png) · [tree](ui-review/14-before/more14-topic.txt) → [After](ui-review/14-after/more14-topic.png) · [tree](ui-review/14-after/more14-topic.txt) |
+
+[All 8 cases](ui-review/14-inventory.md#kafka-create) · [Controls](ui-review/14-controls.md#kafka-create) · [Before](ui-review/14-before/kafka-create.png) · [tree](ui-review/14-before/kafka-create.txt) → [After](ui-review/14-after/kafka-create.png) · [tree](ui-review/14-after/kafka-create.txt)
+
+Additional before captures include [pavel-full-kafka-create](ui-review/14-before/pavel-full-kafka-create.png). The case index pairs each with its recheck.
+
+### Kafka Topic (`kafka-topic`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Owner, schema badge, name, Copy, version, stage, wiki, HTTP proxy, schema, properties, grants and Playground | **Missing / broken**. A multi-application reader sees Orders in the picker with no indication that Platform APIs owns the topic. A PROD link opens a DEV warning. | Show the owner when different from the picker. Honor the requested stage. Preserve schema, grants and read checks. | Multi-member, foreign consumer, TEST and PROD |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Workspace head | A different owner is now named even when the reader belongs to both applications. A valid stage query takes precedence over the stored stage. Schema, settings and access remain grouped by topic. | [Before](ui-review/14-before/probe-cross.png) · [tree](ui-review/14-before/probe-cross.txt) → [After](ui-review/14-after/probe-cross.png) · [tree](ui-review/14-after/probe-cross.txt) |
+
+[All 24 cases](ui-review/14-inventory.md#kafka-topic) · [Controls](ui-review/14-controls.md#kafka-topic) · [Before](ui-review/14-before/live-topic-schema-TEST.png) · [tree](ui-review/14-before/live-topic-schema-TEST.txt) → [After](ui-review/14-after/live-topic-schema-TEST.png) · [tree](ui-review/14-after/live-topic-schema-TEST.txt)
+
+Additional before captures include [extra-topic](ui-review/14-before/extra-topic.png) · [extra-nonowner](ui-review/14-before/extra-nonowner.png) · [live-topic-subscriptions-TEST](ui-review/14-before/live-topic-subscriptions-TEST.png) · [live-topic-playground-PROD](ui-review/14-before/live-topic-playground-PROD.png). The case index pairs each with its recheck.
+
+### Kafka REST Proxy (`kafka-proxy`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Stage, shared backend, credentials, cluster, issuer, publication, topic rows and create action | **Wrong / redundant**. An existing shared resource absent in TEST says to promote to TEST from TEST. A second New HTTP Proxy can appear in the empty state. | Explain the missing first release without offering a nonexistent previous stage. D14 covers the duplicate. Retain the shared setup fields. | Legacy shared record and empty topic proxy list |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Shared proxy and creation | A missing first release now blocks promotion and explains what an administrator must restore. The UI cannot restore a legacy release. The second creation entry awaits D14. | [Before](ui-review/14-before/live-proxy-test.png) · [tree](ui-review/14-before/live-proxy-test.txt) → [After](ui-review/14-after/live-proxy-test.png) · [tree](ui-review/14-after/live-proxy-test.txt) |
+
+[All 12 cases](ui-review/14-inventory.md#kafka-proxy) · [Controls](ui-review/14-controls.md#kafka-proxy) · [Before](ui-review/14-before/live-proxy-test.png) · [tree](ui-review/14-before/live-proxy-test.txt) → [After](ui-review/14-after/live-proxy-test.png) · [tree](ui-review/14-after/live-proxy-test.txt)
+
+Additional before captures include [kafka-proxy](ui-review/14-before/kafka-proxy.png) · [kafka-proxy-PROD](ui-review/14-before/kafka-proxy-PROD.png). The case index pairs each with its recheck.
+
+### Kafka HTTP Proxy (`kafka-proxy-edit`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Topic heading, proxy badge, status, callable address, stage picker, Refresh and five tabs | **Broken / redundant**. An unprefixed proxy can keep the wrong application. An ordinary agent here keeps the proxy trail. A legacy DEV-only proxy links to a missing topic. | Correct owner and section, keep the required proxy picker and fall back to the topic list when the topic is unavailable. | Unprefixed, wrong kind, legacy, absent in TEST |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Proxy navigation and recovery | Unprefixed links recover the publisher. A legacy proxy with no configured deployment offers Kafka Topics instead of linking to a missing detail. The topic name stays in the heading. Both stage controls remain pending D16. | [Before](ui-review/14-before/extra-unavailable.png) · [tree](ui-review/14-before/extra-unavailable.txt) → [After](ui-review/14-after/extra-unavailable.png) · [tree](ui-review/14-after/extra-unavailable.txt) |
+| Overview and stage controls | Keep the predecessor’s endpoint, copy action, publication state and five tabs. D16 covers the two stage controls. | [Before](ui-review/14-before/fresh-alice-kafka-proxy-edit.png) · [tree](ui-review/14-before/fresh-alice-kafka-proxy-edit.txt) → [After](ui-review/14-after/fresh-alice-kafka-proxy-edit.png) · [tree](ui-review/14-after/fresh-alice-kafka-proxy-edit.txt) |
+| Definition, Logs, Policies and Subscriptions | Kept the schema-derived contract and the separate inspection and access panels. | [Before](ui-review/14-before/fresh-alice-kafka-proxy-edit-Definition.png) · [tree](ui-review/14-before/fresh-alice-kafka-proxy-edit-Definition.txt) → [After](ui-review/14-after/fresh-alice-kafka-proxy-edit-Definition.png) · [tree](ui-review/14-after/fresh-alice-kafka-proxy-edit-Definition.txt) · [Before](ui-review/14-before/fresh-alice-kafka-proxy-edit-Logs.png) · [tree](ui-review/14-before/fresh-alice-kafka-proxy-edit-Logs.txt) → [After](ui-review/14-after/fresh-alice-kafka-proxy-edit-Logs.png) · [tree](ui-review/14-after/fresh-alice-kafka-proxy-edit-Logs.txt) · [Before](ui-review/14-before/fresh-alice-kafka-proxy-edit-Policies.png) · [tree](ui-review/14-before/fresh-alice-kafka-proxy-edit-Policies.txt) → [After](ui-review/14-after/fresh-alice-kafka-proxy-edit-Policies.png) · [tree](ui-review/14-after/fresh-alice-kafka-proxy-edit-Policies.txt) · [Before](ui-review/14-before/fresh-alice-kafka-proxy-edit-Subscriptions.png) · [tree](ui-review/14-before/fresh-alice-kafka-proxy-edit-Subscriptions.txt) → [After](ui-review/14-after/fresh-alice-kafka-proxy-edit-Subscriptions.png) · [tree](ui-review/14-after/fresh-alice-kafka-proxy-edit-Subscriptions.txt) |
+
+[All 38 cases](ui-review/14-inventory.md#kafka-proxy-edit) · [Controls](ui-review/14-controls.md#kafka-proxy-edit) · [Before](ui-review/14-before/kafka-proxy-edit.png) · [tree](ui-review/14-before/kafka-proxy-edit.txt) → [After](ui-review/14-after/kafka-proxy-edit.png) · [tree](ui-review/14-after/kafka-proxy-edit.txt)
+
+Additional before captures include [probe-old](ui-review/14-before/probe-old.png) · [probe-different](ui-review/14-before/probe-different.png). The case index pairs each with its recheck.
+
+### Credentials (`credentials`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Stage total, certificate expiry, add, rotate, delete and type guidance | **Wrong**. One successful half of the credentials and certificates read becomes a misleading total even when the list is unavailable. | Withhold totals until both reads succeed. Keep the expiry warnings and upload action. | One certificate with pending or failed secrets |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Total and expiry | The count waits for both reads. Pending and failed reads retain their own feedback. On success the total returns and expiring certificates stay visible. | [Before](ui-review/14-before/credentials-error.png) · [tree](ui-review/14-before/credentials-error.txt) → [After](ui-review/14-after/credentials-error.png) · [tree](ui-review/14-after/credentials-error.txt) |
+
+[All 12 cases](ui-review/14-inventory.md#credentials) · [Controls](ui-review/14-controls.md#credentials) · [Before](ui-review/14-before/credentials.png) · [tree](ui-review/14-before/credentials.txt) → [After](ui-review/14-after/credentials.png) · [tree](ui-review/14-after/credentials.txt)
+
+Additional before captures include [credentials-waiting](ui-review/14-before/credentials-waiting.png). The case index pairs each with its recheck.
+
+### Mail (`mail`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Unread count, transport, mark all, expand, timestamps and target | **Wrong**. Before transport metadata arrives the hint describes a transport the screen has not established. | Wait for the feed to describe delivery. Keep delivery distinct from read state. | Delayed, failed, simulated and expanded |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Transport hint | The transport description now waits for the feed. A successful response still shows delivery mode independently of unread status. | [Before](ui-review/14-before/mail-waiting.png) · [tree](ui-review/14-before/mail-waiting.txt) → [After](ui-review/14-after/mail-waiting.png) · [tree](ui-review/14-after/mail-waiting.txt) |
+
+[All 9 cases](ui-review/14-inventory.md#mail) · [Controls](ui-review/14-controls.md#mail) · [Before](ui-review/14-before/mail.png) · [tree](ui-review/14-before/mail.txt) → [After](ui-review/14-after/mail.png) · [tree](ui-review/14-after/mail.txt)
+
+Additional before captures include [extra-mail](ui-review/14-before/extra-mail.png). The case index pairs each with its recheck.
+
+### Activity (`activity`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| All changes, in progress, state, time, resource and deployment timeline | **Retain**. A proxy operation only has REST metadata. The workspace must repair its section after opening. | Keep the metadata fallback, timeline and independent retry. Validate the final proxy trail. | Many, one, waiting and failure |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Operation links and progress | Kept the timeline and operation status. Where a notification knows only the REST kind, the resolved proxy still corrects the destination. The progress control remains available during rollout. | [Before](ui-review/14-before/live-inflight-dashboard.png) · [tree](ui-review/14-before/live-inflight-dashboard.txt) → [After](ui-review/14-after/live-inflight-dashboard.png) · [tree](ui-review/14-after/live-inflight-dashboard.txt) |
+
+[All 8 cases](ui-review/14-inventory.md#activity) · [Controls](ui-review/14-controls.md#activity) · [Before](ui-review/14-before/activity.png) · [tree](ui-review/14-before/activity.txt) → [After](ui-review/14-after/activity.png) · [tree](ui-review/14-after/activity.txt)
+
+Additional before captures include [activity-error](ui-review/14-before/activity-error.png). The case index pairs each with its recheck.
+
+### Catalog (`catalog`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Search, total, type, stage, sort, more filters, domains, cards and topic counts | **Broken**. The card identifies a proxy but its listing changes the badge. The discover alias loses the sidebar highlight. | Carry proxy identity through the journey and resolve legacy navigation. Preserve domain counts and filters. | All resources and legacy Discover |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Navigation and badges | Discover now highlights Catalog. Proxy cards, detail and request use a common badge. Kept domain totals and filters to narrow large catalogs. | [Before](ui-review/14-before/alias-discover.png) · [tree](ui-review/14-before/alias-discover.txt) → [After](ui-review/14-after/alias-discover.png) · [tree](ui-review/14-after/alias-discover.txt) |
+
+[All 13 cases](ui-review/14-inventory.md#catalog) · [Controls](ui-review/14-controls.md#catalog) · [Before](ui-review/14-before/catalog.png) · [tree](ui-review/14-before/catalog.txt) → [After](ui-review/14-after/catalog.png) · [tree](ui-review/14-after/catalog.txt)
+
+Additional before captures include [extra-find](ui-review/14-before/extra-find.png) · [more-catalog-large](ui-review/14-before/more-catalog-large.png). The case index pairs each with its recheck.
+
+### Resource (`listing`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Publisher, summary, live stages, access chips, subscribe, overview, methods, Getting started, Try it and versions | **Wrong / broken**. Kafka HTTP is identified as REST. A malformed encoded ID can blank the whole page. | Use consistent kind metadata and send malformed addresses to Not found. Keep each network address and copy control. | Proxy, A2A, REST and invalid bookmark |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Identity, methods and recovery | The proxy badge persists on detail. Invalid percent escapes now open a working recovery screen. Kept live addresses per network and stage because consumers use them here. | [Before](ui-review/14-before/catalog-kafka-proxy.png) · [tree](ui-review/14-before/catalog-kafka-proxy.txt) → [After](ui-review/14-after/catalog-kafka-proxy.png) · [tree](ui-review/14-after/catalog-kafka-proxy.txt) |
+
+[All 16 cases](ui-review/14-inventory.md#listing) · [Controls](ui-review/14-controls.md#listing) · [Before](ui-review/14-before/listing-a2a.png) · [tree](ui-review/14-before/listing-a2a.txt) → [After](ui-review/14-after/listing-a2a.png) · [tree](ui-review/14-after/listing-a2a.txt)
+
+Additional before captures include [listing-rest](ui-review/14-before/listing-rest.png) · [probe-bad](ui-review/14-before/probe-bad.png). The case index pairs each with its recheck.
+
+### Subscribe (`subscribe`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Application, member link, product, stage, purpose, limits and request | **Wrong**. The proxy badge contradicts Catalog. Application and environment determine the access being requested. | Use the same badge through the request. Retain product scope, purpose and live-stage guard. | Consumer, proxy request |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Request identity | The selected proxy remains identifiable through the request. Product, application, purpose and live stages still define the scope of access. The form owns its own environment selection. | [Before](ui-review/14-before/catalog-kafka-proxy-request.png) · [tree](ui-review/14-before/catalog-kafka-proxy-request.txt) → [After](ui-review/14-after/catalog-kafka-proxy-request.png) · [tree](ui-review/14-after/catalog-kafka-proxy-request.txt) |
+
+[All 9 cases](ui-review/14-inventory.md#subscribe) · [Controls](ui-review/14-controls.md#subscribe) · [Before](ui-review/14-before/subscribe.png) · [tree](ui-review/14-before/subscribe.txt) → [After](ui-review/14-after/subscribe.png) · [tree](ui-review/14-after/subscribe.txt)
+
+### Health Status (`fleet`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Environment verdicts, uptime, external probes, repair, convergence and administration | **Broken / wrong**. Old health and repair addresses lose navigation. Fresh observations can read “0 second ago”. | Use Health Status for both aliases and “just now” at zero. Keep simulated probe warnings and independent errors. | Member and admin, stale fleet |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Legacy navigation and uptime | Health and Fix Me select Health Status. Uptime honors a monitored stage from a link. Repairs still require their own selection. Fresh samples say “just now”. | [Before](ui-review/14-before/more14-uptime.png) · [tree](ui-review/14-before/more14-uptime.txt) → [After](ui-review/14-after/more14-uptime.png) · [tree](ui-review/14-after/more14-uptime.txt) |
+
+[All 9 cases](ui-review/14-inventory.md#fleet) · [Controls](ui-review/14-controls.md#fleet) · [Before](ui-review/14-before/fleet.png) · [tree](ui-review/14-before/fleet.txt) → [After](ui-review/14-after/fleet.png) · [tree](ui-review/14-after/fleet.txt)
+
+Additional before captures include [alias-health](ui-review/14-before/alias-health.png) · [alias-fixme](ui-review/14-before/alias-fixme.png) · [clara-fleet](ui-review/14-before/clara-fleet.png). The case index pairs each with its recheck.
+
+### How this works (`how`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Journeys, Start links, route guide, glossary and simulation definition | **Wrong / broken**. The topbar link goes to Not found. The guide says subscribe to a resource, and promises to copy the definition on screen rather than the saved definition. | Resolve fragments and scroll to the term. Name the product, saved definition and optional replacement. Keep route purposes here. | All roles, direct and in-app navigation |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Glossary and journeys | Simulation now lands on the focused definition, including after reload. The guide names product access and distinguishes the saved definition from an optional replacement. Route purposes remain in the guide. | [Before](ui-review/14-before/probe-glossary.png) · [tree](ui-review/14-before/probe-glossary.txt) → [After](ui-review/14-after/probe-glossary.png) · [tree](ui-review/14-after/probe-glossary.txt) |
+
+[All 4 cases](ui-review/14-inventory.md#how) · [Controls](ui-review/14-controls.md#how) · [Before](ui-review/14-before/how.png) · [tree](ui-review/14-before/how.txt) → [After](ui-review/14-after/how.png) · [tree](ui-review/14-after/how.txt)
+
+Additional before captures include [extra-guide](ui-review/14-before/extra-guide.png). The case index pairs each with its recheck.
+
+### Your account (`account`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Identity, permissions, memberships, sessions and password help | **Wrong**. Development sign-in says there is no password, then advises changing it. Multiple sessions can belong to one browser. | Give provider-specific advice and describe sessions accurately. Keep current-session marker and other-session revoke. | Development bypass and directory |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Session advice | Development sign-in no longer suggests changing a nonexistent password. Sessions are counted separately from browsers. The current session and other-session actions remain distinct. | [Before](ui-review/14-before/more14-sessions.png) · [tree](ui-review/14-before/more14-sessions.txt) → [After](ui-review/14-after/more14-sessions.png) · [tree](ui-review/14-after/more14-sessions.txt) |
+
+[All 8 cases](ui-review/14-inventory.md#account) · [Controls](ui-review/14-controls.md#account) · [Before](ui-review/14-before/account.png) · [tree](ui-review/14-before/account.txt) → [After](ui-review/14-after/account.png) · [tree](ui-review/14-after/account.txt)
+
+Additional before captures include [clara-full-account](ui-review/14-before/clara-full-account.png). The case index pairs each with its recheck.
+
+### External systems (`integrations`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| System, use, connection, latest exchange, retries, application picker and history | **Retain**. Connection mode and last outcome answer different questions. A non-admin needs a usable alternative. | Keep separate fields and the Health Status recovery route. | Admin, member and failed system list |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Connections and history | Kept the system mode, last exchange and retry controls. A member can open Health Status. Refreshing external metadata was blocked during the read-only check. | [Before](ui-review/14-before/more-foreign-integrations.png) · [tree](ui-review/14-before/more-foreign-integrations.txt) → [After](ui-review/14-after/more-foreign-integrations.png) · [tree](ui-review/14-after/more-foreign-integrations.txt) |
+
+[All 8 cases](ui-review/14-inventory.md#integrations) · [Controls](ui-review/14-controls.md#integrations) · [Before](ui-review/14-before/integrations.png) · [tree](ui-review/14-before/integrations.txt) → [After](ui-review/14-after/integrations.png) · [tree](ui-review/14-after/integrations.txt)
+
+### Gateways (`gateways`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Environment headings, addresses, replicas, readiness, edit, add and removal | **Retain**. Open lands on a generic Gateway title. Names can recur across environments. | Identify the gateway and stage on the destination. Retain addresses, counts and pause safeguards. | Admin, member and missing row |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Open and readiness | Retained replica counts, readiness, network addresses and pause safeguards. Open now leads to a detail heading containing the gateway and stage. | [Before](ui-review/14-before/extra-live.png) · [tree](ui-review/14-before/extra-live.txt) → [After](ui-review/14-after/extra-live.png) · [tree](ui-review/14-after/extra-live.txt) |
+
+[All 9 cases](ui-review/14-inventory.md#gateways) · [Controls](ui-review/14-controls.md#gateways) · [Before](ui-review/14-before/gateways.png) · [tree](ui-review/14-before/gateways.txt) → [After](ui-review/14-after/gateways.png) · [tree](ui-review/14-after/gateways.txt)
+
+Additional before captures include [clara-gateways](ui-review/14-before/clara-gateways.png). The case index pairs each with its recheck.
+
+### Gateway (`gateway`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Heading, introductory row, addresses, deployments, replicas, settings and uptime | **Missing / too heavy**. “Gateway” does not identify which one. A long purpose line contains the only identity. | Use the object and stage as title. D15 covers the Health Status link. Keep settings sources and missing-row recovery. | DEV local and unknown managed |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Page identity | The heading now names the gateway and environment together. The fleet explanation still spans a line pending D15. The back link returns to Gateways. | [Before](ui-review/14-before/extra-live.png) · [tree](ui-review/14-before/extra-live.txt) → [After](ui-review/14-after/extra-live.png) · [tree](ui-review/14-after/extra-live.txt) |
+
+[All 9 cases](ui-review/14-inventory.md#gateway) · [Controls](ui-review/14-controls.md#gateway) · [Before](ui-review/14-before/live-gateway.png) · [tree](ui-review/14-before/live-gateway.txt) → [After](ui-review/14-after/live-gateway.png) · [tree](ui-review/14-after/live-gateway.txt)
+
+Additional before captures include [gateway](ui-review/14-before/gateway.png). The case index pairs each with its recheck.
+
+### Gateway settings (`gateway-settings`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Scope, inherited values, overrides, validation and apply | **Retain**. The origin of each value is necessary for deciding whether to override it. A member can only inspect health. | Keep source labels and member alternative. Retain separate pending and failed reads. | Admin, member and delayed model |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Override provenance | Kept scope and source next to overrides. They indicate which value would be inherited if an override were cleared. A member has a health alternative. | [Before](ui-review/14-before/more-foreign-settings.png) · [tree](ui-review/14-before/more-foreign-settings.txt) → [After](ui-review/14-after/more-foreign-settings.png) · [tree](ui-review/14-after/more-foreign-settings.txt) |
+
+[All 6 cases](ui-review/14-inventory.md#gateway-settings) · [Controls](ui-review/14-controls.md#gateway-settings) · [Before](ui-review/14-before/gateway-settings.png) · [tree](ui-review/14-before/gateway-settings.txt) → [After](ui-review/14-after/gateway-settings.png) · [tree](ui-review/14-after/gateway-settings.txt)
+
+### Applications (`applications`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Find, total, group, ownership, member counts, roster links and create | **Broken / wrong**. A failed read becomes zero applications. Another application's link returns a roster 403. An administrator sees “Yours” for all editable applications. | Gate counts by successful reads and roster links by actual access. Use memberships for Yours. | Member, admin, partial read |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Directory totals, ownership and links | Loading and failure no longer claim zero. Yours reflects membership. Names without roster access remain in the table as text with their group and member counts. | [Before](ui-review/14-before/clara-applications.png) · [tree](ui-review/14-before/clara-applications.txt) → [After](ui-review/14-after/clara-applications.png) · [tree](ui-review/14-after/clara-applications.txt) |
+
+[All 8 cases](ui-review/14-inventory.md#applications) · [Controls](ui-review/14-controls.md#applications) · [Before](ui-review/14-before/applications.png) · [tree](ui-review/14-before/applications.txt) → [After](ui-review/14-after/applications.png) · [tree](ui-review/14-after/applications.txt)
+
+Additional before captures include [applications-error](ui-review/14-before/applications-error.png) · [applications-waiting](ui-review/14-before/applications-waiting.png). The case index pairs each with its recheck.
+
+### Application (`application`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Object title, ownership breakdown, members, group source, add, remove and delete | **Broken**. A foreign bookmark exposes a raw 403. The ownership summary distinguishes resources from products. | Give a member a named explanation and an Applications trail. Preserve actual server checks. | Member outside the application |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Member recovery | A restricted bookmark now names the application and explains who can see the roster. A return link opens Applications. Authorized readers retain the membership and ownership breakdown. | [Before](ui-review/14-before/extra-roster.png) · [tree](ui-review/14-before/extra-roster.txt) → [After](ui-review/14-after/extra-roster.png) · [tree](ui-review/14-after/extra-roster.txt) |
+
+[All 6 cases](ui-review/14-inventory.md#application) · [Controls](ui-review/14-controls.md#application) · [Before](ui-review/14-before/application.png) · [tree](ui-review/14-before/application.txt) → [After](ui-review/14-after/application.png) · [tree](ui-review/14-after/application.txt)
+
+### People (`users`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Search, provider, count, role, memberships and new account | **Wrong**. A failure becomes zero people. Development-only estates claim local account creation is available. | Wait for directory results and tailor account guidance to enabled providers. Preserve capped-result guidance. | Development sign-in and unavailable directory |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Directory and creation | The total waits for a successful read. Provider guidance now reflects available sign-in methods. Filtering, membership detail and the result cap remain. | [Before](ui-review/14-before/users-error.png) · [tree](ui-review/14-before/users-error.txt) → [After](ui-review/14-after/users-error.png) · [tree](ui-review/14-after/users-error.txt) |
+
+[All 8 cases](ui-review/14-inventory.md#users) · [Controls](ui-review/14-controls.md#users) · [Before](ui-review/14-before/users.png) · [tree](ui-review/14-before/users.txt) → [After](ui-review/14-after/users.png) · [tree](ui-review/14-after/users.txt)
+
+Additional before captures include [users-waiting](ui-review/14-before/users-waiting.png). The case index pairs each with its recheck.
+
+### Person (`user`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Profile, sign-in authority, role, memberships, sessions and reset | **Wrong**. Development sign-in is described as a directory with a password. | Distinguish development, local and identity provider. Preserve self-demotion restrictions. | Development user and member self-link |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Profile and sign-in | Development accounts are distinguished from local and directory accounts. Role and membership actions remain separate, including protections against self-demotion. | [Before](ui-review/14-before/extra-person.png) · [tree](ui-review/14-before/extra-person.txt) → [After](ui-review/14-after/extra-person.png) · [tree](ui-review/14-after/extra-person.txt) |
+
+[All 6 cases](ui-review/14-inventory.md#user) · [Controls](ui-review/14-controls.md#user) · [Before](ui-review/14-before/user.png) · [tree](ui-review/14-before/user.txt) → [After](ui-review/14-after/user.png) · [tree](ui-review/14-after/user.txt)
+
+Additional before captures include [clara-full-user](ui-review/14-before/clara-full-user.png). The case index pairs each with its recheck.
+
+### Telemetry (`telemetry`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Window, summary, breakdowns, replicas, latency and validation | **Wrong**. An explicit stage is easy to lose on reload. Quiet usage and absent replica evidence differ. | Use explicit environment context. Keep replica evidence and independent read errors. | Quiet, error and member |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Scope and evidence | Explicit links now select their stage before the first read. A quiet period still differs from absent replica evidence. Window and breakdown controls remain. | [Before](ui-review/14-before/telemetry-PROD.png) · [tree](ui-review/14-before/telemetry-PROD.txt) → [After](ui-review/14-after/telemetry-PROD.png) · [tree](ui-review/14-after/telemetry-PROD.txt) |
+
+[All 7 cases](ui-review/14-inventory.md#telemetry) · [Controls](ui-review/14-controls.md#telemetry) · [Before](ui-review/14-before/telemetry.png) · [tree](ui-review/14-before/telemetry.txt) → [After](ui-review/14-after/telemetry.png) · [tree](ui-review/14-after/telemetry.txt)
+
+Additional before captures include [telemetry-error](ui-review/14-before/telemetry-error.png). The case index pairs each with its recheck.
+
+### Global policy (`global-policy`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Inherited scope, overrides, unit controls, copy, validation and resource links | **Wrong**. Opening a TEST query displays DEV rules. | Honor the stage before loading policy. Keep member restrictions and origin labels. | TEST bookmark, member |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Policy scope | A TEST bookmark now reads TEST rules. Inheritance and local overrides remain visible. The preview request was blocked during the read-only button check. | [Before](ui-review/14-before/extra-rules.png) · [tree](ui-review/14-before/extra-rules.txt) → [After](ui-review/14-after/extra-rules.png) · [tree](ui-review/14-after/extra-rules.txt) |
+
+[All 9 cases](ui-review/14-inventory.md#global-policy) · [Controls](ui-review/14-controls.md#global-policy) · [Before](ui-review/14-before/global-policy.png) · [tree](ui-review/14-before/global-policy.txt) → [After](ui-review/14-after/global-policy.png) · [tree](ui-review/14-after/global-policy.txt)
+
+Additional before captures include [clara-policy](ui-review/14-before/clara-policy.png). The case index pairs each with its recheck.
+
+### Trust (`trust`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Authorities, certificates, exceptions, blocked routes, report and copy | **Wrong**. Opening a PROD target shows DEV. A linked foreign roster can reject a member. | Honor the explicit stage and gate roster links. Preserve evidence and typed controls. | PROD bookmark, admin and member |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Stage and application links | The selected stage follows the bookmark. A foreign application name remains visible without a link to a forbidden roster. Certificate and exception evidence remain available. | [Before](ui-review/14-before/extra-links.png) · [tree](ui-review/14-before/extra-links.txt) → [After](ui-review/14-after/extra-links.png) · [tree](ui-review/14-after/extra-links.txt) |
+
+[All 13 cases](ui-review/14-inventory.md#trust) · [Controls](ui-review/14-controls.md#trust) · [Before](ui-review/14-before/trust.png) · [tree](ui-review/14-before/trust.txt) → [After](ui-review/14-after/trust.png) · [tree](ui-review/14-after/trust.txt)
+
+Additional before captures include [clara-trust](ui-review/14-before/clara-trust.png). The case index pairs each with its recheck.
+
+### Audit (`audit`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Search, action, actor, date range, refresh, export, details and paging | **Retain**. Filter scope affects the exported evidence. The failure state stays distinct from a successful empty query. | Keep scope, newest-first order and export label. Preserve member recovery to Activity. | Filtered, failed, member |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Query scope | Retained actor, action, dates and paging to show which events an export would cover. A member can use Activity. No audit data was exported. | [Before](ui-review/14-before/audit-error.png) · [tree](ui-review/14-before/audit-error.txt) → [After](ui-review/14-after/audit-error.png) · [tree](ui-review/14-after/audit-error.txt) |
+
+[All 7 cases](ui-review/14-inventory.md#audit) · [Controls](ui-review/14-controls.md#audit) · [Before](ui-review/14-before/audit.png) · [tree](ui-review/14-before/audit.txt) → [After](ui-review/14-after/audit.png) · [tree](ui-review/14-after/audit.txt)
+
+### Not found (`not-found`)
+
+| Element | Finding | Proposed change | Variant |
+|---|---|---|---|
+| Title, sidebar, context actions and recovery | **Broken**. An unknown API path highlights APIs and offers Publish. Invalid percent encoding can instead produce a blank screen. | Return a neutral fallback with one dashboard recovery action and no list action. | Unknown nested address, malformed segment |
+
+| Element | Result and rationale | Evidence |
+|---|---|---|
+| Recovery | Malformed and unmatched addresses now give one dashboard recovery link. Removed the misleading sidebar highlight and Publish shortcut. Publish remains on each owning list. | [Before](ui-review/14-before/probe-missing.png) · [tree](ui-review/14-before/probe-missing.txt) → [After](ui-review/14-after/probe-missing.png) · [tree](ui-review/14-after/probe-missing.txt) |
+
+[All 5 cases](ui-review/14-inventory.md#not-found) · [Controls](ui-review/14-controls.md#not-found) · [Before](ui-review/14-before/not-found.png) · [tree](ui-review/14-before/not-found.txt) → [After](ui-review/14-after/not-found.png) · [tree](ui-review/14-after/not-found.txt)
+
+Additional before captures include [probe-bad](ui-review/14-before/probe-bad.png). The case index pairs each with its recheck.
+
+## K. Patterns and decisions
+
+### Fixed across screens
+
+1. **Destination context travels with a link.** The selected section, trail, object kind, requested panel and valid environment must agree. Legacy aliases, hash targets, malformed escapes and platform-owned resources need explicit handling.
+2. **Membership, permission and ownership answer different questions.** The picker says where the reader is working. The workspace names a different owner. A visible name does not imply a roster is available.
+3. **A partial read cannot support a total.** Credentials and certificates, directory rows, transport status and observation age all need evidence before showing a value.
+4. **Describe the actual object.** A product grants access to its resources. A Kafka HTTP proxy uses REST but needs its own badge. A version starts with a saved definition. A first release has no preceding stage.
+5. **Keep the rule in one place.** Preserve the route purpose for the guide. Keep the shell free of repeated purpose copy. The route and hygiene tests cover the shared navigation and vocabulary rules.
+
+### Awaiting decisions
+
+These proposals leave the current controls in place. Each recommendation includes the information that would remain and the rule to change on approval.
+
+| Decision | Recommendation | Where the information or action remains | Rule and evidence |
+|---|---|---|---|
+| D12 · Repeated version | Show the version once in ordinary workspace headings. | Keep version switching when siblings exist. The heading identifies the current release. | Update API workspace identity and render assertions. [Before](ui-review/14-before/ws-a2a-definition.png) · [tree](ui-review/14-before/ws-a2a-definition.txt) → [After](ui-review/14-after/ws-a2a-definition.png) · [tree](ui-review/14-after/ws-a2a-definition.txt) |
+| D13 · Repeated first-stage absence | Drop the sentence that repeats the unpublished heading. | Keep the missing-stage heading, the publication action and disabled reasons. | Update the empty-state requirement and unavailable-stage tests together. [Before](ui-review/14-before/live-undeployed-workspace.png) · [tree](ui-review/14-before/live-undeployed-workspace.txt) → [After](ui-review/14-after/live-undeployed-workspace.png) · [tree](ui-review/14-after/live-undeployed-workspace.txt) |
+| D14 · Duplicate creation action | Keep New HTTP Proxy in the page head and link the empty state to Kafka Topics. | The head still creates the proxy. The list supplies the source topic. | Update the proxy empty-state spec and action count test. [Before](ui-review/14-before/live-proxy-test.png) · [tree](ui-review/14-before/live-proxy-test.txt) → [After](ui-review/14-after/live-proxy-test.png) · [tree](ui-review/14-after/live-proxy-test.txt) |
+| D15 · Gateway introduction | Replace the repeated introduction with a compact Health Status link. | Gateway and environment are now in the title. Fleet health stays one click away. | Update gateway detail guidance and link checks. [Before](ui-review/14-before/extra-live.png) · [tree](ui-review/14-before/extra-live.txt) → [After](ui-review/14-after/extra-live.png) · [tree](ui-review/14-after/extra-live.txt) |
+| D16 · Two proxy stage selectors | Keep the predecessor’s local chevrons in a loaded proxy workspace. Suppress the shell duplicate only when those controls are usable. | Keep the shell switcher during recovery. The remaining selector needs the current stage and disabled reasons. | This would change the shell rule. Update both Kafka and shell requirements, plus environment and keyboard tests. [Before](ui-review/14-before/fresh-alice-kafka-proxy-edit.png) · [tree](ui-review/14-before/fresh-alice-kafka-proxy-edit.txt) → [After](ui-review/14-after/fresh-alice-kafka-proxy-edit.png) · [tree](ui-review/14-after/fresh-alice-kafka-proxy-edit.txt) |

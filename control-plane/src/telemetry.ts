@@ -1,3 +1,5 @@
+import { compactRevisions } from "./revision-source.ts";
+import {metricsDb, separateMetrics} from "./metrics-store.ts";
 import { addBuckets, emptyBuckets, windowStartOf, type TelemetryReport } from "../../shared/telemetry.ts";
 import { writeAudit } from "./audit.ts";
 import { nowIso, type DB } from "./db.ts";
@@ -18,7 +20,7 @@ import type { App } from "./router.ts";
  * closed window never reopens; and the instance clears a window only once it is closed and
  * acknowledged.
  */
-interface BufferedSeries {
+export interface BufferedSeries {
   environment: string;
   instanceId: string;
   runId: string;
@@ -68,7 +70,8 @@ export class TelemetryAggregator {
     report: TelemetryReport,
     nowMs = Date.now(),
   ): string[] {
-    if (this.retryingFlush) return [];
+    if (this.retryingFlush || (this.storage && !this.storage.store.path)) return [];
+    if (this.buffer.size + report.windows.reduce((sum,w)=>sum+w.series.length,0) > 100_000) return [];
     const currentWindow = windowStartOf(nowMs);
     const accepted: string[] = [];
 
@@ -86,8 +89,11 @@ export class TelemetryAggregator {
           series.status,
         ].join("|");
 
-        const existing = this.buffer.get(key);
-        if (existing && effectiveRun === OVERFLOW_RUN) {
+        const previous = this.buffer.get(key);
+        if (previous && effectiveRun === OVERFLOW_RUN) {
+          // A worker may still be flushing the previous absolute sample.
+          const existing = { ...previous, buckets:[...previous.buckets], gatewayBuckets:[...previous.gatewayBuckets] };
+          this.buffer.set(key,existing);
           // Folded runs are several processes sharing one key, so their counts add rather than
           // replace — otherwise the last one to report would erase the others.
           existing.count += series.count;
@@ -151,59 +157,7 @@ export class TelemetryAggregator {
     const pending = [...this.buffer.values()];
     this.retryingFlush = true;
 
-    /*
-     * Ids are stored as reported, including ones whose resource has since been deleted. There is
-     * deliberately no foreign key here (`''` has no referent), so a dangling id cannot fail a
-     * batch — and keeping it means a deleted API's traffic stays attributable to that API for the
-     * retention window instead of being dumped into the no-route bucket, which would report
-     * requests as having matched no route when they plainly did.
-     *
-     * The consequence is that such rows become admin-only, because application scoping resolves through
-     * `resource.application_id` and there is no longer a row to resolve.
-     */
-    const upsert = this.db.query(
-      `INSERT INTO telemetry_rollup
-         (environment, instance_id, run_id, window_start, resource_id, subscription_id,
-          outcome, status, count, duration_ms_sum, duration_ms_max, bytes_in, bytes_out, buckets_json,
-          gateway_buckets_json, backend_ms_sum, backend_count)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (environment, instance_id, run_id, window_start, resource_id, subscription_id,
-                    outcome, status)
-       DO UPDATE SET count = excluded.count,
-                     duration_ms_sum = excluded.duration_ms_sum,
-                     duration_ms_max = excluded.duration_ms_max,
-                     bytes_in = excluded.bytes_in,
-                     bytes_out = excluded.bytes_out,
-                     buckets_json = excluded.buckets_json,
-                     gateway_buckets_json = excluded.gateway_buckets_json,
-                     backend_ms_sum = excluded.backend_ms_sum,
-                     backend_count = excluded.backend_count`,
-    );
-
-    const write = this.db.transaction((rows: BufferedSeries[]) => {
-      for (const row of rows) {
-        upsert.run(
-          row.environment,
-          row.instanceId,
-          row.runId,
-          row.windowStart,
-          row.resourceId,
-          row.subscriptionId,
-          row.outcome,
-          row.status,
-          row.count,
-          row.durationMsSum,
-          row.durationMsMax,
-          row.bytesIn,
-          row.bytesOut,
-          JSON.stringify(row.buckets),
-          JSON.stringify(row.gatewayBuckets),
-          row.backendMsSum,
-          row.backendCount,
-        );
-      }
-    });
-    write(pending);
+    writeSeries(metricsDb(this.db),pending);
     this.buffer.clear();
     this.retryingFlush = false;
     this.forgetOldRunWindows();
@@ -219,10 +173,79 @@ export class TelemetryAggregator {
     }
   }
 
+  private storage?: ReturnType<typeof separateMetrics>;
+  private worker?: Worker;
+  private active?: Promise<void>;
+
+  separate(path:string, protectedPaths:string[]) {
+    this.storage = separateMetrics(this.db,path,protectedPaths);
+  }
+
+  private cutoff?: string;
+  private pruning?: Timer;
+  prune(cutoff:string) {
+    if (this.storage) {
+      this.cutoff = cutoff;
+      this.send();
+      return {changes:0};
+    }
+    return pruneMetrics(this.db,cutoff);
+  }
+
+  private send() {
+    const store = this.storage?.store;
+    if (!store?.path || this.active || (!this.buffer.size && !this.cutoff)) return;
+    const batch = [...this.buffer.entries()];
+    const cutoff=this.cutoff;
+    const worker = this.worker ??= new Worker(new URL("./metrics-worker.ts",import.meta.url).href);
+    this.active = new Promise<void>(resolve => {
+      const finish = (ok:boolean,more=false) => {
+        if (ok && !more && this.cutoff === cutoff) this.cutoff=undefined;
+        if (ok) {
+          for (const [key,row] of batch) if (this.buffer.get(key) === row) this.buffer.delete(key);
+        }
+        store.failed = !ok;
+        this.retryingFlush = !ok;
+        this.forgetOldRunWindows();
+        if (ok && more && this.timer) this.pruning=setTimeout(()=>this.send(),50);
+        resolve();
+      };
+      worker.onmessage = event => finish(event.data.ok === true, event.data.more);
+      worker.onerror = () => { worker.terminate(); this.worker=undefined; finish(false); };
+      worker.postMessage({path:store.path,cutoff,rows:batch.map(([,row])=>row)});
+    }).finally(()=>{this.active=undefined;});
+  }
+
+  async close() {
+    this.stop();
+    await this.active;
+    const worker = this.worker;
+    if (worker) {
+      // terminate() alone returns while SQLite can still hold the WAL on Windows.
+      // Bound the handshake if a failed worker cannot answer at shutdown.
+      await new Promise<void>(resolve => {
+        const deadline = setTimeout(resolve, 2000);
+        const done = () => { clearTimeout(deadline); resolve(); };
+        worker.onmessage = done;
+        worker.onerror = done;
+        worker.postMessage({close: true});
+      });
+      worker.terminate();
+      this.worker = undefined;
+    }
+    try {
+      if (!this.storage || this.storage.store.path) this.flushNow();
+    } catch (error) {
+      if (!this.storage) throw error;
+      console.error("[cp] Unable to drain metrics before shutdown");
+    } finally { this.storage?.close(); }
+  }
+
   start(intervalMs: number): void {
     this.timer = setInterval(() => {
       try {
-        this.flushNow();
+        if (this.storage) this.send();
+        else this.flushNow();
       } catch (err) {
         console.error("[cp] telemetry flush failed", err);
       }
@@ -230,6 +253,7 @@ export class TelemetryAggregator {
   }
 
   stop(): void {
+    if (this.pruning) clearTimeout(this.pruning);
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
   }
@@ -243,6 +267,10 @@ export class TelemetryAggregator {
  * Three subjects, one job (review V1-22). `audit` is never pruned: dropping its triggers is a
  * separate, logged act the design puts out of scope here.
  */
+export function pruneMetrics(db:DB,cutoff:string) {
+  return db.run("DELETE FROM telemetry_rollup WHERE rowid IN (SELECT rowid FROM telemetry_rollup WHERE window_start < ? ORDER BY window_start LIMIT 10000)",[cutoff]);
+}
+
 export function pruneOldRows(app: App): string {
   const { db, config } = app;
   const telemetryCutoff = new Date(
@@ -250,8 +278,12 @@ export function pruneOldRows(app: App): string {
   ).toISOString();
   const jobCutoff = new Date(Date.now() - config.jobRetentionHours * 3_600_000).toISOString();
 
+  let telemetry = {changes:0};
+  try {
+    telemetry = app.telemetry.prune(telemetryCutoff);
+  } catch { console.error("[cp] Metrics retention unavailable"); }
   const removed = db.transaction(() => {
-    const telemetry = db.run("DELETE FROM telemetry_rollup WHERE window_start < ?", [telemetryCutoff]);
+
     const jobs = db.run("DELETE FROM job WHERE state IN ('done','failed') AND updated_at < ?", [
       jobCutoff,
     ]);
@@ -272,6 +304,8 @@ export function pruneOldRows(app: App): string {
   // a plan the prune job has already removed protects no revision, and saying so is better than
   // implying a guarantee this schedule takes away `[P1-15]`.
   const revisions = pruneRevisions(app);
+  compactRevisions(db);
+  db.exec("PRAGMA optimize");
   const playground = prunePlaygroundHistory(app);
   // v5: sign-ins and sessions `[P1-19]`. Both tables grow with use and neither is ever read again
   // once it is past its horizon — an abandoned sign-in is dead 120 seconds after it started, and a
@@ -343,4 +377,60 @@ function pruneAuthRows(app: App): { flows: number; sessions: number } {
     );
     return { flows: flows.changes, sessions: sessions.changes };
   })();
+}
+
+export function writeSeries(db: DB, pending: BufferedSeries[]) {
+  /*
+   * Ids are stored as reported, including ones whose resource has since been deleted. There is
+   * deliberately no foreign key here (`''` has no referent), so a dangling id cannot fail a
+   * batch — and keeping it means a deleted API's traffic stays attributable to that API for the
+   * retention window instead of being dumped into the no-route bucket, which would report
+   * requests as having matched no route when they plainly did.
+   *
+   * The consequence is that such rows become admin-only, because application scoping resolves through
+   * `resource.application_id` and there is no longer a row to resolve.
+   */
+  const upsert = db.query(
+    `INSERT INTO telemetry_rollup
+       (environment, instance_id, run_id, window_start, resource_id, subscription_id,
+        outcome, status, count, duration_ms_sum, duration_ms_max, bytes_in, bytes_out, buckets_json,
+        gateway_buckets_json, backend_ms_sum, backend_count)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (environment, instance_id, run_id, window_start, resource_id, subscription_id,
+                  outcome, status)
+     DO UPDATE SET count = excluded.count,
+                   duration_ms_sum = excluded.duration_ms_sum,
+                   duration_ms_max = excluded.duration_ms_max,
+                   bytes_in = excluded.bytes_in,
+                   bytes_out = excluded.bytes_out,
+                   buckets_json = excluded.buckets_json,
+                   gateway_buckets_json = excluded.gateway_buckets_json,
+                   backend_ms_sum = excluded.backend_ms_sum,
+                   backend_count = excluded.backend_count`,
+  );
+
+  const write = db.transaction((rows: BufferedSeries[]) => {
+    for (const row of rows) {
+      upsert.run(
+        row.environment,
+        row.instanceId,
+        row.runId,
+        row.windowStart,
+        row.resourceId,
+        row.subscriptionId,
+        row.outcome,
+        row.status,
+        row.count,
+        row.durationMsSum,
+        row.durationMsMax,
+        row.bytesIn,
+        row.bytesOut,
+        JSON.stringify(row.buckets),
+        JSON.stringify(row.gatewayBuckets),
+        row.backendMsSum,
+        row.backendCount,
+      );
+    }
+  });
+  write(pending);
 }

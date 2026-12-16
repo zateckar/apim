@@ -208,6 +208,25 @@ describe("what a caller can see", () => {
     expect((await cp.call("GET", `/api/catalog/${api.resourceId}`, { cookie: api.pavel })).status).toBe(200);
   });
 
+  test("a public listing hides private and unpublished siblings from readers", async () => {
+    const api = await publishApi(cp, { backendUrl: backend.url, name: "family" });
+    for (const version of ["v2", "v3"]) {
+      cp.app.db.run(`INSERT INTO resource(id,kind,name,application_id,api_version,created_at,updated_at,visibility)
+        SELECT ?, kind, name, application_id, ?, created_at, updated_at, ? FROM resource WHERE id=?`,
+        [version, version, version === "v2" ? "unlisted" : "listed", api.resourceId]);
+    }
+    cp.app.db.exec(`INSERT INTO revision(id,resource_id,rev,model,original,original_format,version_digest,created_by,created_at)
+      VALUES('v2rev','v2',1,'{}','{}','json','hash','u','then');
+      INSERT INTO release(id,resource_id,revision_id,environment,state,version_digest,released_by,released_at)
+      VALUES('v2live','v2','v2rev','dev','converged','hash','u','then')`);
+    const versions = async (cookie: string) => {
+      const result = await cp.call("GET", "/api/catalog/" + api.resourceId, { cookie });
+      return (await result.json()).versions.map((v: { api_version: string }) => v.api_version);
+    };
+    expect(await versions(api.clara)).toEqual(["v1"]);
+    expect(await versions(api.pavel)).toEqual(["v1", "v2", "v3"]);
+  });
+
   test("a card carries what a consumer decides from", async () => {
     const api = await publishApi(cp, {
       backendUrl: backend.url,
@@ -383,13 +402,11 @@ describe("search, facets and sort", () => {
     void orders;
   });
 
-  test("truncation is reported from the rows ranked, not the rows returned", async () => {
+  test("hidden candidates do not crowd visible APIs out of the ranking", async () => {
     const { pets } = await estate();
     expect((await catalog(pets.pavel, "?sort=name")).truncated).toBe(false);
 
-    // 2000 resources — `RANK_CEILING` exactly — owned by an application nobody is in and released
-    // nowhere, so every one of them is fetched as a candidate and then filtered out again. They
-    // sort before the real estate, so they fill the window and push it out entirely.
+    // Fill the old ranking window with hidden resources.
     const now = new Date().toISOString();
     const fill = cp.app.db.transaction(() => {
       cp.app.db.run("INSERT INTO application (id, name) VALUES ('application_nobody', 'nobody')");
@@ -404,11 +421,8 @@ describe("search, facets and sort", () => {
     fill();
 
     const crowded = await catalog(pets.pavel, "?sort=name");
-    // The regression: the flag used to be read off the surviving count, so a search that ranked
-    // its full 2000 and could show none of them reported nothing wrong.
-    expect(crowded.items).toEqual([]);
-    expect(crowded.total).toBe(0);
-    expect(crowded.truncated).toBe(true);
+    expect(crowded.total).toBeGreaterThan(0);
+    expect(crowded.truncated).toBe(false);
   });
 
   test("paging is a cursor, and the total is the whole result set", async () => {
@@ -626,4 +640,33 @@ describe("the listing page", () => {
         .status,
     ).toBe(404);
   });
+});
+
+test("a failed projection rolls back metadata, audit and the resource ETag", async () => {
+  const api = await publishApi(cp, { backendUrl: backend.url, name: "original" });
+  const db = cp.app.db;
+  const read = () => cp.call("GET", "/api/resources/" + api.resourceId, {cookie: api.pavel});
+  const etag = (await read()).headers.get("etag")!;
+  const update = () => cp.call("PATCH", "/api/resources/" + api.resourceId, {
+    cookie: api.pavel, headers: { "if-match": etag }, body: {name: "replacement"},
+  });
+  const state = () => [
+    db.query("SELECT name,updated_at FROM resource WHERE id=?").get(api.resourceId),
+    db.query("SELECT name FROM resource_fts WHERE resource_id=?").get(api.resourceId),
+    db.query("SELECT count(*) n FROM audit WHERE action='resource.update'").get(),
+  ];
+  const before = state();
+  db.exec(`CREATE TRIGGER reject_index BEFORE INSERT ON resource_search_key
+    BEGIN SELECT RAISE(ABORT,'search failure'); END`);
+  expect((await update()).status).toBe(500);
+  expect(state()).toEqual(before);
+  expect((await read()).headers.get("etag")).toBe(etag);
+  const create = () => cp.call("POST", "/api/resources", { cookie: api.pavel,
+    body: {kind:"rest",name:"try-again",apiVersion:"v1",applicationId:"application_platform"} });
+  expect((await create()).status).toBe(500);
+  expect(db.query("SELECT id FROM resource WHERE name='try-again'").get()).toBeNull();
+  db.exec("DROP TRIGGER reject_index");
+  expect((await update()).status).toBe(200);
+  expect((await create()).status).toBe(201);
+  expect(names(await catalog(api.pavel, "?q=replacement"))).toContain("replacement");
 });

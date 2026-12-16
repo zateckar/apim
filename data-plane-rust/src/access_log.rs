@@ -1,3 +1,4 @@
+use crate::wire::MAX_LOGGED_BODY_BYTES;
 use serde_json::Value;
 use std::{
     fs::{self, File, OpenOptions},
@@ -10,7 +11,6 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-const MAX_LOGGED_BODY_BYTES: usize = 8192;
 const LOG_QUEUE: usize = 4096;
 const FILE_BUFFER: usize = 64 << 10;
 const FULL_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);

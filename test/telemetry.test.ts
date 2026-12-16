@@ -124,7 +124,9 @@ describe("the report and the flush", () => {
       rawBody: JSON.stringify({ wireVersion: CONFIG_VERSION, instance: { runId: "r" },
         telemetry: report(5), quota: { seq, deltas } }),
     });
-    for (const invalid of [[0, [delta]], [1, [delta, null]], [1, [{ ...delta, count: 0.5 }]]] as const) {
+    for (const invalid of [[0, [delta]], [1, [delta, null]], [1, [{ ...delta, count: 0.5 }]],
+      [1, [{ ...delta, windowStart: "2026-01-01T00:00:01.000Z" }]],
+      [1, [{ ...delta, windowStart: "2026-01-01T01:00:00+01:00" }]]] as const) {
       expect((await send(invalid[0], [...invalid[1]])).response.status).toBe(400);
       expect(cp.app.telemetry.pending).toBe(0);
       expect(cp.app.quota.stats().pending).toBe(0);

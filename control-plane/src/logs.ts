@@ -1,3 +1,5 @@
+import { readSource, type StoredText } from "./revision-source.ts";
+import { OUTCOMES } from "../../shared/telemetry.ts";
 import type { HistogramBucket, LogEntry } from "../../shared/logs.ts";
 import type { ApiModel } from "../../shared/types.ts";
 import { can, type User } from "./auth.ts";
@@ -114,6 +116,10 @@ export const ELK_FIELDS = {
   clientIp: "clientIp",
   requestId: "requestId",
   error: "error",
+  outcome: "outcome",
+  apiVersion: "apiVersion",
+  revision: "rev",
+  backendStatus: "backendStatus",
 } as const;
 
 export type ElkFields = { readonly [K in keyof typeof ELK_FIELDS]: string };
@@ -428,6 +434,10 @@ function fromElkHit(hit: any, F: ElkFields, prefix: string): LogEntry {
     clientIp: str(F.clientIp),
     requestId: str(F.requestId) ?? "",
     error: str(F.error),
+    outcome: OUTCOMES.find(value => value === str(F.outcome)) ?? null,
+    apiVersion: str(F.apiVersion),
+    revision: num(F.revision),
+    backendStatus: num(F.backendStatus),
   };
 }
 
@@ -528,7 +538,7 @@ export class MockLogSearch implements LogSearchProvider {
 
   private buildContext(resourceId: string, environment: string): MockContext | null {
     const row = this.app.db
-      .query<{ name: string; kind: string; application_id: string; model: string }, [string, string]>(
+      .query<{ name: string; kind: string; application_id: string; model: StoredText }, [string, string]>(
         `SELECT r.name, r.kind, r.application_id, rev.model
            FROM release rel
            JOIN resource r   ON r.id   = rel.resource_id
@@ -546,7 +556,7 @@ export class MockLogSearch implements LogSearchProvider {
 
     let operations: Array<{ operationId: string; method: string; path: string }> = [];
     try {
-      const model = JSON.parse(row.model) as ApiModel;
+      const model = JSON.parse(readSource(row.model)) as ApiModel;
       operations = (model.operations ?? []).map((op) => ({
         operationId: op.operationId,
         method: (op.method ?? "POST").toUpperCase(),
@@ -622,6 +632,10 @@ export class MockLogSearch implements LogSearchProvider {
         consumerApplicationId: consumer.application_id,
         clientIp: `10.${Math.floor(rng() * 254)}.${Math.floor(rng() * 254)}.${1 + Math.floor(rng() * 250)}`,
         requestId: `req-${hash(`${context.resourceId}${minute}${i}`).toString(16).padStart(8, "0")}`,
+        outcome: status === 429 ? "rate-limited" : status === 401 ? "bad-key" : status === 500 ? "upstream-error" : null,
+        apiVersion: null,
+        revision: null,
+        backendStatus: null,
         error:
           status === 429
             ? "rate limit exceeded"

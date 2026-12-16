@@ -1,3 +1,4 @@
+import { readSource, type StoredText } from "../revision-source.ts";
 import type { ConfigOperation } from "../../../shared/config-doc.ts";
 import { writeAudit } from "../audit.ts";
 import { newId, nowIso } from "../db.ts";
@@ -215,7 +216,7 @@ export function registerPlaygroundRoutes(router: Router): void {
 /** The operation ids the environment's config currently serves for this resource. */
 function servedOperations(ctx: Ctx, resourceId: string, environment: string): string[] {
   const row = ctx.app.db
-    .query<{ index_json: string | null }, [string, string]>(
+    .query<{ index_json: StoredText | null }, [string, string]>(
       `SELECT rev.index_json
          FROM release rel JOIN revision rev ON rev.id = rel.revision_id
         WHERE rel.resource_id = ? AND rel.environment = ? AND rel.state = 'converged'`,
@@ -223,7 +224,7 @@ function servedOperations(ctx: Ctx, resourceId: string, environment: string): st
     .get(resourceId, environment);
   if (!row?.index_json) return [];
   try {
-    return (JSON.parse(row.index_json) as ConfigOperation[]).map((operation) => operation.id);
+    return (JSON.parse(readSource(row.index_json)) as ConfigOperation[]).map((operation) => operation.id);
   } catch {
     return [];
   }

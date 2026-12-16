@@ -412,6 +412,31 @@ describe("the playground", () => {
     return { pavel, id, certificateId, read: grant.items[0].id as string, write: grant.items[1].id as string, run };
   }
 
+  test("a failed record insert consumes neither a partition turn nor an offset", async () => {
+    const w = await world();
+    cp.app.db.exec("CREATE TEMP TRIGGER fail_write BEFORE INSERT ON kafka_message BEGIN SELECT RAISE(ABORT,'disk error'); END");
+    const write = () => w.run({ accessId: w.write, action: "produce", value: "x" });
+    expect((await write()).status).toBe(500);
+    cp.app.db.exec("DROP TRIGGER fail_write");
+    expect((await (await write()).json()).record).toMatchObject({ partition: 0, offset: 0 });
+  });
+
+  test("eviction preserves rotation and offsets even when a partition empties", async () => {
+    const w = await world();
+    const write = async (partition?: number) => {
+      const response = await w.run({ accessId: w.write, action: "produce", value: "x", partition });
+      expect(response.status).toBe(200);
+      return (await response.json()).record;
+    };
+    expect(await write(2)).toMatchObject({ partition: 2, offset: 0 });
+    for (let i = 0; i < 100; i++) await write(1);
+    expect(cp.app.db.query("SELECT COUNT(*) AS n FROM kafka_message WHERE topic_id=?").get(w.id)).toEqual({ n: 100 });
+    expect(await write(2)).toMatchObject({ partition: 2, offset: 1 });
+    expect(await write()).toMatchObject({ partition: 0, offset: 0 });
+    expect(await write()).toMatchObject({ partition: 1, offset: 100 });
+    expect(await write()).toMatchObject({ partition: 2, offset: 2 });
+  });
+
   test("writes under a WRITE grant and reads under a READ grant, never the other way round", async () => {
     const w = await world();
     const wrong = await w.run({ accessId: w.read, action: "produce", value: "x" });

@@ -1,5 +1,10 @@
 {
   "wireVersion": 8,
+  "acceptsQuotaGzip": true,
+  "acceptsQuotaPatch": true,
+  "acceptsChunks": true,
+  "acceptsOrderReuse": true,
+  "acceptsPollVersion": 9,
   "instance": {
     "name": "data-plane",
     "runId": "fixture-run",

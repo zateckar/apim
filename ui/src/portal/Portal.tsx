@@ -1,3 +1,4 @@
+import { readLocal, savePreference } from "../lib/storage";
 import { Fragment, useEffect, useRef, useState } from "react";
 import type { Session } from "../App";
 import { api, signOut } from "../api";
@@ -7,6 +8,8 @@ import {
   Notice,
   PageActionsProvider,
   ApplicationNameProvider,
+  RosterAccessProvider,
+  replaceAddress,
   PageTitleProvider,
   Segmented,
   envLabel,
@@ -16,7 +19,7 @@ import {
   useTicker,
   whenLeaving,
 } from "../components";
-import { addressOf, matchRoute, navigation, onKafkaStages, parentOf, publishAddress, switchApplication, type RouteDef } from "../lib/routes";
+import { addressEnvironment, addressOf, canOpenApplication, matchRoute, navigation, onKafkaStages, parentOf, publishAddress, switchApplication, type RouteDef } from "../lib/routes";
 import { screenFor } from "../screens";
 import * as I from "./icons";
 import { NotificationsBell } from "./notifications";
@@ -53,14 +56,40 @@ export function Portal({ session: s, path }: { session: Session; path: string })
   // An address may name an application the reader is not in. The picker's selection stands in then,
   // rather than the screen rendering somebody else's estate — the control plane would refuse it
   // anyway, and a 403 is a worse answer than the application you were already looking at.
-  const authorized = named !== null && (s.user.isAdmin || s.user.applications.includes(named));
+  const authorized = named !== null && canOpenApplication(s, named);
   const applicationId = authorized ? named : s.application;
-  const effective: Session = { ...s, application: applicationId };
+  // Resolve before any panel asks for data. A manual switch also updates a stage-specific bookmark.
+  const requested = addressEnvironment(path, route, s.meta.chain, s.meta.kafkaChain);
+  const effective: Session = {
+    ...s,
+    application: applicationId,
+    environment: requested ?? s.environment,
+    setEnvironment(next) {
+      if (requested && requested !== next) {
+        const url = new URL(location.href);
+        url.searchParams.set("environment", next);
+        replaceAddress(url.pathname + url.search + url.hash);
+      }
+      s.setEnvironment(next);
+    },
+  };
+  useEffect(() => {
+    if (requested && requested !== s.environment) s.setEnvironment(requested);
+  }, [requested]);
+
+  // pushState does not perform native fragment scrolling. The guide is mounted by this point.
+  useEffect(() => {
+    const target = document.getElementById(location.hash.slice(1));
+    if (target) {
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "center" });
+    }
+  }, [path]);
 
   useEffect(() => {
     if (authorized && named !== s.application) {
       s.setApplication(named!);
-      localStorage.setItem("portal-application", named!);
+      savePreference("portal-application", named!);
     }
   }, [named]);
 
@@ -112,10 +141,10 @@ export function Portal({ session: s, path }: { session: Session; path: string })
   const reachable = reach.data?.environments ?? null;
   // Where a detail screen's own controls go (see `PageActions`).
   const [actionsSlot, setActionsSlot] = useState<HTMLElement | null>(null);
-  const [theme, setTheme] = useState(() => localStorage.getItem("portal-theme") ?? "light");
+  const [theme, setTheme] = useState(() => readLocal("portal-theme") ?? "light");
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
-    localStorage.setItem("portal-theme", theme);
+    savePreference("portal-theme", theme);
   }, [theme]);
   const [navOpen, setNavOpen] = useState(false);
   const [changes, setChanges] = useState(false);
@@ -126,30 +155,40 @@ export function Portal({ session: s, path }: { session: Session; path: string })
   const title = objectTitle ?? route.title;
   const parent = parentOf(match, applicationId);
   // A topic tab is a navigation within the same object. Preserve the focused tab and its data.
-  const screenKey = topicName ? `topic:${topicName}` : path;
+  const screenKey = topicName ? `topic:${topicName}` : path.split("#")[0];
   useEffect(() => {
     document.title = `${title} · Integration Portal`;
   }, [title]);
   useEffect(() => setNavOpen(false), [path]);
   useEffect(() => {
     if (!navOpen) return;
+    // Rotating a phone can turn the drawer into a permanent sidebar without navigating.
+    const mobile = window.matchMedia("(max-width: 700px)");
+    if (!mobile.matches) { setNavOpen(false); return; }
+    const onResize = () => { if (!mobile.matches) setNavOpen(false); };
+    mobile.addEventListener("change", onResize);
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     sidebar.current?.querySelector<HTMLElement>("button, a")?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") { setNavOpen(false); menuButton.current?.focus(); }
-      if (event.key !== "Tab") return;
+      if (!mobile.matches || event.key !== "Tab") return;
       const controls = Array.from(sidebar.current?.querySelectorAll<HTMLElement>("a[href], button:not(:disabled), input") ?? []);
       const first = controls[0], last = controls.at(-1);
       if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
       else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
     };
     document.addEventListener("keydown", onKey);
-    return () => { document.body.style.overflow = previousOverflow; document.removeEventListener("keydown", onKey); };
+    return () => {
+      mobile.removeEventListener("change", onResize);
+      document.body.style.overflow = previousOverflow;
+      document.removeEventListener("keydown", onKey);
+    };
   }, [navOpen]);
 
-  const items = operations.data?.items ?? [];
-  const active = items.filter((o) => !["complete", "superseded"].includes(o.state));
+  const items = operations.data?.items ?? null;
+  const active = items?.filter((o) => !["complete", "superseded"].includes(o.state)) ?? [];
+  const activityLabel = active.length === 1 ? "1 change rolling out" : `${active.length} changes rolling out`;
   useEffect(() => setConverging(active.length > 0), [active.length]);
   const signout = useAction();
 
@@ -196,7 +235,7 @@ export function Portal({ session: s, path }: { session: Session; path: string })
           onChange={(next) =>
             whenLeaving(() => {
               s.setApplication(next);
-              localStorage.setItem("portal-application", next);
+              savePreference("portal-application", next);
               go(switchApplication(route, path, next));
             })
           }
@@ -257,15 +296,14 @@ export function Portal({ session: s, path }: { session: Session; path: string })
               that says where this screen hangs. */}
           <span className="topbar-spacer" />
           <div className="native-actions">
-            {/* The one place "simulated" is said for every screen (ui-review D5): the bell, Mail and
-                Approvals each said it again. A link, so a keyboard reaches the explanation its
-                tooltip held — the definition on How this works, from the glossary. */}
+            {/* Keep the glossary link available even when only the short label fits. */}
             <Link
               className="chip neutral"
               to="/how#term-simulated"
               ariaLabel={`External systems simulated. ${define("simulated")!.definition}`}
             >
-              External systems simulated
+              <span className="topbar-full">External systems simulated</span>
+              <span className="topbar-compact">Simulated</span>
             </Link>
             {/* The version is a button because it answers a question: what changed since the last
                 time I was here. A chip that only states a number leaves that question unanswered
@@ -290,8 +328,9 @@ export function Portal({ session: s, path }: { session: Session; path: string })
                 A link, because it goes somewhere; and absent at zero, because a permanent "0"
                 beside the bell read as a second, broken notification count. */}
             {active.length > 0 && (
-              <Link to={`/${applicationId}/activity`} className="btn ghost sm has-activity">
-                <I.Activity /> {active.length === 1 ? "1 change rolling out" : `${active.length} changes rolling out`}
+              <Link to={`/${applicationId}/activity`} className="btn ghost sm has-activity" ariaLabel={activityLabel}>
+                <I.Activity /> <span className="topbar-full">{activityLabel}</span>
+                <span className="topbar-compact">{active.length}</span>
               </Link>
             )}
             <NotificationsBell key={applicationId} applicationId={applicationId} tick={tick} />
@@ -320,8 +359,8 @@ export function Portal({ session: s, path }: { session: Session; path: string })
               {route.environmentScoped && (
                 <Segmented
                   label="Environment"
-                  value={s.environment}
-                  onChange={(next) => whenLeaving(() => s.setEnvironment(next))}
+                  value={effective.environment}
+                  onChange={(next) => whenLeaving(() => effective.setEnvironment(next))}
                   // A topic's stages are Kafka's — TEST and PROD — so its page and the proxy screen
                   // offer those and not a DEV that could never hold anything (kafka-workspace,
                   // "Kafka has its own stages"; kafka-rest-proxy, "Kafka's stages bound the proxy").
@@ -334,7 +373,7 @@ export function Portal({ session: s, path }: { session: Session; path: string })
                     // operable, so arriving at one the API is not in is never a dead control.
                     const absent =
                       reachable !== null &&
-                      environment !== s.environment &&
+                      environment !== effective.environment &&
                       !reachable.includes(environment);
                     return {
                       value: environment,
@@ -372,13 +411,19 @@ export function Portal({ session: s, path }: { session: Session; path: string })
           {reach.error && (
             <p className="hint">Every stage is offered: which ones this is in could not be read — {reach.error}</p>
           )}
-          <Notice kind="error">{operations.error}</Notice>
+          {operations.error && (
+            <Notice kind="error">
+              Activity unavailable. {operations.error}{" "}
+              <button className="btn sm" disabled={operations.loading} onClick={operations.reload}>Retry activity</button>
+            </Notice>
+          )}
           {/* Screens written before this shell bring no table styling of their own; `.native-legacy`
               lends them the estate's. Which ones need it is declared in the route table. */}
           <PageTitleProvider value={setObjectTitle}>
             <PageActionsProvider value={actionsSlot}>
             <ApplicationNameProvider value={s.applicationName}>
-            <Fragment key={`${screenKey}:${applicationId}:${route.environmentScoped ? s.environment : ""}`}>
+            <RosterAccessProvider value={(id) => canOpenApplication(s, id)}>
+            <Fragment key={`${screenKey}:${applicationId}:${route.environmentScoped ? effective.environment : ""}`}>
             {route.plainChrome ? (
               <div className="native-legacy">
                 {screenFor({ match, session: effective, operations: items, operationsLoading: operations.loading && !operations.data, tick })}
@@ -387,6 +432,7 @@ export function Portal({ session: s, path }: { session: Session; path: string })
               screenFor({ match, session: effective, operations: items, operationsLoading: operations.loading && !operations.data, tick })
             )}
             </Fragment>
+            </RosterAccessProvider>
             </ApplicationNameProvider>
             </PageActionsProvider>
           </PageTitleProvider>

@@ -20,6 +20,8 @@ and `data-plane-gateway` for what each bound does when it is reached.
 
 ### Requirement: Apply the shared body-buffer budget on each instance
 
+The platform SHALL apply the shared body-buffer budget on each instance.
+
 #### Scenario: A gateway spends its body-buffer budget
 
 - GIVEN the centrally resolved `blockingBufferBudgetBytes` setting
@@ -28,6 +30,8 @@ and `data-plane-gateway` for what each bound does when it is reached.
 - AND the listener's upload ceiling SHALL allow every supported live `maxBodyBytes` setting
 
 ### Requirement: Preview the value that clearing an override would restore
+
+The platform SHALL preview the value that clearing an override would restore.
 
 #### Scenario: Inheritance is offered
 
@@ -446,6 +450,8 @@ The portal SHALL offer an administrator one place to read and change every setti
   this capability exists to end
 
 ### Requirement: Validate explicit overrides before saving
+
+The platform SHALL validate explicit overrides before saving.
 
 #### Scenario: A draft is edited
 

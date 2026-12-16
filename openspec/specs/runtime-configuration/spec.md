@@ -339,10 +339,42 @@ SHALL generate a key only for an empty installation.
 - AND a key that opens none of them SHALL be refused, because a verifier written under it would accept
   the wrong key from then on
 
+### Requirement: Fence local database writers
+
+Control-plane servers using the same local database SHALL acquire an exclusive SQLite transaction on a dedicated adjacent writer file before opening the application database, starting workers or listening.
+
+#### Scenario: Another local writer is active
+
+- WHEN a second server starts
+- THEN normal startup SHALL fail on contention and `CONTROL_PLANE_STANDBY=1` SHALL wait without starting the application
+- AND a standby SHALL require an existing database and key and SHALL refuse any lock error other than contention
+- AND after the primary exits or crashes the standby SHALL acquire the lock before starting normally
+- AND neither elapsed time nor a failed health check SHALL allow takeover while a writer holds the lock
+- AND the mode SHALL require one host and one private local volume with working SQLite file locks. Separate backup volumes and other hosts require external fencing
+
 ### Requirement: A backup is taken consistently and checked against its key
 
 The backup of a running database SHALL be a consistent copy, and SHALL be verified under the key that
 goes with it before it is reported as a backup.
+
+#### Scenario: Recovery rehearsal
+
+- WHEN a backup is taken or a standalone drill runs
+- THEN the source SHALL remain unmodified and the supplied key SHALL never be generated
+- AND the script SHALL restore to a disposable database, run migrations, check SQLite integrity and foreign keys, verify every encrypted value and exercise a rolled-back write
+- AND it SHALL report duration and counts without exposing plaintext
+- AND publication SHALL refuse an existing destination and occur only after a successful rehearsal
+
+#### Scenario: An operator enables periodic recovery drills
+
+- GIVEN a configured `BACKUP_DIR` and `BACKUP_INTERVAL_SEC` (default 3600, range 60 to 86400)
+- WHEN the service starts and after each interval
+- THEN a separate process SHALL create a uniquely named verified snapshot without overlapping the preceding job
+- AND when `BACKUP_REPLICA_DIR` is set the job SHALL copy the verified snapshot there and drill that copy before reporting replication
+- AND the health report SHALL distinguish a configured replica destination from successful replication of the reported recovery point
+- AND a failed job SHALL preserve previous backups, report failure and retry on the next interval
+- AND the administrator view SHALL report the last successful recovery point, age and drill duration separately from full service recovery time
+- AND the job SHALL never copy the KEK, start a standby or dispatch restored work
 
 #### Scenario: A backup while the portal is serving
 
@@ -433,3 +465,37 @@ of it is — and hold no copy of the control plane's configuration.
 - WHEN `/readyz` is called
 - THEN it SHALL answer `503`
 - AND `/healthz` SHALL still answer `200` with the health body
+
+### Requirement: Isolate metric storage and fence recovery
+
+Telemetry failure SHALL leave configuration available, retention SHALL preserve verified recovery points and recovery inspection SHALL start no live workers.
+
+#### Scenario: Isolate metric storage and fence recovery
+
+- WHEN a deployment separates rollups, rotates snapshots or rehearses recovery
+- THEN telemetry failure SHALL leave configuration available, retention SHALL preserve verified recovery points and recovery inspection SHALL start no live workers
+
+#### Scenario: Upgrading an existing core database
+
+- WHEN the server opens the rollup database
+- THEN legacy absolute rows SHALL be copied in transactions of at most 1,000 before deleting those rows from core
+- AND repeats SHALL preserve a newer destination sample
+- AND an unavailable destination SHALL prevent telemetry acknowledgements without preventing configuration polls
+- AND background writes SHALL use a separate worker with one in-flight batch and a pending ceiling of 100,000 series
+
+#### Scenario: Protect recovery points and audit evidence
+
+- WHEN a scheduled backup and any requested replica have passed their restore drills
+- THEN each destination SHALL retain the configured number of present, recognized generations and SHALL exclude manual and replaced files from deletion
+- AND recovery-only mode SHALL require only the snapshot and key, inspect a disposable copy and exit before loading authentication settings, acquiring the writer, accepting traffic or dispatching jobs
+- AND independent audit export SHALL verify the complete file by rereading it and SHALL NOT overwrite a destination or remove core evidence
+
+### Requirement: Verify compact revision storage during recovery
+
+Recovery SHALL verify revision readability on the isolated migrated copy before publishing a backup or replica.
+
+#### Scenario: A database passes page checks with an unreadable revision
+
+- WHEN a retained revision cannot be decoded, its normalized model or operation index has invalid JSON structure, or the original length disagrees with its recorded byte count
+- THEN the drill SHALL fail without publishing the damaged copy or logging the payload
+- AND successful rehearsal SHALL report the count of checked unpruned revisions, allowing legacy rows without a byte count and pending compilation without an index

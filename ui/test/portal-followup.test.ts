@@ -38,7 +38,8 @@ describe("portal review follow-up", () => {
     expect(source("portal/apis.tsx")).toMatch(/kafkaTopic && !s\.meta\.kafkaChain\.includes\(s\.environment\)/);
   });
   test("a proxy's page uses the topic title from the list", () => {
-    expect(source("portal/apis.tsx")).toContain("topicApiTitle(d.resource.kafkaTopic)");
+    expect(source("portal/apis.tsx")).toContain("usePageTitle(proxy ? d.resource.kafkaTopic");
+    expect(source("portal/processes.tsx")).toContain("{row.topic}");
   });
   test("the save bar waits for edits", () => {
     expect(source("portal/apis.tsx")).toMatch(/saveTab && d\.resource\.canEdit && dirty\.length > 0/);
@@ -161,7 +162,7 @@ test("ownership counts name the Kafka records included in the server total", () 
 });
 
 test("no-gateway help sends administrators and members to screens they can use", () => {
-  expect(source("portal/apis.tsx")).toContain('admin ? <Link to="/gateways">');
+  expect(source("portal/gateway-picker.tsx")).toContain('admin ? <Link to="/gateways">');
 });
 
 test("an integration without exchange records explains the omission", () => {

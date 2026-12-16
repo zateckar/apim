@@ -67,8 +67,9 @@ export function runKeyExpiry(app: App, now = Date.now()): KeyExpiryResult {
   };
   // Only `active` subscriptions. A revoked or rejected one has no working key to retire, and
   // marking it would put an expiry date on a row whose keys stopped mattering for another reason.
+  const cutoff = new Date(now - Math.min(warnDays,expireDays) * DAY_MS).toISOString();
   const rows = app.db
-    .query<AgingRow, []>(
+    .query<AgingRow, [string,string]>(
       `SELECT s.id, s.application_id, s.environment, s.created_at,
               s.primary_key_at, s.secondary_key_at, s.secondary_key_enc,
               s.primary_key_expired_at, s.secondary_key_expired_at,
@@ -76,9 +77,14 @@ export function runKeyExpiry(app: App, now = Date.now()): KeyExpiryResult {
          FROM subscription s
          JOIN application a ON a.id = s.application_id
          JOIN product p     ON p.id = s.product_id
-        WHERE s.state = 'active' AND s.application_id <> 'platform'`,
+        WHERE s.id IN (
+          SELECT id FROM subscription WHERE state='active' AND application_id<>'platform'
+            AND primary_key_expired_at IS NULL AND coalesce(primary_key_at,created_at)<=?
+          UNION SELECT id FROM subscription WHERE state='active' AND application_id<>'platform'
+            AND secondary_key_expired_at IS NULL AND secondary_key_enc IS NOT NULL AND coalesce(secondary_key_at,created_at)<=?
+        )`,
     )
-    .all();
+    .all(cutoff,cutoff);
 
   // The platform's own keys are rotated rather than retired; see `rotatePlatformKeys`.
   rotatePlatformKeys(app, warnDays, now);
@@ -110,25 +116,35 @@ export function runKeyExpiry(app: App, now = Date.now()): KeyExpiryResult {
         continue;
       }
       const column = slot.which === "primary" ? "primary_key_expired_at" : "secondary_key_expired_at";
-      app.db.run(`UPDATE subscription SET ${column} = ? WHERE id = ?`, [stamp, row.id]);
-      expired++;
-      writeAudit(app.db, {
-        actor: "key-expiry",
-        action: "subscription.key-expired",
-        subject: `subscription:${row.id}`,
-        outcome: "ok",
-        detail: {
-          which: slot.which,
-          ageDays: Math.floor(slot.age),
-          expireDays,
-          environment: row.environment,
-        },
+      const minted = slot.which === "primary" ? row.primary_key_at : row.secondary_key_at;
+      const expire = app.db.transaction(() => {
+        const updated = app.db.run(
+          `UPDATE subscription SET ${column} = ?
+            WHERE id = ? AND state = 'active' AND ${column} IS NULL
+              AND ${slot.which}_key_at IS ? AND ${slot.which}_key_enc IS NOT NULL`,
+          [stamp, row.id, minted],
+        );
+        if (!updated.changes) return 0;
+        writeAudit(app.db, {
+          actor: "key-expiry",
+          action: "subscription.key-expired",
+          subject: `subscription:${row.id}`,
+          outcome: "ok",
+          detail: {
+            which: slot.which,
+            ageDays: Math.floor(slot.age),
+            expireDays,
+            environment: row.environment,
+          },
+        });
+        // The consumer owns the key, so the consumer is told. They are the only ones who can rotate
+        // it, and by the time this fires their callers are already being refused.
+        emitIntegration(app, row.application_id, "email", "subscription.key-expired", `${row.id}:${slot.which}:${minted ?? row.created_at}`, {
+          subject: `${slot.which} key for ${row.product_name} in ${row.environment.toUpperCase()} has expired`,
+        });
+        return 1;
       });
-      // The consumer owns the key, so the consumer is told. They are the only ones who can rotate
-      // it, and by the time this fires their callers are already being refused.
-      emitIntegration(app, row.application_id, "email", "subscription.key-expired", row.id, {
-        subject: `${slot.which} key for ${row.product_name} in ${row.environment.toUpperCase()} has expired`,
-      });
+      expired += expire();
     }
   }
 

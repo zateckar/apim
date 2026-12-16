@@ -385,7 +385,7 @@ function CallTargetBlock({
       <h4>
         <Link to={`/catalog/${member.id}`}>{listing?.title ?? member.name}</Link>
         {listing && <span className="mono muted">{listing.apiVersion}</span>}
-        {listing && <KindBadge kind={listing.kind as Kind} />}
+        {listing && <KindBadge kind={listing.kind as Kind} kafkaTopic={listing.kafkaTopic} />}
         {listing && <StatusChip chip={endpointChip(Boolean(endpoint?.live))} />}
       </h4>
       {target.failed ? (

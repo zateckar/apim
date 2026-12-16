@@ -1,6 +1,7 @@
 import { Children, cloneElement, createContext, Fragment, isValidElement, type ReactElement, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ApiError } from "./api";
+import { command } from "./portal/client";
+import { api, ApiError } from "./api";
 import { bySeverity, labelFor, severityTone, SEVERITY_LABEL, type AttentionRow } from "./lib/attention";
 import { define } from "./lib/glossary";
 import type { Permission } from "./lib/capabilities";
@@ -124,12 +125,12 @@ export function LeaveDialog() {
 }
 
 export function usePath(): string {
-  const [path, setPath] = useState(window.location.pathname + window.location.search);
+  const [path, setPath] = useState(window.location.pathname + window.location.search + window.location.hash);
   // Where the reader was before the browser moved, so a back button can be put back.
-  const shown = useRef(window.location.pathname + window.location.search);
+  const shown = useRef(window.location.pathname + window.location.search + window.location.hash);
   useEffect(() => {
     const onPop = () => {
-      const to = window.location.pathname + window.location.search;
+      const to = window.location.pathname + window.location.search + window.location.hash;
       if (guards.size === 0) {
         shown.current = to;
         return setPath(to);
@@ -275,9 +276,11 @@ export function Panel({
   actions,
   className,
   flush,
+  headingRef,
   children,
 }: {
   title?: string;
+  headingRef?: React.Ref<HTMLHeadingElement>;
   /** One line under the title saying what the section is for. */
   hint?: string;
   /** The controls that belong to this section, drawn at the far end of its head. */
@@ -292,7 +295,7 @@ export function Panel({
     <section className={className ? `card ${className}` : "card"}>
       {(title || actions) && (
         <div className="card-head">
-          {title && <h3>{title}</h3>}
+          {title && <h3 ref={headingRef} tabIndex={headingRef ? -1 : undefined}>{title}</h3>}
           {actions}
         </div>
       )}
@@ -318,9 +321,11 @@ export function Panel({
 export function Field({
   label,
   hint,
+  error,
   children,
 }: {
   label: string;
+  error?: string | null;
   /** One line under the control, for the thing the label has no room to say. */
   hint?: string;
   children: ReactNode;
@@ -334,9 +339,11 @@ export function Field({
         const control = child as ReactElement<Record<string, unknown>>;
         return cloneElement(control, {
           "aria-labelledby": control.props["aria-labelledby"] ?? (control.props["aria-label"] ? undefined : `${id}-label`),
-          "aria-describedby": [control.props["aria-describedby"], hint ? `${id}-hint` : null].filter(Boolean).join(" ") || undefined,
+          "aria-invalid": error ? true : control.props["aria-invalid"],
+          "aria-describedby": [control.props["aria-describedby"], error ? `${id}-error` : null, hint ? `${id}-hint` : null].filter(Boolean).join(" ") || undefined,
         });
       })}
+      {error && <span id={`${id}-error`} className="field-error" role="alert">{error}</span>}
       {hint && <span id={`${id}-hint`} className="hint">{hint}</span>}
     </label>
   );
@@ -554,6 +561,15 @@ export function usePageTitle(title: string | null | undefined) {
     set(title ?? null);
     return () => set(null);
   }, [title, set]);
+}
+
+const RosterContext = createContext<(id: string) => boolean>(() => false);
+export const RosterAccessProvider = RosterContext.Provider;
+
+/** The directory is readable across applications. Each roster is restricted to members and admins. */
+export function RosterLink({ id, children }: { id: string; children: ReactNode }) {
+  const allowed = useContext(RosterContext);
+  return allowed(id) ? <Link to={`/applications/${encodeURIComponent(id)}`}>{children}</Link> : <>{children}</>;
 }
 
 /**
@@ -850,6 +866,7 @@ export function DangerZone({
   open?: boolean;
 }) {
   const [typed, setTyped] = useState("");
+  const confirmId = useId();
   return (
     <details className="danger-zone" open={open}>
       <summary className="muted small">{what}</summary>
@@ -859,9 +876,9 @@ export function DangerZone({
       <Notice kind="error">{error}</Notice>
       <div className="row">
         <div className="field">
-          <label htmlFor={`confirm-${name}`}>Name</label>
+          <label htmlFor={confirmId}>Name</label>
           <input
-            id={`confirm-${name}`}
+            id={confirmId}
             value={typed}
             placeholder={name}
             disabled={!permission.enabled}
@@ -1095,11 +1112,121 @@ export function OperationList({ items, linked = true }: { items: any[]; linked?:
               <span className="chip">{envLabel(operation.environment)}</span>
               <small>{formatDateTime(operation.createdAt)}</small>
               {operation.error && <small className="field-error">{operation.error}</small>}
+              {operation.id && <ChangeTimeline id={operation.id} updated={operation.updatedAt} />}
             </div>
             <StatusChip chip={operationChip(operation.state)} />
           </div>
         );
       })}
+    </div>
+  );
+}
+
+interface Timeline {
+  events: { at: string; source: string; id: string; label: string }[];
+  fleet: { name: string; expectedReplicas: number; behindReplicas: number; inSync: boolean; paused: boolean }[];
+}
+
+function ChangeTimeline({ id, updated }: { id: string; updated: string }) {
+  const [expanded, setExpanded] = useState(false);
+  return <details onToggle={e => setExpanded(e.currentTarget.open)}>
+    <summary>Change timeline</summary>
+    {expanded && <TimelineRows id={id} updated={updated} />}
+  </details>;
+}
+
+function TimelineRows({ id, updated }: { id: string; updated: string }) {
+  const result = useAsync(() => api.get<Timeline>(`/api/operations/${encodeURIComponent(id)}/timeline`), [id, updated], id);
+  return <>
+    <Notice kind="error">{result.error}</Notice>
+    {result.loading && <Skeleton rows={2} />}
+    {result.data && <>
+      <ol>{result.data.events.map(e => <li key={e.source + e.id + e.label}>
+        {formatDateTime(e.at)} &middot; {e.source === "email" ? <Link to="/mail">Mail</Link> :
+          e.source === "Audit" ? <Link to="/audit">Audit</Link> : e.source} &middot; {e.label}
+      </li>)}</ol>
+      {result.data.events.some(e => e.source === "Operation" && e.label === "complete") && <RestoreLimits id={id} />}
+      <strong>Gateway status now</strong>
+      {!result.data.fleet.length && <p>No gateway configured.</p>}
+      {result.data.fleet.map(g => <p key={g.name}>{g.name} &middot; {g.paused ? "Paused" : g.inSync ? "In sync" :
+        !g.expectedReplicas ? "No replicas" : `${g.behindReplicas} of ${g.expectedReplicas} behind`}</p>)}
+    </>}
+    <button className="btn sm" type="button" onClick={result.reload} disabled={result.loading}>Refresh timeline</button>
+  </>;
+}
+
+interface LimitsPlan {
+  etag: string;
+  digest: string;
+  environment: string;
+  changes: { unit: string; before: unknown; after: unknown }[];
+}
+
+function RestoreLimits({ id }: { id: string }) {
+  const path = `/api/operations/${encodeURIComponent(id)}/restore`;
+  const [plan, setPlan] = useState<LimitsPlan | null>(null);
+  const action = useAction();
+  return <section>
+    <button className="btn sm" type="button" disabled={action.busy} onClick={() => void action.run(async () => {
+      setPlan(null);
+      setPlan(await api.post<LimitsPlan>(path, { preview: true }));
+    })}>Preview operating limits</button>
+    <Notice kind="error">{action.error}</Notice>
+    <Notice kind="ok">{action.message}</Notice>
+    {plan && (!plan.changes.length ? <p>No compatible limit changes.</p> : <>
+      <p>Keep the current definition, backend, credentials and access rules. Change only these limits in {envLabel(plan.environment)}.</p>
+      <ul>{plan.changes.map(c => <li key={c.unit}>{c.unit} &middot; {JSON.stringify(c.before)} &rarr; {JSON.stringify(c.after)}</li>)}</ul>
+      <button className="btn" type="button" disabled={action.busy} onClick={() => void action.run(async () => {
+        await command(path, { digest: plan.digest }, plan.etag);
+        setPlan(null);
+      }, "Restore queued. Follow the new change in Activity.")}>Restore these limits</button>
+    </>)}
+  </section>;
+}
+
+export function WorkspaceTabs<T extends string>({ tabs, tab, tabId, label, tabLabel, setTab, dirty }: {
+  tabs: readonly T[];
+  tab: T;
+  tabId: string;
+  label: string;
+  tabLabel: (value: T) => string;
+  setTab: (value: T) => void;
+  dirty?: readonly T[];
+}) {
+  return (
+    <div className="workspace-tabs" role="tablist" aria-label={label}>
+      {tabs.map((t, index) => (
+        <button
+          className={tab === t ? "active" : ""}
+          type="button"
+          role="tab"
+          id={`${tabId}-${t}`}
+          aria-selected={tab === t}
+          aria-controls={`${tabId}-panel`}
+          tabIndex={tab === t ? 0 : -1}
+          key={t}
+          onClick={() => setTab(t)}
+          onKeyDown={(event) => {
+            const target = event.key === "ArrowRight" ? (index + 1) % tabs.length
+              : event.key === "ArrowLeft" ? (index + tabs.length - 1) % tabs.length
+              : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : null;
+            if (target === null) return;
+            event.preventDefault();
+            setTab(tabs[target]!);
+            (event.currentTarget.parentElement?.children[target] as HTMLElement)?.focus();
+          }}
+        >
+          {tabLabel(t)}
+          {/* Which tabs Save would write. One Save serves three tabs, and an edit on a tab you
+              are not looking at is otherwise invisible until it is deployed or lost. */}
+          {dirty?.includes(t) && (
+            <>
+              <span className="tab-dirty" aria-hidden="true"> ●</span>
+              <span className="sr-only"> (unsaved changes)</span>
+            </>
+          )}
+        </button>
+      ))}
     </div>
   );
 }

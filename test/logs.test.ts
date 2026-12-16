@@ -423,6 +423,9 @@ describe("the ELK client", () => {
               json: { resourceId: published.resourceId, status: 502, durationMs: 12, backendMs: null },
               "json.method": "post",
               "json.requestId": "req-1",
+              "json.outcome": "pool-open",
+              "json.rev": 4,
+              "json.apiVersion": "v2",
               "json.applicationId": "app-consumer",
             },
           },
@@ -443,6 +446,7 @@ describe("the ELK client", () => {
     expect(line.status).toBe(502);
     expect(line.method).toBe("POST");
     expect(line.requestId).toBe("req-1");
+    expect(line).toMatchObject({ outcome: "pool-open", revision: 4, apiVersion: "v2", backendStatus: null });
     expect(line.consumerApplicationId).toBe("app-consumer");
     // `null` is "no backend was reached", not zero milliseconds of backend.
     expect(line.backendMs).toBeNull();

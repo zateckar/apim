@@ -1,0 +1,374 @@
+import { reindexAll } from "../control-plane/src/search.ts";
+import { windowStart } from "../shared/quota.ts";
+// Run in the lifecycle image with a disposable control plane, gateway, nginx and origin.
+// Arguments select family count, operations per version and optional distinct indexes. No existing database is opened.
+import { tmpdir } from "node:os";
+import { storeSource } from "../control-plane/src/revision-source.ts";
+import { loadConfig } from "../control-plane/src/config.ts";
+import { createApp, startServer } from "../control-plane/src/server.ts";
+import {
+  mintInstanceToken,
+  hashToken,
+  decrypt,
+  encrypt,
+  loadKek,
+  mintSubscriptionKey,
+} from "../control-plane/src/crypto.ts";
+import { Gateway, Nginx, waitFor } from "../lifecycle/harness.ts";
+import { runKeyExpiry } from "../control-plane/src/key-expiry.ts";
+import { enqueueArtifactBackfill } from "../control-plane/src/jobs.ts";
+import { chunks } from "../control-plane/src/config-chunks.ts";
+import { openDb } from "../control-plane/src/db.ts";
+
+import { pollBody } from "../control-plane/src/api/gateway.ts";
+import { verifiedBackup, replicateBackup } from "../control-plane/src/recovery.ts";
+import { statSync, mkdtempSync, unlinkSync, rmdirSync, existsSync } from "node:fs";
+import { join } from "node:path";
+
+const n = Number(Bun.argv[2] || 5000),
+  ops = Number(Bun.argv[3] || 10);
+const dir = mkdtempSync(join(tmpdir(), "apim-scale-"));
+const [path, key, bak, rep] = ["source.sqlite", "key", "backup.sqlite", "replica.sqlite"].map((f) =>
+  join(dir, f),
+) as [string, string, string, string];
+let closed = false;
+const db = openDb(path),
+  k = loadKek(db, key),
+  now = new Date().toISOString();
+const config = loadConfig({
+  port: 0,
+  dbPath: path,
+  kekPath: key,
+  publicUrl: "https://control.example.org",
+  authProviders: ["dev"],
+  targets: [],
+});
+const origin = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("scale-ok") });
+const binding = JSON.stringify({ pool: [{ url: "http://127.0.0.1:" + origin.port }], rule: "failover" });
+const sql = (s: string, ...a: (string | number | Uint8Array)[]) => db.query(s).run(...a);
+const timed = <T>(label: string, f: () => T) => {
+  const start = performance.now();
+  const r = f();
+  console.log(
+    label,
+    +(performance.now() - start).toFixed(2),
+    "ms",
+    Math.round(process.memoryUsage.rss() / 1048576),
+    "MiB RSS",
+  );
+  return r;
+};
+import { normalizeSpec } from "../control-plane/src/normalize.ts";
+import { compileAndStore } from "../control-plane/src/artifacts.ts";
+import { digestOf } from "../shared/canonical.ts";
+
+const envs = ["dev", "test", "prod"];
+// Distinct mode gives each version its own valid operation index and revision digest.
+const distinct = Bun.argv[4] === "distinct";
+const definitions = (suffix = "") => [1, 2, 3].map((j) => {
+  const raw = JSON.stringify({
+    openapi: "3.0.3",
+    info: { title: "Orders", version: "1.0." + j },
+    paths: Object.fromEntries(
+      Array.from({ length: ops }, (_, i) => [
+        "/orders" + i,
+        {
+          get: {
+            operationId: "getOrder" + i + suffix,
+            summary: "Retrieve order details for a given customer identifier",
+            responses: { "200": { description: "Success" } },
+          },
+        },
+      ]),
+    ),
+  });
+  const { model, format } = normalizeSpec(raw);
+  const { digest, index } = compileAndStore(db, model, 8388608);
+  if (digest || index.length !== ops) throw Error("unexpected schema");
+  return {
+    raw,
+    stored: storeSource(raw),
+    model: storeSource(JSON.stringify(model)),
+    format,
+    hash: digestOf(model),
+    idx: storeSource(JSON.stringify(index)),
+  };
+});
+const shared = definitions();
+const { raw, model, idx } = shared[2]!;
+try {
+  console.log(
+    n,
+    ops,
+    "operations",
+    idx.length,
+    "index bytes",
+    raw.length,
+    model.length,
+    "orig/model",
+    db.query("pragma synchronous").get(),
+  );
+  timed(
+    "seed",
+    db.transaction(() => {
+      for (const e of envs)
+        sql("insert into target(id,environment,name,adapter) values(?,?,?,?)", e, e, "managed", "native");
+      for (const a of ["owner", "consumer1", "consumer2", "consumer3"])
+        sql("insert into application(id,name) values(?,?)", a, a);
+      for (let i = 0; i < n * 3; i++) {
+        const revisions = distinct ? definitions("_" + i) : shared;
+        const id = "res_" + String(i).padStart(10, "0"),
+          prod = "prd_" + id.slice(4),
+          v = "v" + (1 + (i % 3)),
+          name = "Orders " + Math.floor(i / 3);
+        sql(
+          "insert into resource(id,kind,name,application_id,api_version,created_at,updated_at) values(?,'rest',?,'owner',?,?,?)",
+          id,
+          name,
+          v,
+          now,
+          now,
+        );
+        sql("insert into product(id,name,application_id) values(?,?,'owner')", prod, name + " " + v);
+        sql("insert into product_member values(?,?)", prod, id);
+        for (let j = 1; j <= 3; j++)
+          sql(
+            "insert into revision(id,resource_id,rev,model,original,original_format,version_digest,created_by,created_at,index_json,artifact_digest,original_bytes) values(?,?,?,?,?,?,?,'seed',?,?,'',?)",
+            id + j,
+            id,
+            j,
+            revisions[j - 1]!.model,
+            revisions[j - 1]!.stored,
+            revisions[j - 1]!.format,
+            revisions[j - 1]!.hash,
+            now,
+            revisions[j - 1]!.idx,
+            Buffer.byteLength(revisions[j - 1]!.raw),
+          );
+        for (const e of envs) {
+          sql(
+            "insert into release(id,resource_id,revision_id,environment,state,version_digest,released_by,released_at) values(?,?,?,?,'converged',?,'seed',?)",
+            id + e,
+            id,
+            id + 3,
+            e,
+            revisions[2]!.hash,
+            now,
+          );
+          sql("insert into route values(?,?,?,?)", id, e, "*", "/orders/" + i);
+          sql("insert into route_gateway(resource_id,environment,target_id) values(?,?,?)", id, e, e);
+          sql("insert into binding values(?,?,?)", id, e, binding);
+          for (const [unit, value] of Object.entries({
+            timeoutMs: 10000,
+            "auth.subscriptionKey": { in: "header", name: "X-Api-Key" },
+            concurrency: { maxInFlight: 100, per: "instance" },
+          }))
+            sql(
+              "insert into policy_entry(resource_id,environment,unit_key,value_json,updated_by,updated_at) values(?,?,?,?,'seed',?)",
+              id,
+              e,
+              unit,
+              JSON.stringify(value),
+              now,
+            );
+          for (let j = 1; j <= 3; j++)
+            sql(
+              "insert into subscription(id,product_id,application_id,environment,state,primary_key_enc,secondary_key_enc,created_at) values(?,?,?,?,'active',?,?,?)",
+              "sub_" + String(i * 9 + envs.indexOf(e) * 3 + j).padStart(10, "0"),
+              prod,
+              "consumer" + j,
+              e,
+              encrypt(mintSubscriptionKey(e), k),
+              encrypt(mintSubscriptionKey(e), k),
+              now,
+            );
+        }
+      }
+    }),
+  );
+  db.exec("pragma wal_checkpoint(truncate)");
+  console.log("bytes", statSync(path).size);
+
+  timed("index catalog", () => reindexAll(db));
+  // Three concurrent operation counters per subscription cross the legacy
+  // ceiling. Start with a full baseline and require its reuse on the delta poll.
+  const period = 30 * 86400;
+  for (let scope = 1; scope <= 3; scope++) {
+    sql(`INSERT INTO usage_counter
+         SELECT id, environment, 'operation', ?, ?, ?, 1, ?
+         FROM subscription WHERE environment='dev'`,
+        "orders:op" + scope, period, windowStart(period), now);
+  }
+  db.exec("PRAGMA wal_checkpoint(truncate)");
+  console.log("bytes with search and quota", statSync(path).size);
+  db.close();
+  closed = true;
+  const app = createApp(config);
+  const token = mintInstanceToken();
+  app.db.run("INSERT INTO gateway_instance(id,target_id,name,token_hash) VALUES('scale','dev','scale',?)", [
+    hashToken(token),
+  ]);
+  const server = startServer(app, undefined, "127.0.0.1");
+  const url = "http://127.0.0.1:" + server.port;
+  let gateway: Gateway | undefined, edge: Nginx | undefined;
+  try {
+    // Exercise the HTTP handler as one of the three overlapping consumers.
+    // 2,000 candidates would hide most of this fixture even without a filter.
+    app.db.run("INSERT INTO membership(application_id,user_id) VALUES('consumer1','clara')");
+    const login = await fetch(url + "/api/auth/dev-login", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({userId:"clara"}),
+    });
+    const cookie = login.headers.get("set-cookie")?.split(";")[0];
+    if (!cookie) throw Error("catalog login failed " + login.status);
+    await login.text();
+    const samples: number[] = [];
+    for (let i=0; i<4; i++) {
+      const start = performance.now();
+      const page = await (await fetch(url + "/api/catalog", { headers: {cookie} })).json();
+      if (page.truncated || page.total !== 3*n || page.items.length !== Math.min(50, 3*n) ||
+          page.items.some((card: {subscriberCount:number; subscribed:boolean; operationCount:number}) =>
+            card.subscriberCount !== 3 || !card.subscribed || card.operationCount !== ops))
+        throw Error("catalog coverage or subscription projection mismatch");
+      if (i) samples.push(performance.now()-start);
+    }
+    console.log("catalog median", samples.sort((a,b)=>a-b)[1], "ms");
+    const facetsStart = performance.now();
+    const facets = await (await fetch(url + "/api/catalog/facets", {headers:{cookie}})).json();
+    if (facets.total !== 3*n || facets.truncated || facets.environments.length !== 3 ||
+        facets.environments.some((e: {count: number}) => e.count !== 3*n)) throw Error("facet coverage");
+    console.log("facets", performance.now() - facetsStart, "ms");
+    const last = Buffer.from(String(3*n - 1)).toString("base64url");
+    const tail = await (await fetch(url + "/api/catalog?sort=name&cursor=" + last, {headers:{cookie}})).json();
+    if (tail.items.length !== 1 || tail.cursor) throw Error("last catalog page lost");
+
+    timed("idle expiry", () => runKeyExpiry(app));
+    timed("idle backfill", () => enqueueArtifactBackfill(app.db));
+    const cache = app.gatewayConfig;
+    const get = (e = "dev") => cache.forTarget(e, e);
+    const doc = timed("cold dev", () => get());
+    if (doc.errors.length || doc.routes.length !== 3 * n || doc.subscriptions.length !== 9 * n)
+      throw Error("incomplete projection");
+    const { manifest } = timed("manifest", () => chunks(doc));
+    console.log("document bytes", manifest.bytes, "chunks", manifest.hashes.length);
+    console.log("CP generation peak KiB", process.resourceUsage().maxRSS);
+    const test = ops <= 10 ? get("test") : null;
+    const options = {
+      token,
+      name: "scale",
+      environment: "dev",
+      env: { GATEWAY_CONFIG_CACHE: join(dir, "warm.json") },
+    };
+    const replica = await Gateway.start({ url }, options);
+    gateway = replica;
+    edge = await Nginx.start(replica);
+    const confirmed = async (digest: string) => {
+      const start = performance.now();
+      await waitFor(
+        "persisted and confirmed digest",
+        async () => {
+          const h = await replica.health();
+          if (h.lastError) throw Error(h.lastError);
+          return (
+            h.ok &&
+            h.persistedDigest === digest &&
+            h.configDigest === digest &&
+            h.routes === 3 * n &&
+            h.quotaKeys === 27 * n && !h.quotaIncomplete &&
+            !!app.db.query("SELECT 1 FROM gateway_instance WHERE id='scale' AND config_digest=?").get(digest)
+          );
+        },
+        { timeoutMs: 150000, intervalMs: 500 },
+      );
+      console.log("confirmed", Math.round(performance.now() - start), "ms");
+    };
+    await confirmed(doc.digest);
+    const stored = app.db
+      .query<{ v: string }, []>("SELECT primary_key_enc v FROM subscription WHERE id='sub_0000000001'")
+      .get()!;
+    const target = edge.url + "/orders/0/orders0";
+    const request = async () => fetch(target, { headers: { "X-Api-Key": decrypt(stored.v, k) } });
+    if ((await (await request()).text()) !== "scale-ok" || (await fetch(target)).status !== 401)
+      throw Error("ingress access mismatch");
+    app.db.run(
+      "UPDATE policy_entry SET value_json='9000' WHERE resource_id='res_0000000000' AND environment='dev' AND unit_key='timeoutMs'",
+    );
+    const next = timed("dev rebuild", () => get());
+    if (test && get("test") !== test) throw Error("unrelated target invalidated");
+    const delta = cache.deltaFor("dev", "dev", doc.digest, next, true);
+    if (!delta || delta.routes.upsert.length !== 1 || delta.subscriptions.upsert.length)
+      throw Error("incorrect delta");
+    console.log(
+      "delta bytes",
+      Buffer.byteLength(
+        pollBody({ wireVersion: 8, digest: next.digest, delta, unchanged: false, acceptedWindows: [] }),
+      ),
+    );
+    await confirmed(next.digest);
+    if (cache.delivery.deltaBytes > 65536 || !cache.delivery.delta || cache.verification.mismatches)
+      throw Error("delivery verification failed");
+    // After configuration delta verification, offer one previously unseen
+    // counter. The running gateway must install it and present the new receipt.
+    if (27 * n >= 1000) {
+      const delivery = app.quota.delivery;
+      const before = {...delivery};
+      app.quota.accept("dev", [{
+        subscriptionId: "sub_0000000001", scopeKind: "route", scopeId: "res_0000000000",
+        periodSec: period, windowStart: windowStart(period), count: 7,
+      }]);
+      await waitFor("verified quota patch and receipt", async () => {
+        const h = await replica.health();
+        return h.quotaKeys === 27 * n + 1 && !h.quotaIncomplete &&
+          delivery.patches > before.patches && delivery.receipts > before.receipts;
+      });
+      if (delivery.baselines !== before.baselines) throw Error("unexpected quota fallback");
+      console.log("quota transfer",delivery);
+    }
+    const report = timed("verified backup", () => verifiedBackup(path, key, bak));
+    if (report.revisions !== n * 9) throw Error("incomplete revision verification");
+    if (report.verified !== n * 54) throw Error("incomplete key verification");
+    if (timed("replica", () => replicateBackup(bak, key, rep)).verified !== report.verified)
+      throw Error("replica mismatch");
+    await edge.stop();
+    edge = undefined;
+    await gateway.stop();
+    gateway = undefined;
+    await server.stop(true);
+    const started = performance.now();
+    const recovered = await Gateway.start({ url }, options);
+    gateway = recovered;
+    await waitFor(
+      "offline cache",
+      async () => {
+        const h = await recovered.health();
+        return h.servingFromCache && h.configDigest === next.digest && h.routes === 3 * n;
+      },
+      { timeoutMs: 30000, intervalMs: 500 },
+    );
+    const cached = await fetch(recovered.url + "/orders/0/orders0", {
+      headers: { "X-Api-Key": decrypt(stored.v, k) },
+    });
+    if ((await cached.text()) !== "scale-ok") throw Error("offline cache access mismatch");
+    console.log("offline recovery", Math.round(performance.now() - started), "ms");
+    console.log("PASS", n, ops, report, cache.delivery);
+  } finally {
+    await edge?.stop();
+    await gateway?.stop();
+    await server.stop(true);
+    app.db.close();
+  }
+} finally {
+  origin.stop(true);
+  if (!closed) db.close();
+  for (const f of [
+    path,
+    key,
+    bak,
+    rep,
+    join(dir, "warm.json"),
+    join(dir, "warm.json.lock"),
+    join(dir, "warm.json.tmp"),
+  ])
+    for (const suffix of ["", "-wal", "-shm"]) if (existsSync(f + suffix)) unlinkSync(f + suffix);
+  rmdirSync(dir);
+}

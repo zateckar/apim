@@ -20,6 +20,7 @@ import {
   Field,
   TextField,
   Link,
+  RosterLink,
   Modal,
   Notice,
   Skeleton,
@@ -565,7 +566,7 @@ function BlockedRouteLine({ route }: { route: BlockedRoute }) {
     <li>
       <Link to={resourceAddress({ id: route.resourceId })}>{route.resourceName}</Link>{" "}
       <span className="muted">{envLabel(route.environment)} ·</span>{" "}
-      <Link to={`/applications/${route.applicationId}`}>{applicationName(route.applicationId)}</Link>{" "}
+      <RosterLink id={route.applicationId}>{applicationName(route.applicationId)}</RosterLink>{" "}
       <span className="mono small">{route.backendUrl}</span>
     </li>
   );

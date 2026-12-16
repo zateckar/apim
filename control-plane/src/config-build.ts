@@ -1,3 +1,4 @@
+import { readSource, type StoredText } from "./revision-source.ts";
 import { sha256Hex } from "../../shared/canonical.ts";
 import { documentDigest } from "./config-text.ts";
 import type { ArtifactRef } from "../../shared/artifact.ts";
@@ -59,8 +60,8 @@ interface RouteRow {
   visibility: string;
   revision_id: string;
   rev: number;
-  model: string | null;
-  index_json: string | null;
+  model: StoredText | null;
+  index_json: StoredText | null;
   artifact_digest: string | null;
   host: string;
   base_path: string;
@@ -342,14 +343,17 @@ export function buildRoutes(
   // built independently of the others, so narrowing the query changes nothing about the answer for
   // that row, and a thousand-route environment no longer builds a thousand to find one.
   resourceId?: string,
+  // Optional verification sink. It receives each independently rendered route in wire order.
+  verifiedRoute?: (route: ConfigRoute, index: number) => ConfigRoute,
 ): { routes: ConfigRoute[]; errors: GatewayConfig["errors"] } {
   const rows = routeRows(db, environment, { targetId, resourceIds: resourceId ? [resourceId] : undefined });
   const now = at.toISOString();
   const routes: ConfigRoute[] = [];
   const errors: GatewayConfig["errors"] = [];
+  const operationsFor = operationReader();
   for (const row of rows) {
-    const rendered = renderRow(db, row, environment, limits, denyRules, now);
-    if ("route" in rendered) routes.push(rendered.route);
+    const rendered = renderRow(db, row, environment, limits, denyRules, now, operationsFor);
+    if ("route" in rendered) routes.push(verifiedRoute?.(rendered.route, routes.length) ?? rendered.route);
     else errors.push(rendered.error);
   }
   return { routes, errors };
@@ -416,7 +420,7 @@ function routeRows(
   db: DB,
   environment: string,
   scope: { targetId?: string; resourceIds?: string[] },
-): RouteRow[] {
+): Iterable<RouteRow> {
   const params = [
     environment,
     ...(scope.targetId ? [scope.targetId] : []),
@@ -424,7 +428,7 @@ function routeRows(
   ];
   return db
     .query<RouteRow, string[]>(routeRowsSql("all", Boolean(scope.targetId), Boolean(scope.resourceIds)))
-    .all(...params);
+    .iterate(...params);
 }
 
 /** The resource ids of the routes a document carries, in the order it carries them. */
@@ -449,10 +453,36 @@ export function renderRoutes(
 ): Map<string, RouteRender> {
   const now = at.toISOString();
   const out = new Map<string, RouteRender>();
+  const operationsFor = operationReader();
   for (const row of routeRows(db, environment, { resourceIds })) {
-    out.set(row.resource_id, renderRow(db, row, environment, limits, denyRules, now));
+    out.set(row.resource_id, renderRow(db, row, environment, limits, denyRules, now, operationsFor));
   }
   return out;
+}
+
+// Versions often have the same operation index. Share only exact decoded
+// text in this render. The independent verification build starts empty.
+// Bound both the number and input size of entries retained for reuse.
+function operationReader() {
+  const seen = new Map<string, ConfigOperation[]>();
+  let bytes = 0;
+  return (stored: StoredText | null): ConfigOperation[] => {
+    if (!stored) return [];
+    const text = readSource(stored);
+    const cached = seen.get(text);
+    if (cached) return cached;
+    const operations = JSON.parse(text) as ConfigOperation[];
+    const size = Buffer.byteLength(text);
+    if (size <= 256 * 1024) {
+      if (seen.size >= 256 || bytes + size > 4 * 1024 * 1024) {
+        seen.clear();
+        bytes = 0;
+      }
+      seen.set(text, operations);
+      bytes += size;
+    }
+    return operations;
+  };
 }
 
 function renderRow(
@@ -462,11 +492,12 @@ function renderRow(
   limits: ConfigLimits,
   denyRules: DenyRule[],
   now: string,
+  operationsFor: ReturnType<typeof operationReader>,
 ): RouteRender {
   {
     // Only a variant whose request path reads the model loads it: a REST model is tens of
     // kilobytes and the operation index it needs is already denormalized onto the revision.
-    const model = row.model ? (JSON.parse(row.model) as ApiModel) : null;
+    const model = row.model ? (JSON.parse(readSource(row.model)) as ApiModel) : null;
     // `activeDocument` subtracts the units the document switches off. It happens here, once, on
     // the way to the wire: a disabled unit never reaches a gateway, so no gateway has to know
     // what "disabled" means.
@@ -476,9 +507,7 @@ function renderRow(
     // through the API — both writes validate the effective document — but a restored backup or a
     // hand-edited database can produce it, and an API that does not answer is visible while an API
     // answering under a document nobody validated is not (plan `[R4-02]`).
-    const operations: ConfigOperation[] = row.index_json
-      ? (JSON.parse(row.index_json) as ConfigOperation[])
-      : [];
+    const operations = operationsFor(row.index_json);
     const problems = validateDocument(policy as Record<string, unknown>, {
       kind: row.kind,
       operations: operations.map((op) => ({ id: op.id, method: op.method, template: op.template })),
@@ -615,14 +644,21 @@ function renderRow(
  * rotated key is a new `enc`. Bounded, because a ciphertext that left the table stays here otherwise.
  */
 const keyHashes = new WeakMap<Buffer, Map<string, string>>();
-const MAX_REMEMBERED_KEY_HASHES = 100_000;
+const MAX_REMEMBERED_KEY_HASHES = 300_000;
 
 function keyHashOf(enc: string, kek: Buffer): string {
   let known = keyHashes.get(kek);
   if (!known) keyHashes.set(kek, (known = new Map()));
   let hash = known.get(enc);
   if (hash === undefined) {
-    if (known.size >= MAX_REMEMBERED_KEY_HASHES) known.clear();
+    if (known.size >= MAX_REMEMBERED_KEY_HASHES) {
+      // Evict a bounded oldest slice without making every environment decrypt again.
+      let remaining=10_000;
+      for(const ciphertext of known.keys()) {
+        known.delete(ciphertext);
+        if (!--remaining) break;
+      }
+    }
     hash = hashKey(decrypt(enc, kek));
     known.set(enc, hash);
   }
@@ -930,6 +966,7 @@ export function buildConfig(
    * code either way, so the two can only differ in the routes.
    */
   routesFor?: (limits: ConfigLimits, denyRules: DenyRule[]) => { routes: ConfigRoute[]; errors: GatewayConfig["errors"] },
+  subscriptionList?: ConfigSubscription[],
 ): GatewayConfig {
   const { integrations } = config;
   const limits = limitsFor(integrations);
@@ -941,7 +978,7 @@ export function buildConfig(
   // list must not grow on every build that reuses it.
   const { routes } = rendered;
   const errors = [...rendered.errors];
-  const subscriptions = buildSubscriptions(db, kek, environment);
+  const subscriptions = subscriptionList ?? buildSubscriptions(db, kek, environment);
   const certificates = buildCertificates(db, environment, routes);
 
   /*
@@ -1006,7 +1043,8 @@ export function buildConfig(
   return {
     ...body,
     // `digestOf(body)`, made from the parts so the routes' texts are taken once (`config-text.ts`).
-    digest: documentDigest(body),
+    // A reference build is usually discarded immediately. Avoid retaining its element texts.
+    digest: documentDigest(body, routesFor !== undefined),
     generatedAt: at.toISOString(),
   };
 }

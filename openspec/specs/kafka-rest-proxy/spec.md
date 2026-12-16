@@ -28,16 +28,20 @@ The topic's schema, type and certificate are `kafka-workspace`'s; the `kafkaProd
 
 ### Requirement: Offer only actions supported by the selected Kafka stage
 
+The platform SHALL offer only actions supported by the selected Kafka stage.
+
 #### Scenario: A reader opens the workspace
 
 - GIVEN a topic or its HTTP proxy
 - WHEN a reader opens the workspace
-- THEN the proxy heading SHALL use the topic title from the list
+- THEN the proxy heading SHALL use the topic name from the list, with its kind shown by the badge
 - AND Outside Kafka stages the reader SHALL be offered a Kafka stage before seeing any editor or callable address
 - AND A non-JSON topic SHALL explain the JSON requirement to its owner
 - AND An owner with an existing proxy and unusable certificate SHALL be able to select an unexpired certificate of the owning application in this stage and save it on the topic without creating another proxy.
 
 ### Requirement: Kafka's stages bound the proxy
+
+The platform SHALL restrict proxy routing to Kafka stages.
 
 #### Scenario: A stage is named for the shared proxy or a topic's API
 
@@ -50,6 +54,8 @@ The topic's schema, type and certificate are `kafka-workspace`'s; the `kafkaProd
 - AND promotion to PROD SHALL be the ordinary promotion from TEST, which is where the API is
 
 ### Requirement: The shared Kafka proxy is the portal's, and only an administrator changes it
+
+The platform SHALL reserve changes to the platform proxy for administrators.
 
 #### Scenario: The platform application exists
 
@@ -101,6 +107,8 @@ The topic's schema, type and certificate are `kafka-workspace`'s; the `kafkaProd
 
 ### Requirement: The REST Proxy is reached as the platform's super-user, through its mTLS front
 
+The platform SHALL connect to the REST Proxy as the platform identity over mutual TLS.
+
 #### Scenario: The control plane manages topics and ACLs on a real broker
 
 - GIVEN a stage whose `KAFKA_REST_URL_<ENV>` is `https`
@@ -136,6 +144,8 @@ The topic's schema, type and certificate are `kafka-workspace`'s; the `kafkaProd
   only (`A topic's API presents its identity over HTTPS and nowhere else`)
 
 ### Requirement: The shared proxy produces only for a topic's writers
+
+The platform SHALL require write access before producing through the shared proxy.
 
 #### Scenario: The writers reach the gateway
 
@@ -183,6 +193,8 @@ The topic's schema, type and certificate are `kafka-workspace`'s; the `kafkaProd
   application
 
 ### Requirement: A topic's API is generated from the topic and owned by the topic's owner
+
+The platform SHALL assign the generated API to the topic owner.
 
 #### Scenario: A topic can have an API
 
@@ -269,7 +281,8 @@ predecessor portal's dedicated proxy page is.
   of those
 - AND its tabs SHALL be Definition, Overview, Logs, Policies and Subscriptions, opening on Overview;
   an address naming any other panel SHALL land on Overview
-- AND Overview SHALL name the topic it produces to, linked to the topic's page, and its gateway
+- AND a proxy with no release in any configured Kafka stage SHALL show the topic name and offer Kafka Topics as recovery without linking to a potentially absent record
+- AND otherwise Overview SHALL name the topic it produces to, linked to the topic's page, and its gateway
   publication, and nothing else: its name and address are the topic's, its backend the shared proxy
 - AND Policies' *Add* SHALL offer the predecessor's curated proxy set in this vocabulary —
   `auth.mtls`, `auth.jwt`, `rateLimit`, `ipAllow`, `headers.request`, `cors` — while every unit the
@@ -297,6 +310,8 @@ predecessor portal's dedicated proxy page is.
 - AND once the certificate is usable again the full set of panels SHALL return with no notice
 
 ### Requirement: A batch is one record per element
+
+The platform SHALL produce one record for each batch element.
 
 #### Scenario: A batch is produced
 
@@ -339,6 +354,8 @@ predecessor portal's dedicated proxy page is.
   platform subscribes to it
 
 ### Requirement: What the platform derives, nobody writes
+
+The platform SHALL protect derived configuration from direct edits.
 
 #### Scenario: The platform's key is presented only where the platform put it
 
@@ -387,6 +404,8 @@ predecessor portal's dedicated proxy page is.
 
 ### Requirement: The platform's key never expires out from under a topic
 
+The platform SHALL preserve the lifetime of the platform key while the topic needs it.
+
 #### Scenario: The key-expiry job runs
 
 - GIVEN the `platform` application's subscription to the shared proxy
@@ -400,6 +419,8 @@ predecessor portal's dedicated proxy page is.
 
 ### Requirement: The Kafka REST Proxy screen
 
+The platform SHALL provide a dedicated Kafka REST Proxy view.
+
 #### Scenario: The screen is opened
 
 - GIVEN the sidebar's Kafka group and a selected environment
@@ -408,8 +429,8 @@ predecessor portal's dedicated proxy page is.
   selected application's JSON topics in that environment that have no proxy yet — offering a topic
   to choose — with the shared proxy's absence the reason it is disabled
 - AND it SHALL list the selected application's topic proxies, one row per topic family: a KAFKA
-  PROXY badge, the API's title `(Kafka Proxy) <topic>` linking to the proxy's page — the topic's
-  name ends it, so it is not repeated on a line of its own — and a version and stage picker over Kafka's stages opening the proxy in the chosen one
+  PROXY badge, the topic name linking to the proxy's page and a version and stage picker over Kafka's stages opening the proxy in the chosen one
+- AND the generated contract SHALL retain its full title. On narrow screens the picker SHALL wrap below the topic name
 - AND *New HTTP Proxy* SHALL offer a topic in any Kafka stage, creating its proxy there, or
   promoting it when the stage before has it
 - AND each row the owner may change SHALL carry a delete, behind a typed confirmation of the topic's
@@ -430,6 +451,13 @@ predecessor portal's dedicated proxy page is.
 - AND arriving with the shell on a stage Kafka does not have, it SHALL say so, with a control to open
   TEST, rather than a form that could only be refused
 
+#### Scenario: A legacy shared resource has no first-stage release
+
+- GIVEN an existing shared proxy without a release in the first configured Kafka stage
+- WHEN an administrator opens that stage
+- THEN setup SHALL remain blocked and identify the first release to restore
+- AND it SHALL NOT suggest promoting from the stage into itself
+
 #### Scenario: Proxies are kept out of the catalog unless asked for
 
 - GIVEN a topic's API
@@ -438,6 +466,7 @@ predecessor portal's dedicated proxy page is.
 - AND with it, it SHALL be listed with `kafkaProxy: true`; the Catalog screen (the predecessor's
   Discover) SHALL ask, and draw it with the KAFKA PROXY badge and a "Kafka topic" chip naming the
   topic, subscribed to like any API
+- AND the listing, new subscription form and individual call targets SHALL retain the KAFKA PROXY badge even though the protocol is REST
 - AND an application's own APIs list SHALL leave it out whatever is asked, because it is listed on
   Kafka REST Proxy
 - AND the shared proxy SHALL NOT be listed to anybody but an administrator, because it is unlisted

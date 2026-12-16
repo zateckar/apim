@@ -26,7 +26,7 @@ means the section of that name here.
   `control-plane/` — Bun's standard library and `shared/` only. The gateway is Rust (Tokio, hyper,
   rustls) in `data-plane-rust/`, and the only gateway this repository ships. The portal is React 18
   + Vite and may take browser dependencies.
-- Storage: one embedded SQLite file, migrated forward by numbered SQL files.
+- Storage: one authoritative SQLite file migrated by numbered SQL files and a disposable rollup database with an independent writer.
 - The portal is a single-page React application served by the control plane itself.
 - Six external systems (Kafka, SkoNET, email, LdapWS, FixMe, LeanIX) and ELK log search are
   native interfaces with mock implementations behind them. Every screen marks a simulated result
@@ -146,6 +146,7 @@ Modules named by more than one capability spec:
 | `frontend-visual-system` | Tokens, tone vocabulary, and the rules `ui/test/hygiene.test.ts` enforces |
 | `control-plane-surface` | Durable operations, the reconciler, jobs, artifacts, retention |
 | `data-plane-gateway` | The poll, fail-static, the pipeline order, limits, rate limit, quota, cache |
+| `gateway-scale-qualification` | Reproducible large-estate delivery, recovery and backup exercises |
 | `incremental-config` | Re-rendering only the routes a write touched, the delta a gateway is sent instead of the whole document, and the digest checks that keep both exact |
 | `rust-gateway-qualification` | The production gateway: its contract, bounded body validation, PROXY protocol ingress |
 | `api-lifecycle-qualification` | The end-to-end suite: every lifecycle step through the management API, on Rust behind NGINX |
@@ -165,6 +166,7 @@ Modules named by more than one capability spec:
 | `app-certificates` | The client identity the estate presents, and rotation in place |
 | `app-credentials` | Everything an application holds to prove who it is, and which references stay an admin's |
 | `trust-store` | The CAs an environment trusts and the dated exceptions that relax them |
+| `integration-operations` | Scoped management, integration map, quality checks, consumer impact and migration receipts |
 | `dashboard-health` | Health Status (with FixMe's diagnose-and-repair section), uptime, telemetry, the application dashboard |
 | `kafka-workspace` | Topics named by convention in Kafka's own stages, created in TEST and staged to PROD; their schema, size and per-principal grants |
 | `kafka-rest-proxy` | A topic produced to over HTTP: its generated API, the portal's shared proxy, the portal's own key |
@@ -331,6 +333,8 @@ Auth column: `pub` = public, `ses` = session cookie, `inst` = gateway instance t
 | GET | `/api/resources/:id/divergence` | ses |
 | GET | `/api/resources/:id/promotion` | ses |
 | GET | `/api/resources/:id/promotion-preview` | ses |
+| GET, POST | `/api/resources/:id/promotion-schedules` | ses (owner) |
+| DELETE | `/api/resources/:id/promotion-schedules/:schedule` | ses (owner) |
 | POST | `/api/resources/:id/promote` | ses |
 | GET · PUT | `/api/revisions/:id/spec` | ses |
 | GET | `/api/revisions/:id/diff` | ses |
@@ -378,6 +382,7 @@ defines — see *Policy Vocabulary* and `api-policy-controls`.
 | GET | `/api/environments` | ses |
 | GET | `/api/environments/:environment/config` | ses |
 | GET · POST | `/api/gateways` | ses |
+| GET | `/api/gateways/:environment/:name/capacity` | ses |
 | PATCH · DELETE | `/api/gateways/:environment/:name` | ses |
 | GET · PATCH | `/api/gateway-settings` | ses |
 | GET | `/api/targets` | ses |
@@ -390,9 +395,21 @@ defines — see *Policy Vocabulary* and `api-policy-controls`.
 | GET | `/api/telemetry/resources` | ses |
 | GET | `/api/telemetry/consumers` | ses |
 | GET | `/api/telemetry/instances` | ses |
+| GET | `/api/management/applications/:applicationId/integrations` | ses (owner) |
+| GET · POST | `/api/management/admin/reconciliation` | ses (admin) |
+| PUT | `/api/management/admin/poll-rollout` | ses (admin) |
+| GET | `/api/management/admin/objectives` | ses (admin) |
+| GET | `/api/management/admin/integrations` | ses (admin) |
+| PUT | `/api/management/admin/quality` | ses (admin) |
+| POST | `/api/management/applications/:applicationId/resources/:id/simulations` | ses (owner) |
+| GET | `/api/management/applications/:applicationId/resources/:id/simulations/:job` | ses (owner) |
+| POST | `/api/management/applications/:applicationId/resources/:id/migrations` | ses (owner) |
+| POST | `/api/management/applications/:applicationId/resources/:id/acknowledgements` | ses (owner) |
 | GET | `/api/dashboard` | ses |
 | GET | `/api/dashboard/resources` | ses |
 | GET | `/api/operations` · `/api/operations/:id` | ses |
+| POST | `/api/operations/:id/restore` | ses (owner) |
+| GET | `/api/operations/:id/timeline` | ses (owner) |
 | GET | `/api/jobs/:id` | ses |
 | GET | `/api/audit` · `/api/audit/export` | ses (admin) |
 | GET | `/api/logs` · `/api/logs/histogram` | ses |
@@ -430,6 +447,9 @@ defines — see *Policy Vocabulary* and `api-policy-controls`.
 | Method | Path | Auth |
 |---|---|---|
 | POST | `/api/playground` | ses |
+| GET · POST | `/api/playground/checks` | ses (self) |
+| POST | `/api/playground/checks/:id/run` | ses (self) |
+| DELETE | `/api/playground/checks/:id` | ses (self) |
 | GET | `/api/playground/form` | ses |
 | GET · DELETE | `/api/playground/history` | ses |
 | DELETE | `/api/playground/history/:id` | ses |
@@ -451,6 +471,7 @@ defines — see *Policy Vocabulary* and `api-policy-controls`.
 | Method | Path | Auth |
 |---|---|---|
 | POST | `/api/gateway/poll` | inst |
+| GET | `/api/gateway/chunks/:generation/:part` | instance |
 | GET | `/api/gateway/artifacts/:digest` | inst |
 | GET | `/api/gateway/certificates/:id` | inst |
 
@@ -512,6 +533,15 @@ Tables, by the capability that owns them:
 - **Logs** — `body_capture`. The lines themselves live in the log index, never here.
 - **Mail** — `mail_read_state`: one row per reader and outbox event, the reader's own read marker
   (`notifications-and-mail`, schema-024). It holds no state machine; an absent row is unread.
+- **Scale and recovery** — schema-035 adds `gateway_retirement`, `gateway_local_epoch`, `quota_report`, `quota_inbox`, `backup_generation` and queue, window and expiry indexes. The original `telemetry_rollup` table is a migration source. Server rollups live in `TELEMETRY_DB_PATH`. Profitable original definitions use gzip BLOBs alongside legacy TEXT.
+- **Storage integrity** — schema-036 enforces revision and placement pairs, membership ownership and domain guards. It compacts policy entries, indexes catalog access and tracks uncompressed original_bytes. Model and index payloads may also use gzip BLOBs.
+- **Catalog and counter indexes** — schema-037 maps `resource_search_key.docid` to the FTS5 row for each resource, narrows artifact lookup to nonempty digests, removes the redundant window-start index and avoids rebuilding unchanged subscription projections on confirmation.
+- **Simulated Kafka** — `kafka_partition_offset` (schema-034) holds the next offset per topic partition and counts automatic unkeyed writes. Their sum modulo the partition count chooses the next automatic partition independently of message eviction. Upgrades seed offsets from surviving records and start a fresh rotation.
+- **Kafka value previews** — the wire client checks the complete value for NUL and invalid UTF-8 before taking a 64 KiB preview. Binary previews use base64 and text ends on a character boundary.
+- **Poll rollout** — `poll_rollout` stores the environment’s revision, mode and paused membership (schema-033).
+- **Promotion calendar** — `promotion_schedule` stores a reviewed fingerprint and encrypted command until cancellation or execution (schema-032).
+- **Playground checks** — `saved_check` stores personal checks with encrypted assertions and the most recent result (schema-031).
+- **Integration operations** — `quality_profile`, `migration_notice` and `migration_receipt` (schema-030).
 - **Everything else** — `audit`, `integration_event`, `playground_call`, `schema_version`.
 
 Migrations are numbered SQL files applied in order and recorded in `schema_version`. There is no
@@ -768,15 +798,18 @@ GatewayConfig = { configVersion, environment, digest, generatedAt, limits, setti
 ### The Gateway Poll Contract
 
 ```
-PollRequest  = { wireVersion, instance: { name, runId, startedAt, activeDigest, process,
+PollRequest  = { wireVersion, acceptsChunks?, acceptsOrderReuse?, acceptsPollVersion?, simulationResult?, instance: { name, runId, startedAt, activeDigest, process,
                                           requestsTotal, activationBlocked?, acceptsDelta? },
-                 telemetry, quota?: { deltas[], seq? } }
-PollResponse = { wireVersion, unchanged, digest, acceptedWindows[], config? | delta?,
-                 quotaAggregates?, quotaAck? }
+                 telemetry, acceptsQuotaGzip?, quotaSnapshot?, quota?: { deltas[], seq? } }
+PollResponse = { wireVersion, simulation?, unchanged, digest, acceptedWindows[], config? | delta? | manifest?,
+                 quotaAggregates?, quotaSnapshot?, quotaGzip?, quotaIncomplete?, quotaAck? }
+Manifest     = { generation, bytes, hashes[] }
 ConfigDelta  = { base, digest, generatedAt, set{}, unset[],
-                 routes: { order[], upsert[] }, subscriptions: { order[], upsert[] } }
+                 routes: { order[], reuseOrder?, upsert[] }, subscriptions: { order[], reuseOrder?, upsert[] } }
 ```
 
+- With `acceptsOrderReuse`, an unchanged ID sequence travels as `order: []` with `reuseOrder: true`. The client reuses exactly the verified base sequence. Any other order remains explicit.
+- With `acceptsChunks`, a full document above 4 MiB can travel as ordered 4 MiB parts up to 512 MiB. SHA-256 generation and part hashes cover the exact transmitted bytes. Live target authorization applies to every GET. One failed part invalidates assembly. The cache file including assets is limited to 1 GiB.
 - `runId` is fresh per process, so a restart writes new rows instead of replacing.
 - `activeDigest` is what the instance has **activated**, not what it is asking about.
 - `delta` replaces `config` only for an instance that sent `acceptsDelta`, and only against a
@@ -996,6 +1029,13 @@ variable, never a silent downgrade.
 |---|---|---|
 | `PORT` | `8080` | |
 | `DB_PATH` | `.data/apim.sqlite` | |
+| `CONTROL_PLANE_STANDBY` | `0` | wait for the local writer lock on an existing database and key |
+| `TELEMETRY_DB_PATH` | `DB_PATH.telemetry.sqlite` | Independent rollup store for the server |
+| `CONTROL_PLANE_RECOVERY_ONLY` | `0` | inspect a restored standalone snapshot without launching services |
+| `BACKUP_KEEP` | `48` | retained scheduled generations per destination, minimum 2 |
+| `BACKUP_DIR` | unset | private directory for periodic verified database snapshots |
+| `BACKUP_REPLICA_DIR` | unset | optional second mounted volume for verified copies |
+| `BACKUP_INTERVAL_SEC` | `3600` | schedule interval in seconds, 60 to 86400 |
 | `PUBLIC_URL` | `http://localhost:8080` | the origin the CSRF check and the OIDC callback are held to |
 | `KEK_PATH` | `.data/kek.key` | the key-encryption key for stored secrets |
 | `PROMOTION_CHAIN` | `dev,test,prod` | ordered, no duplicates, at least one |
@@ -1011,7 +1051,7 @@ variable, never a silent downgrade.
 | `LOCAL_LOCKOUT_THRESHOLD` | `10` | |
 | `LOCAL_LOCKOUT_MINUTES` | `15` | |
 | `LOCAL_LOGIN_RATE_PER_MIN` | `60` | across all callers, in front of the argon2 hash |
-| `BOOTSTRAP_ADMIN_USERNAME` / `_PASSWORD` | *(none)* | both or neither |
+| `BOOTSTRAP_ADMIN_USERNAME` / `BOOTSTRAP_ADMIN_PASSWORD` | *(none)* | both or neither |
 | `OIDC_ISSUER` · `OIDC_CLIENT_ID` · `OIDC_REDIRECT_URI` | **required with `oidc`** | |
 | `OIDC_CLIENT_SECRET` | *(none)* | absent means a public PKCE client |
 | `OIDC_SCOPE` | `openid profile email offline_access` | must include `openid` |
@@ -1034,8 +1074,8 @@ variable, never a silent downgrade.
 | `MAX_INSTANCES_PER_TARGET` | `16` | |
 | `MAX_RUNS_PER_INSTANCE_WINDOW` | `16` | |
 | `ARTIFACT_MAX_BYTES` | *(see `artifacts.ts`)* | one compiled bundle's ceiling |
-| `USAGE_FLUSH_INTERVAL_SEC` | `10` | also the quota RPO |
-| `MAX_QUOTA_ENTRIES` | *(see `shared/quota.ts`)* | rows exchanged per poll, each direction |
+| `USAGE_FLUSH_INTERVAL_SEC` | `10` | consolidates acknowledged inbox rows and legacy pending usage |
+| `MAX_QUOTA_ENTRIES` | *(see `shared/quota.ts`)* | live counters per environment, 200,000 by default and at most (100,000 for legacy polls), with an explicit incomplete flag above the entry limit or 64 MiB of decoded quota JSON |
 | `CATALOG_PAGE_SIZE` | `24` | |
 | `PLAYGROUND_MAX_BODY_BYTES` | `256 KiB` | |
 | `PLAYGROUND_MAX_RESPONSE_BYTES` | `512 KiB` | |
@@ -1111,6 +1151,10 @@ names it and the setting that replaced it.
 | `DP_PORT` | `8081` | |
 | `DP_BIND_IP` (Rust) | `0.0.0.0` or `127.0.0.1` with `DP_UNIX_SOCKET` | bind to loopback for same-host NGINX with a shared network namespace |
 | `DP_UNIX_SOCKET` (Rust) | *(none)* | serve HTTP/1.1 from an absolute Unix socket path for a same-host proxy and reserve the loopback TCP listener for health probes |
+| `TOKIO_WORKER_THREADS` | `2` | runtime worker threads, 1 through 64 |
+| `APIM_RUST_BASELINE` | `0` | set to `1` to benchmark the baseline validation path |
+| `APIM_RUST_REQUIRE_FULL_COVERAGE` | `1` | readiness requires complete route coverage by default |
+| `APIM_RUST_VALIDATION_RESIDENCY` | `0` | enable per-phase validation buffer counters in gateway health |
 | `APIM_RUST_PROXY_HTTP2` | `0` | set to `1` for clear HTTP/2 from a trusted same-host proxy when the gateway binds only to loopback TCP |
 | `APIM_RUST_PROXY_PROTOCOL` (Rust) | `0` | set to `1` to read a PROXY protocol v1/v2 header from a trusted TLS-only front on the loopback TCP listener: client address, scheme, and the verified client certificate from TLVs `0xE0`–`0xE3` |
 | `APIM_RUST_HTTP2_CONN_WINDOW_MIB` (Rust) | `16` | HTTP/2 connection receive window in MiB, from 1 to 64 |
@@ -1126,6 +1170,7 @@ names it and the setting that replaced it.
 | `APIM_RUST_TLS_KEY_EXCHANGE` | *(retired)* | now the `tlsKeyExchange` gateway setting; set, it refuses startup and names the setting |
 | `GATEWAY_CP_URL` | `http://localhost:8080` | |
 | `GATEWAY_TOKEN` / `GATEWAY_TOKEN_FILE` | *(none)* | the minted instance token |
+| `GATEWAY_MAX_UNCONFIRMED_SEC` | unset | optional positive live confirmation age limit, blocks admission on expiry |
 | `GATEWAY_CONFIG_CACHE` | `.data/dp-<name>-config.json` | what fail-static serves from |
 | `GATEWAY_ARTIFACT_CACHE` | `.data/dp-<name>-artifacts` | accepted and ignored: the gateway says at startup that it is ignored, and keeps each document's artifacts in the configuration cache |
 | `POLL_INTERVAL_SEC` | `5` (the Compose file and the gateway's default) | the one cadence that is not a central setting: it is the channel the settings arrive on, so a mistake in it slows down its own correction |

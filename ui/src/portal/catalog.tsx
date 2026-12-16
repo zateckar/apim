@@ -347,6 +347,10 @@ export function Catalog({
   }, [families, ours, search, showing, s]);
 
   const filtering = Boolean(search.trim()) || showing !== "all";
+  // A subscriber's rows depend on the product membership and access reads as well.
+  const inventory = data.data && products.data && subscriptions.data;
+  const inventoryError = data.error ?? subscriptions.error ?? products.error;
+  const showSearch = filtering || (inventory && families.length > 0);
   // One component draws three screens, so every noun on it is a variable. It used to say "API"
   // throughout — the MCP Servers screen offered a box placeholdered "Search APIs…" and an empty
   // state that told a reader with no MCP server to go and publish an API.
@@ -359,9 +363,9 @@ export function Catalog({
         // The heading says the one thing the shell's title and purpose cannot: how many there are,
         // and — while a search is narrowing them — how many of how many. Naming the section again
         // here is what it used to do, and the reader had just read that in the `<h1>` above it.
-        title={filtering ? `${filtered.length} of ${count(families.length)}` : count(families.length)}
+        title={!inventory ? undefined : filtering ? `${filtered.length} of ${count(families.length)}` : count(families.length)}
         className="workspace-catalog"
-        actions={
+        actions={showSearch && (
           <>
             {/* Offered only when there is something on both sides of it. A three-way filter over a
                 list that is entirely one of the three is a control that operates nothing. */}
@@ -390,19 +394,17 @@ export function Catalog({
               />
             </div>
           </>
-        }
+        )}
       >
         {/* One notice for the list, whichever read failed: a failed health read is said once here,
             not repeated on every row (workspace-api-catalog, "The health read fails"). */}
-        <Notice kind="error">{data.error ?? subscriptions.error ?? products.error ?? health.error}</Notice>
+        <Notice kind="error">{inventoryError ?? health.error}</Notice>
 
-        {data.loading && !data.data ? (
+        {inventoryError ? (
+          <button className="btn sm" disabled={data.loading || subscriptions.loading || products.loading}
+            onClick={() => { data.reload(); products.reload(); subscriptions.reload(); }}>Try again</button>
+        ) : !inventory ? (
           <Skeleton rows={4} />
-        ) : data.error && !data.data ? (
-          // A list that could not be read is not an empty one. This used to fall through to
-          // "<application> has no APIs yet — Publish an API", which invited a duplicate publish of
-          // something that was there all along.
-          <button className="btn sm" onClick={data.reload}>Try again</button>
         ) : filtered.length === 0 ? (
           filtering ? (
             <EmptyState
@@ -433,19 +435,7 @@ export function Catalog({
             <EmptyState
               title={`${s.applicationName(s.application)} has no ${noun.many} yet`}
               detail={`Publish your first ${noun.one}, or find a resource to subscribe to in the Catalog.`}
-              action={
-                <>
-                <Link
-                  className="btn sm"
-                  to={`/${s.application}/publish${section === "mcp" || section === "a2a" ? `?kind=${section}` : ""}`}
-                >
-                  {/* All three are read letter-first — "an API", "an MCP server", "an A2A agent" —
-                      so the article is a constant rather than a fourth field on the noun. */}
-                  Publish an {noun.one}
-                </Link>{" "}
-                <Link className="btn sm" to="/catalog">Open the Catalog</Link>
-                </>
-              }
+              action={<Link className="btn sm" to="/catalog">Open the Catalog</Link>}
             />
           )
         ) : (

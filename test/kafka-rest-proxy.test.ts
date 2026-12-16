@@ -1,3 +1,4 @@
+import { readSource, type StoredText } from "../control-plane/src/revision-source.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mapGroupsToApplications } from "../control-plane/src/auth-oidc.ts";
 import { runDueJobs } from "../control-plane/src/jobs.ts";
@@ -548,6 +549,11 @@ describe("what only the platform writes", () => {
     try {
       const before = platformKafkaKey(cp.app.db, cp.app.kek, "test");
       const later = Date.now() + (cp.app.config.subscriptionKeyExpireDays + 1) * 86_400_000;
+      cp.app.db.exec(`CREATE TRIGGER reject_rotation BEFORE INSERT ON audit
+        WHEN NEW.action='subscription.rotate' BEGIN SELECT RAISE(ABORT,'audit failure'); END`);
+      expect(() => runKeyExpiry(cp.app, later)).toThrow("audit failure");
+      expect(platformKafkaKey(cp.app.db, cp.app.kek, "test")).toBe(before);
+      cp.app.db.exec("DROP TRIGGER reject_rotation");
       runKeyExpiry(cp.app, later);
       const after = platformKafkaKey(cp.app.db, cp.app.kek, "test");
       expect(after).not.toBeNull();
@@ -602,9 +608,9 @@ describe("the shared proxy's contract is brought up to date on reconfigure (§K1
       const revisions = () =>
         cp.app.db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM revision WHERE resource_id = ?").get(proxy)!.n;
       const latestModel = () =>
-        cp.app.db
-          .query<{ model: string }, [string]>("SELECT model FROM revision WHERE resource_id = ? ORDER BY rev DESC LIMIT 1")
-          .get(proxy)!.model;
+        readSource(cp.app.db
+          .query<{ model: StoredText }, [string]>("SELECT model FROM revision WHERE resource_id = ? ORDER BY rev DESC LIMIT 1")
+          .get(proxy)!.model);
 
       // The pre-batch state: the contract a proxy published before §K10 carries, written as the next revision.
       const legacy = structuredClone(sharedProxyDefinition()) as { paths: Record<string, unknown> };

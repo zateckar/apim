@@ -1,3 +1,4 @@
+import { ChecksPanel } from "./ChecksPanel";
 import { formatDateTime, formatDuration } from "../lib/datetime";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -554,17 +555,20 @@ function Console({
         )}
 
         <div className="action pg-send">
-          <button className="btn primary" disabled={busy || blocked !== null} onClick={send} title={blocked ?? undefined}>
+          <span className="muted small" id="pg-consequence">{form.note}</span>
+          <button className="btn primary" aria-describedby="pg-consequence" disabled={busy || blocked !== null} onClick={send} title={blocked ?? undefined}>
             {busy ? "Sending…" : "Send"}
           </button>
           {blocked && <span className="action-reason">{blocked}</span>}
-          {/* Said beside the button, because a consumer who exhausts their own quota from a test
-              console and cannot see why has been misled by us (§5.3). */}
-          <span className="muted small">{form.note}</span>
         </div>
       </Panel>
 
       {result && <ResultCard result={result} />}
+      {!agentCard && operation && <ChecksPanel resourceId={resourceId} environment={environment}
+        subscriptionId={subscriptionId} operationId={operation.id}
+        pathParams={pathParams}
+        eligible={!blocked && ["GET","HEAD"].includes(operation.method) &&
+          !body && !entries(query).some(q => q.enabled) && !entries(headers).some(h => h.enabled) && keyKind === "primary"} />}
 
       <History
         resourceId={resourceId}

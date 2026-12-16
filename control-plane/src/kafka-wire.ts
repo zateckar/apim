@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import * as zlib from "node:zlib";
 
@@ -1032,8 +1033,13 @@ export const VALUE_PREVIEW_BYTES = 64 * 1024;
  */
 export function previewValue(raw: Buffer | null): Pick<WireMessage, "value" | "valueEncoding" | "valueTruncated"> {
   const bytes = raw ?? Buffer.alloc(0);
-  const slice = bytes.subarray(0, VALUE_PREVIEW_BYTES);
-  const binary = bytes.length > 0 && (bytes[0] === 0 || slice.includes(0));
+  const binary = bytes.includes(0) || !isUtf8(bytes);
+  let end = Math.min(bytes.length, VALUE_PREVIEW_BYTES);
+  // If the first excluded byte is a continuation, omit the whole split character.
+  if (!binary && end < bytes.length) {
+    while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
+  }
+  const slice = bytes.subarray(0, end);
   return {
     value: binary ? slice.toString("base64") : slice.toString("utf8"),
     valueEncoding: binary ? "base64" : "utf8",

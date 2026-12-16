@@ -8,7 +8,28 @@ rule that decides everything else. See *The Authorization Rule* and *Environment
 
 ## Requirements
 
+### Requirement: Isolate saved playground checks
+
+The playground SHALL scope saved checks to their creator.
+
+#### Scenario: A check is replayed
+
+- WHEN a check runs manually or on a schedule
+- THEN the server SHALL re-read the principal and require ordinary membership for the selected subscription even for administrators
+
+### Requirement: Enforce management scopes at dispatch and on write
+
+Management routes SHALL use the existing session and declared owner or administrator rule.
+
+#### Scenario: An application acts on another application's resources
+
+- WHEN an authenticated caller selects an application management path
+- THEN membership or administrator authority SHALL be required
+- AND the selected application SHALL constrain both ends of a migration even for an administrator
+
 ### Requirement: Explain missing application membership accurately
+
+The platform SHALL explain missing application membership accurately.
 
 #### Scenario: An account has no memberships
 
@@ -289,6 +310,12 @@ Authorization SHALL be resolved from the directory on every request.
 - AND this SHALL be the local kill switch a deployment needs when the identity provider's own
   offboarding is slower than the incident
 
+#### Scenario: A configuration command waits for external validation
+
+- WHEN a session-backed publish, configure, promotion or restore finishes reading a remote definition or validating a backend
+- THEN the transaction SHALL recheck the caller, declared route rule and publisher before writing
+- AND a loss of administrator authority during validation SHALL invalidate an administrator's policy review
+
 #### Scenario: A request's body arrives after its caller was revoked
 
 - GIVEN a request authenticated at dispatch whose body is still arriving
@@ -401,6 +428,8 @@ refusal on whichever screen happened to be polling.
 
 ### Requirement: The session cookie is HttpOnly, SameSite=Lax, and Secure on HTTPS
 
+The platform SHALL set HttpOnly and SameSite=Lax on session cookies and add Secure over HTTPS.
+
 #### Scenario: A session is issued
 
 - GIVEN a successful sign-in
@@ -409,6 +438,8 @@ refusal on whichever screen happened to be polling.
 - AND `Secure` SHALL be added when `PUBLIC_URL` is `https://`
 
 ### Requirement: Check the origin of every cookie-authenticated write
+
+The platform SHALL check the origin of every cookie-authenticated write.
 
 #### Scenario: A mutating request arrives on a session
 
@@ -422,6 +453,8 @@ refusal on whichever screen happened to be polling.
   ones
 
 ### Requirement: Enforce one authorization rule on the server, on every request
+
+The server SHALL recheck write authority for every request.
 
 `can(user, applicationId) = user.isAdmin || applicationId ∈ user.applications`.
 
@@ -520,6 +553,8 @@ The portal SHALL disable an action the caller cannot perform and state why.
 
 ### Requirement: The last enabled administrator cannot be removed
 
+The platform SHALL preserve at least one enabled administrator.
+
 #### Scenario: The last admin is disabled or demoted
 
 - GIVEN exactly one enabled administrator
@@ -537,6 +572,8 @@ The portal SHALL disable an action the caller cannot perform and state why.
   is simply no valid end state on the other side
 
 ### Requirement: Gateway instances authenticate with a minted bearer token
+
+The platform SHALL authenticate each gateway instance by bearer token.
 
 #### Scenario: An instance polls
 
@@ -563,6 +600,8 @@ The portal SHALL disable an action the caller cannot perform and state why.
 
 ### Requirement: Audit every mutation
 
+The platform SHALL audit every mutation.
+
 #### Scenario: A change is made
 
 - GIVEN any mutating action
@@ -573,6 +612,8 @@ The portal SHALL disable an action the caller cannot perform and state why.
 - AND no audit detail SHALL contain a key, a password, or private key material
 
 ### Requirement: Shape every refusal as a problem document
+
+The platform SHALL shape every refusal as a problem document.
 
 #### Scenario: Any request fails
 
@@ -598,6 +639,8 @@ The portal SHALL disable an action the caller cannot perform and state why.
 - THEN the answer SHALL be `405 Method Not Allowed` naming the method, not `404`
 
 ### Requirement: Validate password length before saving
+
+The platform SHALL validate password length before saving.
 
 #### Scenario: A draft is edited
 

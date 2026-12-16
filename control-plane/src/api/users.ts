@@ -455,105 +455,111 @@ export function registerUserRoutes(router: Router): void {
     const body = await readJson<{ name?: string; sourceGroup?: string; id?: string }>(ctx);
     const name = (body.name ?? "").trim();
     if (name.length < 2 || name.length > 80) throw badRequest("name: 2–80 characters");
-    const existing = ctx.app.db
-      .query<{ id: string }, [string]>("SELECT id FROM application WHERE lower(name) = lower(?)")
-      .get(name);
-    if (existing) throw conflict(`an application called "${name}" already exists`);
-    const sourceGroup = (body.sourceGroup ?? "").trim() || null;
-    if (sourceGroup) assertSourceGroupFree(ctx, sourceGroup, null);
+    return ctx.app.db.transaction(() => {
+      const existing = ctx.app.db
+        .query<{ id: string }, [string]>("SELECT id FROM application WHERE lower(name) = lower(?)")
+        .get(name);
+      if (existing) throw conflict(`an application called "${name}" already exists`);
+      const sourceGroup = (body.sourceGroup ?? "").trim() || null;
+      if (sourceGroup) assertSourceGroupFree(ctx, sourceGroup, null);
 
-    const id = (body.id ?? "").trim() || newId("application");
-    if (!/^[a-z0-9][a-z0-9_-]{1,47}$/.test(id)) {
-      throw badRequest("id: lower-case letters, digits, hyphens and underscores, 2–48 characters");
-    }
-    if (ctx.app.db.query("SELECT id FROM application WHERE id = ?").get(id)) {
-      throw conflict(`an application with id "${id}" already exists`);
-    }
-    ctx.app.db.run("INSERT INTO application (id, name, source_group) VALUES (?, ?, ?)", [
-      id,
-      name,
-      sourceGroup,
-    ]);
-    // Ask LeanIX about it now rather than at the next boot, so the business id appears on the
-    // picker within a poll of the application existing.
-    ensureApplicationMetadata(ctx.app);
-    writeAudit(ctx.app.db, {
-      actor: actor.id,
-      action: "application.create",
-      subject: `application:${id}`,
-      outcome: "ok",
-      detail: { name, sourceGroup },
-    });
-    return json({ id, name, sourceGroup, members: 0, mine: true }, { status: 201 });
+      const id = (body.id ?? "").trim() || newId("application");
+      if (!/^[a-z0-9][a-z0-9_-]{1,47}$/.test(id)) {
+        throw badRequest("id: lower-case letters, digits, hyphens and underscores, 2–48 characters");
+      }
+      if (ctx.app.db.query("SELECT id FROM application WHERE id = ?").get(id)) {
+        throw conflict(`an application with id "${id}" already exists`);
+      }
+      ctx.app.db.run("INSERT INTO application (id, name, source_group) VALUES (?, ?, ?)", [
+        id,
+        name,
+        sourceGroup,
+      ]);
+      // Ask LeanIX about it now rather than at the next boot, so the business id appears on the
+      // picker within a poll of the application existing.
+      ensureApplicationMetadata(ctx.app);
+      writeAudit(ctx.app.db, {
+        actor: actor.id,
+        action: "application.create",
+        subject: `application:${id}`,
+        outcome: "ok",
+        detail: { name, sourceGroup },
+      });
+      return json({ id, name, sourceGroup, members: 0, mine: true }, { status: 201 });
+    })();
   });
 
   router.add("PATCH", "/api/applications/:id", admin("changing an application is admin-only"), async (ctx) => {
     const actor = ctx.user;
-    const application = applicationOr404(ctx, ctx.params.id!);
     const body = await readJson<{ name?: string; sourceGroup?: string | null }>(ctx);
-    const changed: Record<string, unknown> = {};
+    return ctx.app.db.transaction(() => {
+      const application = applicationOr404(ctx, ctx.params.id!);
+      const changed: Record<string, unknown> = {};
 
-    if (body.name !== undefined) {
-      const name = body.name.trim();
-      if (name.length < 2 || name.length > 80) throw badRequest("name: 2–80 characters");
-      const clash = ctx.app.db
-        .query<{ id: string }, [string, string]>(
-          "SELECT id FROM application WHERE lower(name) = lower(?) AND id <> ?",
-        )
-        .get(name, application.id);
-      if (clash) throw conflict(`another application is called "${name}"`);
-      ctx.app.db.run("UPDATE application SET name = ? WHERE id = ?", [name, application.id]);
-      changed.name = name;
-    }
-    if (body.sourceGroup !== undefined) {
-      const value = (body.sourceGroup ?? "").trim() || null;
-      if (value) assertSourceGroupFree(ctx, value, application.id);
-      ctx.app.db.run("UPDATE application SET source_group = ? WHERE id = ?", [value, application.id]);
-      changed.sourceGroup = value;
-    }
-    if (Object.keys(changed).length === 0) throw badRequest("nothing to change");
-    writeAudit(ctx.app.db, {
-      actor: actor.id,
-      action: "application.update",
-      subject: `application:${application.id}`,
-      outcome: "ok",
-      detail: changed,
-    });
-    return json({ id: application.id, ...changed });
+      if (body.name !== undefined) {
+        const name = body.name.trim();
+        if (name.length < 2 || name.length > 80) throw badRequest("name: 2–80 characters");
+        const clash = ctx.app.db
+          .query<{ id: string }, [string, string]>(
+            "SELECT id FROM application WHERE lower(name) = lower(?) AND id <> ?",
+          )
+          .get(name, application.id);
+        if (clash) throw conflict(`another application is called "${name}"`);
+        ctx.app.db.run("UPDATE application SET name = ? WHERE id = ?", [name, application.id]);
+        changed.name = name;
+      }
+      if (body.sourceGroup !== undefined) {
+        const value = (body.sourceGroup ?? "").trim() || null;
+        if (value) assertSourceGroupFree(ctx, value, application.id);
+        ctx.app.db.run("UPDATE application SET source_group = ? WHERE id = ?", [value, application.id]);
+        changed.sourceGroup = value;
+      }
+      if (Object.keys(changed).length === 0) throw badRequest("nothing to change");
+      writeAudit(ctx.app.db, {
+        actor: actor.id,
+        action: "application.update",
+        subject: `application:${application.id}`,
+        outcome: "ok",
+        detail: changed,
+      });
+      return json({ id: application.id, ...changed });
+    })();
   });
 
   router.add("DELETE", "/api/applications/:id", admin("deleting an application is admin-only"), (ctx) => {
     const actor = ctx.user;
-    const application = applicationOr404(ctx, ctx.params.id!);
-    const owns = ownedBy(ctx, application.id);
-    const total = Object.values(owns).reduce((sum, n) => sum + n, 0);
-    if (total > 0) {
-      // Cascading an application delete through the resource graph would delete published APIs from a
-      // screen about people. The refusal lists what is in the way, with counts.
-      throw conflict(
-        `${application.name} still owns ${owns.resources} API(s), ${owns.products} product(s) and ` +
-          `${owns.subscriptions} subscription(s), ${owns.certificates} certificate(s) and ${owns.processes} process record(s). Move or withdraw those first — deleting an application ` +
-          "must not be a way to delete published APIs.",
-        { fix: { screen: "applications" }, owns },
+    return ctx.app.db.transaction(() => {
+      const application = applicationOr404(ctx, ctx.params.id!);
+      const owns = ownedBy(ctx, application.id);
+      const total = Object.values(owns).reduce((sum, n) => sum + n, 0);
+      if (total > 0) {
+        // Cascading an application delete through the resource graph would delete published APIs from a
+        // screen about people. The refusal lists what is in the way, with counts.
+        throw conflict(
+          `${application.name} still owns ${owns.resources} API(s), ${owns.products} product(s) and ` +
+            `${owns.subscriptions} subscription(s), ${owns.certificates} certificate(s) and ${owns.processes} process record(s). Move or withdraw those first — deleting an application ` +
+            "must not be a way to delete published APIs.",
+          { fix: { screen: "applications" }, owns },
+        );
+      }
+      const members = memberCounts(ctx).get(application.id) ?? 0;
+      ctx.app.db.run("DELETE FROM membership WHERE application_id = ?", [application.id]);
+      // The lookup goes with what it describes. It carries a foreign key to the row about to
+      // disappear, so leaving it behind would fail the integrity check on the next restart.
+      ctx.app.db.run(
+        `DELETE FROM integration_event WHERE application_id = ? AND ${OWN_METADATA_LOOKUP}`,
+        [application.id, application.id],
       );
-    }
-    const members = memberCounts(ctx).get(application.id) ?? 0;
-    ctx.app.db.run("DELETE FROM membership WHERE application_id = ?", [application.id]);
-    // The lookup goes with what it describes. It carries a foreign key to the row about to
-    // disappear, so leaving it behind would fail the integrity check on the next restart.
-    ctx.app.db.run(
-      `DELETE FROM integration_event WHERE application_id = ? AND ${OWN_METADATA_LOOKUP}`,
-      [application.id, application.id],
-    );
-    ctx.app.db.run("DELETE FROM application WHERE id = ?", [application.id]);
-    writeAudit(ctx.app.db, {
-      actor: actor.id,
-      action: "application.delete",
-      subject: `application:${application.id}`,
-      outcome: "ok",
-      detail: { name: application.name, membersRemoved: members },
-    });
-    return json({ id: application.id, deleted: true, membersRemoved: members });
+      ctx.app.db.run("DELETE FROM application WHERE id = ?", [application.id]);
+      writeAudit(ctx.app.db, {
+        actor: actor.id,
+        action: "application.delete",
+        subject: `application:${application.id}`,
+        outcome: "ok",
+        detail: { name: application.name, membersRemoved: members },
+      });
+      return json({ id: application.id, deleted: true, membersRemoved: members });
+    })();
   });
 }
 

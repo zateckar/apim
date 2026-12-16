@@ -109,7 +109,7 @@ export function TrustAnchors({
               // and what the empty state has to say is where the next step is.
               <button
                 type="button"
-                className="btn primary"
+                className="btn sm"
                 onClick={() => document.getElementById("anchor-pem")?.focus()}
               >
                 Register an authority

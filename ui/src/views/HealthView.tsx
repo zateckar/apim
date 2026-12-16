@@ -249,7 +249,8 @@ function tagClass(tag: string): string {
  */
 function Synthetics({ admin, chain }: { admin: boolean; chain: string[] }) {
   const [range, setRange] = useState<Range>("24h");
-  const [environment, setEnvironment] = useState<string | null>(null);
+  // Attention links identify the affected fleet. A repair still requires its own selection.
+  const [environment, setEnvironment] = useState(() => typeof location === "undefined" ? null : new URLSearchParams(location.search).get("environment"));
   const history = useAsync(
     () => api.get<SyntheticsSnapshot>(`/api/health/synthetics?range=${range}`),
     [range],

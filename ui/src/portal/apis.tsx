@@ -8,8 +8,8 @@ import { EditorView } from "@codemirror/view";
 import type { Session } from "../App";
 import { api, type Locality } from "../api";
 import {
+  WorkspaceTabs,
   Action,
-  type Async,
   CopyButton,
   EmptyState,
   ChoiceField,
@@ -34,10 +34,9 @@ import {
   replaceAddress,
 } from "../components";
 import { ALLOWED, type Permission } from "../lib/capabilities";
-import { aResourceNoun, publishAddress, resourceAddress, resourceNoun, workspaceAddress } from "../lib/routes";
-import { lifecycleChip, localityChip } from "../lib/status";
+import { aResourceNoun, canOpenApplication, publishAddress, resourceAddress, resourceNoun, workspaceAddress } from "../lib/routes";
+import { lifecycleChip } from "../lib/status";
 import { KindBadge } from "./components/KindBadge";
-import { topicApiTitle } from "../../../shared/kafka-proxy";
 import { VersionEnvPicker } from "./components/VersionEnvPicker";
 import * as I from "./icons";
 import { parse } from "yaml";
@@ -51,6 +50,11 @@ import { DefinitionDiagnostics } from "./components/DefinitionDiagnostics";
 import { MarkdownEditor } from "./components/MarkdownEditor";
 import { MAX_POOL_SIZE, MAX_WEIGHT } from "../../../shared/backend";
 import { DOMAINS, findDomain, publishedPath } from "../../../shared/domains";
+import { GatewayPicker } from "./gateway-picker";
+import { PromoteDialog } from "./promotion";
+
+export { GatewayPicker } from "./gateway-picker";
+
 
 interface PoolEntry {
   url: string;
@@ -107,7 +111,7 @@ export function DomainPicker({
   const found = findDomain(domain);
   return (
     <div className="taxonomy-fields" role="group" aria-label="Catalog location">
-      <Field label="Domain" hint="Choose the domain first; it determines the sub-domains below.">
+      <Field label="Domain">
         <select
           required
           disabled={disabled}
@@ -124,7 +128,7 @@ export function DomainPicker({
           ))}
         </select>
       </Field>
-      <Field label="Sub-domain (optional)" hint={found ? `Options belong to ${found.name}. Changing the domain clears this choice.` : "Select a domain to see its sub-domains."}>
+      <Field label="Sub-domain (optional)" hint={found ? `Options belong to ${found.name}. Changing the domain clears this choice.` : undefined}>
         <select
           disabled={disabled || !found || found.subdomains.length === 0}
           value={subdomain}
@@ -146,132 +150,6 @@ export function DomainPicker({
           )}
         </select>
       </Field>
-    </div>
-  );
-}
-
-/**
- * Which of an environment's gateways an API answers on, and what it answers at on each.
- *
- * An environment can be served from more than one place — a managed gateway in the cloud, an
- * on-premise one — and the choice is per API and per environment. It is a checkbox list rather
- * than a dropdown because the answer is usually "both", and it refuses to reach zero: an API on
- * no gateway has an address nobody can call, which is not a state anyone means to be in.
- *
- * **The addresses are the final ones.** This control and a separate preview below it used to be
- * two components, so every gateway's origin was listed once bare and once with the base path
- * appended — the same URL twice, ten lines apart, differing by the only part that was worth
- * reading. There is one list now, and each line is what a consumer will actually call. A consumer
- * inside the network and one outside are given different names for the same gateway, so a gateway
- * with two addresses has two lines rather than an "internal or external" the reader has to
- * resolve themselves.
- */
-export function GatewayPicker({
-  localities,
-  admin = false,
-  selected,
-  path,
-  environment,
-  onChange,
-  disabled,
-}: {
-  localities: Locality[];
-  admin?: boolean;
-  selected: string[];
-  /** The base path the API answers at, appended to each address so the line is callable. */
-  path: string;
-  environment: string;
-  onChange: (next: string[]) => void;
-  disabled?: boolean;
-}) {
-  if (localities.length === 0) {
-    return (
-      <p className="muted">
-        {envLabel(environment)} has no gateway.{" "}
-        {admin ? <Link to="/gateways">Add a gateway</Link> : (
-          <>Ask an administrator to add one. <Link to="/fleet">Check Health Status</Link></>
-        )}
-      </p>
-    );
-  }
-  // Each line is what a consumer will call, so each line can be copied — selecting a URL out of a
-  // label that also toggles a checkbox was the only way to take one away before.
-  const addresses = (locality: Locality) =>
-    locality.addresses.length === 0 ? (
-      <li className="muted small">No published address yet</li>
-    ) : (
-      locality.addresses.map((address) => (
-        <li key={address.url} className="copy-row">
-          <span className="chip">
-            {address.network === "intranet" ? "Intranet" : "Internet"}
-          </span>
-          <code>
-            {address.url}
-            {path}
-          </code>
-          <CopyButton
-            value={`${address.url}${path}`}
-            what={`the ${address.network === "intranet" ? "intranet" : "internet"} address on ${locality.name}`}
-          />
-        </li>
-      ))
-    );
-
-  // With one gateway there is no choice to make, so a checkbox would be one that cannot be
-  // unticked. The addresses are the point either way, so they are all that is drawn.
-  if (localities.length === 1) {
-    const only = localities[0]!;
-    return (
-      <div className="gateway-list">
-        <p className="muted">
-          Answers on <strong>{only.name}</strong>
-          {only.label ? ` · ${only.label}` : ""} — the only gateway {envLabel(environment)} has.
-        </p>
-        <ul className="url-list">{addresses(only)}</ul>
-      </div>
-    );
-  }
-  return (
-    <div className="gateway-list">
-      <div className="pick-list-head">
-        <strong>Gateways</strong>
-        <span className="muted small">
-          {selected.length} of {localities.length} selected · {envLabel(environment)}
-        </span>
-      </div>
-      {localities.map((locality) => {
-        const on = selected.includes(locality.name);
-        // The last one standing cannot be unticked; the reason is on the line below the list.
-        const locked = on && selected.length === 1;
-        return (
-          <label key={locality.name} className={on ? "pick-option on" : "pick-option"}>
-            <input
-              type="checkbox"
-              checked={on}
-              disabled={disabled || locked}
-              onChange={() =>
-                onChange(
-                  on
-                    ? selected.filter((n) => n !== locality.name)
-                    : [...selected, locality.name].sort(),
-                )
-              }
-            />
-            <span className="pick-option-body">
-              <span>
-                <strong>{locality.name}</strong>
-                {locality.label ? <span className="muted"> · {locality.label}</span> : null}
-                {" "}
-                <StatusChip chip={localityChip(locality)} />
-              </span>
-              <ul className="url-list">{addresses(locality)}</ul>
-            </span>
-          </label>
-        );
-      })}
-      <p className="hint">
-        It must be published on at least one gateway, so the last one ticked cannot be unticked.
-      </p>
     </div>
   );
 }
@@ -431,11 +309,31 @@ export function Publish({ session: s }: { session: Session }) {
   const at = Math.min(step, furthest);
   const last = PUBLISH_STEPS.length - 1;
   const blocked = missing(at);
+  const definition = kind === "soap" ? "WSDL" : kind === "rest" ? "OpenAPI or Swagger" :
+    kind === "mcp" ? "MCP manifest" : "Agent card";
+  const minimum = [
+    "Unique name and domain. Version defaults to v1.",
+    definition + (fixedKind ? " or discovery URL." : " by file, paste or URL."),
+    `${envLabel(first)} backend URL and at least one gateway. ${localities.length ? "All selected by default." : "No gateways available."}`,
+  ];
 
   return (
     // No panel title: it said "Publish API to DEV" under the page's "Publish an API"; the stage is
     // on the last step's button (ui-review D7).
     <Panel className="publish-flow">
+      <section aria-label="Minimum requirements" className="publish-minimum">
+        <strong>Required to publish</strong>
+        <ol>
+          {minimum.map((detail, index) => (
+            <li key={index}>
+              <strong>{PUBLISH_STEPS[index]!.label}</strong>
+              {missing(index) === null && <span className="muted"> · Inputs complete</span>}
+              <div>{detail}</div>
+            </li>
+          ))}
+        </ol>
+        <span className="muted">Optional — subdomain, description and documentation link. A product is created automatically.</span>
+      </section>
       <Stepper
         steps={PUBLISH_STEPS.map((entry) => entry.label)}
         current={at}
@@ -641,6 +539,7 @@ export function Editor({
   tab,
   session: s,
   operations,
+  operationsLoading,
   tick,
   unprefixed,
 }: {
@@ -648,7 +547,8 @@ export function Editor({
   /** The panel to open on, from `/apis/:id/:tab`. `?tab=` is read when the address carries none. */
   tab?: string;
   session: Session;
-  operations: any[];
+  operations: any[] | null;
+  operationsLoading: boolean;
   tick: number;
   /** The address named no application — `/apis/:id`, as Trust, Telemetry and Global policy write. */
   unprefixed?: boolean;
@@ -666,7 +566,7 @@ export function Editor({
   const owner: string | undefined = data.data?.resource.applicationId;
   useEffect(() => {
     if (!unprefixed || !owner || owner === s.application) return;
-    if (!(s.user.isAdmin || s.user.applications.includes(owner))) return;
+    if (!canOpenApplication(s, owner)) return;
     replaceAddress(`/${owner}${location.pathname}${location.search}`);
   }, [unprefixed, owner]);
   // A Kafka topic's HTTP proxy has one page, its own (kafka-rest-proxy, "The proxy's own page"): a
@@ -674,7 +574,8 @@ export function Editor({
   const kafkaTopic: string | null = data.data?.resource.kafkaTopic ?? null;
   useEffect(() => {
     if (!kafkaTopic || !owner || location.pathname.includes("/kafka-proxy/")) return;
-    replaceAddress(`/${owner}/kafka-proxy/${id}${tab ? `/${tab}` : ""}${location.search}`);
+    const base = resourceAddress({ id, kafkaTopic }, unprefixed && canOpenApplication(s, owner) ? owner : s.application);
+    replaceAddress(`${base}${tab ? `/${encodeURIComponent(tab)}` : ""}${location.search}`);
   }, [kafkaTopic, owner]);
   // An MCP server or A2A agent reached by a `/apis/:id` link — Trust, Telemetry, an attention row,
   // a bookmark — moves under its own listing, so the sidebar and the trail name the list it is in.
@@ -695,7 +596,8 @@ export function Editor({
           session={s}
           tab={tab}
           refresh={data.reload}
-          operations={operations.filter((o) => o.resourceId === id)}
+          operations={operations?.filter((o) => o.resourceId === id) ?? null}
+          operationsLoading={operationsLoading}
           tick={tick}
         />
       ) : data.error ? (
@@ -1030,13 +932,15 @@ function EditorForm({
   tab: asked,
   refresh,
   operations,
+  operationsLoading,
   tick,
 }: {
   data: any;
   session: Session;
   tab?: string;
   refresh: () => void;
-  operations: any[];
+  operations: any[] | null;
+  operationsLoading: boolean;
   tick: number;
 }) {
   const tabId = useId();
@@ -1090,7 +994,7 @@ function EditorForm({
   const tab = tabs.includes(chosenTab) ? chosenTab : tabs[0]!;
   // The shell's heading names the object, not the kind of screen: two workspaces open in two tabs
   // were both "API workspace", and the version is half of which API it is.
-  usePageTitle(proxy ? topicApiTitle(d.resource.kafkaTopic) : `${d.resource.name} ${d.resource.apiVersion}`);
+  usePageTitle(proxy ? d.resource.kafkaTopic : `${d.resource.name} ${d.resource.apiVersion}`);
   const certificates = useAsync(
     () =>
       d.resource.canEdit
@@ -1173,12 +1077,8 @@ function EditorForm({
         return address ? `${address.url}${storedPath}` : null;
       })()
     : null;
-  /**
-   * Whose it is, in the head — only for a reader outside it who is not already told by the banner
-   * below (an administrator acting across applications). For its own members it repeated the
-   * application picker, and for anybody else the banner names the owner (ui-review D2).
-   */
-  const ownerShown = !s.user.applications?.includes(d.resource.applicationId) && !d.resource.editReason;
+  // Membership in both applications does not make the picker name both of them.
+  const ownerShown = s.application !== d.resource.applicationId && !d.resource.editReason;
   const promotePermission: Permission = !d.published
       ? { enabled: false, reason: `Not published in ${ENV}` }
       : ALLOWED;
@@ -1229,7 +1129,9 @@ function EditorForm({
    * them, so the workspace says so where each would be edited rather than letting a Save find out.
    */
   const generatedFrom: string | null = d.resource.kafkaTopic ?? null;
-  const kafkaTopics = `/${d.resource.applicationId}/kafka`;
+  const kafkaTopics = `/${s.application}/kafka`;
+  const hasKafkaStage = proxy && s.meta.kafkaChain.some((stage) => d.stages?.includes(stage));
+  const topicPath = `${kafkaTopics}/${encodeURIComponent(generatedFrom ?? "")}`;
 
   const definitionPanel = (
     <Panel title="Definition">
@@ -1389,47 +1291,14 @@ function EditorForm({
         <Notice kind="error">
           This proxy needs a valid client certificate to produce — without it it cannot reach the shared
           Kafka proxy and is unusable. The certificate is the topic's:{" "}
-          <Link to={`/${d.resource.applicationId}/kafka/${encodeURIComponent(d.resource.kafkaTopic)}`}>
+          <Link to={topicPath}>
             choose one on the topic
           </Link>
           .
         </Notice>
       )}
-      <div className="workspace-tabs" role="tablist" aria-label={`${thing} panels`}>
-        {tabs.map((t) => (
-          <button
-            className={tab === t ? "active" : ""}
-            type="button"
-            role="tab"
-            id={`${tabId}-${t}`}
-            aria-selected={tab === t}
-            aria-controls={`${tabId}-panel`}
-            tabIndex={tab === t ? 0 : -1}
-            key={t}
-            onClick={() => setTab(t)}
-            onKeyDown={(event) => {
-              const index = tabs.indexOf(t);
-              const target = event.key === "ArrowRight" ? (index + 1) % tabs.length
-                : event.key === "ArrowLeft" ? (index + tabs.length - 1) % tabs.length
-                : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : null;
-              if (target === null) return;
-              event.preventDefault();
-              setTab(tabs[target]!);
-              (event.currentTarget.parentElement?.children[target] as HTMLElement)?.focus();
-            }}
-          >
-            {tabLabel(t)}
-            {/* Which tabs Save would write. One Save serves three tabs, and an edit on a tab you
-                are not looking at is otherwise invisible until it is deployed or lost. */}
-            {dirty.includes(t) && (
-              <>
-                <span className="tab-dirty" aria-hidden="true"> ●</span>
-                <span className="sr-only"> (unsaved changes)</span>
-              </>
-            )}
-          </button>
-        ))}
-      </div>
+      <WorkspaceTabs tabs={tabs} tab={tab} tabId={tabId} label={`${thing} panels`}
+        tabLabel={tabLabel} setTab={setTab} dirty={dirty} />
       <div
         role="tabpanel"
         className="workspace-panel"
@@ -1455,8 +1324,8 @@ function EditorForm({
               // by an act a proxy does not support (ui-review, Kafka proxy).
               action={
                 proxy ? (
-                  <Link className="btn" to={`/${d.resource.applicationId}/kafka/${encodeURIComponent(generatedFrom!)}`}>
-                    Open the topic →
+                  <Link className="btn" to={hasKafkaStage ? topicPath : kafkaTopics}>
+                    {hasKafkaStage ? "Open the topic →" : "Open Kafka Topics →"}
                   </Link>
                 ) : previousEnvironment ? (
                   <button
@@ -1524,7 +1393,7 @@ function EditorForm({
                 <div className="kv">
                   <span className="k">Produces to topic</span>
                   <span className="v">
-                    <Link to={`/${d.resource.applicationId}/kafka/${encodeURIComponent(generatedFrom!)}`}>{generatedFrom}</Link>
+                    {hasKafkaStage ? <Link to={topicPath}>{generatedFrom}</Link> : generatedFrom}
                   </span>
                 </div>
               </div>
@@ -1829,7 +1698,9 @@ function EditorForm({
              rather than by a table somebody has to be looking at (`operation.complete`). */
           <Panel title="History" hint={`Every change to this ${thing}, and how far each has reached the gateways.`}>
             {/* Unlinked: every row names the resource on screen, and linked it to this page. */}
-            <OperationList items={operations} linked={false} />
+            {operationsLoading ? <Skeleton rows={3} /> : operations ? (
+              <OperationList items={operations} linked={false} />
+            ) : <p className="muted">Activity unavailable.</p>}
           </Panel>
         )}
         {/* No Save bar for a reader who cannot change it: a disabled Save and "Read-only — see the
@@ -1903,380 +1774,12 @@ function EditorForm({
           // own — the address is derived from the taxonomy, so it is the same in every environment.
           basePath={basePath}
           unsaved={dirty.map(tabLabel)}
+          newVersion={versionPermission.enabled ? () => { setPromote(false); setVersion(true); } : undefined}
           close={() => setPromote(false)}
         />
       )}
     </div>
   );
-}
-
-/**
- * Promotion into the next environment, and **which of its gateways** the API answers on there.
- *
- * The gateway choice belongs here rather than only on the Properties tab, because a promotion is
- * the first time the API exists in the destination at all: without it the answer was "every gateway
- * that environment has", and the only way to narrow it was to promote onto all of them and then
- * take some away — which is a window during which the API is answering somewhere nobody chose.
- * Gateway names travel by name, not by id, so a locality DEV has and TEST does not is a decision to
- * be made on this screen rather than a silent drop (`resolveGateways`).
- *
- * What it already answers on there is read before the choice is offered. Defaulting to "all" would
- * quietly widen a second promotion into a locality somebody had previously removed it from; the
- * control plane's own default for a re-promotion is the existing binding, and this matches it.
- */
-function PromoteDialog({
-  resourceId,
-  session: s,
-  to,
-  basePath,
-  unsaved,
-  close,
-}: {
-  resourceId: string;
-  session: Session;
-  to: string;
-  /** The address it answers on today, for the preview before the destination has a route. */
-  basePath: string;
-  /** The workspace tabs with edits not saved yet, which a promotion does not carry. */
-  unsaved: string[];
-  close: () => void;
-}) {
-  const w = useAction();
-  const [targetUrl, setTargetUrl] = useState("");
-  const [gateways, setGateways] = useState<string[] | null>(null);
-  const localities: Locality[] =
-    s.meta.environments.find((e) => e.environment === to)?.localities ?? [];
-  // What is already there, so a second promotion neither re-asks for a backend it has nor widens a
-  // locality choice somebody already narrowed.
-  const there = useAsync(
-    () => api.get<any>(`/api/resources/${resourceId}/editor?environment=${to}`),
-    [resourceId, to],
-  );
-  const first = there.data ? !there.data.published : false;
-  const selected =
-    gateways ??
-    (there.data?.settings?.gateways?.length
-      ? [...there.data.settings.gateways]
-      : localities.map((l) => l.name));
-  // What the promotion would change in the stage it goes to, read before the publisher confirms it.
-  // Promote waits for this read, but when the read fails it stays allowed with a warning: the preview
-  // is advice, and the promotion still refuses on its own checks when it is sent.
-  const changes = useAsync(
-    () => api.get<PromotionPreview>(`/api/resources/${resourceId}/promotion-preview?to=${to}`),
-    [resourceId, to],
-  );
-
-  return (
-    <Modal title={`Promote to ${envLabel(to)}`} close={close}>
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          void w.run(async () => {
-            await command(`/api/resources/${resourceId}/promote`, {
-              environment: to,
-              gateways: selected,
-              ...(targetUrl ? { backendUrl: targetUrl } : {}),
-            });
-            close();
-            // Through the guard: the workspace may still hold edits the promotion did not carry,
-            // and switching environment remounts it on the destination's copy.
-            whenLeaving(() => s.setEnvironment(to));
-          });
-        }}
-      >
-        <p>
-          The saved definition and settings in {envLabel(s.environment)} are copied to{" "}
-          {envLabel(to)}. Backends already set in {envLabel(to)} are kept.
-        </p>
-        {/* Promotion copies what is stored, never what is on screen, and the dialog opened over a
-            workspace that could be holding edits without saying so — which read as "promote this"
-            and did not promote it. */}
-        {unsaved.length > 0 && (
-          <Notice kind="warn">
-            Unsaved changes on {unsaved.join(", ")} are not promoted. Cancel and save them first if
-            they should go to {envLabel(to)}.
-          </Notice>
-        )}
-        <Notice kind="error">{there.error}</Notice>
-        {there.loading && !there.data ? (
-          <Skeleton rows={3} />
-        ) : there.error && !there.data ? (
-          // Without the target's state the form cannot say whether a backend URL is required or
-          // which gateways the API already answers on — it defaulted to "not first" and "every
-          // gateway", the very default the comment above rules out. So it does not offer itself.
-          <button type="button" className="btn sm" onClick={there.reload}>Try again</button>
-        ) : (
-          <>
-            <Field
-              label={
-                first
-                  ? `${envLabel(to)} backend URL (required for the first promotion)`
-                  : `${envLabel(to)} backend URL (leave empty to keep the one it has)`
-              }
-            >
-              <input
-                type="url"
-                required={first}
-                value={targetUrl}
-                onChange={(e) => setTargetUrl(e.target.value)}
-              />
-            </Field>
-            <GatewayPicker
-              admin={s.user.isAdmin}
-              localities={localities}
-              selected={selected}
-              environment={to}
-              path={there.data?.settings?.basePath ?? basePath}
-              onChange={setGateways}
-            />
-          </>
-        )}
-        <PromotionChanges
-          to={to}
-          changes={changes}
-          targetUrl={targetUrl}
-          gateways={selected}
-        />
-        <Notice kind="error">{w.error}</Notice>
-        <div className="native-actions">
-          <button
-            className="btn primary"
-            disabled={w.busy || there.loading || !there.data || changes.loading || selected.length === 0}
-          >
-            {w.busy ? "Promoting…" : `Promote to ${envLabel(to)}`}
-          </button>
-          <button type="button" className="btn" onClick={close}>
-            Cancel
-          </button>
-        </div>
-      </form>
-    </Modal>
-  );
-}
-
-/** `GET /api/resources/:id/promotion-preview` — what promoting would change, as the server computes it. */
-interface PromotionPreview {
-  /** The stage the revision is carried from. */
-  from: string;
-  firstPromotion: boolean;
-  rev: { current: number | null; after: number };
-  definition: {
-    comparable: boolean;
-    reason?: string;
-    summary: { added: number; removed: number; changed: number; breaking: number };
-    operations: Array<{ operationId: string; change: string; breaking: boolean }>;
-    metadata: string[];
-  };
-  policy: {
-    added: Array<{ unit: string; title: string }>;
-    removed: Array<{ unit: string; title: string }>;
-    changed: Array<{ unit: string; title: string }>;
-  };
-  routing: {
-    host: { current: string | null; after: string };
-    basePath: { current: string | null; after: string };
-    backend: { current: string[] | null; after: string[] | null; enteredBelow: boolean };
-  };
-  gateways: { current: string[] | null };
-  differs: boolean;
-}
-
-/**
- * "What changes in TEST": the promotion's effect on the stage it goes to, against what that stage
- * serves now (api-versioning-and-stage, "Show what a promotion changes first"). The server answers
- * for the definition, policy and address; the backend URL and the gateways are the dialog's own
- * choices, so they are compared here against what the stage has.
- */
-function PromotionChanges({
-  to,
-  changes,
-  targetUrl,
-  gateways,
-}: {
-  to: string;
-  changes: Async<PromotionPreview>;
-  /** The backend URL typed on this dialog, which replaces the stage's own when given. */
-  targetUrl: string;
-  /** The gateways the picker has selected, which are where the API will answer. */
-  gateways: string[];
-}) {
-  const name = envLabel(to);
-  const heading = <h4>What changes in {name}</h4>;
-  if (changes.error) {
-    return (
-      <section>
-        {heading}
-        <Notice kind="error">{changes.error}</Notice>
-        <Notice kind="warn">
-          The changes could not be read, so Promote goes ahead without showing them.
-        </Notice>
-        <button type="button" className="btn" onClick={changes.reload}>
-          Try again
-        </button>
-      </section>
-    );
-  }
-  const preview = changes.data;
-  if (!preview) {
-    return (
-      <section>
-        {heading}
-        <Skeleton rows={4} />
-      </section>
-    );
-  }
-
-  const { definition: d, policy: p, routing: r } = preview;
-  const gatewaysBefore = preview.gateways.current ?? [];
-  const sameGateways = sameSet(gateways, gatewaysBefore);
-  const nothingElse = !preview.differs && targetUrl === "" && sameGateways;
-  const backendBefore = r.backend.current;
-  const operationLimit = 8;
-  return (
-    <section>
-      {heading}
-      {preview.firstPromotion && (
-        <p className="hint">
-          This is the first promotion: {name} has never had it, so everything below arrives.
-        </p>
-      )}
-      {nothingElse && (
-        <Notice kind="info">
-          {preview.rev.current === null || preview.rev.current === preview.rev.after
-            ? `Nothing differs: ${name} already serves revision ${preview.rev.after} with this definition, policy, address and gateways. Promoting again changes nothing.`
-            : `Nothing differs except the version: ${name} already serves this definition, policy, address and gateways, and promoting moves it from revision ${preview.rev.current} to ${preview.rev.after}.`}
-        </Notice>
-      )}
-      <div className="kv-list">
-        <div className="kv">
-          <span className="k">Revision</span>
-          <span className="v">
-            <Moves was={preview.rev.current === null ? null : `revision ${preview.rev.current}`} now={`revision ${preview.rev.after}`} />
-          </span>
-        </div>
-        <div className="kv">
-          <span className="k">Definition</span>
-          <span className="v">
-            {!d.comparable ? (
-              <span className="muted">{d.reason}</span>
-            ) : d.operations.length === 0 && d.metadata.length === 0 && !preview.firstPromotion ? (
-              <span className="muted">No change</span>
-            ) : (
-              <>
-                <span>
-                  {d.summary.added} added, {d.summary.removed} removed, {d.summary.changed} changed
-                  {d.summary.breaking > 0 && ` (${d.summary.breaking} breaking)`}
-                </span>
-                <ul className="small">
-                  {d.operations.slice(0, operationLimit).map((op) => (
-                    <li key={op.operationId}>
-                      <span className="mono">{op.operationId}</span> {op.change}
-                      {op.breaking && (
-                        <>
-                          {" "}
-                          <span className="chip err small">breaking</span>
-                        </>
-                      )}
-                    </li>
-                  ))}
-                  {d.operations.length > operationLimit && (
-                    <li className="muted">and {d.operations.length - operationLimit} more</li>
-                  )}
-                </ul>
-                {d.metadata.length > 0 && (
-                  <span className="muted small">Also changes: {d.metadata.join(", ")}.</span>
-                )}
-              </>
-            )}
-          </span>
-        </div>
-        <div className="kv">
-          <span className="k">Policy</span>
-          <span className="v">
-            {p.added.length + p.changed.length + p.removed.length === 0 ? (
-              <span className="muted">No policy change</span>
-            ) : (
-              <>
-                {p.added.length > 0 && <div>Added: {unitTitles(p.added)}</div>}
-                {p.changed.length > 0 && <div>Changed: {unitTitles(p.changed)}</div>}
-                {p.removed.length > 0 && (
-                  <div>
-                    Removed: {unitTitles(p.removed)}{" "}
-                    <span className="muted small">
-                      ({name} drops them because they came from {envLabel(preview.from)}, which no longer
-                      has them; a unit set on {name} itself is never removed)
-                    </span>
-                  </div>
-                )}
-              </>
-            )}
-          </span>
-        </div>
-        <div className="kv">
-          <span className="k">Base path</span>
-          <span className="v">
-            <Moves was={r.basePath.current} now={r.basePath.after} />
-          </span>
-        </div>
-        <div className="kv">
-          <span className="k">Host</span>
-          <span className="v">
-            <Moves was={r.host.current} now={r.host.after} />
-          </span>
-        </div>
-        <div className="kv">
-          <span className="k">Backend</span>
-          <span className="v">
-            {!r.backend.enteredBelow ? (
-              <Moves was={backendBefore?.join(", ") ?? null} now={r.backend.after?.join(", ") ?? null} />
-            ) : targetUrl !== "" ? (
-              <Moves was={backendBefore?.join(", ") ?? null} now={targetUrl} />
-            ) : preview.firstPromotion ? (
-              <span className="muted">Set by the backend URL above, which is required</span>
-            ) : (
-              <span>
-                Kept: <span className="mono">{backendBefore?.join(", ") ?? "none set"}</span>
-              </span>
-            )}
-          </span>
-        </div>
-        <div className="kv">
-          <span className="k">Gateways</span>
-          <span className="v">
-            {preview.gateways.current === null ? (
-              <span>
-                Answers on <span className="mono">{gateways.join(", ") || "no gateway"}</span> (not
-                published there yet)
-              </span>
-            ) : (
-              <Moves was={gatewaysBefore.join(", ")} now={gateways.join(", ")} />
-            )}
-          </span>
-        </div>
-      </div>
-    </section>
-  );
-}
-
-/** A value on its way from one thing to another, or just what it is when nothing moves. */
-function Moves({ was, now }: { was: string | null; now: string | null }) {
-  if (was === now) return <span className="mono">{now ?? "none"}</span>;
-  return (
-    <span>
-      <span className="mono">{was ?? "none yet"}</span> → <span className="mono">{now ?? "none"}</span>
-    </span>
-  );
-}
-
-function unitTitles(units: Array<{ title: string }>): string {
-  return units.map((unit) => unit.title).join(", ");
-}
-
-/** Order-insensitive equality of two gateway name lists. */
-function sameSet(a: string[], b: string[]): boolean {
-  if (a.length !== b.length) return false;
-  const sorted = (list: string[]) => [...list].sort().join("\n");
-  return sorted(a) === sorted(b);
 }
 
 /**

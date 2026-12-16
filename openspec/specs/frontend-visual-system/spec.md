@@ -9,7 +9,20 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
 
 ## Requirements
 
+### Requirement: Navigate integration workspaces consistently
+
+The API and Kafka topic workspaces SHALL use the same keyboard and focus behaviour while keeping protocol-specific panels.
+
+#### Scenario: An operator navigates without a mouse
+
+- WHEN Left or Right is pressed on a tab
+- THEN focus and selection SHALL wrap across the strip and Home or End SHALL select the first or last tab
+- AND the selected tab SHALL be the only tab stop and identify its labelled panel
+- AND unsaved changes SHALL have a text equivalent in addition to the visual marker
+
 ### Requirement: Keep browser and application name validation consistent
+
+The platform SHALL keep browser and application name validation consistent.
 
 #### Scenario: A name field uses a native pattern
 
@@ -20,6 +33,8 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
 
 ### Requirement: Distinguish unread data from an empty result
 
+The platform SHALL distinguish unread data from an empty result.
+
 #### Scenario: An inventory or summary read has not succeeded
 
 - GIVEN loading or failed data
@@ -28,6 +43,8 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
 - AND changing a scoped query SHALL hide the previous scope's result while preserving ordinary refresh behavior within the same scope
 
 ### Requirement: Define colour once, as tokens, in two schemes
+
+The platform SHALL define colour once, as tokens, in two schemes.
 
 #### Scenario: A colour is needed
 
@@ -58,6 +75,8 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
 
 ### Requirement: Use two self-hosted typefaces and nothing else
 
+The platform SHALL use two self-hosted typefaces and nothing else.
+
 #### Scenario: Text is rendered
 
 - GIVEN any text
@@ -68,6 +87,8 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
   a reader may need to copy is visually distinguishable from prose
 
 ### Requirement: Keep the branded sidebar and its geometry
+
+The platform SHALL keep the branded sidebar and its geometry.
 
 #### Scenario: The shell renders
 
@@ -96,6 +117,8 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
   and two places to read it is two places to disagree
 
 ### Requirement: Use one closed tone vocabulary for state
+
+The platform SHALL use one closed tone vocabulary for state.
 
 #### Scenario: A state is shown
 
@@ -152,6 +175,8 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
 
 ### Requirement: Make every interactive thing reachable from a keyboard
 
+The platform SHALL make every interactive thing reachable from a keyboard.
+
 #### Scenario: A clickable element is written
 
 - GIVEN any `onClick` in a `.tsx` file
@@ -169,6 +194,8 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
 - AND the control SHALL remain a real `button`, so Enter and Space still activate it
 
 ### Requirement: Keep one shared component vocabulary
+
+The platform SHALL keep one shared component vocabulary.
 
 #### Scenario: A screen needs a shared component
 
@@ -244,6 +271,8 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
 
 ### Requirement: Never end a first visit at a dead end
 
+The platform SHALL never end a first visit at a dead end.
+
 #### Scenario: A list is empty
 
 - GIVEN any `<EmptyState>`
@@ -275,6 +304,8 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
 
 ### Requirement: Confirm a destructive action by typing the object's name
 
+The platform SHALL confirm a destructive action by typing the object's name.
+
 #### Scenario: Something destructive is offered
 
 - GIVEN any deletion of a named object
@@ -297,6 +328,8 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
 
 ### Requirement: Render every error where it happened
 
+The platform SHALL render every error where it happened.
+
 #### Scenario: A request can fail
 
 - GIVEN any `useAsync` or `useAction` binding
@@ -307,6 +340,8 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
   that does nothing when pressed
 
 ### Requirement: Use one button hierarchy, with red reserved
+
+The platform SHALL use one button hierarchy, with red reserved.
 
 #### Scenario: An action is rendered
 
@@ -352,6 +387,8 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
 
 ### Requirement: Use one form-field shape and one editor
 
+The platform SHALL use one form-field shape and one editor.
+
 #### Scenario: A field is rendered
 
 - GIVEN any labelled input, select or textarea
@@ -393,6 +430,8 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
 
 ### Requirement: Make a modal deliberate and wide
 
+The platform SHALL make a modal deliberate and wide.
+
 #### Scenario: A modal is open
 
 - GIVEN any modal
@@ -403,6 +442,8 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
 
 ### Requirement: Draw icons inline
 
+The platform SHALL draw icons inline.
+
 #### Scenario: An icon is needed
 
 - GIVEN any icon
@@ -412,6 +453,8 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
 
 ### Requirement: Respect a reduced-motion preference
 
+The platform SHALL respect a reduced-motion preference.
+
 #### Scenario: The reader prefers reduced motion
 
 - GIVEN `prefers-reduced-motion: reduce`
@@ -419,6 +462,8 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
 - THEN transitions and skeleton shimmer animations SHALL be suppressed
 
 ### Requirement: Say when a result is simulated
+
+The platform SHALL say when a result is simulated.
 
 #### Scenario: A screen shows data from a mocked system
 
@@ -429,19 +474,22 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
 
 ### Requirement: Keep all screens compact and readable in both themes
 
+The platform SHALL keep all screens compact and readable in both themes.
+
 #### Scenario: Page layouts reflect their purpose
 
 - GIVEN the portal's list, detail, wizard, operational and guidance routes
 - WHEN they render
 - THEN directory filters and creation actions SHALL be separated, and detail pages SHALL provide a return link to their list
 - AND application ownership counts SHALL be displayed individually, while account application memberships SHALL link to their dashboards
-- AND the guide SHALL display its six journeys in a responsive two-column grid with numbered headings and visible Start links
+- AND the guide SHALL display the journeys available to the reader in a responsive two-column grid with numbered headings and visible Start links
 - AND subscription and Kafka rows SHALL distinguish their descriptive content from status and action controls
 - AND integration actions SHALL show an icon, their purpose and an action cue, with diagnostic history separate from the action
 - AND Mail SHALL indicate expandable messages and show a prominent link for acting on an opened message
 - AND consumer resource headers, subscription environment choices, publish steps, telemetry totals, gateway settings scope and revision identifiers SHALL each have explicit visual grouping
 - AND the catalog's resource rows SHALL use separators instead of nested boxes, and expanded catalog domains SHALL have a soft selection fill
-- AND trust registration and copying SHALL sit beside each other on wide screens and stack on narrow screens
+- AND trust registration and copying SHALL sit beside each other on wide screens and stack on narrow screens. The empty-state jump to registration SHALL use secondary emphasis
+- AND the People list SHALL name the directory directly
 - AND logs SHALL group their filters, and the playground SHALL label its request form and emphasize Send
 
 #### Scenario: A shared surface renders
@@ -499,6 +547,8 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
 
 ### Requirement: Design forms around the decision and validate before submission
 
+The platform SHALL design forms around the decision and validate before submission.
+
 #### Scenario: A form is designed or reviewed
 
 - GIVEN any creation or editing form in the portal
@@ -533,3 +583,20 @@ Vocabulary* and *Interface House Rules* in `openspec/project.md`.
 - GIVEN a labelled input or select with a hint
 - WHEN assistive technology reads it
 - THEN the control name SHALL be its concise label, and the hint SHALL be associated as a description rather than appended to its name
+
+### Requirement: Preserve critical information across portal layouts
+
+The portal SHALL keep identity, simulation context, operational evidence and consequences available at supported widths.
+
+#### Scenario: An operator uses a narrow viewport
+
+- WHEN the available width changes with navigation open or closed
+- THEN the account link and header controls SHALL remain visible in their respective surfaces and focus SHALL follow the active layout
+- AND the log and replica tables SHALL scroll within named, keyboard-accessible regions without moving their filters or headings
+- AND the playground warning and blocking reasons SHALL wrap fully before the user sends a request
+- AND the uptime strip SHALL keep all intervals visible and health messages, policy headers and action labels SHALL fit their panels
+
+#### Scenario: A summary or list depends on an unread request
+
+- WHEN the initial read is pending or a necessary read fails
+- THEN the UI SHALL withhold counts and conclusions based on missing data, expose a failure with a retry action and retain independent evidence

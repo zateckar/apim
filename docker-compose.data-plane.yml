@@ -18,6 +18,8 @@ services:
       GATEWAY_CONFIG_CACHE: /var/lib/apim/gateway-config.json
       DP_NAME: ${DP_NAME:-dev-1}
       DP_PORT: 8081
+      # Pass through only when explicitly configured for a sensitive pool.
+      GATEWAY_MAX_UNCONFIRMED_SEC:
       POLL_INTERVAL_SEC: ${POLL_INTERVAL_SEC:-5}
       TOKIO_WORKER_THREADS: ${TOKIO_WORKER_THREADS:-2}
       TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}

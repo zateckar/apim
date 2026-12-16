@@ -11,7 +11,31 @@ response says which. Trying a grant is `kafka-playground`'s; producing to a topi
 
 ## Requirements
 
+### Requirement: Explain schema compatibility at creation
+
+The portal SHALL explain compatibility in consumer terms.
+
+#### Scenario: A publisher selects compatibility
+
+- GIVEN the schema step of topic creation
+- WHEN the compatibility field appears
+- THEN its hint SHALL distinguish support for older messages and older readers
+
+### Requirement: Compare claimed topics with broker observations
+
+The control plane SHALL periodically inspect a bounded batch of ready topics with confirmed ownership on connected stages.
+
+#### Scenario: An external change or outage occurs
+
+- WHEN the observer reads broker metadata, literal topic ALLOW bindings and the latest value schema
+- THEN the owner and administrator integration map SHALL show observation time, partition count, credential usability, grant differences and schema comparison
+- AND a failed or incomplete read SHALL be unknown and a simulated stage SHALL be labelled
+- AND observations SHALL NOT create, modify, adopt or delete broker resources
+- AND changed intent during the read SHALL invalidate that observation
+
 ### Requirement: Keep topic navigation and reads independent
+
+The platform SHALL keep topic navigation and reads independent.
 
 #### Scenario: A tab is selected, data refreshes or a read fails
 
@@ -25,6 +49,8 @@ response says which. Trying a grant is `kafka-playground`'s; producing to a topi
 - AND Saving a schema SHALL preserve success feedback across the version refresh and retain independent details and properties drafts.
 
 ### Requirement: A topic is named by the convention
+
+The platform SHALL enforce the topic naming convention.
 
 #### Scenario: A topic is created in the portal
 
@@ -65,6 +91,8 @@ response says which. Trying a grant is `kafka-playground`'s; producing to a topi
 
 ### Requirement: Kafka has its own stages
 
+The platform SHALL use the Kafka stage chain for topics.
+
 #### Scenario: The stages Kafka has are asked for
 
 - GIVEN the promotion chain (`PROMOTION_CHAIN`, `dev,test,prod` by default)
@@ -85,6 +113,8 @@ response says which. Trying a grant is `kafka-playground`'s; producing to a topi
   listed, and SHALL NOT be staged
 
 ### Requirement: A topic starts in TEST and is staged to PROD
+
+The platform SHALL stage topics from TEST to PROD.
 
 #### Scenario: A topic is created elsewhere than Kafka's first stage
 
@@ -112,6 +142,8 @@ response says which. Trying a grant is `kafka-playground`'s; producing to a topi
 - AND the stage and the audit SHALL be recorded as `kafka.stage`
 
 ### Requirement: A topic is sized
+
+The platform SHALL record capacity settings for each topic.
 
 #### Scenario: A topic is sized at creation
 
@@ -153,6 +185,8 @@ response says which. Trying a grant is `kafka-playground`'s; producing to a topi
   (`formal/Formal/StaleWrite.lean`)
 
 ### Requirement: Topic size limits and cluster capacity gate
+
+The platform SHALL check topic size and cluster capacity.
 
 A topic's disk use is bounded the way the predecessor portal bounds it, as agreed with the Kafka
 infra group; a bigger topic is an exception the infra group makes on the cluster, never the portal.
@@ -211,6 +245,8 @@ infra group; a bigger topic is an exception the infra group makes on the cluster
 
 ### Requirement: A topic carries a schema of its type
 
+The platform SHALL require a schema matching the topic type.
+
 #### Scenario: A schema is set
 
 - GIVEN a topic being created or changed by its owner
@@ -247,6 +283,8 @@ infra group; a bigger topic is an exception the infra group makes on the cluster
   `409` while the API exists
 
 ### Requirement: A topic's schema is registered where the stage has a registry
+
+The platform SHALL register schemas in stages with a configured registry.
 
 A stage with a real broker may name a Confluent schema registry; there a topic's schema is the
 registry's subject, not only a column, and the registry enforces its compatibility level the way the
@@ -297,6 +335,8 @@ predecessor portal relies on it to.
 
 ### Requirement: A topic's classification is fixed
 
+The platform SHALL keep topic classification immutable.
+
 #### Scenario: A topic is classified
 
 - GIVEN a topic being created
@@ -313,6 +353,8 @@ predecessor portal relies on it to.
   keep a name that says the wrong thing on every consumer's configuration
 
 ### Requirement: The topic list shows each topic's versions and stages
+
+The platform SHALL list versions and stages alongside each topic.
 
 #### Scenario: The Kafka Topics section is opened
 
@@ -342,7 +384,14 @@ predecessor portal relies on it to.
 
 ### Requirement: A topic is created by a wizard
 
+The platform SHALL guide topic creation through a wizard.
+
 #### Scenario: The wizard is opened
+
+- WHEN the creation page names its task
+- THEN the first panel SHALL identify the initial environment without repeating the page title
+
+#### Scenario: Complete the topic wizard
 
 - GIVEN a member of an application
 - WHEN `/:application/kafka/new` opens
@@ -359,6 +408,8 @@ predecessor portal relies on it to.
 
 ### Requirement: A topic is one page, per stage
 
+The platform SHALL present one topic workspace per stage.
+
 #### Scenario: A topic is opened
 
 - GIVEN a topic name
@@ -367,7 +418,7 @@ predecessor portal relies on it to.
   stages only — TEST and PROD, not DEV — and enabling only the ones the topic is in
 - AND arriving with the shell on a stage Kafka does not have SHALL say so, with a control to open the
   topic where it is
-- AND the head SHALL carry the owner, badge, domain and state, the name with a copy control, the
+- AND the head SHALL identify the owner when different from the selected application, even for a member of both, and show the badge, domain and state, the name with a copy control, the
   version with the family's other versions to switch to, the wiki link, and — for the owner — the
   HTTP proxy and *Stage to <next>*, disabled with its reason when staging is not possible
 - AND a stage the topic is not in SHALL say where it is, with a control to open it there
@@ -390,6 +441,8 @@ predecessor portal relies on it to.
 - AND an unsaved edit SHALL be guarded against navigation
 
 ### Requirement: Access is granted to a principal, one operation at a time
+
+The platform SHALL grant each operation separately to a principal.
 
 #### Scenario: An application asks for access
 
@@ -500,6 +553,8 @@ predecessor portal relies on it to.
 
 ### Requirement: The Subscriptions tab shows who may do what
 
+The platform SHALL list principal permissions under Subscriptions.
+
 #### Scenario: The Subscriptions tab
 
 - GIVEN a topic page
@@ -529,6 +584,8 @@ predecessor portal relies on it to.
   show an address that would not answer
 
 ### Requirement: Delete a topic only when nothing is consuming it or producing through it
+
+The platform SHALL delete a topic only when nothing is consuming it or producing through it.
 
 #### Scenario: A topic with live access is deleted
 
@@ -563,6 +620,8 @@ predecessor portal relies on it to.
 - AND the control SHALL sit behind the typed confirmation and name the stage
 
 ### Requirement: The broker is real where a stage names one
+
+The platform SHALL use the configured broker for each connected stage.
 
 #### Scenario: A stage names a Kafka REST Proxy
 
@@ -637,6 +696,8 @@ predecessor portal relies on it to.
   OAuth listener, where the ACLs above are enforced with `allow.everyone.if.no.acl.found=false`
 
 ### Requirement: Say whether Kafka is simulated
+
+The platform SHALL say whether Kafka is simulated.
 
 #### Scenario: Any Kafka response is returned
 

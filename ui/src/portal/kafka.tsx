@@ -2,9 +2,11 @@ import { useEffect, useId, useMemo, useState, type ReactNode } from "react";
 import CodeMirror from "@uiw/react-codemirror";
 import { json as jsonLanguage } from "@codemirror/lang-json";
 import { EditorView } from "@codemirror/view";
+import { resourceAddress } from "../lib/routes";
 import type { Session } from "../App";
 import { api } from "../api";
 import {
+  WorkspaceTabs,
   CopyButton,
   DangerZone,
   EmptyState,
@@ -685,7 +687,7 @@ export function KafkaCreate({ session: s }: { session: Session }) {
   const blocked = missing(at);
 
   return (
-    <Panel title={`Create a Kafka topic in ${envLabel(first)}`} className="publish-flow kafka-create">
+    <Panel title={`First stage · ${envLabel(first)}`} className="publish-flow kafka-create">
       <Stepper steps={[...CREATE_STEPS]} current={at} furthest={furthest} onSelect={setStep} />
       <form
         onSubmit={(event) => {
@@ -731,7 +733,7 @@ export function KafkaCreate({ session: s }: { session: Session }) {
                     ))}
                   </select>
                 </Field>
-                <Field label="Compatibility" hint="How the registry holds a new version to the ones before it.">
+                <Field label="Compatibility" hint="Choose whether new schemas must support older messages, older readers, or both.">
                   <select value={compatibility} onChange={(e) => setCompatibility(e.target.value)}>
                     <option value="">(default)</option>
                     {TOPIC_COMPATIBILITIES.map((c) => (
@@ -1001,9 +1003,7 @@ export function KafkaTopic({
       <div className="workspace-head">
         <div className="workspace-identity">
           <p className="workspace-summary">
-            {/* Whose it is, only for a reader outside it — for its own members it repeated the
-                application picker (ui-review D2). */}
-            {!s.user.applications?.includes(topic.applicationId) && <>{topic.applicationName} · </>}
+            {s.application !== topic.applicationId && <>{topic.applicationName} · </>}
             <KafkaTopicBadge schemaType={topic.schemaType} /> · {domainOf(topic)}{" "}
             <StatusChip chip={topic.state === "ready" ? { label: "Published", tone: "live", title: `ready in ${envLabel(topic.environment)}` } : kafkaTopicChip(topic.state as "provisioning")} />
           </p>
@@ -1030,7 +1030,7 @@ export function KafkaTopic({
               is where its traffic is read (kafka-rest-proxy, "The API is created from the topic's page"). */}
           {topic.canEdit && topic.schemaType === "json" &&
             (topic.apiPublished && topic.apiResourceId ? (
-              <Link className="btn" to={`/${topic.applicationId}/kafka-proxy/${topic.apiResourceId}`} ariaLabel="Open this stage's HTTP proxy">
+              <Link className="btn" to={resourceAddress({ id: topic.apiResourceId, kafkaTopic: topic.name }, topic.applicationId)} ariaLabel="Open this stage's HTTP proxy">
                 <I.Globe size={16} /> HTTP Proxy exists
               </Link>
             ) : (
@@ -1060,39 +1060,17 @@ export function KafkaTopic({
           {topic.applicationName} owns this topic. You can read everything here, ask for access on Subscriptions and try your grants in the Playground.
         </Notice>
       )}
-      <div className="workspace-tabs" role="tablist" aria-label="Topic panels">
-        {TOPIC_TABS.map((t, index) => (
-          <button
-            key={t}
-            type="button"
-            role="tab"
-            id={`${tabId}-${t}`}
-            className={tab === t ? "active" : ""}
-            aria-selected={tab === t}
-            aria-controls={`${tabId}-panel`}
-            tabIndex={tab === t ? 0 : -1}
-            onClick={() => setTab(t)}
-            onKeyDown={(event) => {
-              const target = event.key === "ArrowRight" ? (index + 1) % TOPIC_TABS.length
-                : event.key === "ArrowLeft" ? (index + TOPIC_TABS.length - 1) % TOPIC_TABS.length
-                : null;
-              if (target === null) return;
-              event.preventDefault();
-              setTab(TOPIC_TABS[target]!);
-              (event.currentTarget.parentElement?.children[target] as HTMLElement)?.focus();
-            }}
-          >
-            {TOPIC_TAB_LABEL[t]}
-          </button>
-        ))}
-      </div>
+      <WorkspaceTabs tabs={TOPIC_TABS} tab={tab} tabId={tabId} label="Topic panels"
+        tabLabel={t => TOPIC_TAB_LABEL[t]} setTab={setTab} />
       <div role="tabpanel" className="workspace-panel" id={`${tabId}-panel`} aria-labelledby={`${tabId}-${tab}`} tabIndex={0}>
         {tab === "schema" && <SchemaTab key={topic.id} topic={topic} onSaved={reload} />}
         {tab !== "schema" && !access.data && !access.error && <Skeleton rows={3} />}
         {tab === "subscriptions" && access.data && (
           <SubscriptionsTab topic={topic} grants={grants} session={s} topics={rows} onChanged={reload} />
         )}
-        {tab === "playground" && access.data && <KafkaPlayground topic={topic} grants={grants} session={s} />}
+        {tab === "playground" && access.data && <KafkaPlayground
+          key={JSON.stringify([s.user.id, s.application, topic.id, topic.environment])}
+          topic={topic} grants={grants} session={s} />}
       </div>
       {dialog === "stage" && stage.next && (
         <StageDialog topic={topic} next={stage.next} session={s} close={() => setDialog(null)} onStaged={reload} />

@@ -46,14 +46,14 @@ const JOURNEYS: Array<{ title: string; who: string; steps: string[]; ends: strin
     who: "The contract has changed in a way that would break the callers you already have.",
     steps: [
       "Choose the new version identifier — v2 beside v1.",
-      "Review the new path and choose its product. The definition on screen, saved backends, gateways and policies are copied.",
+      "Review the new path and choose its product. Use the saved definition or upload a replacement. The portal copies saved backends, gateways and policies.",
       "Publish to the first environment. The old version keeps serving.",
     ],
     ends: "Two versions with separate paths. Versions in the same product share its subscriptions.",
     to: "/apis",
   },
   {
-    title: "Subscribe to a resource",
+    title: "Subscribe to a product",
     who: "You want to call something somebody else publishes.",
     steps: [
       "Catalog uses the application selected in the sidebar for your subscription.",
@@ -116,7 +116,7 @@ export function HowView({ user }: { user: User }) {
           a key from DEV does not work in PROD" (ui-review D5). */}
       <Panel title="The one thing worth knowing first">
         <p>
-          Everything is per <Term name="environment">environment</Term>. <Term name="promote">Promoting</Term>{" "}
+          Releases, access and limits are per <Term name="environment">environment</Term>. <Term name="promote">Promoting</Term>{" "}
           deploys the saved configuration into the next one, and a subscription, its keys and its
           limits hold in one environment only — a DEV key never works in PROD.
         </p>
@@ -184,7 +184,7 @@ export function HowView({ user }: { user: User }) {
               <dl className="glossary">
                 {entries.map(([key, entry]) => (
                   <Fragment key={key}>
-                    <dt id={`term-${key.replace(/\s+/g, "-")}`}>{entry.term}</dt>
+                    <dt tabIndex={-1} id={`term-${key.replace(/\s+/g, "-")}`}>{entry.term}</dt>
                     <dd>
                       {entry.definition}
                       {entry.see && entry.see.length > 0 && (

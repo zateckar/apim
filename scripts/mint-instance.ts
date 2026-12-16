@@ -83,18 +83,20 @@ try {
 
   const token = mintInstanceToken();
   const id = newId("gwi");
-  app.db.run(
-    `INSERT INTO gateway_instance (id, target_id, name, token_hash, created_at, created_by)
-     VALUES (?, ?, ?, ?, ?, 'mint-instance')`,
-    [id, target!.id, name!, hashToken(token), nowIso()],
-  );
-  writeAudit(app.db, {
-    actor: "mint-instance",
-    action: "instance.mint",
-    subject: `instance:${id}`,
-    outcome: "ok",
-    detail: { environment, name, by: "scripts/mint-instance.ts" },
-  });
+  app.db.transaction(() => {
+    app.db.run(
+      `INSERT INTO gateway_instance (id, target_id, name, token_hash, created_at, created_by)
+       VALUES (?, ?, ?, ?, ?, 'mint-instance')`,
+      [id, target!.id, name!, hashToken(token), nowIso()],
+    );
+    writeAudit(app.db, {
+      actor: "mint-instance",
+      action: "instance.mint",
+      subject: `instance:${id}`,
+      outcome: "ok",
+      detail: { environment, name, by: "scripts/mint-instance.ts" },
+    });
+  })();
 
   console.error(
     `[mint] ${name} (${environment}) — id ${id}. Only the hash is stored, so this token cannot be ` +

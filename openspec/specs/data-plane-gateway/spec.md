@@ -9,6 +9,15 @@ in `openspec/project.md`.
 
 ## Requirements
 
+### Requirement: Generate shared wire limits
+
+The gateway SHALL consume its wire version and access-log capture ceiling from the Rust module generated from `shared/config-doc.ts`.
+
+#### Scenario: A wire constant changes
+
+- WHEN the TypeScript contract changes
+- THEN the generated module SHALL change in the same commit
+
 ### Requirement: Take every decision from one configuration document
 
 The gateway SHALL hold no configuration of its own beyond how to reach the control plane and the
@@ -35,6 +44,8 @@ where that line is drawn and why. Its own bounds arrive in the document like eve
 
 ### Requirement: Poll bidirectionally, in a single round trip
 
+The platform SHALL poll bidirectionally, in a single round trip.
+
 #### Scenario: An instance polls
 
 - GIVEN an instance with a minted token
@@ -44,7 +55,7 @@ where that line is drawn and why. Its own bounds arrive in the document like eve
   deltas
 - AND the response SHALL carry either `unchanged: true` or a configuration document — whole, or as a
   delta against the one the instance holds when it asked for one (`incremental-config`) — plus the
-  telemetry windows the control plane accepted and the fleet's quota aggregates
+  telemetry windows the control plane accepted and the fleet's quota aggregates or a negotiated receipt confirming the current complete snapshot
 - AND the instance SHALL activate a document only if its members hash to its stated digest
 
 #### Scenario: A counter report is malformed
@@ -54,7 +65,7 @@ where that line is drawn and why. Its own bounds arrive in the document like eve
 - THEN the control plane SHALL reject it with `400` before accepting either set of counters or
   advancing the sequence, so a corrected report can reuse that sequence
 - AND quota deltas SHALL carry non-empty subscription and scope identifiers, a supported scope,
-  a whole period in the quota policy range, a valid window start and a positive safe integer count
+  a whole period in the quota policy range, a period-aligned UTC window start in canonical millisecond ISO format and a positive safe integer count
 
 #### Scenario: An instance polls without a configuration change
 
@@ -78,12 +89,22 @@ where that line is drawn and why. Its own bounds arrive in the document like eve
   processed `401` SHALL never be undone by an answer sent before it
   (`formal/Formal/ConfigClient.lean`)
 
+#### Scenario: Roll out diagnostics across neighbouring protocol versions
+
+- GIVEN a gateway that supports the v8 configuration document and v8 and v9 poll envelopes
+- WHEN it sends the v8 baseline with `acceptsPollVersion: 9`
+- THEN a new control plane SHALL reply with a v9 envelope and an old one MAY continue answering v8
+- AND a v8-only gateway SHALL receive only v8. The document remains v8 on both paths
+- AND a v9 unchanged reply SHALL echo the activated digest before the gateway accepts the confirmation
+- AND a simulation SHALL use only the confirmed snapshot and never change counters, quotas, logs, caches or backend state
+- AND a poll carrying an activation block SHALL still exchange configuration but SHALL NOT exchange simulations
+
 #### Scenario: A poll answer must state this build's wire version
 
-- GIVEN a `200` whose body does not carry the `wireVersion` this build speaks, or carries another
+- GIVEN a `200` whose body omits `wireVersion` or names an unsupported envelope version
 - WHEN the instance reads it
-- THEN it SHALL activate nothing, take back no telemetry window and no validation count, and keep
-  serving the document it holds
+- THEN it SHALL activate nothing, take back no telemetry window and no validation count, and suspend
+  readiness and new traffic until a compatible poll confirms the active configuration
 - AND it SHALL report the reason as `activationBlocked` on the next poll
 - AND the reason SHALL be that such an answer may carry a document this build cannot read, and a
   report it did not accept is sent again rather than counted as delivered
@@ -128,8 +149,8 @@ Control-plane downtime SHALL never be a traffic outage.
 
 #### Scenario: The control plane is unreachable
 
-- GIVEN an instance with an activated configuration
-- WHEN the poll fails, for any duration
+- GIVEN an instance with an activated configuration, no wire block and no live confirmation age limit
+- WHEN a transport failure prevents polling, for any duration
 - THEN the instance SHALL keep serving the configuration it last activated
 - AND the last good configuration SHALL be persisted to `GATEWAY_CONFIG_CACHE` and reloaded across
   restarts
@@ -141,11 +162,17 @@ Control-plane downtime SHALL never be a traffic outage.
 
 - GIVEN an instance whose polls are answered with a refusal for its wire version
 - WHEN the refusal persists
-- THEN the instance SHALL keep serving the configuration it last activated, as it does for an
-  unreachable control plane
-- AND the reason SHALL be that a refusal is not an outage, and the replica is not failed over; what it
-  loses is every change made after its version was refused, revocations included, so the release
-  procedure drains it rather than relying on it to converge
+- THEN the instance SHALL retain its snapshot for recovery, fail readiness and refuse new traffic with 503
+- AND neither a failed retry nor a disk restore SHALL clear the block. Only a compatible activation
+  or confirmation of the current digest SHALL resume admission.
+
+#### Scenario: An operator bounds the age of a sensitive fleet
+
+- GIVEN a replica with a positive `GATEWAY_MAX_UNCONFIRMED_SEC` in seconds
+- WHEN its last successful live configuration confirmation reaches that age on a monotonic clock,
+  or it has only a disk snapshot
+- THEN readiness and new admissions SHALL fail with 503 until a successful confirmation or activation
+- AND a replica without this setting SHALL retain the existing disconnected operation during ordinary outages
 
 #### Scenario: A time-bounded permission would outlive the outage
 
@@ -156,6 +183,8 @@ Control-plane downtime SHALL never be a traffic outage.
   dead CA alive, through a control-plane outage
 
 ### Requirement: Fail closed on revocation
+
+The platform SHALL fail closed on revocation.
 
 #### Scenario: This instance's token is revoked
 
@@ -230,9 +259,8 @@ A configuration SHALL NOT be activated unless everything it needs is already hel
 
 - GIVEN a configuration whose `configVersion` this instance does not speak
 - WHEN it is received
-- THEN the instance SHALL refuse it, keep serving what it has, and report the refusal as
-  `activationBlocked`
-- AND a mixed-version fleet SHALL keep serving and say so
+- THEN the instance SHALL refuse it, suspend admission and report the refusal as `activationBlocked`
+- AND compatible replicas in a mixed-version fleet SHALL keep serving
 - AND an adjacent version SHALL be refused like any other: a version is raised when an older gateway
   would serve the newer document form as a wrong answer, so no older gateway may be admitted on the
   strength of being close (review 2026-12-11 §R3)
@@ -261,6 +289,8 @@ A configuration SHALL NOT be activated unless everything it needs is already hel
   would otherwise be reported on every poll and `/healthz` until the next change
 
 ### Requirement: Serve exactly two paths of its own
+
+The platform SHALL serve exactly two paths of its own.
 
 #### Scenario: Liveness and readiness are probed
 
@@ -383,6 +413,8 @@ that sent it is trusted.
 
 ### Requirement: Match routes by host and base path at a segment boundary
 
+The platform SHALL match routes by host and base path at a segment boundary.
+
 #### Scenario: A path is matched
 
 - GIVEN a base path `/petstore`
@@ -413,6 +445,8 @@ that sent it is trusted.
 - THEN it SHALL be a `404` in RFC-7807 shape
 
 ### Requirement: Serve only the operations the definition declares
+
+The gateway SHALL reject undeclared operations.
 
 A route publishes a contract, not a backend. Matching the base path decides *which* API a request is
 for; it does not decide that the request is one the API offers. Forwarding an unmatched path would
@@ -460,6 +494,8 @@ unvalidated as well, since validation has no schema without an operation.
 
 ### Requirement: Forward to the backend by concatenation
 
+The platform SHALL forward to the backend by concatenation.
+
 #### Scenario: A backend carries a path segment
 
 - GIVEN a backend URL `https://petstore.example/v2` and an inbound path `/pet/1`
@@ -468,6 +504,13 @@ unvalidated as well, since validation has no schema without an operation.
 - AND URL resolution SHALL NOT be used, which would discard the backend's own path segment
 
 ### Requirement: Forward the caller's headers, and override only the ones the gateway owns
+
+The gateway SHALL forward eligible headers and replace gateway-owned fields.
+
+#### Scenario: Selecting forwarded headers
+
+- WHEN a caller supplies headers
+- THEN the gateway SHALL forward eligible headers and replace gateway-owned fields
 
 A published API is a proxy for its backend, and a header the caller sent is part of the request the
 backend is entitled to read: an `Accept-Language`, an `If-None-Match`, a `Prefer`, a correlation
@@ -577,6 +620,8 @@ the backend reads is the gateway's.
 
 ### Requirement: Rate limit per instance, and say so
 
+The platform SHALL rate limit per instance, and say so.
+
 #### Scenario: A limit is enforced
 
 - GIVEN a `rateLimit` unit of `calls` per `periodSec`
@@ -604,12 +649,14 @@ the backend reads is the gateway's.
 
 ### Requirement: Meter quota across the fleet, drifting permissive
 
+The platform SHALL meter quota across the fleet, drifting permissive.
+
 #### Scenario: Quota is enforced
 
 - GIVEN a `quota` unit
 - WHEN a request arrives
 - THEN enforcement SHALL be `aggregate_at_last_poll + own_delta_since >= calls`
-- AND the worst-case overshoot before convergence SHALL be the fleet's traffic in one poll interval
+- AND overshoot estimates SHALL include queue depth and failed polls in the reporting delay
 
 #### Scenario: A report the control plane has not acknowledged is sent again
 
@@ -638,8 +685,7 @@ the backend reads is the gateway's.
 - WHEN the control plane has already applied that `(runId, seq)`, or a later one
 - THEN it SHALL NOT add the deltas again
 - AND it SHALL answer with `quotaAck` set to that `seq`
-- AND interleaved runs of one instance SHALL retain separate sequence watermarks within the
-  4096 most recently reporting instance/run pairs
+- AND interleaved runs of one instance SHALL retain separate durable sequence watermarks for at least 367 days from the last accepted report
 - AND a `seq` that is not a positive integer SHALL be refused with `400` before anything is counted
 
 #### Scenario: A report without a sequence
@@ -655,12 +701,12 @@ the backend reads is the gateway's.
 - THEN the bounded pending map SHALL retain its counts for the next flush, including any subsequent
   deltas, and a retransmission SHALL still be counted only once
 
-#### Scenario: Counts are lost on a restart
+#### Scenario: Recover acknowledged usage after a restart
 
-- GIVEN an instance that restarts, or a control plane that restarts with a report in memory
-- WHEN counts are reconciled
-- THEN the unflushed counts SHALL be lost rather than reconciled, which is the stated flush-interval
-  bound of the control plane
+- WHEN a sequenced report is accepted
+- THEN its payload and watermark SHALL commit together before acknowledgement
+- AND the control plane SHALL restore outstanding deltas after restart and remove them atomically with the counter update
+- AND only unsequenced pending counts and unsent instance counts MAY be lost during restart
 - AND a restarted instance SHALL number its reports from a new `runId`, so its first report is counted
 
 #### Scenario: The control plane is unreachable
@@ -677,6 +723,8 @@ the backend reads is the gateway's.
   pending delta
 - AND closed windows SHALL be excluded at millisecond precision before limiting the result
 - AND the remaining places SHALL go to the most recently written live windows
+- AND above the negotiated counter or byte ceiling the control plane SHALL signal incomplete totals and current replicas SHALL refuse quota-dependent admissions until complete totals fit
+- AND a replica SHALL drain its backlog in batches of at most 1,000 deltas with a 256 KiB serialized target before collecting new deltas
 
 #### Scenario: A fleet count is never lowered within its window
 
@@ -685,6 +733,8 @@ the backend reads is the gateway's.
 - THEN the held count SHALL be kept, because a fleet count only grows while its window is open
 
 ### Requirement: Cache responses under the active configuration digest
+
+The platform SHALL cache responses under the active configuration digest.
 
 #### Scenario: A configuration is activated
 
@@ -744,6 +794,8 @@ the backend reads is the gateway's.
 
 ### Requirement: Verify backend TLS by default
 
+The platform SHALL verify backend TLS by default.
+
 #### Scenario: No exception exists
 
 - GIVEN a route with no TLS exception
@@ -784,6 +836,8 @@ the backend reads is the gateway's.
 
 ### Requirement: Announce deprecation and CORS on every response, including refusals
 
+The platform SHALL announce deprecation and CORS on every response, including refusals.
+
 #### Scenario: A deprecated route refuses a request
 
 - GIVEN a route whose lifecycle is `deprecated`
@@ -801,6 +855,13 @@ the backend reads is the gateway's.
   the consumer sees "CORS error" instead of "your key is wrong"
 
 ### Requirement: Carry a compressed response through untouched when nothing has to read it
+
+The gateway SHALL account for this before forwarding the request.
+
+#### Scenario: Negotiating compression
+
+- WHEN a response must be inspected
+- THEN the gateway SHALL account for this before forwarding the request
 
 The gateway SHALL decide this on the **request**, by whether it forwards the caller's
 `Accept-Encoding`: a body the backend never compressed cannot be forwarded compressed, and a body
@@ -870,6 +931,8 @@ whoever sent the request — and it is the default unless the process says other
   attribute
 
 ### Requirement: Bound every allocation
+
+The platform SHALL bound every allocation.
 
 #### Scenario: A request body exceeds the cap
 
@@ -999,6 +1062,8 @@ whoever sent the request — and it is the default unless the process says other
 
 ### Requirement: Validate against compiled artifacts, in the declared mode
 
+The platform SHALL validate against compiled artifacts, in the declared mode.
+
 #### Scenario: A route validates in enforcing mode
 
 - GIVEN a `validate` unit in enforcing mode and a body that does not match the schema
@@ -1029,6 +1094,8 @@ whoever sent the request — and it is the default unless the process says other
 - THEN it SHALL be skipped and counted as such, so "not validated" is visible rather than assumed
 
 ### Requirement: Count what happened, in bounded series
+
+The platform SHALL count what happened, in bounded series.
 
 #### Scenario: Telemetry is reported
 
@@ -1135,6 +1202,13 @@ backend's timing is not the caller's business by default.
 
 ### Requirement: Write one access-log line for every request, and never sample
 
+The gateway SHALL write an unsampled access line.
+
+#### Scenario: Recording a request
+
+- WHEN a request terminates
+- THEN the gateway SHALL write an unsampled access line
+
 The estate keeps these lines to answer "who called what, when" for compliance. Sampling is
 therefore not available at any rate, under any load, and there SHALL be no setting that reduces
 the lines below one per request. The `accessLog` setting switches the log off entirely rather than
@@ -1196,6 +1270,8 @@ whose change is a typed confirmation and a named audit entry (see `gateway-setti
   window says (see "Always record the reason a request failed below HTTP")
 
 ### Requirement: Never write a credential into a line
+
+The platform SHALL never write a credential into a line.
 
 #### Scenario: Headers are considered
 
@@ -1259,6 +1335,8 @@ whatever the caller put in it, and the log index is read by more people than the
 - AND the window closing SHALL restore it without any other change
 
 ### Requirement: Always record the reason a request failed below HTTP
+
+The platform SHALL always record the reason a request failed below HTTP.
 
 #### Scenario: The backend connection or handshake fails
 
@@ -1327,6 +1405,8 @@ with the same five fields, and the sentence a human reads SHALL say what was ref
 
 ### Requirement: Correlate with W3C Trace Context
 
+The platform SHALL correlate with W3C Trace Context.
+
 #### Scenario: The caller sends a `traceparent`
 
 - GIVEN a request carrying a well-formed `traceparent` — version `00`, a non-zero trace id and a
@@ -1363,6 +1443,8 @@ with the same five fields, and the sentence a human reads SHALL say what was ref
 - AND vendor state that is not visible ASCII SHALL be carried as the bytes the caller sent
 
 ### Requirement: Write the log where a shipper can read it, and rotate it
+
+The platform SHALL write the log where a shipper can read it, and rotate it.
 
 #### Scenario: `DP_ACCESS_LOG_PATH` is unset
 
@@ -1401,3 +1483,71 @@ with the same five fields, and the sentence a human reads SHALL say what was ref
   written, so a rotation problem never becomes a logging outage
 - AND one path SHALL serve one instance: two gateways sharing a path would interleave their buffers
   and race each other's rotation
+
+### Requirement: Bound large document and quota transfer
+
+The gateway SHALL verify all required bytes before activation, keep the previous generation on failure and send immutable bounded quota batches.
+
+#### Scenario: Bound large document and quota transfer
+
+- WHEN a replica negotiates chunk delivery or reports a backlog of quota deltas
+- THEN the gateway SHALL verify all required bytes before activation, keep the previous generation on failure and send immutable bounded quota batches
+
+#### Scenario: A chunk or asset fails
+
+- WHEN assembling a chunked document
+- THEN the gateway SHALL limit concurrent part downloads to four and assembly to 120 seconds
+- AND it SHALL check part sizes, hashes, whole encoded generation, semantic digest and assets before switching
+- AND a 401 or 403 SHALL retain revocation precedence over stale serving
+- AND local health SHALL distinguish the persisted digest and a failed cache write from the active digest
+
+#### Scenario: The ready set changes at the estate edge
+
+- WHEN a replica fails its private readiness probe or has an operator drain marker
+- THEN the estate ingress SHALL exclude it from new upstream selections by graceful reload and re-admit it only after both conditions clear
+- AND the public environment prefixes SHALL hide private probes and explicitly forward the intended client and scheme headers
+
+#### Scenario: Reuse an unchanged list order
+
+- GIVEN a replica offering `acceptsOrderReuse` and a delta against its active base
+- WHEN the ordered keys of a list are identical
+- THEN the server MAY send `reuseOrder: true` with an empty order and only changed elements
+- AND the gateway SHALL use the base order, reject ambiguous instructions and verify the resulting digest
+- AND changed key sequences or clients without this capability SHALL receive explicit orders
+
+### Requirement: Negotiate bounded fleet quota snapshots
+
+The gateway SHALL accept bounded, verified fleet snapshots and refuse quota-dependent requests on incomplete installation.
+
+#### Scenario: Negotiate bounded fleet quota snapshots
+
+- WHEN a current replica polls with support for compressed quota snapshots
+- THEN the server SHALL support 135,000 ordinary live counters in one environment, cap at 200,000 and 64 MiB decoded, and signal incomplete totals beyond either bound
+- AND compact snapshots SHALL carry a gzip-compressed JSON array as base64 in `quotaGzip` and its lowercase SHA-256 over uncompressed bytes in `quotaSnapshot`. Small arrays may use the legacy encoding
+- AND reuse SHALL require the same complete snapshot identifier held by that process. Restart and expiry SHALL require a fresh baseline. Changed counts SHALL require a fresh baseline or a verified patch from the held receipt
+- AND legacy replies SHALL retain the array format and the 100,000-entry compatibility bound
+- AND both encodings SHALL count escaped UTF-8 bytes toward the 64 MiB limit and withhold the payload on byte overflow
+- AND malformed periods, window starts or missing identities SHALL prevent certification of a received batch
+- AND at capacity the gateway SHALL reclaim closed windows without unreported admissions at the period boundary while retaining every live fleet count and unreported increment
+
+### Requirement: Advance fleet quotas from a verified receipt
+
+The server SHALL send bounded absolute updates only when a live replica offers both `acceptsQuotaGzip` and `acceptsQuotaPatch` and presents a known unexpired base.
+
+#### Scenario: An active replica reports new usage
+
+- WHEN the server has every change since the held receipt
+- THEN it MAY send `quotaPatch` with that `base`, a base64 `gzip` of a JSON array of absolute aggregates and a lowercase SHA-256 `checksum`, alongside a new `quotaSnapshot` receipt
+- AND the checksum SHALL cover the UTF-8 base, LF, target receipt, LF and exact decoded JSON in that order. A patch receipt is opaque to the gateway. A full baseline retains the SHA-256 of its full decoded bytes
+- AND the patch SHALL exclude a simultaneous full payload, include all intermediate updates in order and contain at most 4 MiB of decoded data
+- AND the server SHALL enforce both the negotiated entry bound and the 64 MiB limit on the complete logical snapshot, even for a one-row update
+- AND a consolidated or retransmitted report SHALL have the same effect as one durable acceptance
+
+#### Scenario: The replica loses its base or misses changes
+
+- WHEN the process restarts, a window expires, time moves backwards or the base is unavailable
+- THEN the control plane SHALL offer a fresh full baseline or the existing small-array format, and signal incomplete totals when necessary
+- AND a missing or wrong base, malformed payload or checksum mismatch SHALL prevent receipt reuse and fail closed for quota admission until a complete installation
+- AND the gateway SHALL merge absolute counts by maximum within each window, retaining unreported local usage and withholding the receipt on incomplete installation
+- AND a client without patch support SHALL continue to use full snapshots or legacy arrays
+- AND the server SHALL retain at most 32 transitions and 4 MiB of decoded history per cached environment

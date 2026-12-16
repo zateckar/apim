@@ -1,4 +1,4 @@
-# Every push and every pull request. Three commands, in the order that fails fastest and cheapest:
+# Every push and every pull request. Run inexpensive checks early.
 # a type error is found in seconds, a broken test in a minute.
 #
 # No load run is here on purpose: a loopback load run on shared CI hardware is too noisy to gate a
@@ -11,11 +11,12 @@ on:
     branches: ["**"]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 # A second push to the same branch cancels the first: the only run whose result anybody acts on is
 # the one for the current head.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -24,6 +25,27 @@ env:
   BUN_VERSION: "1.4.5"
 
 jobs:
+  formal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Lean models with the repository toolchain
+        working-directory: formal
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y elan
+          lake build
+          lake env lean --run PollVectors.lean > "$RUNNER_TEMP/poll-vectors.txt"
+          diff -u ../test/poll-vectors.txt "$RUNNER_TEMP/poll-vectors.txt"
+
+  lifecycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/lifecycle.sh
+
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -33,6 +55,14 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Validate capabilities and changes
+        run: npx --yes @fission-ai/openspec@2.1.0 validate --all --strict
+        env:
+          OPENSPEC_TELEMETRY: "0"
 
       - name: Install
         run: |
@@ -54,6 +84,11 @@ jobs:
       # failure found at the cheapest possible moment.
       - name: Build the SPA
         run: cd ui && bun run build
+
+      - name: Disposable browser journey
+        run: |
+          bunx playwright install --with-deps chromium
+          bun run test/browser-journey.ts
 
   rust-gateway:
     runs-on: ubuntu-latest

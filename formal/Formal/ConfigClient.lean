@@ -71,7 +71,7 @@ a report is cleared only once it has been counted.
 
 A control plane that speaks another wire version refuses the poll with a `400` whose body names
 the version it speaks (`expected`, plan §10, `[P1-07]`). That answer is a `keep`: it activates
-nothing and clears nothing the table holds, so the instance goes on serving what it has. It is
+nothing and clears nothing the table holds. Admission is gated separately below. It is
 the same answer on every poll until one side is upgraded, and the reason is reported as
 `activationBlocked` (not modelled, as above). The Rust gateway (`data-plane-rust/src/config.rs`,
 `ControlError::Skew`) takes the same branch: the table is left alone, and its poll loop only
@@ -86,6 +86,39 @@ validation counts are not taken back (`Counters.lean`, the refused answer). The 
 -/
 
 namespace ConfigClient
+
+inductive Rollout where
+  | automatic | paused | rollback
+
+def offerDiagnostics (supports pinned : Bool) : Rollout → Bool
+  | .automatic => supports
+  | .paused => supports && pinned
+  | .rollback => false
+
+theorem older_replica_never_upgraded (pinned : Bool) (mode : Rollout) :
+    offerDiagnostics false pinned mode = false := by cases mode <;> rfl
+
+theorem rollback_baseline (supports pinned : Bool) :
+    offerDiagnostics supports pinned .rollback = false := rfl
+
+/-- Only a compatible live confirmation may reopen admission after wire skew. -/
+inductive AdmissionEvent where
+  | confirmed | incompatible | transportFailure | restored
+  deriving DecidableEq
+
+def blockedAfter (blocked : Bool) : AdmissionEvent → Bool
+  | .confirmed => false
+  | .incompatible => true
+  | _ => blocked
+
+theorem skew_stays_blocked (events : List AdmissionEvent)
+    (h : AdmissionEvent.confirmed ∉ events) :
+    events.foldl blockedAfter (blockedAfter false .incompatible) = true := by
+  induction events with
+  | nil => rfl
+  | cons e es ih =>
+    simp only [List.mem_cons, not_or] at h
+    cases e <;> first | exact ih h.2 | exact False.elim (h.1 rfl)
 
 /-- What one poll's answer does to the served table. -/
 inductive Answer where
@@ -120,6 +153,25 @@ def apply (a : Answer) (k : Nat) (t : Option Nat) : Option Nat :=
   | .delta b => if t = some b then some k else t
   | .keep => t
   | .revoked => none
+
+/-- Segmented downloads have a single decision point after checking every part,
+    the byte length, the document hash and the normal semantic digest. -/
+def assembled (revoked verified : Bool) : Answer :=
+  if revoked then .revoked else if verified then .doc else .keep
+
+theorem partial_keeps_table (k : Nat) (t : Option Nat) :
+    apply (assembled false false) k t = t := rfl
+
+theorem chunk_revocation_wins (ok : Bool) (k : Nat) (t : Option Nat) :
+    apply (assembled true ok) k t = none := rfl
+
+/-- Reusing the held keys is legal only for an equal sequence, including order. -/
+def keyOrder (offer : Bool) (held current : List Nat) :=
+  if offer && held == current then held else current
+
+theorem compact_order_exact (offer : Bool) (held current : List Nat) :
+    keyOrder offer held current = current := by
+  by_cases h : held = current <;> simp [keyOrder, h]
 
 /-- The answer carried a whole document: in full, or as a delta that rebuilds one. -/
 def Carries : Answer → Prop
@@ -306,4 +358,10 @@ theorem older_document_wins :
 
 end Unguarded
 
+/- Quota receipts are independent of the held configuration. Control::poll_document
+   checks the quota baseline or the patch base, result and checksum after wire
+   acceptance and before acknowledging reports. Patch counts use the same max
+   merge as complete snapshots. A gap requires the full baseline.
+   A failed decode follows the existing retry branch and clears the quota receipt.
+   RustQuota.reuse_requires_install covers the separate completeness guard. -/
 end ConfigClient

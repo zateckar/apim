@@ -16,6 +16,8 @@ the estate rather than about an API.
 
 ### Requirement: Describe all eligible TLS exception targets
 
+The platform SHALL describe all eligible TLS exception targets.
+
 #### Scenario: A target is identified
 
 - GIVEN a TLS exception form or list
@@ -23,6 +25,8 @@ the estate rather than about an API.
 - THEN the target SHALL be called a resource, including for MCP servers and A2A agents.
 
 ### Requirement: Keep trust previews tied to the material and source reviewed
+
+The platform SHALL keep trust previews tied to the material and source reviewed.
 
 #### Scenario: A certificate preview is pending
 
@@ -45,6 +49,8 @@ the estate rather than about an API.
 - THEN it SHALL show loading or the failure rather than claim there are no exceptions
 
 ### Requirement: Trust anchors are an environment decision, not a per-process one
+
+The platform SHALL configure trust anchors per environment.
 
 #### Scenario: An anchor is registered
 
@@ -103,6 +109,8 @@ the estate rather than about an API.
 
 ### Requirement: Anchors apply to every mode that verifies anything
 
+The platform SHALL apply trust anchors in all verifying modes.
+
 #### Scenario: A backend connection is verified
 
 - GIVEN a TLS mode of `verify`, `pin` or `skip-hostname`
@@ -134,6 +142,8 @@ the estate rather than about an API.
   falls back to its platform default rather than to nothing
 
 ### Requirement: A TLS exception is its own object, dated and administrator-owned
+
+The platform SHALL record each TLS exception separately with its date and administrator ownership.
 
 #### Scenario: Verification is relaxed for a backend
 
@@ -176,6 +186,8 @@ the estate rather than about an API.
 
 ### Requirement: Check whether an exception is still needed
 
+The platform SHALL check whether an exception is still needed.
+
 #### Scenario: A backend is re-checked
 
 - GIVEN an open exception
@@ -215,6 +227,8 @@ the estate rather than about an API.
 
 ### Requirement: List every open exception in one place
 
+The platform SHALL list every open exception in one place.
+
 #### Scenario: The governance report is read
 
 - GIVEN an administrator
@@ -233,6 +247,8 @@ the estate rather than about an API.
   cause nobody connected to a decision made weeks earlier
 
 ### Requirement: Validate trust drafts before saving
+
+The platform SHALL validate trust drafts before saving.
 
 #### Scenario: A draft is edited
 

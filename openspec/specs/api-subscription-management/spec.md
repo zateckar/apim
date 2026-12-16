@@ -7,7 +7,19 @@ who may see a key, and what each side of the relationship is allowed to do to th
 
 ## Requirements
 
+### Requirement: State the scope of a new product
+
+The portal SHALL describe product membership as the scope of access.
+
+#### Scenario: A publisher opens Create a product
+
+- GIVEN a publisher choosing members
+- WHEN the product form opens
+- THEN it SHALL explain that a subscription covers all included resources in the requested environment without promising a single key
+
 ### Requirement: Preserve subscription context through renewal and inspection
+
+The platform SHALL preserve subscription context through renewal and inspection.
 
 #### Scenario: Its details, keys or repeat request are opened
 
@@ -20,6 +32,8 @@ who may see a key, and what each side of the relationship is allowed to do to th
 - AND The wizard SHALL show the resource kind and entitlements SHALL cover all resource kinds.
 
 ### Requirement: Distinguish configured limits and known subscriptions from missing data
+
+The platform SHALL distinguish configured limits and known subscriptions from missing data.
 
 #### Scenario: Limits are reviewed
 
@@ -48,6 +62,8 @@ who may see a key, and what each side of the relationship is allowed to do to th
 - AND the API membership picker SHALL read the complete paginated resource list
 
 ### Requirement: Subscriptions are to products, never directly to an API
+
+The platform SHALL bind subscriptions to products.
 
 #### Scenario: A consumer wants to call an API
 
@@ -96,20 +112,22 @@ who may see a key, and what each side of the relationship is allowed to do to th
 
 #### Scenario: A product is deleted
 
-- GIVEN a product with active subscriptions
+- GIVEN a product with pending, activating, active or revoking subscriptions
 - WHEN deletion is attempted
 - THEN it SHALL be refused with `409` naming the count
-- AND the reason SHALL be stated: their next call would become an unexplained `404`
+- AND the reason SHALL explain the risk of unexplained 404s and require cancellation or revocation and confirmation first
 
 #### Scenario: A product is deleted from the Products screen
 
 - GIVEN a product on the owner's Products screen
 - WHEN deletion is offered
 - THEN it SHALL go through the typed confirmation with the product's name typed back
-- AND while the product has active subscriptions the control SHALL be disabled with the count and
+- AND while the product has any of these open subscriptions the control SHALL be disabled with the count and
   the same reason, rather than offered and then refused
 
 ### Requirement: A subscription is per environment and carries a purpose
+
+The platform SHALL record the environment and purpose of each subscription.
 
 #### Scenario: A subscription is created
 
@@ -143,6 +161,8 @@ who may see a key, and what each side of the relationship is allowed to do to th
 
 ### Requirement: Approve access, except to your own product
 
+The platform SHALL approve access, except to your own product.
+
 #### Scenario: A consumer subscribes to somebody else's product
 
 - GIVEN a consuming application different from the product's owner
@@ -175,6 +195,8 @@ who may see a key, and what each side of the relationship is allowed to do to th
   not an API
 
 ### Requirement: Show a subscription from the reader's own side
+
+The platform SHALL show a subscription from the reader's own side.
 
 #### Scenario: A subscription is listed
 
@@ -220,6 +242,18 @@ who may see a key, and what each side of the relationship is allowed to do to th
 #### Scenario: A publisher's products are listed with their subscribers
 
 - GIVEN the Products screen, with several products and their subscriber tables
+- WHEN a product has no subscriptions
+- THEN its count SHALL remain visible without a repeated empty subscriber section
+
+#### Scenario: A publisher reviews the queue
+
+- WHEN a filtered stage has decisions but no pending requests
+- THEN the pending heading SHALL show zero without a second empty message
+- AND an entirely empty stage SHALL explain how to return to all requests
+
+#### Scenario: Explain publisher permissions once
+
+- GIVEN the Products screen, with several products and their subscriber tables
 - WHEN the rule about what publishing entitles the owner to — that they may withdraw anybody's
   access but can never see or replace a consumer's keys — is stated
 - THEN it SHALL be said **once** for the screen rather than under each product
@@ -256,6 +290,8 @@ who may see a key, and what each side of the relationship is allowed to do to th
 
 ### Requirement: Keys belong to the consumer alone
 
+The platform SHALL reserve subscription keys for the consumer.
+
 #### Scenario: A key is revealed
 
 - GIVEN an `active` subscription
@@ -285,6 +321,8 @@ who may see a key, and what each side of the relationship is allowed to do to th
   moment it should not be
 
 ### Requirement: Rotate one key at a time
+
+The platform SHALL rotate one key at a time.
 
 #### Scenario: A key is rotated
 
@@ -344,6 +382,8 @@ who may see a key, and what each side of the relationship is allowed to do to th
 
 ### Requirement: A key has an age, and it stops working when it is old enough
 
+The platform SHALL enforce the configured key lifetime.
+
 #### Scenario: Each slot is dated separately
 
 - GIVEN a subscription with two keys
@@ -386,6 +426,8 @@ who may see a key, and what each side of the relationship is allowed to do to th
 
 ### Requirement: Revoking is final
 
+The platform SHALL treat revocation as irreversible.
+
 #### Scenario: A subscription is revoked
 
 - GIVEN an active subscription
@@ -403,6 +445,8 @@ who may see a key, and what each side of the relationship is allowed to do to th
   granted and so nothing is being taken away
 
 ### Requirement: Offer the actions the subscription's state actually has
+
+The platform SHALL offer the actions the subscription's state actually has.
 
 #### Scenario: A subscription is listed in any state
 
@@ -427,6 +471,8 @@ who may see a key, and what each side of the relationship is allowed to do to th
 
 ### Requirement: Show a consumer what they have spent
 
+The platform SHALL show a consumer what they have spent.
+
 #### Scenario: Usage is read
 
 - GIVEN an active subscription with a quota unit
@@ -449,6 +495,8 @@ who may see a key, and what each side of the relationship is allowed to do to th
 
 ### Requirement: Show a consumer how to use the key
 
+The platform SHALL show a consumer how to use the key.
+
 #### Scenario: A subscription page renders
 
 - GIVEN a subscription that is pending, activating or active, seen by the consuming side
@@ -468,6 +516,8 @@ who may see a key, and what each side of the relationship is allowed to do to th
 
 ### Requirement: Offer meaningful creation and subscription choices
 
+The platform SHALL offer meaningful creation and subscription choices.
+
 #### Scenario: A draft is edited
 
 - GIVEN a product creation or subscription form
@@ -477,6 +527,8 @@ who may see a key, and what each side of the relationship is allowed to do to th
 - AND purpose length SHALL gate submission
 
 ### Requirement: There is one subscribe flow
+
+The platform SHALL use the same subscription flow at every entry point.
 
 #### Scenario: Every control that starts a subscription opens the wizard
 
@@ -541,6 +593,8 @@ who may see a key, and what each side of the relationship is allowed to do to th
 
 ### Requirement: Subscribe from Catalog for the selected application
 
+The platform SHALL subscribe from Catalog for the selected application.
+
 #### Scenario: A Catalog subscription is started
 
 - GIVEN an application selected in the main menu that the user may act for
@@ -565,3 +619,23 @@ who may see a key, and what each side of the relationship is allowed to do to th
 - WHEN the Catalog subscription form opens
 - THEN it SHALL prevent subscribing and direct the user to select an application in the main menu
 - AND it SHALL offer an account link and explain that membership requires an administrator
+
+### Requirement: Commit product and subscription decisions with their audit records
+
+Management writes SHALL commit atomically with audit and durable delivery intent. Products SHALL remain present through withdrawal confirmation.
+
+#### Scenario: Commit product and subscription decisions with their audit records
+
+- WHEN the audit or durable notification write fails during member replacement, product deletion, rotation or withdrawal
+- THEN the failed decision SHALL leave the original product, membership, credentials, subscription state, delivery intent and gateway projection intact
+
+#### Scenario: An automatic key change fails
+
+- WHEN a platform key rotates or a consumer key expires
+- THEN the key mutation SHALL commit with its audit record and any expiry notification or roll back for retry
+- AND distinct slots and newly minted keys on the same subscription SHALL receive independent expiry notifications
+
+#### Scenario: An authorized subscription page
+
+- WHEN a reader supplies a limit or cursor
+- THEN the server SHALL page visible relationships in descending creation time with ID ties after checking both sides, and retain the whole visible list without paging parameters

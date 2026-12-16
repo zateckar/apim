@@ -1,5 +1,7 @@
+import { browserStorage, removeLocal } from "../lib/storage";
 import { useRef, useState } from "react";
 import type { Session } from "../App";
+import { KafkaReadChecks } from "./kafka-read-checks";
 import { ApiError, api } from "../api";
 import { EmptyState, Field, Link, Notice, Panel, Segmented, StatusChip, envLabel, useAction, useAsync } from "../components";
 import { formatDateTime } from "../lib/datetime";
@@ -8,6 +10,8 @@ import {
   certificatesFor,
   historyKey,
   readHistory,
+  kafkaRecords,
+  incompleteResult,
   type GrantRow,
   type HistoryEntry,
   type TopicRow,
@@ -40,19 +44,6 @@ interface Certificate {
   expired: boolean;
 }
 
-interface KafkaRecord {
-  partition: number;
-  offset: number;
-  key: string | null;
-  headers: Array<{ key: string; value: string }>;
-  value: string;
-  /** base64 when the bytes are not UTF-8 — an Avro or Protobuf value with its schema-id frame. */
-  valueEncoding?: "utf8" | "base64";
-  /** The value is longer than the preview the control plane returns. */
-  valueTruncated?: boolean;
-  timestamp: string | null;
-}
-
 /** The pill in front of a failure: the stage the control plane attributed it to. */
 const STAGE_LABEL: Record<string, string> = {
   tls: "TLS",
@@ -78,7 +69,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
       mine.some((g) => g.authType === "mtls")
         ? api.get<{ items: Certificate[] }>(`/api/certificates?environment=${encodeURIComponent(topic.environment)}`)
         : Promise.resolve({ items: [] as Certificate[] }),
-    [topic.environment],
+    [topic.environment, mine.some(g => g.authType === "mtls")],
   );
   const matching = grant?.authType === "mtls" && grant.principal ? certificatesFor(certificates.data?.items ?? [], s.application, grant.principal) : [];
   const [certificateId, setCertificateId] = useState("");
@@ -91,7 +82,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
       real && mine.some((g) => g.authType === "oauth")
         ? api.get<{ oauthTesting?: boolean }>(`/api/kafka/connection?environment=${encodeURIComponent(topic.environment)}`)
         : Promise.resolve({ oauthTesting: true }),
-    [topic.environment, real],
+    [topic.environment, real, mine.some(g => g.authType === "oauth")],
   );
   const oauthOff = real && connection.data?.oauthTesting === false;
   const [clientSecret, setClientSecret] = useState("");
@@ -107,9 +98,26 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
   const [headers, setHeaders] = useState<Array<{ key: string; value: string }>>([]);
   const [value, setValue] = useState("");
   const [prodConfirmed, setProdConfirmed] = useState(false);
+  // A grant can change through a refresh as well as an explicit click. Never carry the
+  // previous principal's credential or consent across that boundary.
+  const identity = JSON.stringify([grant?.id, grant?.principal, grant?.authType, operation, real]);
+  const [credentialFor, setCredentialFor] = useState(identity);
+  if (credentialFor !== identity) {
+    setCredentialFor(identity);
+    setClientSecret("");
+    setCertificateId("");
+    setProdConfirmed(false);
+  }
+  const draft = [partition, key, headers, value, chosenCertificate?.id] as const;
+  const [previousDraft, setPreviousDraft] = useState(draft);
+  if (draft.some((field, index) => field !== previousDraft[index])) {
+    setPreviousDraft(draft);
+    setProdConfirmed(false);
+  }
   const [result, setResult] = useState<HistoryEntry | null>(null);
   const storageKey = historyKey(s.user.id, s.application, topic.environment, topic.name);
-  const [history, setHistory] = useState<HistoryEntry[]>(() => readHistory(localStorage, storageKey));
+  const [history, setHistory] = useState<HistoryEntry[]>(() => readHistory(browserStorage(), storageKey));
+  const [clearError, setClearError] = useState("");
   const [shown, setShown] = useState<HistoryEntry | null>(null);
   // The history belongs to the signed-in user and this application (review 2026-12-11 §W13). When
   // either changes, this page shows that one's history, and not the one it was showing before.
@@ -118,7 +126,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
   current.current = storageKey;
   if (loadedFor !== storageKey) {
     setLoadedFor(storageKey);
-    setHistory(readHistory(localStorage, storageKey));
+    setHistory(readHistory(browserStorage(), storageKey));
     setShown(null);
     setResult(null);
   }
@@ -158,7 +166,8 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
               : null;
 
   function send() {
-    if (!grant || problem) return;
+    if (!grant || problem || w.busy) return;
+    if (operation === "write") setProdConfirmed(false);
     const request: Record<string, unknown> =
       operation === "write"
         ? {
@@ -180,7 +189,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
             maxMessages: readLimit,
           };
     void w.run(async () => {
-      const record = historyWriter(localStorage, storageKey);
+      const record = historyWriter(browserStorage(), storageKey);
       const entry: HistoryEntry = {
         id: crypto.randomUUID(),
         at: new Date().toISOString(),
@@ -196,7 +205,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
         response: null,
       };
       try {
-        const response = await api.post<{ record?: KafkaRecord; items?: KafkaRecord[]; groupId?: string | null }>(
+        const response = await api.post<unknown>(
           `/api/kafka/topics/${topic.id}/playground`,
           {
             applicationId: s.application,
@@ -208,12 +217,16 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
             ...request,
           },
         );
+        const records = kafkaRecords(entry.action, response);
+        if (!records) {
+          Object.assign(entry, incompleteResult(entry.action));
+          return;
+        }
         entry.ok = true;
         entry.response = response;
-        entry.summary = response.record
-          ? `Written to partition ${response.record.partition} at offset ${response.record.offset}`
-          : `${response.items?.length ?? 0} message${response.items?.length === 1 ? "" : "s"}`;
-        if (operation === "write") setProdConfirmed(false);
+        entry.summary = entry.action === "produce"
+          ? `Written to partition ${records[0]!.partition} at offset ${records[0]!.offset}`
+          : `${records.length} message${records.length === 1 ? "" : "s"}`;
       } catch (error) {
         const stage = error instanceof ApiError ? error.problem.stage : undefined;
         entry.summary =
@@ -307,7 +320,10 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
                   <input className="mono" value={grant.principal ?? ""} readOnly />
                 </Field>
                 <Field label="Client secret" hint="Exchanged at the identity provider for a token. Kept on this page only, never in the history.">
-                  <input type="password" autoComplete="off" value={clientSecret} onChange={(e) => setClientSecret(e.target.value)} />
+                  <input type="password" autoComplete="off" value={clientSecret} onChange={(e) => {
+                    setClientSecret(e.target.value);
+                    setProdConfirmed(false);
+                  }} />
                 </Field>
               </>
             ) : (
@@ -427,6 +443,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
           </Panel>
           <Panel title="Result">
             <Notice kind="error">{w.error}</Notice>
+            {operation === "read" && <KafkaReadChecks key={storageKey} storageKey={storageKey} entry={view} />}
             {!view ? (
               <p className="muted">Send a read or write to see the result here.</p>
             ) : (
@@ -444,7 +461,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
               type="button"
               className="btn sm"
               onClick={() => {
-                localStorage.removeItem(storageKey);
+                setClearError(removeLocal(storageKey) ? "" : "History cleared from this page. Browser storage could not be cleared.");
                 setHistory([]);
                 setShown(null);
               }}
@@ -455,6 +472,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
         }
         flush
       >
+        <Notice kind="error">{clearError}</Notice>
         {history.length === 0 ? (
           <p className="muted kafka-grant-none">Nothing sent from this browser yet.</p>
         ) : (
@@ -467,7 +485,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
                   <td>{entry.action === "produce" ? "Write" : "Read"}</td>
                   <td className="mono small">{entry.principal ?? "—"}</td>
                   <td>
-                    <span className={entry.ok ? "chip ok" : "chip err"}>{entry.ok ? "OK" : "Failed"}</span> {entry.summary}
+                    <HistoryOutcome entry={entry} />
                   </td>
                   <td className="row-end">
                     <button type="button" className="btn sm" onClick={() => setShown(entry)}>Show</button>
@@ -482,22 +500,21 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
   );
 }
 
+function HistoryOutcome({ entry }: { entry: HistoryEntry }) {
+  const label = entry.ok === null ? (entry.action === "produce" ? "Unconfirmed" : "Incomplete") : entry.ok ? "OK" : "Failed";
+  return <><span className={entry.ok ? "chip ok" : "chip err"}>{label}</span> {entry.summary}</>;
+}
+
 function PlaygroundResult({ entry }: { entry: HistoryEntry }) {
-  const response = entry.response as { record?: KafkaRecord; items?: KafkaRecord[] } | null;
-  if (entry.omitted)
+  if (entry.omitted || !entry.ok)
     return (
       <p>
-        <span className={entry.ok ? "chip ok" : "chip err"}>{entry.ok ? "OK" : "Failed"}</span> {entry.summary}{" "}
-        <span className="muted small">The response was too large to keep in the history; send the request again to see it.</span>
+        <HistoryOutcome entry={entry} />
+        {entry.omitted && <span className="muted small"> The response was too large to keep in the history.</span>}
       </p>
     );
-  if (!entry.ok || !response)
-    return (
-      <p>
-        <span className="chip err">Failed</span> {entry.summary}
-      </p>
-    );
-  const records = response.record ? [response.record] : response.items ?? [];
+  const records = kafkaRecords(entry.action, entry.response);
+  if (!records) return <Notice kind="error">{incompleteResult(entry.action).summary}</Notice>;
   return (
     <div className="pg-response">
       <div className="pg-response-head">

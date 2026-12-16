@@ -15,8 +15,8 @@ use std::{
 
 const MAGIC: &[u8] = b"APIM Rust cache 1\0";
 const TAG_SIZE: usize = 32;
-const FILE_LIMIT: u64 = 256 << 20;
-const CONFIG_LIMIT: usize = 128 << 20;
+const FILE_LIMIT: u64 = 1024 << 20;
+pub const CONFIG_LIMIT: usize = 512 << 20;
 pub const ARTIFACT_LIMIT: usize = 64 << 20;
 
 pub type Assets = HashMap<String, Bytes>;

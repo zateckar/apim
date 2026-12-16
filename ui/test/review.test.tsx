@@ -196,9 +196,9 @@ describe("decisions D1–D11", () => {
     expect(source("portal/dashboard.tsx")).not.toMatch(/hint=\{`in \$\{env\}`\}/);
   });
 
-  test("D2: the workspace and topic heads name the owner only to a reader outside it", () => {
+  test("D2: the workspace and topic heads name an owner different from the picker", () => {
     expect(source("portal/apis.tsx")).toContain("{ownerShown && <>{s.applicationName(d.resource.applicationId)}");
-    expect(source("portal/kafka.tsx")).toContain("!s.user.applications?.includes(topic.applicationId) && <>{topic.applicationName}");
+    expect(source("portal/kafka.tsx")).toContain("s.application !== topic.applicationId && <>{topic.applicationName}");
   });
 
   test("D3: the workspace head has no Answers-at box, and Properties no Public path copy", () => {
@@ -230,9 +230,10 @@ describe("decisions D1–D11", () => {
     expect(apis).toContain("{saveTab && d.resource.canEdit && dirty.length > 0 && (");
   });
 
-  test("D5: simulated is said once, in the topbar, as a link a keyboard reaches", () => {
+  test("D5: the simulation link remains available and Mail describes its own transport", () => {
     expect(source("portal/Portal.tsx")).toContain('to="/how#term-simulated"');
-    expect(source("portal/notifications.tsx")).not.toMatch(/[Ss]imulated delivery|Delivery is simulated/);
+    expect(source("portal/Portal.tsx")).toContain('className="topbar-compact">Simulated');
+    expect(source("portal/notifications.tsx")).toContain('feed.data.transport === "simulated"');
     expect(source("portal/processes.tsx")).not.toContain("The approval system is simulated");
   });
 

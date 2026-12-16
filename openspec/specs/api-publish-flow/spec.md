@@ -8,6 +8,15 @@ plane refuses, and what one publish creates. See *Published Path Derivation*, *T
 
 ## Requirements
 
+### Requirement: Show the minimum publication inputs up front
+
+The wizard SHALL keep all three steps and show the required inputs, defaults and optional information before the first answer.
+
+#### Scenario: Check readiness
+
+- **WHEN** a publisher opens the wizard or edits an answer
+- **THEN** the summary SHALL reflect the chosen kind and current step checks without implying server acceptance.
+
 ### Requirement: Ask the three publishing questions one at a time
 
 The publish form SHALL be a three-step wizard: **Identify**, **Define**, **Route**. Each step's
@@ -75,6 +84,8 @@ Step one SHALL ask only for what forms the published address.
 
 ### Requirement: Take the definition from a paste, a file or a URL
 
+The platform SHALL take the definition from a paste, a file or a URL.
+
 #### Scenario: Step two is answered
 
 - GIVEN the Define step
@@ -108,6 +119,13 @@ Step one SHALL ask only for what forms the published address.
 - THEN it SHALL be refused
 
 ### Requirement: Refuse a definition whose own references do not resolve
+
+The compiler SHALL require local references that resolve.
+
+#### Scenario: Validating references
+
+- WHEN a definition is imported or corrected
+- THEN the compiler SHALL require local references that resolve
 
 A definition is uploaded so the platform can route by it and validate against it. A reference that
 points at nothing defeats the second half and says nothing about it: the schema cannot be compiled,
@@ -157,6 +175,8 @@ dialects: an OpenAPI `$ref` and a WSDL's `message` and body `element` are the sa
 
 ### Requirement: Ask where it forwards, last
 
+The platform SHALL ask where it forwards, last.
+
 #### Scenario: Step three is answered
 
 - GIVEN the Route step
@@ -168,6 +188,8 @@ dialects: an OpenAPI `$ref` and a WSDL's `message` and body `element` are the sa
 - AND it SHALL NOT ask for a product
 
 ### Requirement: Give an API its own product unless told otherwise
+
+The platform SHALL give an API its own product unless told otherwise.
 
 #### Scenario: A publish names no product
 
@@ -232,6 +254,8 @@ dialects: an OpenAPI `$ref` and a WSDL's `message` and body `element` are the sa
 
 ### Requirement: Derive the base path from the taxonomy, and refuse one outside it
 
+The platform SHALL derive the base path from the taxonomy, and refuse one outside it.
+
 #### Scenario: No base path is given
 
 - GIVEN a domain, an optional sub-domain, a name and a version
@@ -258,6 +282,8 @@ dialects: an OpenAPI `$ref` and a WSDL's `message` and body `element` are the sa
 
 ### Requirement: Publish only into the first environment of the chain
 
+The platform SHALL publish only into the first environment of the chain.
+
 #### Scenario: A new API is published
 
 - GIVEN any publish
@@ -267,6 +293,8 @@ dialects: an OpenAPI `$ref` and a WSDL's `message` and body `element` are the sa
 - AND reaching any later environment SHALL be a promotion, never a second publish
 
 ### Requirement: Carry the source's policy on promotion unit by unit
+
+The platform SHALL carry the source's policy on promotion unit by unit.
 
 #### Scenario: A promotion is composed
 
@@ -297,6 +325,8 @@ dialects: an OpenAPI `$ref` and a WSDL's `message` and body `element` are the sa
 
 ### Requirement: Refuse a duplicate API within an application
 
+The platform SHALL refuse a duplicate API within an application.
+
 #### Scenario: The same name and version already exist
 
 - GIVEN an application that already publishes `<name>` at `<version>`
@@ -304,6 +334,8 @@ dialects: an OpenAPI `$ref` and a WSDL's `message` and body `element` are the sa
 - THEN it SHALL be refused with `409` saying the API name and version already exist
 
 ### Requirement: Validate the backend before accepting it
+
+The platform SHALL validate the backend before accepting it.
 
 #### Scenario: A backend URL is given
 
@@ -329,6 +361,8 @@ dialects: an OpenAPI `$ref` and a WSDL's `message` and body `element` are the sa
 - AND otherwise the publish SHALL be refused, naming which of those failed
 
 ### Requirement: Require a subscription key by default, and let only an administrator remove it
+
+The platform SHALL require a subscription key by default, and let only an administrator remove it.
 
 #### Scenario: An API is published with no policy
 
@@ -372,6 +406,8 @@ dialects: an OpenAPI `$ref` and a WSDL's `message` and body `element` are the sa
 
 ### Requirement: Publish as one durable operation, all or nothing
 
+The platform SHALL publish as one durable operation, all or nothing.
+
 #### Scenario: A publish is accepted
 
 - GIVEN a valid publish request with an `Idempotency-Key`
@@ -396,6 +432,8 @@ dialects: an OpenAPI `$ref` and a WSDL's `message` and body `element` are the sa
 
 ### Requirement: Preview exactly what a consumer will call
 
+The platform SHALL preview exactly what a consumer will call.
+
 #### Scenario: The preview renders
 
 - GIVEN the chosen gateways and the derived path
@@ -406,6 +444,8 @@ dialects: an OpenAPI `$ref` and a WSDL's `message` and body `element` are the sa
   preview says is what the gateway will answer on
 
 ### Requirement: Validate identity and URLs before leaving their step
+
+The platform SHALL validate identity and URLs before leaving their step.
 
 #### Scenario: A name is already in use
 
@@ -422,5 +462,5 @@ dialects: an OpenAPI `$ref` and a WSDL's `message` and body `element` are the sa
 - THEN that step SHALL remain incomplete and a visible correction SHALL be shown
 - AND the version rule SHALL be shared with the control plane
 - AND name and version errors SHALL be associated with their inputs for assistive technology
-- AND the domain and optional sub-domain SHALL appear in one group, stating that changing the domain clears the sub-domain
+- AND the domain and optional sub-domain SHALL appear in one group, stating the prerequisite once beside the disabled sub-domain and explaining that changing the domain clears the selected sub-domain
 - AND the definition-source alternatives SHALL remain visible as radio choices

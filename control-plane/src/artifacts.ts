@@ -1,3 +1,4 @@
+import { readSource, storeSource, type StoredText } from "./revision-source.ts";
 import { canonicalJson, sha256Hex } from "../../shared/canonical.ts";
 import type {
   ArtifactRef,
@@ -271,7 +272,7 @@ export function readArtifact(db: DB, digest: string): StoredArtifact | null {
  */
 export function compileMissingArtifacts(db: DB, limit = 50, maxBytes = DEFAULT_ARTIFACT_MAX_BYTES): string {
   const rows = db
-    .query<{ id: string; model: string }, [number]>(
+    .query<{ id: string; model: StoredText }, [number]>(
       // Never a tombstone: a pruned revision has no model to compile, and picking it up would
       // make the backfill fail for ever on a row that is deliberately empty (plan §7.4).
       `SELECT id, model FROM revision
@@ -285,13 +286,13 @@ export function compileMissingArtifacts(db: DB, limit = 50, maxBytes = DEFAULT_A
   const failures: string[] = [];
   for (const row of rows) {
     try {
-      const model = JSON.parse(row.model) as ApiModel;
+      const model = JSON.parse(readSource(row.model)) as ApiModel;
       const { digest, index } = compileAndStore(db, model, maxBytes);
       // The sentinel `''` says "compiled, nothing to compile", so the backfill does not retry the
       // same revision on every boot forever.
       db.run("UPDATE revision SET artifact_digest = ?, index_json = ? WHERE id = ?", [
         digest ?? "",
-        JSON.stringify(index),
+        storeSource(JSON.stringify(index)),
         row.id,
       ]);
       if (digest) compiled++;

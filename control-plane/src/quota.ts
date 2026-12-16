@@ -1,3 +1,4 @@
+import type { PollResponse } from "../../shared/telemetry.ts";
 import {
   MAX_QUOTA_ENTRIES,
   quotaKeyString,
@@ -23,10 +24,9 @@ const LIVE_WINDOW = "round(unixepoch(window_start, 'subsec') * 1000) + period_se
  *    enforced; they are not billing records, they are dropped when their window closes, and a lost
  *    report under-counts rather than being reconciled. Anything that needs an audit trail reads
  *    telemetry, which has different guarantees and says so.
- *  - **Batched writes, so the flush interval *is* the RPO.** A poll adds to memory; a timer writes
- *    to SQLite. A control-plane crash loses at most one interval's counts, which is stated as
- *    `USAGE_FLUSH_INTERVAL_SEC` rather than discovered. Writing per poll would make the quota
- *    counter the busiest table in the database for no accuracy that matters at this resolution.
+ *  - Sequenced reports enter the durable inbox with their replay watermark. A flush
+ *    consolidates counters and removes inbox rows in one commit. Legacy unsequenced
+ *    reports are still best effort until that commit.
  *  - **The reply is the environment's live windows, not an echo of what was reported.** An instance
  *    that saw no traffic for a key this interval still needs that key's fleet count, because other
  *    instances did. Echoing deltas back would leave an idle instance enforcing against a stale
@@ -43,78 +43,133 @@ interface Pending {
   delta: number;
 }
 
-/**
- * How many instance/run pairs' last reports are remembered. An instance is bounded by `MAX_INSTANCES_PER_TARGET`
- * per gateway, so this is far above any real estate; it exists so a flood of tokens cannot grow the map.
- */
-const MAX_REMEMBERED_REPORTERS = 4096;
+const MAX_BYTES = 64 * 1024 * 1024;
+const PATCH_BYTES = 4 * 1024 * 1024;
+const HISTORY = 32;
+type Totals = Pick<
+  PollResponse,
+  "quotaSnapshot" | "quotaGzip" | "quotaPatch" | "quotaAggregates" | "quotaIncomplete"
+>;
+
+interface Snapshot {
+  digest: string;
+  gzip?: string;
+  at: number;
+  expires: number;
+  entries: number;
+  bytes: number;
+  // Pending contribution before the first change since the preceding receipt.
+  dirty: Map<string, number>;
+  history: { base: string; rows: Buffer }[];
+  historyBytes: number;
+}
+
+function advance(snapshot: Snapshot, digest: string, rows: Buffer) {
+  snapshot.history.push({ base: snapshot.digest, rows });
+  snapshot.historyBytes += rows.length + 1;
+  while (snapshot.history.length > HISTORY || snapshot.historyBytes + 1 > PATCH_BYTES) {
+    snapshot.historyBytes -= snapshot.history.shift()!.rows.length + 1;
+  }
+  snapshot.digest = digest;
+  snapshot.gzip = undefined;
+}
+
+function patchSince(snapshot: Snapshot, base: string): Totals | undefined {
+  const index = snapshot.history.findIndex((step) => step.base === base);
+  if (index < 0) return;
+  const parts: Buffer[] = [Buffer.from("[")];
+  for (const step of snapshot.history.slice(index)) {
+    if (!step.rows.length) continue;
+    if (parts.length > 1) parts.push(Buffer.from(","));
+    parts.push(step.rows);
+  }
+  parts.push(Buffer.from("]"));
+  const raw = Buffer.concat(parts);
+  const checksum = new Bun.CryptoHasher("sha256")
+    .update(base + "\n" + snapshot.digest + "\n")
+    .update(raw)
+    .digest("hex");
+  return {
+    quotaSnapshot: snapshot.digest,
+    quotaPatch: {
+      base,
+      checksum,
+      gzip: Buffer.from(Bun.gzipSync(raw, { level: 1 })).toString("base64"),
+    },
+  };
+}
 
 export class QuotaService {
-  /** Counted but not yet written. Bounded by the same ceiling the wire is. */
   private pending = new Map<string, Pending>();
-  /**
-   * The newest report applied per instance and run, so a report the gateway sent again (its answer was lost,
-   * or refused after it was applied) is acknowledged and not counted twice (review 2026-12-11 §Q3).
-   * In memory, like `pending`: a restart forgets it, which can count one report twice only when that
-   * report was also flushed and its answer was lost in the same crash. Insertion order is LRU order.
-   */
-  private applied = new Map<string, number>();
-  /** Deltas that arrived past the ceiling, so the truncation is visible rather than silent. */
+  readonly delivery = { patches: 0, receipts: 0, baselines: 0 };
   droppedDeltas = 0;
+  incomplete = false;
   private timer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
     private readonly db: DB,
     private readonly maxEntries = MAX_QUOTA_ENTRIES,
     private readonly now: () => number = Date.now,
-  ) {}
+  ) {
+    // The inbox and watermark commit before ACK. Replay only the unflushed inbox.
+    for (const row of db
+      .query<{ environment: string; deltas: string }, []>(
+        "SELECT environment,deltas FROM quota_inbox ORDER BY id",
+      )
+      .iterate()) {
+      this.add(row.environment, JSON.parse(row.deltas));
+    }
+  }
 
-  /**
-   * Takes one instance's report. Rejects nothing on grounds of size — the poll body is already
-   * bounded by `MAX_REPORT_BYTES` — but stops accumulating new keys past the ceiling, because an
-   * unbounded map here is a control-plane memory leak driven by data-plane traffic.
-   *
-   * With a `report` (the instance's run and sequence number) the deltas are counted once: a sequence
-   * this instance has already had applied is a retransmission and is not added again. Returns the
-   * sequence the instance may now clear, which is the report's own sequence, applied or not — the
-   * ack says "this report is safe to forget", not "this report was new". Without a `report` nothing
-   * is remembered and nothing is returned, as before.
-   */
   accept(
     environment: string,
     deltas: QuotaDelta[] | undefined,
     report?: { instanceId: string; runId: string; seq: number },
   ): number | undefined {
-    if (report) {
-      // A late packet from the old process must not evict the current run's watermark.
-      const key = JSON.stringify([report.instanceId, report.runId]);
-      const last = this.applied.get(key);
-      const retransmission = last !== undefined && report.seq <= last;
-      // Re-inserted so the map's order is recency, and the oldest reporter is the one evicted.
-      this.applied.delete(key);
-      this.applied.set(key, Math.max(last ?? 0, report.seq));
-      if (this.applied.size > MAX_REMEMBERED_REPORTERS) {
-        const oldest = this.applied.keys().next().value;
-        if (oldest !== undefined) this.applied.delete(oldest);
-      }
-      if (retransmission) return report.seq;
+    if (!report) {
+      if (this.pending.size + (deltas?.length ?? 0) > this.maxEntries) this.flush();
+      this.add(environment, deltas);
+      return;
     }
-    this.add(environment, deltas);
-    return report?.seq;
+    const { instanceId, runId, seq } = report;
+    const previous = this.db
+      .query<{ seq: number }, [string, string]>(
+        "SELECT seq FROM quota_report WHERE instance_id=? AND run_id=?",
+      )
+      .get(instanceId, runId);
+    if (previous && previous.seq >= seq) return seq;
+    const batch = deltas ?? [];
+    if (this.pending.size + batch.length > this.maxEntries) this.flush();
+    this.db.transaction(() => {
+      this.db.run(
+        "INSERT INTO quota_report VALUES(?,?,?,?) ON CONFLICT(instance_id,run_id) DO UPDATE SET seq=excluded.seq,updated_at=excluded.updated_at",
+        [instanceId, runId, seq, new Date(this.now()).toISOString()],
+      );
+      if (batch.length)
+        this.db.run("INSERT INTO quota_inbox(environment,deltas) VALUES(?,?)", [
+          environment,
+          JSON.stringify(batch),
+        ]);
+    })();
+    this.add(environment, batch);
+    return seq;
   }
 
   private add(environment: string, deltas: QuotaDelta[] | undefined): void {
+    let snapshot = this.snapshots.get(environment);
     for (const delta of deltas ?? []) {
       if (!Number.isFinite(delta.count) || delta.count <= 0) continue;
       if (!isScope(delta.scopeKind)) continue;
       const id = `${environment}|${quotaKeyString(delta)}`;
       const existing = this.pending.get(id);
+      if (snapshot && !snapshot.dirty.has(id)) {
+        if (snapshot.dirty.size >= 2000) {
+          this.snapshots.delete(environment);
+          snapshot = undefined;
+        } else snapshot.dirty.set(id, existing?.delta ?? 0);
+      }
       if (existing) {
         existing.delta += delta.count;
-        continue;
-      }
-      if (this.pending.size >= this.maxEntries) {
-        this.droppedDeltas++;
         continue;
       }
       this.pending.set(id, {
@@ -140,16 +195,23 @@ export class QuotaService {
    * by key when the bounded read did not return it — a pending delta is an increment, never the
    * total.
    */
-  aggregatesFor(environment: string): QuotaAggregate[] {
-    const at = this.now();
-    const totals = new Map<string, QuotaAggregate>();
+  aggregatesFor(environment: string, limit = this.maxEntries): QuotaAggregate[] {
+    return [...this.liveTotals(environment, limit)];
+  }
+
+  private *liveTotals(environment: string, limit: number, at = this.now()): Generator<QuotaAggregate> {
+    // Large pending reports are cheaper to commit once than to probe by key on each poll.
+    if (this.pending.size > 2000) this.flush();
+    this.incomplete = false;
+    const pending = new Set<string>();
+    const pendingSubscriptions = new Set<string>();
+    let emitted = 0;
 
     // What this instance counted comes first, so the bound can only ever leave out windows it has
     // no traffic for. Each is the stored count plus the pending delta, read by key: the bounded read
     // below may not return a window that is stored, and a delta is not a total.
     for (const entry of this.pending.values()) {
       if (entry.environment !== environment) continue;
-      if (totals.size >= this.maxEntries) break;
       const aggregate: QuotaAggregate = {
         subscriptionId: entry.subscriptionId,
         scopeKind: entry.scopeKind,
@@ -159,10 +221,15 @@ export class QuotaService {
         count: entry.delta,
       };
       if (!isLive(aggregate, at)) continue;
-      totals.set(quotaKeyString(aggregate), {
-        ...aggregate,
-        count: this.storedCount(environment, aggregate) + entry.delta,
-      });
+      if (emitted >= limit) {
+        this.incomplete = true;
+        return;
+      }
+      pending.add(quotaKeyString(aggregate));
+      pendingSubscriptions.add(aggregate.subscriptionId);
+      emitted++;
+      aggregate.count += this.storedCount(environment, aggregate) ?? 0;
+      yield aggregate;
     }
 
     // Then the stored live windows, most recently written first, while there is room. Filter at the
@@ -186,10 +253,9 @@ export class QuotaService {
           ORDER BY updated_at DESC
           LIMIT ?`,
       )
-      .all(environment, at, this.maxEntries);
+      .iterate(environment, at, limit + 1);
 
     for (const row of rows) {
-      if (totals.size >= this.maxEntries) break;
       const aggregate: QuotaAggregate = {
         subscriptionId: row.subscription_id,
         scopeKind: row.scope_kind as QuotaScope,
@@ -199,58 +265,198 @@ export class QuotaService {
         count: row.count,
       };
       if (!isLive(aggregate, at)) continue;
-      // Already here when this instance counted it: its total includes the stored count.
-      const key = quotaKeyString(aggregate);
-      if (!totals.has(key)) totals.set(key, aggregate);
+      // The composite primary key already deduplicates all stored counters.
+      if (pendingSubscriptions.has(aggregate.subscriptionId) && pending.has(quotaKeyString(aggregate)))
+        continue;
+      if (emitted >= limit) {
+        this.incomplete = true;
+        return;
+      }
+      emitted++;
+      yield aggregate;
     }
-
-    return [...totals.values()];
   }
 
-  /** What is already written for one window; 0 when nothing is. Read by key, so the bound never hides it. */
-  private storedCount(environment: string, key: QuotaAggregate): number {
+  // Sole writer of usage_counter. Seal changed keys while both the pending
+  // contribution and the persisted value are still available, even before a
+  // flush. A rollback leaves exactly the same logical aggregate.
+  private snapshots = new Map<string, Snapshot>();
+
+  private seal(environment: string, at: number): Snapshot | undefined {
+    const snapshot = this.snapshots.get(environment);
+    if (!snapshot) return;
+    const discard = () => {
+      this.snapshots.delete(environment);
+      return undefined;
+    };
+    if (at < snapshot.at || at >= snapshot.expires) return discard();
+    if (!snapshot.dirty.size) {
+      snapshot.at = at;
+      return snapshot;
+    }
+    let { entries, bytes, expires } = snapshot;
+    const rows: string[] = [];
+    let patchBytes = 1;
+    for (const [id, prior] of snapshot.dirty) {
+      const current = this.pending.get(id);
+      if (!current) return discard();
+      const end = endsAt(current);
+      if (!(end > at)) continue;
+      const { subscriptionId, scopeKind, scopeId, periodSec, windowStart } = current;
+      const row = { subscriptionId, scopeKind, scopeId, periodSec, windowStart, count: current.delta };
+      const stored = this.storedCount(environment, row);
+      row.count += stored ?? 0;
+      if (!Number.isSafeInteger(row.count)) return discard();
+      const part = JSON.stringify(row);
+      const size = Buffer.byteLength(part);
+      patchBytes += size + 1;
+      if (patchBytes > PATCH_BYTES) return discard();
+      if (stored === undefined && prior === 0) {
+        entries++;
+        bytes += size + 1;
+      } else {
+        // Only a decimal count changes for an existing key.
+        bytes += String(row.count).length - String((stored ?? 0) + prior).length;
+      }
+      if (entries > this.maxEntries || bytes > MAX_BYTES) return discard();
+      expires = Math.min(expires, end);
+      rows.push(part);
+    }
+    if (rows.length) {
+      const data = Buffer.from(rows.join(","));
+      const next = new Bun.CryptoHasher("sha256")
+        .update(snapshot.digest + "\n")
+        .update(data)
+        .digest("hex");
+      advance(snapshot, next, data);
+    }
+    Object.assign(snapshot, { at, entries, bytes, expires });
+    snapshot.dirty.clear();
+    return snapshot;
+  }
+
+  pollTotals(environment: string, compressed: boolean, held?: string, patches = false): Totals {
+    const at = this.now();
+    const cached = compressed ? this.seal(environment, at) : undefined;
+    if (cached) {
+      this.incomplete = false;
+      if (held === cached.digest) {
+        this.delivery.receipts++;
+        return { quotaSnapshot: cached.digest };
+      }
+      if (patches && held) {
+        const patch = patchSince(cached, held);
+        if (patch) {
+          this.delivery.patches++;
+          return patch;
+        }
+      }
+      if (cached.gzip) {
+        this.delivery.baselines++;
+        return { quotaSnapshot: cached.digest, quotaGzip: cached.gzip };
+      }
+    }
+    const limit = compressed ? this.maxEntries : Math.min(this.maxEntries, 100_000);
+    const rows: QuotaAggregate[] = [];
+    // Bound both protocols while reading. For a large compressed response keep only
+    // serialized batches, never the entire SQLite result plus a map of object copies.
+    const chunks: Buffer[] = [];
+    let batch = "[";
+    let entries = 0;
+    let bytes = 2;
+    let expires = Infinity;
+    // Seal and read at one cutoff, even if a window ends while preparing the fallback.
+    for (const row of this.liveTotals(environment, limit, at)) {
+      entries++;
+      const part = JSON.stringify(row);
+      const separator = bytes === 2 ? "" : ",";
+      bytes += Buffer.byteLength(part) + separator.length;
+      if (bytes > MAX_BYTES || !Number.isSafeInteger(row.count)) {
+        this.incomplete = true;
+        return { quotaIncomplete: true };
+      }
+      if (!compressed || bytes < 64 * 1024) rows.push(row);
+      if (compressed) {
+        batch += separator + part;
+        if (batch.length >= 64 * 1024) {
+          chunks.push(Buffer.from(batch));
+          batch = "";
+        }
+        expires = Math.min(expires, endsAt(row));
+      }
+    }
+    if (this.incomplete && compressed) return { quotaIncomplete: true };
+    if (bytes === 2) return {};
+    if (!compressed || bytes < 64 * 1024)
+      return { quotaAggregates: rows, quotaIncomplete: this.incomplete || undefined };
+    chunks.push(Buffer.from(batch + "]"));
+    const raw = Buffer.concat(chunks, bytes);
+    const digest = new Bun.CryptoHasher("sha256").update(raw).digest("hex");
+    const gzip = Buffer.from(Bun.gzipSync(raw, { level: 1 })).toString("base64");
+    if (cached) {
+      // A newer replica or a gzip-only reader needed a full baseline. The
+      // previous head and this byte digest describe the same live totals.
+      // Bridge them without forcing every other replica to start again.
+      if (cached.digest !== digest) advance(cached, digest, Buffer.alloc(0));
+      Object.assign(cached, { at, gzip, entries, bytes, expires });
+    } else {
+      if (this.snapshots.size >= 3) this.snapshots.delete(this.snapshots.keys().next().value!);
+      this.snapshots.set(environment, {
+        at,
+        expires,
+        digest,
+        gzip,
+        entries,
+        bytes,
+        dirty: new Map(),
+        history: [],
+        historyBytes: 0,
+      });
+    }
+    this.delivery.baselines++;
+    return { quotaSnapshot: digest, quotaGzip: gzip };
+  }
+
+  /** Distinguish an absent row from a stored zero for entry/byte accounting. */
+  private storedCount(environment: string, key: QuotaAggregate): number | undefined {
     const row = this.db
       .query<{ count: number }, [string, string, string, string, number, string]>(
         `SELECT count FROM usage_counter
           WHERE subscription_id = ? AND environment = ? AND scope_kind = ?
             AND scope_id = ? AND period_sec = ? AND window_start = ?`,
       )
-      .get(
-        key.subscriptionId,
-        environment,
-        key.scopeKind,
-        key.scopeId,
-        key.periodSec,
-        key.windowStart,
-      );
-    return row?.count ?? 0;
+      .get(key.subscriptionId, environment, key.scopeKind, key.scopeId, key.periodSec, key.windowStart);
+    return row?.count;
   }
 
-  /** Writes what has accumulated. Called on a timer; the interval is the RPO. */
+  /** Consolidate durable reports and write the in-memory legacy totals. */
   flush(): number {
     if (this.pending.size === 0) return 0;
+    const now = this.now();
+    for (const env of this.snapshots.keys()) this.seal(env, now);
     const batch = [...this.pending.values()];
     // The injected clock, not the wall clock: `updated_at` is what `sweep` compares against, so a
     // service given a clock has to use it for both or the two disagree.
-    const at = new Date(this.now()).toISOString();
+    const at = new Date(now).toISOString();
     const write = this.db.transaction(() => {
+      this.db.run("DELETE FROM quota_inbox");
+      const upsert = this.db.query(
+        `INSERT INTO usage_counter
+           (subscription_id, environment, scope_kind, scope_id, period_sec, window_start, count, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (subscription_id, environment, scope_kind, scope_id, period_sec, window_start)
+         DO UPDATE SET count = count + excluded.count, updated_at = excluded.updated_at`,
+      );
       for (const entry of batch) {
-        this.db.run(
-          `INSERT INTO usage_counter
-             (subscription_id, environment, scope_kind, scope_id, period_sec, window_start, count, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT (subscription_id, environment, scope_kind, scope_id, period_sec, window_start)
-           DO UPDATE SET count = count + excluded.count, updated_at = excluded.updated_at`,
-          [
-            entry.subscriptionId,
-            entry.environment,
-            entry.scopeKind,
-            entry.scopeId,
-            entry.periodSec,
-            entry.windowStart,
-            entry.delta,
-            at,
-          ],
+        upsert.run(
+          entry.subscriptionId,
+          entry.environment,
+          entry.scopeKind,
+          entry.scopeId,
+          entry.periodSec,
+          entry.windowStart,
+          entry.delta,
+          at,
         );
       }
     });
@@ -272,6 +478,10 @@ export class QuotaService {
    */
   sweep(): number {
     const at = this.now();
+    // The longest supported window lasts 366 days. Retain the receipt beyond its grace.
+    this.db.run("DELETE FROM quota_report WHERE updated_at < ?", [
+      new Date(at - 367 * 86400_000).toISOString(),
+    ]);
     return this.db.run(
       `DELETE FROM usage_counter
         WHERE updated_at < ?
@@ -332,9 +542,12 @@ export interface OpenWindow {
  * can even disagree on a limit, in which case there is no single denominator to display.
  */
 function limitsForSubscription(db: DB, productId: string, environment: string) {
-  const members = new Set(db.query<{ resource_id: string }, [string]>(
-    "SELECT resource_id FROM product_member WHERE product_id=?",
-  ).all(productId).map((r) => r.resource_id));
+  const members = new Set(
+    db
+      .query<{ resource_id: string }, [string]>("SELECT resource_id FROM product_member WHERE product_id=?")
+      .all(productId)
+      .map((r) => r.resource_id),
+  );
   const documents = new Map<string, Record<string, unknown>>();
   function unit(id: string, key: string) {
     if (!members.has(id)) return undefined;

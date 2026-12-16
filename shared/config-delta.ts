@@ -28,6 +28,8 @@ export const UNDIGESTED_MEMBERS = new Set(["digest", "generatedAt"]);
 export interface KeyedDelta {
   /** Every element's key, in the order the document carries them. */
   order: string[];
+  /** With an empty order only, replay the base keys in their original order. */
+  reuseOrder?: boolean;
   /** The elements that are new, or whose canonical text changed. */
   upsert: unknown[];
 }
@@ -75,6 +77,7 @@ export function applyConfigDelta(
     for (const element of (base as unknown as Record<string, unknown[]>)[member] ?? []) {
       known.set(String((element as Record<string, unknown>)[field]), element);
     }
+    const order = delta[member].reuseOrder ? [...known.keys()] : delta[member].order;
     for (const element of delta[member].upsert) {
       if (!isRecord(element) || typeof element[field] !== "string") {
         return { refused: `delta carries a ${member} element without a string ${field}` };
@@ -83,7 +86,7 @@ export function applyConfigDelta(
     }
     const seen = new Set<string>();
     const rebuilt: unknown[] = [];
-    for (const key of delta[member].order) {
+    for (const key of order) {
       if (seen.has(key)) return { refused: `delta lists ${member} ${key} twice` };
       seen.add(key);
       if (!known.has(key)) return { refused: `delta names ${member} ${key}, which neither document holds` };
@@ -119,6 +122,8 @@ function shapeProblem(delta: unknown): string | null {
     const keyed = delta[member];
     if (!isRecord(keyed)) return `${member} is missing`;
     if (!isStringArray(keyed.order)) return `${member}.order is not a list of keys`;
+    if (keyed.reuseOrder !== undefined && (typeof keyed.reuseOrder !== "boolean" || (keyed.reuseOrder && keyed.order.length)))
+      return "invalid order reuse";
     if (!Array.isArray(keyed.upsert)) return `${member}.upsert is not a list`;
   }
   return null;

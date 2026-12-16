@@ -418,6 +418,38 @@ deploy those.** The image has them at `/app/config.sample/` to copy out and edit
 
 ## Operate it
 
+### Dependency, change and request diagnostics
+
+Open **Dashboard → Explore dependencies and migrations** in the selected environment.
+The application view uses `GET /api/management/applications/:applicationId/integrations`.
+The estate view uses `GET /api/management/admin/integrations`. Both require the signed-in
+session and `?environment=dev` or another configured stage. Page numbers start at zero.
+Only administrators can change estate quality checks or the poll rollout. The administrator
+objectives endpoint also serves Prometheus text at
+`/api/management/admin/objectives?environment=dev&format=prometheus` under the same authorization.
+Its targets are advisory. Missing or partial measurements produce unknown results.
+
+- Compare declared access with recent requests. No observation means unknown. The Kafka
+  observer checks claimed topics and literal topic grants and reports incomplete reads. It never
+  adopts a remote topic, deletes an unexpected grant or issues a replacement credential.
+- Announce a released successor with a target date. Subscribers can acknowledge it and request
+  access through the normal approval process. An acknowledgement never grants access.
+- Review affected subscriptions before promotion. An owner may schedule an ordinary promotion
+  one minute to 30 days ahead. The server stores encrypted inputs, checks the reviewed plan and
+  current authority when due, and refuses a changed or expired plan. A pending schedule can be
+  cancelled in the same dialog. Notifications use the configured integration outbox.
+- Use Logs to inspect recorded decisions. For an anonymous REST simulation, enter a method,
+  sample path and IP in the dependency view. A connected gateway checks the active route and
+  admission rules. It stops before any check needing identity, state or a backend. The answer
+  expires after one minute and belongs to the requesting user.
+- Save named REST checks in the Playground with sample path IDs and expected results.
+  Manual, hourly and post-promotion runs send real GET or HEAD requests and consume quota.
+  Choose operations known to be safe to repeat. Kafka read checks run locally on selected
+  records, including historical reads. They do not consume additional messages.
+- Open a completed change in Activity to preview compatible timeout, concurrency and circuit
+  breaker limits against the current configuration. Confirm the preview to queue a new change.
+  Restoring limits leaves the live revision, backend, credentials and grants in place.
+
 ### Enrolling a gateway
 
 A gateway needs a token proving it is allowed to exist. There are two ways to get one and they mint
@@ -589,41 +621,133 @@ docker compose -f docker-compose.control-plane.yml cp control-plane:/data/backup
 docker compose -f docker-compose.control-plane.yml exec control-plane rm /data/backup.sqlite
 ```
 
-The script checks the copy before it reports success: the copy's verifier must open under the key
-file it was given. A key that does not open the copy removes the copy and fails, so a backup that
-could not be restored is never left in the backup directory looking like one. It never writes the key.
+To schedule backups, mount a private writable directory and set `BACKUP_DIR` to it. Optionally
+set `BACKUP_REPLICA_DIR` to an independent mounted volume. Both need hard-link support. The
+first run starts at boot. `BACKUP_INTERVAL_SEC` defaults to 3600 and accepts 60 through 86400.
+Set `BACKUP_KEEP` to the number of verified scheduled files to retain per destination (default
+48, minimum 2). Rotation runs only after successful verification and any requested replication.
+Files missing from disk do not count toward the minimum. The scheduler skips replaced files,
+manual exports and snapshots absent from its ledger, including older installs and some files
+left by an interrupted publication. Inspect those separately. Configure free-space alerts on
+both volumes and escrow the matching key separately. The administrator dashboard shows age since the start of the
+last fully verified snapshot in this process and the database drill duration. A drill excludes
+service startup, external integrations and routing. A replica is a cold recovery copy. Fence
+the old writer before starting a replacement and reconcile revocations before admitting traffic.
+
+
+Every backup performs a disposable database restore. Allow temporary disk space for a second
+copy. The destination filesystem must support hard links. To rehearse again against a stored copy,
+run `bun run scripts/restore-drill.ts backups/apim.sqlite .data/kek.key`. The JSON report includes
+elapsed milliseconds, schema version, verified ciphertext count and checked unpruned revision count.
+The drill decodes retained definitions, validates model and operation index JSON and checks recorded
+source lengths. Schedule the backup command
+with a fresh filename for each run and alert on nonzero exit or stale backups. Keep the application
+and gateway checks below as part of the full recovery exercise.
 Copy `kek.key` to a different store yourself, and keep it there.
 
 **The key is checked against the database at every start.** An installation records a verifier, a
-known value encrypted under its key (migration 31, `kek_verifier`). At startup the portal decrypts it,
+known value encrypted under its key (migration 29, `kek_verifier`). At startup the portal decrypts it,
 and refuses to start when the key does not open it, naming the file. A missing key file on an
 installation that has encrypted contents is also a refusal: the portal used to generate a new key in
 that case, answer its health check, and fail every gateway poll that needed a subscription key. A
-key is generated only for an empty installation. An installation older than migration 31 gets its
+key is generated only for an empty installation. An installation older than migration 29 gets its
 verifier on the first start under the key that opens its existing secrets, and a key that opens
 none of them is refused.
 
-**Restore** is: stop the portal, put both back, start it. Restore the database and the key from the
-same backup set, not the database from one day and the key from another: the verifier will refuse a
-mismatch, but it cannot tell you which of the two is the older one. Before any real restore, run the
-drill once on another host:
+### Fenced recovery
 
-1. Stop the portal. Remove any `apim.sqlite-wal` and `apim.sqlite-shm` beside the database file: they
-   belong to the file they were written with, and a restored file must not inherit them.
-2. Put the backup copy at `DB_PATH` and the key at `KEK_PATH`.
-3. Start the portal. A refusal naming the key file means the pair is wrong; stop there and find the
-   right key rather than letting a new one be generated.
-4. Check `/readyz` answers 200, sign in, and start a fresh gateway with a new instance token
-   (`scripts/mint-instance.ts`). Once it has polled, send one request through it that a subscription
-   key authorises, and confirm the response.
+1. Stop or fence **every** writer and standby and isolate external integrations and ingress.
+   Preserve the old directory including its WAL and SHM for investigation. Use a fresh directory
+   with the verified standalone snapshot at `DB_PATH` and its matching key at `KEK_PATH`.
+2. Run `CONTROL_PLANE_RECOVERY_ONLY=1 bun control-plane/src/server.ts` with that configuration
+   as a one-off process. It inspects a disposable copy, reports pending work and exits without
+   binding a port, acquiring the writer lease or dispatching work. It rejects outstanding WAL or
+   journal contents. Do not configure this mode on a service with automatic restart.
+3. Reconcile post-snapshot token and subscription revocations, key changes, promotion schedules,
+   pending operations and outbox deliveries against the independent records. The counts in the
+   inspection are leads. They cannot reconstruct later decisions or prove remote side effects.
+   Resolve discrepancies before enabling workers. Keep traffic fenced during recovery.
+4. Start exactly one writer with recovery-only mode disabled. Verify readiness, operator sign-in,
+   cold startup of a replica per placement, a permitted request, denial of a revoked key and
+   convergence to the intended digests. Reopen traffic and integrations only after checks pass.
+   Measure lost changes from the last independent verified snapshot and measure time to service
+   through this last check.
 
-The drill's last step is the one that proves the key and the database are the same installation: a
-portal that starts and a gateway that serves are different answers, and only the second one shows the
-subscription keys decrypt.
+### Telemetry and audit
 
-The gateways need nothing for a restore — they will poll, be handed the restored configuration, and
-converge. A control-plane restore is not a fleet operation, which is the two-plane split paying for
-itself again.
+The authoritative database includes decisions, ciphertexts, outbox, quota state and the audit
+records committed with mutations. `TELEMETRY_DB_PATH` defaults to `<DB_PATH>.telemetry.sqlite`.
+Compose uses a separate volume at `/metrics`. For protection against a full disk, use a separate
+filesystem or enforce a volume quota. A different filename alone does not isolate disk exhaustion.
+The rollup file is optional for recovery and excluded from scheduled snapshots. Restore it
+independently only when its history belongs to this installation. Legacy rows move in restartable
+batches, so a backup taken during migration can contain some remaining rows. Deleted pages can be
+reused by SQLite. Logical deletion does not immediately shrink a live file.
+
+The writer retries failed batches with bounded buffering. If the file cannot be opened at startup,
+the server reports partial telemetry and stops accepting samples. Repair the volume and restart
+to reconnect. Alerts should include `telemetryPartial` on control-plane readiness. Treat gaps as
+unknown coverage. Do not make rollout decisions from incomplete traffic data.
+
+Run `bun scripts/archive-audit.ts .data/apim.sqlite archives/audit-2026-12-13.ndjson` with a
+fresh destination for each export. This streams a consistent full history, verifies its SHA-256
+by rereading the file and publishes without overwriting. Schedule it separately and retain its
+receipt and contents in protected independent storage with the required immutability policy.
+No local audit events are deleted. Budget for retained audit and historical operation data.
+
+### Upgrade and scale checks
+
+Before upgrading to schema 37, verify a backup and its matching key. Rehearse on an isolated
+copy and allow room for the WAL, temporary table copies, secondary indexes and a restore drill.
+Schema 36 checks historical rows before copying them. Schema 37 indexes existing catalog search
+entries by stable document ID and releases redundant index pages for reuse. If it reports invalid rows, repair the
+named relationships on a copy and rehearse again. Keep the original snapshot intact. Recovery
+to an older build requires a matching pre-upgrade snapshot and software on a fenced host.
+Older builds cannot decode compact models and operation indexes.
+
+New writes compress profitable revision fields immediately. Each scheduled retention pass
+converts up to 128 legacy revisions and stops after crossing 4 MiB of decoded content. Check
+progress with `SELECT count(*) FROM revision WHERE original_bytes IS NULL AND pruned_at IS NULL`.
+Free pages can be reused by SQLite. Compact backups may shrink before the live file does.
+See the [qualification measurements](openspec/changes/harden-control-storage/qualification.md).
+
+Use `GET /api/gateways/:environment/:name/capacity` as an administrator to inspect encoded
+document and unique artifact sizes and unknown or legacy replicas. Keep full poll envelopes
+below 128 MiB until every replica supports chunks. Allow space for both the current cache file
+and its temporary replacement. Limits of 512 MiB per document and 1 GiB per cache file include
+no guarantee that available RAM is sufficient. Verify `persistedDigest` and `cacheWriteFailed`
+on the private gateway health endpoint. Quota totals cover up to 200,000 live windows per
+environment and 64 MiB of decoded quota JSON. Upgrade the control plane first and
+keep the estate below 100,000 windows until `quotaLegacyOrUnknown` is empty on every gateway.
+Use the lower configured `quotaEntryLimit` where applicable. Watch `quotaKeys` and
+`quotaIncomplete` on private health. A reporting backlog increases cross-replica lag. Size quotas
+for concurrently active scopes, including operation-level overrides.
+
+After both sides upgrade, an active replica can receive absolute quota changes from a verified
+receipt. The control plane retains up to 32 transitions and 4 MiB of decoded history per cached
+environment. A restart, expired window, gap in history or batch above 2,000 distinct changed
+keys requires a new baseline. Allow for full snapshot costs during rollouts and window rollover.
+No database migration or feature flag is needed for patches.
+
+The real-world estate polls private readiness every two seconds plus probe time. Create
+`$RW/state/drain/<port>` before a replica rollout. Wait for the nginx reload and existing
+streams to finish before stopping it. Remove the marker after the replica is ready. This
+watcher is specific to the estate's fixed loopback ports. Other ingress controllers need their
+own readiness and draining configuration. Run `bash scripts/test-edge.sh` to exercise it.
+
+Run `bash scripts/lifecycle.sh` to build the Linux harness. Then run the following from the
+repository root with enough space for disposable snapshots and the gateway cache.
+
+```bash
+for ops in 10 60; do
+  docker run --rm -v "$PWD":/repo:ro -w /repo apim-lifecycle bun scripts/qualify-scale.ts 5000 "$ops"
+done
+docker run --rm -v "$PWD":/repo:ro -w /repo apim-lifecycle bun scripts/qualify-scale.ts 5000 60 distinct
+```
+
+Run `bun scripts/measure-quota-traffic.ts --wal` and repeat with `full --wal` to compare
+patches and full responses against a disposable database. See the [measurements and sizing
+limits](openspec/changes/optimize-quota-and-config/qualification.md) for both workloads.
 
 **Gateways need no backup at all.** Their caches are derived; a gateway with an empty cache and a
 reachable portal is fully converged within one poll.
@@ -633,37 +757,39 @@ reachable portal is fully converged within one poll.
 The database schema is versioned and migrated forward automatically at startup, one version at a
 time, and each step is recorded. There is no separate migration command and no manual step.
 
-The two planes speak a versioned document, and the version must match **exactly**. A gateway whose
-wire version is not the portal's is refused on every poll; the portal does not accept the adjacent
-version. That is deliberate (review 2026-12-11 §R3). A version is raised when an older gateway would
-serve a newer document form as a wrong answer rather than a refusal, which is the one case the
-gateway cannot be allowed to make. So there is no window in which mixed versions are both accepted, and
-a release that raises the wire version has a period in which the replicas on the old version are
-refused.
+The **configuration document** must match exactly. Both poll envelopes 8 and 9 carry document
+8. Document 7 cannot express all the current policy semantics and remains incompatible. A gateway
+sends the version 8 baseline and advertises optional envelope 9. A control plane without that
+extension can continue to answer 8. Envelope 9 adds dry-run diagnostics and confirmation of the
+active digest on unchanged replies.
 
-What a refused replica does is fixed by the data-plane spec. It keeps serving the configuration it
-last activated, so traffic is not interrupted, and it receives nothing newer. Two things follow, and
-both are the reason for the procedure below: it does not learn about changes made since, and that
-includes **revocations** — a revoked subscription or a rotated-out key is still honoured by that replica
-until it is upgraded or taken out of rotation. The portal shows it: the replica's refusal is recorded
-as `activationBlocked`, and it appears on the attention list as a replica that refused the current
-configuration. Use that list to find it, not the absence of traffic.
+Under **Dashboard → All applications → Explore dependencies and migrations**, administrators
+can check a candidate poll version, pause new offers of envelope 9, revert every compatible
+replica to 8, or resume automatic negotiation after convergence. These controls act on subsequent
+polls and leave configuration delivery enabled. Rolling back the poll envelope suspends anonymous
+simulations. Binary replacement follows the deployment procedure below.
 
-**Procedure for a release that raises the wire version** (the release notes say when one does):
+This build suspends readiness and new traffic on a known wire mismatch, including direct requests.
+It retains its snapshot and retries. Only a compatible activation or live confirmation allows
+admission again. The portal records the refusal as `activationBlocked`. Older replicas may still
+serve stale subscriptions and keys, so drain them before they lose contact with the control plane.
 
-1. Upgrade the control plane in its window. From that point the replicas still on the old version are
-   refused, so the next steps are not optional.
-2. For each old replica, one at a time: stop assigning it new work at the load balancer, and let its
-   in-flight requests drain. A replica out of rotation serves nothing, so it cannot honour a revoked
-   key, which is what closes the revocation gap. Keep enough capacity in the others for the peak.
-3. Upgrade and start the replica. Confirm on `/healthz` that it has activated a configuration, and that
-   the attention list no longer shows it as having refused one. Only then put it back in rotation.
-4. Roll the next replica.
+For sensitive gateway pools set `GATEWAY_MAX_UNCONFIRMED_SEC` to a positive number of seconds
+longer than the expected poll and activation time. New traffic receives 503 once the interval
+since live confirmation expires. A disk snapshot alone cannot start such a pool. Without that
+setting ordinary outages preserve disconnected service. Inspect `admissionBlocked` on `/healthz`.
 
-**Rolling back.** A control plane rolled back to the old wire version refuses every replica on the new
-one, by the same rule. Roll those replicas back too, one at a time, with the same drain. Until a replica
-is back on the portal's version it keeps its last configuration and receives nothing, so a rollback is
-an upgrade of the gateways as well.
+**Wire upgrades and rollback**
+
+1. Check the candidate version, outstanding revocations, convergence and replacement capacity in the
+   administrator dashboard. Pause if a compatible fleet cannot carry peak traffic.
+2. Stage compatible control and gateway builds together. When wire versions cannot overlap, plan
+   a maintenance window. Drain old replicas before changing the control plane.
+3. Admit a replacement only after `/readyz` succeeds and the expected digest is acknowledged.
+   Stop the rollout on any refusal or unexpected loss of capacity.
+4. For rollback, drain incompatible replicas and restore matching builds using the prior image
+   digests. Check database compatibility before rolling back the control plane and confirm
+   convergence again before reopening traffic.
 
 Within a release that does not raise the wire version, the order is control plane first, then gateways,
 because the document a gateway asks for is one the portal already produces. Roll the gateways one at a
@@ -771,9 +897,21 @@ There is no chart here, and that is deliberate: writing one with no cluster to t
 ship an untested artifact. The images and the environment contract are what a chart needs, and these
 are the five things it must not get wrong.
 
-**1. The control plane is a single writer.** One replica, `Recreate` rather than `RollingUpdate`,
-and a `ReadWriteOnce` volume. Two control-plane pods against one volume is data loss, not a
-performance improvement. This is the place somebody would otherwise type `replicas: 3`.
+**1. The control plane is a single writer.** Use one Kubernetes replica with `Recreate` and a
+`ReadWriteOnce` volume. Cross-host activation requires externally fencing the prior writer.
+
+On a single host, two matching server processes can share one private local data directory.
+Start the primary first. Once it is ready, start the second process with the same configuration,
+port, database and key and `CONTROL_PLANE_STANDBY=1`. The latter waits off the network while the
+primary holds an exclusive transaction on `<DB_PATH>.writer.sqlite`. It starts serving after
+the primary exits, including after a crash. Restart the former primary in standby mode to
+restore redundancy. Configure supervision to tolerate an idle process without a listener.
+
+Both processes must use this build's startup lock. Never unlink the writer file, replace the
+database, use a network filesystem or run offline maintenance against the active directory.
+A hung writer holds the lock until it stops. Failover recovers committed WAL data. In-memory
+telemetry and quota buffers are subject to their flush intervals. This arrangement protects
+against process failure only. Keep verified backups on a separate volume for disk loss.
 
 **2. The gateway scales, and its rate limits are per instance.** Horizontal scaling multiplies every
 configured rate limit by the replica count. That arithmetic is stated in the portal's interface, and
@@ -912,28 +1050,16 @@ Measure again after changing any of the six values above, or the number of route
 
 | | |
 |---|---|
-| `.github/workflows/ci.yml` | Type-checks and runs both test suites on every push |
-| `.github/workflows/images.yml` | Builds, smoke-tests and publishes both images |
+| `.github/workflows/ci.yml` | Validates OpenSpec and Lean, type-checks, runs Bun and Rust checks, builds the SPA and runs the isolated lifecycle suite |
+| `.github/workflows/images.yml` | Builds amd64 candidates, qualifies the pair and promotes their digests |
+| `.github/workflows/resilience.yml` | Runs nightly recovery and failure checks and a 30-minute disposable workload with replica replacement |
 
-The images workflow builds for the runner's own architecture first and **loads it locally**, so the
-smoke test runs against the image that is about to be published rather than against a rebuild of it.
-Only then does it build for both architectures and push, with provenance, a software bill of
-materials and an attestation.
-
-**Publication is not gated on the lifecycle suite** (review 2026-12-11 §R4). Each image is published
-as soon as its own smoke test passes, and no workflow here runs the two together. The lifecycle suite,
-`bash scripts/lifecycle.sh`, is the one that exercises the pair: it builds the control plane and the
-Rust gateway from the checkout inside its own container, starts them behind NGINX, and runs the API
-lifecycle through the management API. It runs on a Linux host with Docker, not on the Windows
-workstations this repository is also developed on, and it proves the commit it ran from, not the
-digests the workflow pushed. The gate is therefore manual, and a release is not tagged until it is
-done:
-
-1. Run `bash scripts/lifecycle.sh` at the commit the release tag will point to. A failing run, or no
-   run, stops the release.
-2. Check that both pushed images carry that commit. The workflow tags each image `sha-<short>`, and
-   both must have the same one.
-3. Tag the release, and only then deploy the images.
+The images workflow pushes candidates with provenance and a software bill of materials. It pulls
+both by digest, smoke-tests each container and runs the lifecycle suite with the candidate control
+plane sources and gateway binary behind NGINX. The harness uses Debian Bun with the same version
+as the Alpine control plane. Only a passing pair and passing CI checks allow release tags to move.
+The summary records both digests. Deploy the pair by digest. Registry tag updates are separate
+operations, so a failed publication can leave tags pointing to different releases.
 
 The smoke test is what makes the workflow worth having. Building an image nobody has started proves
 that the `COPY` lines are spelled right and nothing else. What is checked instead is what a

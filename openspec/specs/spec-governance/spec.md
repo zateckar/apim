@@ -8,6 +8,23 @@ is a defect rather than a note for later.
 
 ## Requirements
 
+### Requirement: Check the contracts in CI
+
+CI SHALL validate the complete specification set and active changes in strict mode and build the Lean models.
+
+#### Scenario: Executable inventories drift
+
+- WHEN a route, management endpoint, migration, wire version or log body ceiling changes
+- THEN tests SHALL compare the executable declarations to the route and endpoint maps, migration directory and generated Rust constants
+- AND the upgrade suite SHALL exercise each supported migration boundary
+- AND tests SHALL check the policy unit inventory, literal environment references in control plane configuration and gateway sources, and numeric and Boolean control plane defaults against the project map
+- AND CI SHALL regenerate the complete poll rollout truth table from Lean and compare it with the fixture replayed through the control plane
+
+#### Scenario: A branch changes
+
+- WHEN CI runs on a push or pull request
+- THEN a validation failure or failed proof SHALL fail its job
+
 ### Requirement: Update specs in the same change as implementation
 
 Every code change that alters the behaviour of the system SHALL update the affected OpenSpec files

@@ -1,8 +1,10 @@
+import {metricsPartial} from "./metrics-store.ts";
 import { percentile } from "../../shared/telemetry.ts";
 import { START_HERE_CODES, type AttentionRow } from "../../shared/attention.ts";
 import {
   consumerAttention,
   consumerSubscriptions,
+  consumerSubscriptionCount,
   ownerAttention,
   platformAttention,
   quotaFor,
@@ -86,10 +88,10 @@ export function buildDashboard(ctx: Ctx, query: DashboardQuery) {
     ...bounded(ownerAttention(app, scope)),
   };
 
-  const subscriptions = consumerSubscriptions(app, scope);
+  const subscriptions = consumerSubscriptions(app, scope, false, MAX_SUBSCRIPTIONS_LISTED);
   const consumer = {
     applications: applications(ctx, scope),
-    subscriptions: subscriptions.slice(0, MAX_SUBSCRIPTIONS_LISTED).map((subscription) => {
+    subscriptions: subscriptions.map((subscription) => {
       const quota = quotaFor(app, subscription, now);
       return {
         id: subscription.id,
@@ -106,7 +108,8 @@ export function buildDashboard(ctx: Ctx, query: DashboardQuery) {
         keyRotatedAt: subscription.key_rotated_at,
       };
     }),
-    subscriptionsTruncated: Math.max(0, subscriptions.length - MAX_SUBSCRIPTIONS_LISTED),
+    subscriptionsTruncated: subscriptions.length < MAX_SUBSCRIPTIONS_LISTED
+      ? 0 : consumerSubscriptionCount(app, scope) - subscriptions.length,
     ...bounded(consumerAttention(app, scope)),
   };
 
@@ -180,12 +183,16 @@ function trafficFor(ctx: Ctx, scope: Scope, sinceMin: number, now: number) {
 
   const rows: Row[] = [];
   const previousRows: Row[] = [];
-  let truncated = false;
+  let truncated = metricsPartial(ctx.app.db);
   for (const environment of scope.environments) {
-    const current = rowsFor(ctx, environment, sinceIso);
+    const current = rowsFor(ctx, environment, sinceIso, undefined, scope.applications);
     truncated ||= current.length >= MAX_SCANNED_ROWS;
-    rows.push(...current);
-    if (trendAvailable) previousRows.push(...rowsFor(ctx, environment, previousSinceIso, sinceIso));
+    for (const row of current) rows.push(row);
+    if (trendAvailable) {
+      const previous = rowsFor(ctx, environment, previousSinceIso, sinceIso, scope.applications);
+      truncated ||= previous.length >= MAX_SCANNED_ROWS;
+      for (const row of previous) previousRows.push(row);
+    }
   }
 
   const totals = rows.reduce(fold, emptyTotals());
@@ -216,7 +223,7 @@ function trafficFor(ctx: Ctx, scope: Scope, sinceMin: number, now: number) {
           p95Ms: percentile(group.buckets, 0.95),
         })),
       // Null rather than a number computed over a window retention cannot cover.
-      previous: trendAvailable ? summarise(previousRows.reduce(fold, emptyTotals())) : null,
+      previous: trendAvailable && !truncated ? summarise(previousRows.reduce(fold, emptyTotals())) : null,
     },
     topApis: [...byResource.entries()]
       .map(([resourceId, group]) => {
@@ -314,7 +321,7 @@ export function buildResourceHealth(ctx: Ctx, query: ResourceHealthQuery) {
     )
     .all(query.applicationId);
 
-  const rows = rowsFor(ctx, query.environment, new Date(sinceMs).toISOString());
+  const rows = rowsFor(ctx, query.environment, new Date(sinceMs).toISOString(), undefined, [query.applicationId]);
   const totals = groupBy(rows, (row) => row.resource_id);
 
   // The request series per API, one slot per slice. A rollup that starts before the window is
@@ -335,7 +342,7 @@ export function buildResourceHealth(ctx: Ctx, query: ResourceHealthQuery) {
     sinceMin: query.sinceMin,
     sparkPoints: HEALTH_SPARK_POINTS,
     visible: user.isAdmin || user.applications.includes(query.applicationId),
-    truncated: rows.length >= MAX_SCANNED_ROWS,
+    truncated: metricsPartial(ctx.app.db) || rows.length >= MAX_SCANNED_ROWS,
     items: apis.map((api) => {
       const group = totals.get(api.id);
       const requests = group?.requests ?? 0;

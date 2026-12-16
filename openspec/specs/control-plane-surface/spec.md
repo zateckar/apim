@@ -88,11 +88,18 @@ carried out by a runner, not inside the request.
   advanced, and every one of those three states then waited on it until an administrator revoked
   the dead token by hand
 
+#### Scenario: A withdrawal supersedes work
+
+- WHEN a withdrawal or resource deletion supersedes unfinished operations
+- THEN the runner SHALL neither retry them nor report successful convergence for them
+- AND completed operations SHALL retain their original result
+
 #### Scenario: A command is repeated
 
 - GIVEN a command carrying an `Idempotency-Key`
 - WHEN the same key is presented again with the **same** request digest
 - THEN the original operation SHALL be returned with `202`, and nothing new SHALL be queued
+- AND an identical concurrent submission SHALL recheck that key inside the write transaction before evaluating a now-stale ETag or preview
 - AND WHEN the same key is presented with a **different** request digest
 - THEN it SHALL be refused with `409` saying the key was already used for a different command
 
@@ -110,6 +117,7 @@ carried out by a runner, not inside the request.
 - WHEN the runner reaches the later one
 - THEN the later one SHALL wait
 - AND ordering SHALL be by insertion, so a promotion cannot overtake the publish it depends on
+- AND rows waiting for an earlier command or source SHALL NOT consume the batch limit and prevent unrelated ready operations from advancing
 
 #### Scenario: A promotion waits for its source
 
@@ -142,13 +150,14 @@ carried out by a runner, not inside the request.
 
 ### Requirement: Report whether the fleet has applied the current configuration
 
+The platform SHALL report whether the fleet has applied the current configuration.
+
 #### Scenario: An environment's convergence is evaluated
 
 - GIVEN an environment with gateways and unrevoked instances
 - WHEN convergence is computed
 - THEN it SHALL be true only when the built configuration has no errors, at least one instance
-  exists, and **every** unrevoked instance reports the digest of **its own gateway's** document, was
-  last seen within 120 seconds, and reports **no** `activationBlocked`
+  has reported, and every counted unrevoked replica has reported the digest of its own gateway and no `activationBlocked`. Never-seen tokens block. Instances beyond `INSTANCE_ABANDONED_AFTER_SEC` leave the counted set. Each active or retiring placement still requires a replica within `INSTANCE_STALE_AFTER_SEC`
 - AND the digest and the block SHALL be asked separately: a replica holding the digest while it
   reports a block (a partial snapshot, `/readyz` answering 503) has been handed the change, but has
   not applied it, and an operation or subscription waiting on the fleet SHALL NOT complete on it
@@ -288,6 +297,8 @@ The document SHALL be derived from the database, never assembled incrementally o
 
 ### Requirement: Compile validators onto a separate channel
 
+The platform SHALL compile validators onto a separate channel.
+
 #### Scenario: A definition is imported
 
 - GIVEN a definition with schemas
@@ -319,6 +330,8 @@ The document SHALL be derived from the database, never assembled incrementally o
 
 ### Requirement: Retain telemetry, jobs, revisions and playground history under stated bounds
 
+The platform SHALL retain telemetry, jobs, revisions and playground history under stated bounds.
+
 #### Scenario: Old rows are pruned
 
 - GIVEN the retention job runs
@@ -345,6 +358,8 @@ The document SHALL be derived from the database, never assembled incrementally o
 
 ### Requirement: Never store what can be derived, and never store per-request logs
 
+The platform SHALL never store what can be derived, and never store per-request logs.
+
 #### Scenario: A request log is asked for
 
 - GIVEN a caller opens the Logs tab
@@ -354,12 +369,22 @@ The document SHALL be derived from the database, never assembled incrementally o
 
 ### Requirement: Expose operations and audit as first-class reading
 
+The platform SHALL expose operations and audit as first-class reading.
+
 #### Scenario: A user watches what they started
 
 - GIVEN a user who queued an operation
 - WHEN they open Activity, or call `GET /api/operations`
 - THEN they SHALL see its kind, resource, environment, state, attempts, error and result
 - AND `GET /api/operations/:id` SHALL return the same shape for one operation
+
+#### Scenario: A reader expands a change
+
+- WHEN the operation owner or administrator reads `GET /api/operations/:id/timeline`
+- THEN the timeline SHALL correlate recorded command and release times, related jobs, notification and external event outcomes by identity
+- AND only administrators SHALL receive matching audit entries
+- AND the current per-gateway convergence summary SHALL be separate from historical events
+- AND the latest 50 rows per related source SHALL omit payloads and audit details
 
 #### Scenario: An administrator reads the audit log
 
@@ -374,3 +399,41 @@ The document SHALL be derived from the database, never assembled incrementally o
 - AND each row SHALL carry `actorName`, the principal's display name or the stored id when nobody by
   that id exists, and `subjectName`, the name of a `resource:`, `application:`, `product:` or
   `user:` subject that still exists, or `null` — resolved in one query per kind for the page
+
+### Requirement: Require gateway coverage before convergence
+
+Each required target SHALL have a fresh, unblocked replica serving its current digest before convergence, and the existing guards on counted replicas SHALL still hold.
+
+#### Scenario: Require gateway coverage before convergence
+
+- WHEN a release is active or a placement has just been removed
+- THEN each required target SHALL have a fresh, unblocked replica serving its current digest before convergence, and the existing guards on counted replicas SHALL still hold
+
+#### Scenario: An abandoned replica was the only one at a removed target
+
+- WHEN a placement disappears before its gateway has confirmed the change
+- THEN the removal SHALL survive process restart until the environment converges or the target is explicitly deleted
+- AND an unused target without a removal marker SHALL NOT require a new replica
+
+### Requirement: Preserve exact revision source while reducing storage
+
+The control plane SHALL preserve source bytes on import, correction, export and clone.
+
+#### Scenario: A large definition repeats content
+
+- WHEN a source between 1,024 UTF-8 bytes and 128 MiB inclusive compresses below 90 percent of its original size
+- THEN the original column SHALL store gzip bytes and readers SHALL support both binary and legacy text
+- AND the decoded normalized model and operation index, logical digest and retention protections SHALL be unchanged
+- AND orphan artifact cleanup SHALL run even when no revision is pruned and SHALL commit with its audit event
+
+### Requirement: Enforce storage invariants and decode compact revisions
+
+The control plane SHALL validate ownership, placement and storage domains and read both compressed and legacy payloads.
+
+#### Scenario: Enforce storage invariants and decode compact revisions
+
+- WHEN the writer upgrades an existing store
+- THEN it SHALL reject conflicting identities, ownership, placements, lifecycle domains and malformed policy or counter rows without committing the migration
+- AND compact and legacy revisions SHALL produce the same model, operation index, export, digest and uncompressed UTF-8 byte count
+- AND the same gzip threshold SHALL apply independently to the normalized model and operation index on ingest and correction, with literal TEXT fallback and a decoded limit of 128 MiB per binary field
+- AND each retention pass SHALL compact at most 128 unpruned legacy rows and stop after crossing 4 MiB of decoded data, preserving tombstones and distinguishing empty indexes from missing indexes

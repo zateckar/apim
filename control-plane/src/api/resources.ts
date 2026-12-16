@@ -1,3 +1,4 @@
+import { readSource, readIndex, storeSource, type StoredText } from "../revision-source.ts";
 import { digestOf } from "../../../shared/canonical.ts";
 import {
   DISABLED_KEY,
@@ -29,6 +30,8 @@ import { type DB, newId, nowIso } from "../db.ts";
 import { boundedFetch, readBounded } from "../egress.ts";
 import { egressScope } from "../deny-rules.ts";
 import { enqueueJob, runDueJobs } from "../jobs.ts";
+import { cancelSchedules } from "../promotion-calendar.ts";
+import { supersedeOperations } from "../withdrawal.ts";
 import { normalizeSpec, toOpenApi31 } from "../normalize.ts";
 import { reindexResource } from "../search.ts";
 import { trustedFetch } from "../trust-store.ts";
@@ -134,11 +137,11 @@ function assertApiVersion(value: string): void {
 /** The operations the API's latest revision declares, for a policy write to check itself against. */
 export function latestOperations(db: DB, resourceId: string): PolicyOperation[] {
   const row = db
-    .query<{ index_json: string | null }, [string]>(
+    .query<{ index_json: StoredText | null }, [string]>(
       "SELECT index_json FROM revision WHERE resource_id = ? ORDER BY rev DESC LIMIT 1",
     )
     .get(resourceId);
-  return operationsFromIndex(row?.index_json);
+  return operationsFromIndex(readIndex(row?.index_json));
 }
 
 /**
@@ -148,13 +151,13 @@ export function latestOperations(db: DB, resourceId: string): PolicyOperation[] 
  */
 function operationIdsOf(ctx: Ctx, resourceId: string): Set<string> | null {
   const row = ctx.app.db
-    .query<{ index_json: string | null }, [string]>(
+    .query<{ index_json: StoredText | null }, [string]>(
       "SELECT index_json FROM revision WHERE resource_id = ? ORDER BY rev DESC LIMIT 1",
     )
     .get(resourceId);
   if (!row?.index_json) return null;
   try {
-    return new Set((JSON.parse(row.index_json) as Array<{ id: string }>).map((op) => op.id));
+    return new Set((JSON.parse(readSource(row.index_json)) as Array<{ id: string }>).map((op) => op.id));
   } catch {
     return null;
   }
@@ -333,7 +336,7 @@ interface RevisionListRow {
   version_digest: string;
   original_format: string;
   artifact_digest: string | null;
-  index_json: string | null;
+  index_json: StoredText | null;
   frozen_at: string | null;
   pruned_at: string | null;
   source: string;
@@ -341,6 +344,7 @@ interface RevisionListRow {
   created_by: string;
   created_at: string;
   original_bytes: number | null;
+  legacy_original: StoredText | null;
 }
 
 /**
@@ -367,7 +371,7 @@ function revisionListView(
   const schemaStates = { ok: 0, "no-schema": 0, "unsupported-schema": 0 };
   if (revision.index_json) {
     try {
-      for (const operation of JSON.parse(revision.index_json) as ConfigOperation[]) {
+      for (const operation of JSON.parse(readSource(revision.index_json)) as ConfigOperation[]) {
         const state = operation.schemaState ?? "no-schema";
         if (state in schemaStates) schemaStates[state] += 1;
       }
@@ -381,7 +385,7 @@ function revisionListView(
     rev: revision.rev,
     versionDigest: revision.version_digest,
     originalFormat: revision.original_format,
-    originalBytes: revision.original_bytes ?? 0,
+    originalBytes: revision.original_bytes ?? Buffer.byteLength(readSource(revision.legacy_original ?? "")),
     artifactDigest: revision.artifact_digest || null,
     operations: Object.values(schemaStates).reduce((sum, count) => sum + count, 0),
     schemaStates,
@@ -404,7 +408,7 @@ interface DiffRevisionRow {
   resource_id: string;
   rev: number;
   version_digest: string;
-  model: string;
+  model: StoredText;
   pruned_at: string | null;
 }
 
@@ -510,99 +514,102 @@ export function storeRevision(
   const user = requireUser(ctx);
   const versionDigest = digestOf(source.model);
 
-  const latest = ctx.app.db
-    .query<{ id: string; rev: number; version_digest: string }, [string]>(
-      "SELECT id, rev, version_digest FROM revision WHERE resource_id = ? ORDER BY rev DESC LIMIT 1",
-    )
-    .get(row.id);
+  return ctx.app.db.transaction((): { status: 200 | 201; body: Record<string, unknown> } => {
+    const latest = ctx.app.db
+      .query<{ id: string; rev: number; version_digest: string }, [string]>(
+        "SELECT id, rev, version_digest FROM revision WHERE resource_id = ? ORDER BY rev DESC LIMIT 1",
+      )
+      .get(row.id);
 
-  // Remembered even when nothing changed: a resource re-discovered from a new URL should
-  // regenerate from that one next time.
-  if (source.discoveredFrom && source.discoveredFrom !== row.discovery_url) {
-    ctx.app.db.run("UPDATE resource SET discovery_url = ? WHERE id = ?", [
-      source.discoveredFrom,
-      row.id,
-    ]);
-  }
+    // Remembered even when nothing changed: a resource re-discovered from a new URL should
+    // regenerate from that one next time.
+    if (source.discoveredFrom && source.discoveredFrom !== row.discovery_url) {
+      ctx.app.db.run("UPDATE resource SET discovery_url = ? WHERE id = ?", [
+        source.discoveredFrom,
+        row.id,
+      ]);
+    }
 
-  // The same document twice is not a new revision (the digest is over the normalized model, so
-  // a reformatted upload is the same document). For `regenerate` this is the common case, and
-  // saying so is the point: "nothing changed" is the answer an operator wants.
-  if (latest && latest.version_digest === versionDigest) {
+    // The same document twice is not a new revision (the digest is over the normalized model, so
+    // a reformatted upload is the same document). For `regenerate` this is the common case, and
+    // saying so is the point: "nothing changed" is the answer an operator wants.
+    if (latest && latest.version_digest === versionDigest) {
+      return {
+        status: 200,
+        body: { id: latest.id, rev: latest.rev, versionDigest, unchanged: true, model: source.model },
+      };
+    }
+
+    // Compiled here rather than at release (plan `[R3-01]`): attaching `validate` to an API that
+    // was released months ago has to work, and one contract compiles once however many
+    // environments it reaches. An operation whose schema this cannot compile is reported and left
+    // unvalidated — refusing the import would make one unsupported keyword block the whole API.
+    let compiled: { digest: string | null; index: ConfigOperation[]; notes: string[] };
+    try {
+      compiled = compileAndStore(ctx.app.db, source.model, ctx.app.config.artifactMaxBytes);
+    } catch (err) {
+      throw badRequest(`this definition could not be prepared for validation: ${(err as Error).message}`);
+    }
+
+    const id = newId("rev");
+    const rev = (latest?.rev ?? 0) + 1;
+    ctx.app.db.run(
+      `INSERT INTO revision (id, resource_id, rev, model, original, original_format, version_digest,
+                             artifact_digest, index_json, source, source_detail, created_by, created_at, original_bytes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        row.id,
+        rev,
+        storeSource(JSON.stringify(source.model)),
+        storeSource(source.raw),
+        source.format,
+        versionDigest,
+        // `''` rather than NULL for "compiled, nothing to compile": NULL is what the backfill job
+        // looks for, and a revision that has been compiled must not be picked up again.
+        compiled.digest ?? "",
+        storeSource(JSON.stringify(compiled.index)),
+        source.provenance,
+        source.provenanceDetail,
+        user.id,
+        nowIso(),
+        Buffer.byteLength(source.raw),
+      ],
+    );
+    touch(ctx, row.id);
+    // The contract is half of what the catalog indexes — operation ids, MCP tool names, A2A skills.
+    reindexResource(ctx.app.db, row.id);
+    writeAudit(ctx.app.db, {
+      actor: user.id,
+      action,
+      subject: `revision:${id}`,
+      outcome: "ok",
+      detail: {
+        resourceId: row.id,
+        rev,
+        format: source.format,
+        versionDigest,
+        artifact: compiled.digest ?? null,
+        ...(source.discoveredFrom ? { discoveredFrom: source.discoveredFrom } : {}),
+      },
+    });
     return {
-      status: 200,
-      body: { id: latest.id, rev: latest.rev, versionDigest, unchanged: true, model: source.model },
+      status: 201,
+      body: {
+        id,
+        rev,
+        versionDigest,
+        format: source.format,
+        unchanged: false,
+        model: source.model,
+        artifactDigest: compiled.digest,
+        operations: compiled.index.length,
+        // What will not be validated, and why. Surfaced on the import screen next to the model.
+        validationNotes: compiled.notes,
+        ...(source.discoveredFrom ? { discoveredFrom: source.discoveredFrom } : {}),
+      },
     };
-  }
-
-  // Compiled here rather than at release (plan `[R3-01]`): attaching `validate` to an API that
-  // was released months ago has to work, and one contract compiles once however many
-  // environments it reaches. An operation whose schema this cannot compile is reported and left
-  // unvalidated — refusing the import would make one unsupported keyword block the whole API.
-  let compiled: { digest: string | null; index: ConfigOperation[]; notes: string[] };
-  try {
-    compiled = compileAndStore(ctx.app.db, source.model, ctx.app.config.artifactMaxBytes);
-  } catch (err) {
-    throw badRequest(`this definition could not be prepared for validation: ${(err as Error).message}`);
-  }
-
-  const id = newId("rev");
-  const rev = (latest?.rev ?? 0) + 1;
-  ctx.app.db.run(
-    `INSERT INTO revision (id, resource_id, rev, model, original, original_format, version_digest,
-                           artifact_digest, index_json, source, source_detail, created_by, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      id,
-      row.id,
-      rev,
-      JSON.stringify(source.model),
-      source.raw,
-      source.format,
-      versionDigest,
-      // `''` rather than NULL for "compiled, nothing to compile": NULL is what the backfill job
-      // looks for, and a revision that has been compiled must not be picked up again.
-      compiled.digest ?? "",
-      JSON.stringify(compiled.index),
-      source.provenance,
-      source.provenanceDetail,
-      user.id,
-      nowIso(),
-    ],
-  );
-  touch(ctx, row.id);
-  // The contract is half of what the catalog indexes — operation ids, MCP tool names, A2A skills.
-  reindexResource(ctx.app.db, row.id);
-  writeAudit(ctx.app.db, {
-    actor: user.id,
-    action,
-    subject: `revision:${id}`,
-    outcome: "ok",
-    detail: {
-      resourceId: row.id,
-      rev,
-      format: source.format,
-      versionDigest,
-      artifact: compiled.digest ?? null,
-      ...(source.discoveredFrom ? { discoveredFrom: source.discoveredFrom } : {}),
-    },
-  });
-  return {
-    status: 201,
-    body: {
-      id,
-      rev,
-      versionDigest,
-      format: source.format,
-      unchanged: false,
-      model: source.model,
-      artifactDigest: compiled.digest,
-      operations: compiled.index.length,
-      // What will not be validated, and why. Surfaced on the import screen next to the model.
-      validationNotes: compiled.notes,
-      ...(source.discoveredFrom ? { discoveredFrom: source.discoveredFrom } : {}),
-    },
-  };
+  })();
 }
 
 /**
@@ -739,29 +746,31 @@ export function registerResourceRoutes(router: Router): void {
 
     const id = newId("res");
     const at = nowIso();
-    try {
-      ctx.app.db.run(
-        `INSERT INTO resource (id, kind, name, application_id, api_version, lifecycle, domain, subdomain, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
-        [id, kind, name, applicationId, apiVersion, domain, subdomain, at, at],
-      );
-    } catch (err) {
-      if (String(err).includes("UNIQUE")) {
-        throw conflict(`this application already has an API named ${name} at version ${apiVersion}`);
+    return ctx.app.db.transaction(() => {
+      try {
+        ctx.app.db.run(
+          `INSERT INTO resource (id, kind, name, application_id, api_version, lifecycle, domain, subdomain, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
+          [id, kind, name, applicationId, apiVersion, domain, subdomain, at, at],
+        );
+      } catch (err) {
+        if (String(err).includes("UNIQUE")) {
+          throw conflict(`this application already has an API named ${name} at version ${apiVersion}`);
+        }
+        throw err;
       }
-      throw err;
-    }
-    writeAudit(ctx.app.db, {
-      actor: user.id,
-      action: "resource.create",
-      subject: `resource:${id}`,
-      outcome: "ok",
-      detail: { name, kind, applicationId, domain, subdomain },
-    });
-    // Searchable from the moment it exists — a publisher who cannot find their own draft in the
-    // catalog assumes the create failed.
-    reindexResource(ctx.app.db, id);
-    return json(resourceView(ctx, getResource(ctx, id)), { status: 201 });
+      writeAudit(ctx.app.db, {
+        actor: user.id,
+        action: "resource.create",
+        subject: `resource:${id}`,
+        outcome: "ok",
+        detail: { name, kind, applicationId, domain, subdomain },
+      });
+      // Searchable from the moment it exists — a publisher who cannot find their own draft in the
+      // catalog assumes the create failed.
+      reindexResource(ctx.app.db, id);
+      return json(resourceView(ctx, getResource(ctx, id)), { status: 201 });
+    })();
   });
 
   router.add("GET", "/api/resources/:id", READ, (ctx) => {
@@ -921,45 +930,47 @@ export function registerResourceRoutes(router: Router): void {
       }
     }
 
-    try {
-      ctx.app.db.run(
-        `UPDATE resource SET name = ?, api_version = ?, lifecycle = ?, sunset_at = ?,
-                summary = ?, description = ?, tags_json = ?, docs_url = ?, icon = ?, visibility = ?,
-                domain = ?, subdomain = ?, updated_at = ?
-          WHERE id = ?`,
-        [
-          name,
-          apiVersion,
-          lifecycle,
-          sunsetAt ?? null,
-          summary ?? null,
-          description ?? null,
-          tagsJson,
-          docsUrl ?? null,
-          icon ?? null,
-          visibility,
-          domain,
-          subdomain,
-          nowIso(),
-          row.id,
-        ],
-      );
-    } catch (err) {
-      if (String(err).includes("UNIQUE")) {
-        throw conflict(`this application already has an API named ${name} at version ${apiVersion}`);
+    return ctx.app.db.transaction(() => {
+      try {
+        ctx.app.db.run(
+          `UPDATE resource SET name = ?, api_version = ?, lifecycle = ?, sunset_at = ?,
+                  summary = ?, description = ?, tags_json = ?, docs_url = ?, icon = ?, visibility = ?,
+                  domain = ?, subdomain = ?, updated_at = ?
+            WHERE id = ?`,
+          [
+            name,
+            apiVersion,
+            lifecycle,
+            sunsetAt ?? null,
+            summary ?? null,
+            description ?? null,
+            tagsJson,
+            docsUrl ?? null,
+            icon ?? null,
+            visibility,
+            domain,
+            subdomain,
+            nowIso(),
+            row.id,
+          ],
+        );
+      } catch (err) {
+        if (String(err).includes("UNIQUE")) {
+          throw conflict(`this application already has an API named ${name} at version ${apiVersion}`);
+        }
+        throw err;
       }
-      throw err;
-    }
-    writeAudit(ctx.app.db, {
-      actor: user.id,
-      action: "resource.update",
-      subject: `resource:${row.id}`,
-      outcome: "ok",
-      detail: { name, apiVersion, lifecycle, sunsetAt, visibility, domain, subdomain },
-    });
-    reindexResource(ctx.app.db, row.id);
-    const updated = getResource(ctx, row.id);
-    return json(resourceView(ctx, updated), { headers: { etag: etagOf(updated) } });
+      writeAudit(ctx.app.db, {
+        actor: user.id,
+        action: "resource.update",
+        subject: `resource:${row.id}`,
+        outcome: "ok",
+        detail: { name, apiVersion, lifecycle, sunsetAt, visibility, domain, subdomain },
+      });
+      reindexResource(ctx.app.db, row.id);
+      const updated = getResource(ctx, row.id);
+      return json(resourceView(ctx, updated), { headers: { etag: etagOf(updated) } });
+    })();
   });
 
   router.add("DELETE", "/api/resources/:id", owner("delete this resource", resourceOwner), (ctx) => {
@@ -968,19 +979,16 @@ export function registerResourceRoutes(router: Router): void {
 
     // Withdraw from every target first, through the same job the withdraw endpoint uses, so the
     // projection has one writer; then the row goes and the rest cascades.
-    for (const target of ctx.app.db.query("SELECT id, environment FROM target").all() as Array<{ id: string; environment: string }>) {
-      enqueueJob(
-        ctx.app.db,
-        "reconcile",
-        { targetId: target.id, resourceId: row.id, intent: "remove", environment: target.environment },
-        `reconcile:remove:${target.id}:${row.id}:${Date.now()}`,
-      );
-    }
+    ctx.app.db.transaction(() => {
+      supersedeOperations(ctx.app.db, row.id);
+      cancelSchedules(ctx.app, row.id, user.id);
+      for (const target of ctx.app.db.query("SELECT id, environment FROM target").all() as Array<{ id: string; environment: string }>) {
+        enqueueJob(ctx.app.db, "reconcile",
+          { targetId: target.id, resourceId: row.id, intent: "remove", environment: target.environment });
+      }
+    })();
     runDueJobs(ctx.app);
     ctx.app.db.run("DELETE FROM resource WHERE id = ?", [row.id]);
-    // FTS5 rows are not foreign keys, so nothing cascades them: a deleted resource that stayed in
-    // the catalog would be a listing nobody can open.
-    reindexResource(ctx.app.db, row.id);
     writeAudit(ctx.app.db, {
       actor: user.id,
       action: "resource.delete",
@@ -1024,8 +1032,8 @@ export function registerResourceRoutes(router: Router): void {
    */
   router.add("POST", "/api/resources/:id/owner", owner("give this API away", resourceOwner), async (ctx) => {
     const user = ctx.user;
-    const row = getResource(ctx, ctx.params.id!);
     const body = await readJson<{ applicationId?: string; reason?: string }>(ctx);
+    const row = getResource(ctx, ctx.params.id!);
     const target = (body.applicationId ?? "").trim();
     if (!target) throw badRequest("applicationId: required — name the application taking this API over");
     if (target === row.application_id) {
@@ -1050,6 +1058,13 @@ export function registerResourceRoutes(router: Router): void {
       .all(row.application_id, row.name);
     const ids = family.map((member) => member.id);
     const placeholders = ids.map(() => "?").join(", ");
+
+    // The operation contains a binding and credentials validated for the current publisher.
+    // A transfer cannot grant that queued snapshot authority over the receiving application.
+    if (ctx.app.db.query(`SELECT 1 FROM operation WHERE resource_id IN (${placeholders})
+        AND state IN ('queued','retrying','blocked') LIMIT 1`).get(...ids)) {
+      throw conflict("Wait for pending changes on all versions to apply or withdraw them before changing the owner");
+    }
 
     // Reported as one list rather than one at a time: a half-moved family is worse than a refused
     // move, so every reason to refuse is collected before anything is written.
@@ -1101,7 +1116,15 @@ export function registerResourceRoutes(router: Router): void {
     const at = nowIso();
     const from = row.application_id;
     ctx.app.db.transaction(() => {
+      // Keep the rowid used for Kafka product precedence. Both parents move
+      // together, with no cross-owner edge exposed during either UPDATE.
+      const edges = ctx.app.db.query<{edge:number; product_id:string; resource_id:string},string[]>(
+        `SELECT rowid AS edge,product_id,resource_id FROM product_member WHERE resource_id IN (${placeholders})`,
+      ).all(...ids);
+      ctx.app.db.run(`DELETE FROM product_member WHERE resource_id IN (${placeholders})`, ids);
       for (const member of family) {
+        cancelSchedules(ctx.app, member.id, user.id);
+        ctx.app.db.run("DELETE FROM migration_notice WHERE resource_id=? OR successor_id=?", [member.id,member.id]);
         ctx.app.db.run("UPDATE resource SET application_id = ?, updated_at = ? WHERE id = ?", [
           target,
           at,
@@ -1113,24 +1136,28 @@ export function registerResourceRoutes(router: Router): void {
       for (const product of moving) {
         ctx.app.db.run("UPDATE product SET application_id = ? WHERE id = ?", [target, product.id]);
       }
+      for (const edge of edges) {
+        ctx.app.db.run("INSERT INTO product_member(rowid,product_id,resource_id) VALUES(?,?,?)",
+          [edge.edge, edge.product_id, edge.resource_id]);
+      }
+      // The index carries the owning application, so a stale entry would leave the old team's name on
+      // a card in the catalog and hide the API from the new owner's own filter.
+      for (const member of family) reindexResource(ctx.app.db, member.id);
+      writeAudit(ctx.app.db, {
+        actor: user.id,
+        action: "resource.transfer",
+        subject: `resource:${row.id}`,
+        outcome: "ok",
+        detail: {
+          name: row.name,
+          from,
+          to: target,
+          versions: family.map((member) => member.api_version),
+          products: moving.map((product) => product.id),
+          reason: body.reason ?? null,
+        },
+      });
     })();
-    // The index carries the owning application, so a stale entry would leave the old team's name on
-    // a card in the catalog and hide the API from the new owner's own filter.
-    for (const member of family) reindexResource(ctx.app.db, member.id);
-    writeAudit(ctx.app.db, {
-      actor: user.id,
-      action: "resource.transfer",
-      subject: `resource:${row.id}`,
-      outcome: "ok",
-      detail: {
-        name: row.name,
-        from,
-        to: target,
-        versions: family.map((member) => member.api_version),
-        products: moving.map((product) => product.id),
-        reason: body.reason ?? null,
-      },
-    });
 
     const moved = getResource(ctx, row.id);
     return json(
@@ -1191,12 +1218,12 @@ export function registerResourceRoutes(router: Router): void {
       .query<
         {
           id: string;
-          model: string;
-          original: string;
+          model: StoredText;
+          original: string | Uint8Array;
           original_format: string;
           version_digest: string;
           artifact_digest: string | null;
-          index_json: string | null;
+          index_json: StoredText | null;
         },
         [string]
       >(
@@ -1238,8 +1265,8 @@ export function registerResourceRoutes(router: Router): void {
       );
       db.run(
         `INSERT INTO revision (id, resource_id, rev, model, original, original_format, version_digest,
-                               artifact_digest, index_json, source, source_detail, created_by, created_at)
-         VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, 'copied', ?, ?, ?)`,
+                               artifact_digest, index_json, source, source_detail, created_by, created_at, original_bytes)
+         VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, 'copied', ?, ?, ?, ?)`,
         [
           newId("rev"),
           newResourceId,
@@ -1256,6 +1283,7 @@ export function registerResourceRoutes(router: Router): void {
           `revision:${source.id}`,
           user.id,
           at,
+          Buffer.byteLength(readSource(source.original)),
         ],
       );
 
@@ -1371,7 +1399,7 @@ export function registerResourceRoutes(router: Router): void {
       .query<RevisionListRow, [string, number, number]>(
         `SELECT id, rev, version_digest, original_format, artifact_digest, index_json,
                 frozen_at, pruned_at, source, source_detail, created_by, created_at,
-                LENGTH(original) AS original_bytes
+                original_bytes, CASE WHEN original_bytes IS NULL THEN original END AS legacy_original
            FROM revision WHERE resource_id = ? ORDER BY rev DESC LIMIT ? OFFSET ?`,
       )
       .all(row.id, page.limit, page.offset);
@@ -1422,8 +1450,8 @@ export function registerResourceRoutes(router: Router): void {
     }
 
     const diff = diffModels(
-      JSON.parse(from.model) as ApiModel,
-      JSON.parse(to.model) as ApiModel,
+      JSON.parse(readSource(from.model)) as ApiModel,
+      JSON.parse(readSource(to.model)) as ApiModel,
     );
     return json({
       from: { id: from.id, rev: from.rev, resourceId: from.resource_id, versionDigest: from.version_digest },
@@ -1517,82 +1545,84 @@ export function registerResourceRoutes(router: Router): void {
       return json({ id: revision.id, rev: revision.rev, versionDigest, unchanged: true });
     }
 
-    let compiled: { digest: string | null; index: ConfigOperation[]; notes: string[] };
-    try {
-      compiled = compileAndStore(ctx.app.db, source.model, ctx.app.config.artifactMaxBytes);
-    } catch (err) {
-      throw badRequest(`this definition could not be prepared for validation: ${(err as Error).message}`);
-    }
+    return ctx.app.db.transaction(() => {
+      let compiled: { digest: string | null; index: ConfigOperation[]; notes: string[] };
+      try {
+        compiled = compileAndStore(ctx.app.db, source.model, ctx.app.config.artifactMaxBytes);
+      } catch (err) {
+        throw badRequest(`this definition could not be prepared for validation: ${(err as Error).message}`);
+      }
 
-    /*
-     * Every check above was made before the body was read and the definition fetched, and either
-     * can take as long as a `specUrl` takes to answer. Meanwhile the operation spine may have
-     * released and frozen this revision, retention may have pruned it, or another correction may
-     * have landed. The write therefore re-states all three as its own condition: unguarded, it
-     * rewrote a revision the fleet was already serving, so the next config build shipped a
-     * different contract under the same rev with no release at all (spec
-     * `api-versioning-and-stage` "A revision is immutable"; `formal/Formal/Revision.lean`).
-     */
-    const previousDigest = revision.version_digest;
-    const written = ctx.app.db.run(
-      `UPDATE revision
-          SET model = ?, original = ?, original_format = ?, version_digest = ?, artifact_digest = ?,
-              index_json = ?, source = 'corrected', source_detail = ?
-        WHERE id = ? AND frozen_at IS NULL AND pruned_at IS NULL AND version_digest = ?`,
-      [
-        JSON.stringify(source.model),
-        source.raw,
-        source.format,
-        versionDigest,
-        compiled.digest ?? "",
-        JSON.stringify(compiled.index),
-        `replaced ${previousDigest}`,
-        revision.id,
-        previousDigest,
-      ],
-    );
-    if (written.changes === 0) {
-      const now = read();
-      if (!now) throw notFound(`no revision ${ctx.params.id}`);
-      refuseIfFixed(now);
-      // The artifact compiled above is left for retention, which drops any nothing references.
-      throw conflict(
-        `revision ${revision.rev} was corrected by someone else while this one was being read; ` +
-          "reload it and correct it again",
-        { revision: revision.rev, versionDigest: now.version_digest },
+      /*
+       * Every check above was made before the body was read and the definition fetched, and either
+       * can take as long as a `specUrl` takes to answer. Meanwhile the operation spine may have
+       * released and frozen this revision, retention may have pruned it, or another correction may
+       * have landed. The write therefore re-states all three as its own condition: unguarded, it
+       * rewrote a revision the fleet was already serving, so the next config build shipped a
+       * different contract under the same rev with no release at all (spec
+       * `api-versioning-and-stage` "A revision is immutable"; `formal/Formal/Revision.lean`).
+       */
+      const previousDigest = revision.version_digest;
+      const written = ctx.app.db.run(
+        `UPDATE revision
+            SET model = ?, original = ?, original_format = ?, version_digest = ?, artifact_digest = ?,
+                index_json = ?, original_bytes = ?, source = 'corrected', source_detail = ?
+          WHERE id = ? AND frozen_at IS NULL AND pruned_at IS NULL AND version_digest = ?`,
+        [
+          storeSource(JSON.stringify(source.model)),
+          storeSource(source.raw),
+          source.format,
+          versionDigest,
+          compiled.digest ?? "",
+          storeSource(JSON.stringify(compiled.index)),
+          Buffer.byteLength(source.raw),
+          `replaced ${previousDigest}`,
+          revision.id,
+          previousDigest,
+        ],
       );
-    }
-    touch(ctx, row.id);
-    reindexResource(ctx.app.db, row.id);
-    writeAudit(ctx.app.db, {
-      actor: user.id,
-      action: "revision.correct",
-      subject: `revision:${revision.id}`,
-      outcome: "ok",
-      detail: {
-        resourceId: row.id,
+      if (written.changes === 0) {
+        const now = read();
+        if (!now) throw notFound(`no revision ${ctx.params.id}`);
+        refuseIfFixed(now);
+        throw conflict(
+          `revision ${revision.rev} was corrected by someone else while this one was being read; ` +
+            "reload it and correct it again",
+          { revision: revision.rev, versionDigest: now.version_digest },
+        );
+      }
+      touch(ctx, row.id);
+      reindexResource(ctx.app.db, row.id);
+      writeAudit(ctx.app.db, {
+        actor: user.id,
+        action: "revision.correct",
+        subject: `revision:${revision.id}`,
+        outcome: "ok",
+        detail: {
+          resourceId: row.id,
+          rev: revision.rev,
+          format: source.format,
+          replacedDigest: previousDigest,
+          versionDigest,
+        },
+      });
+      return json({
+        id: revision.id,
         rev: revision.rev,
-        format: source.format,
-        replacedDigest: previousDigest,
         versionDigest,
-      },
-    });
-    return json({
-      id: revision.id,
-      rev: revision.rev,
-      versionDigest,
-      replacedDigest: previousDigest,
-      format: source.format,
-      unchanged: false,
-      artifactDigest: compiled.digest,
-      operations: compiled.index.length,
-      validationNotes: compiled.notes,
-    });
+        replacedDigest: previousDigest,
+        format: source.format,
+        unchanged: false,
+        artifactDigest: compiled.digest,
+        operations: compiled.index.length,
+        validationNotes: compiled.notes,
+      });
+    })();
   });
 
   router.add("GET", "/api/revisions/:id/spec", READ, (ctx) => {
     const rev = ctx.app.db
-      .query<{ id: string; model: string; original: string; original_format: string }, [string]>(
+      .query<{ id: string; model: StoredText; original: string | Uint8Array; original_format: string }, [string]>(
         "SELECT id, model, original, original_format FROM revision WHERE id = ?",
       )
       .get(ctx.params.id!);
@@ -1601,14 +1631,14 @@ export function registerResourceRoutes(router: Router): void {
     const isWsdl = rev.original_format === "wsdl-1.1";
     const format = ctx.url.searchParams.get("format") ?? (isWsdl ? "model" : "openapi-3.1");
     if (format === "original") {
-      return new Response(rev.original, {
+      return new Response(readSource(rev.original), {
         headers: {
           "content-type": isWsdl ? "text/xml; charset=utf-8" : "application/json; charset=utf-8",
           "x-original-format": rev.original_format,
         },
       });
     }
-    const model = JSON.parse(rev.model) as ApiModel;
+    const model = JSON.parse(readSource(rev.model)) as ApiModel;
     // Deviation D13: `soap` exports the original WSDL plus a generated summary of the model.
     // Regenerating WSDL and XSD from the model is a compiler, not a feature of this MVP.
     if (isWsdl) {
@@ -1948,19 +1978,21 @@ export function registerResourceRoutes(router: Router): void {
       .get(environment);
     if (!target) throw conflict(`no gateway is configured for ${environment}`);
 
-    const jobId = enqueueJob(
-      ctx.app.db,
-      "reconcile",
-      { targetId: target.id, resourceId: row.id, intent: "remove", environment },
-      `reconcile:remove:${target.id}:${row.id}:${Date.now()}`,
-    );
-    writeAudit(ctx.app.db, {
-      actor: user.id,
-      action: "release.withdraw",
-      subject: `resource:${row.id}`,
-      outcome: "ok",
-      detail: { environment },
-    });
+    const jobId = ctx.app.db.transaction(() => {
+      supersedeOperations(ctx.app.db, row.id, environment);
+      cancelSchedules(ctx.app, row.id, user.id, environment);
+      ctx.app.db.run("DELETE FROM migration_notice WHERE successor_id=? AND environment=?", [row.id,environment]);
+      const id = enqueueJob(ctx.app.db, "reconcile",
+        { targetId: target.id, resourceId: row.id, intent: "remove", environment });
+      writeAudit(ctx.app.db, {
+        actor: user.id,
+        action: "release.withdraw",
+        subject: `resource:${row.id}`,
+        outcome: "ok",
+        detail: { environment, jobId: id },
+      });
+      return id;
+    })();
     runDueJobs(ctx.app);
     return json({ jobId, environment, state: "withdrawn" }, { status: 202 });
   });

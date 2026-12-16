@@ -122,6 +122,7 @@ export function MarketListing({
           meta.chain.filter((env) => rows.some((row) => row.environment === env)).map(envLabel),
           [...new Set(rows.map((row) => row.applicationName ?? row.applicationId))],
         );
+  const liveStages = meta.chain.filter(env => item.endpoints.some(e => e.live && e.environment === env));
   const activeChip = accessChip("active", held.filter((row) => row.state === "active"));
   const waitingChip = accessChip("waiting", held.filter((row) => row.state !== "active"));
 
@@ -136,7 +137,7 @@ export function MarketListing({
           {item.icon && <span className="listing-icon big" aria-hidden>{item.icon}</span>}
           <div>
             <p className="listing-head-facts">
-              <KindBadge kind={item.kind as Kind} />
+              <KindBadge kind={item.kind as Kind} kafkaTopic={item.kafkaTopic} />
               <StatusChip chip={lifecycleChip(item.lifecycle as never)} />
               {item.unpublished && <StatusChip chip={unpublishedChip()} />}
               <span className="muted">Published by {publisherName}</span>
@@ -149,7 +150,13 @@ export function MarketListing({
           <StatusChip chip={waitingChip} />
           {mine.error && <span className="muted small">Your own subscriptions could not be read: {mine.error}</span>}
           {item.products.length > 0 ? (
-            <Link className="btn primary" to={`/catalog/${item.id}/subscribe`}>New subscription</Link>
+            <>
+              <Link className="btn primary" to={`/catalog/${item.id}/subscribe`}>New subscription</Link>
+              {held.length > 0 && <span className="muted small listing-subscription-scope">
+                {item.products.length === 1 ? item.products[0]!.name : `Choose from ${item.products.length} products`}
+                {" · "}{liveStages.length ? `Live in ${liveStages.map(envLabel).join(", ")}` : "No live environment"}
+              </span>}
+            </>
           ) : (
             <Action
               className="primary"

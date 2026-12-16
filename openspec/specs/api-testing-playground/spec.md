@@ -8,7 +8,32 @@ respect.
 
 ## Requirements
 
+### Requirement: Save and run personal response checks
+
+The playground SHALL support named collections of up to 100 checks per person across environments. Only a body-free REST GET or HEAD without custom headers or query values SHALL be eligible for replay.
+
+#### Scenario: An operation is checked
+
+- WHEN a reader saves expectations for the selected operation, environment and subscription
+- THEN only the creator SHALL be able to read, execute or remove the check
+- AND environment-specific sample path values SHALL be limited to declared placeholders and URL-safe segments and encrypted with expectations
+- AND the gateway SHALL be resolved by the normal playground with current user membership, subscription authority and rate limits on every run
+- AND the platform SHALL reject writes and streams before replay, never persist a supplied key, header or body and encrypt expectations
+- AND the result SHALL compare HTTP status including refusals, header presence, JSON field types and scalar values by pointer
+- AND non-finite numeric expectations SHALL be refused before storage so they cannot become JSON null
+- AND a transport or local refusal SHALL fail even when a refusal status was expected
+- AND results SHALL retain only the last execution time, status, duration and failed assertion names per environment
+
+#### Scenario: A schedule is enabled explicitly
+
+- WHEN an hourly check becomes due or a new completed promotion is observed for a promotion check
+- THEN a bounded runner SHALL claim the sample before dispatch and coalesce promotions to the latest completed one
+- AND a crash after claim MAY lose that sample without replaying it
+- AND a manual check SHALL never run on the timer
+
 ### Requirement: Validate the selected operation's inputs only
+
+The platform SHALL validate the selected operation's inputs only.
 
 #### Scenario: The agent card is selected
 
@@ -86,6 +111,8 @@ SHALL be the whole of what a send names.
 
 ### Requirement: The key never reaches the browser
 
+The platform SHALL keep the subscription key on the server.
+
 #### Scenario: A subscription is used
 
 - GIVEN a `subscriptionId` and a key kind
@@ -105,6 +132,8 @@ SHALL be the whole of what a send names.
 
 ### Requirement: The call is an ordinary gateway request
 
+The platform SHALL send playground calls through the gateway.
+
 #### Scenario: A playground call is made
 
 - GIVEN a composed call
@@ -112,7 +141,7 @@ SHALL be the whole of what a send names.
 - THEN it SHALL go to the environment's **gateway**, not to the backend
 - AND it SHALL therefore pass through every policy on the route, spend the subscription's rate
   limit and quota, and appear in telemetry attributed to that subscription
-- AND the screen SHALL say so, so a consumer is not surprised by their own quota
+- AND the screen SHALL state the full consequence before Send, wrapping the quota and telemetry warning on narrow screens
 
 #### Scenario: Resolution and the gateway could disagree
 
@@ -122,6 +151,8 @@ SHALL be the whole of what a send names.
 - AND the playground SHALL therefore never disagree with the gateway about any of them
 
 ### Requirement: Only operations the definition declares are callable
+
+The platform SHALL restrict calls to declared operations.
 
 #### Scenario: The operation list renders
 
@@ -140,6 +171,8 @@ SHALL be the whole of what a send names.
 - AND a request body SHALL be pre-filled from the schema where one exists
 
 ### Requirement: Bound what may be sent, read and stored
+
+The platform SHALL bound what may be sent, read and stored.
 
 #### Scenario: The request is too large
 
@@ -169,6 +202,8 @@ SHALL be the whole of what a send names.
 - AND the limit SHALL be understood as protecting the control plane, not the consumer's quota
 
 ### Requirement: Keep a per-resource history the caller can clear
+
+The platform SHALL keep a per-resource history the caller can clear.
 
 #### Scenario: A call is recorded
 
@@ -204,6 +239,8 @@ SHALL be the whole of what a send names.
 
 ### Requirement: Explain a failure before it looks like the API's fault
 
+The platform SHALL explain a failure before it looks like the API's fault.
+
 #### Scenario: Something about the call is worth knowing
 
 - GIVEN a call with no subscription on a route that requires a key, a deprecated route, a validation
@@ -214,6 +251,8 @@ SHALL be the whole of what a send names.
   as the API's fault
 
 ### Requirement: Keep key selection consistent with its subscription
+
+The platform SHALL keep key selection consistent with its subscription.
 
 #### Scenario: A draft is edited
 

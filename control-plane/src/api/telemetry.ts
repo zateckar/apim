@@ -1,3 +1,4 @@
+import {metricsDb,metricsPartial} from "../metrics-store.ts";
 import {
   addBuckets,
   emptyBuckets,
@@ -60,31 +61,26 @@ function sinceOf(ctx: Ctx): { sinceIso: string; sinceMin: number } {
  * `untilIso` bounds the window from above, which is what makes the dashboard's `previous` block
  * the *same* aggregation over the preceding window rather than a second implementation.
  */
-export function rowsFor(ctx: Ctx, environment: string, sinceIso: string, untilIso?: string): Row[] {
+export function rowsFor(ctx: Ctx, environment: string, sinceIso: string, untilIso?: string,
+  scope?: readonly string[] | null, subscribedOnly = false): Row[] {
   const user = requireUser(ctx);
-  const rows = ctx.app.db
-    .query<Row, [string, string, string, number]>(
-      `SELECT window_start, resource_id, subscription_id, instance_id, outcome, status,
-              count, duration_ms_sum, duration_ms_max, bytes_in, bytes_out, buckets_json,
-              gateway_buckets_json, backend_ms_sum, backend_count
-         FROM telemetry_rollup
-        WHERE environment = ? AND window_start >= ? AND window_start < ?
-        ORDER BY window_start
-        LIMIT ?`,
-    )
-    .all(environment, sinceIso, untilIso ?? "9999-12-31T23:59:59.999Z", MAX_SCANNED_ROWS);
-
-  if (user.isAdmin) return rows;
-
-  const visible = new Set(
-    ctx.app.db
-      .query<{ id: string }, never[]>("SELECT id, application_id FROM resource")
-      .all()
-      .filter((r) => user.applications.includes((r as unknown as { application_id: string }).application_id))
-      .map((r) => r.id),
-  );
-  // The no-route bucket has no owning application, so it is admin-only rather than everyone's.
-  return rows.filter((row) => row.resource_id !== "" && visible.has(row.resource_id));
+  const applications = user.isAdmin ? scope ?? null :
+    user.applications.filter(id => !scope || scope.includes(id));
+  // Cross-store reads never attach the metrics volume to a transaction on the core database.
+  const allowed = applications === null ? null : JSON.stringify(ctx.app.db.query<{id:string},[string]>(
+    "SELECT id FROM resource WHERE application_id IN (SELECT value FROM json_each(?))",
+  ).all(JSON.stringify(applications)).map(r=>r.id));
+  const rows = metricsDb(ctx.app.db).query<Row, (string|number)[]>(`
+    SELECT window_start, resource_id, subscription_id, instance_id, outcome, status,
+           count, duration_ms_sum, duration_ms_max, bytes_in, bytes_out, buckets_json,
+           gateway_buckets_json, backend_ms_sum, backend_count
+    FROM telemetry_rollup
+    WHERE environment=? AND window_start>=? AND window_start<?
+      ${allowed === null ? "" : "AND resource_id IN (SELECT value FROM json_each(?))"}
+    ${subscribedOnly ? "AND subscription_id<>''" : ""}
+    ORDER BY window_start DESC, rowid DESC LIMIT ?`)
+    .all(environment,sinceIso,untilIso ?? "9999-12-31T23:59:59.999Z",...(allowed===null?[]:[allowed]),MAX_SCANNED_ROWS);
+  return rows.reverse();
 }
 
 export interface Totals {
@@ -244,7 +240,7 @@ export function registerTelemetryRoutes(router: Router): void {
       statuses: [...statuses.entries()]
         .sort((a, b) => b[1] - a[1])
         .map(([status, count]) => ({ status, count })),
-      truncated: rows.length >= MAX_SCANNED_ROWS,
+      truncated: metricsPartial(ctx.app.db) || rows.length >= MAX_SCANNED_ROWS,
     });
   });
 
@@ -266,6 +262,7 @@ export function registerTelemetryRoutes(router: Router): void {
     return json({
       environment,
       sinceMin,
+      truncated: metricsPartial(ctx.app.db) || rows.length >= MAX_SCANNED_ROWS,
       items: [...groups.entries()]
         .map(([resourceId, totals]) => {
           const resource = names.get(resourceId);
@@ -284,7 +281,7 @@ export function registerTelemetryRoutes(router: Router): void {
   router.add("GET", "/api/telemetry/consumers", estateReader, (ctx) => {
     const environment = environmentOf(ctx);
     const { sinceIso, sinceMin } = sinceOf(ctx);
-    const rows = rowsFor(ctx, environment, sinceIso).filter((row) => row.subscription_id !== "");
+    const rows = rowsFor(ctx, environment, sinceIso, undefined, undefined, true);
     const groups = groupBy(rows, (row) => row.subscription_id);
 
     const labels = new Map(
@@ -302,6 +299,7 @@ export function registerTelemetryRoutes(router: Router): void {
     return json({
       environment,
       sinceMin,
+      truncated: metricsPartial(ctx.app.db) || rows.length >= MAX_SCANNED_ROWS,
       items: [...groups.entries()]
         .map(([subscriptionId, totals]) => {
           const label = labels.get(subscriptionId);
@@ -345,6 +343,7 @@ export function registerTelemetryRoutes(router: Router): void {
     return json({
       environment,
       sinceMin,
+      truncated: metricsPartial(ctx.app.db) || rows.length >= MAX_SCANNED_ROWS,
       items: instances.map((instance) => {
         const totals = groups.get(instance.id) ?? emptyTotals();
         return {

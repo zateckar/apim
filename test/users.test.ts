@@ -714,10 +714,12 @@ describe("applications", () => {
         (
           await cp.call("PATCH", "/api/applications/application_orders", {
             cookie: alice,
-            body: { sourceGroup: "SG-APIM-PLATFORM" },
+            body: { name: "Must Roll Back", sourceGroup: "SG-APIM-PLATFORM" },
           })
         ).status,
       ).toBe(409);
+      expect(cp.app.db.query("SELECT name FROM application WHERE id='application_orders'").get())
+        .toEqual({ name: "Orders and Fulfilment" });
       // Re-asserting an application's own group is not a clash with itself.
       expect(
         (

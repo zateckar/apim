@@ -482,9 +482,6 @@
   .native-portal .topbar {
     padding: 0 12px;
   }
-  .native-portal .topbar .chip {
-    display: none;
-  }
 }
 .native-portal .nav-section {
   padding: 0;

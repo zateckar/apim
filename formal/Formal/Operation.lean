@@ -2,19 +2,22 @@
 # The operation spine
 
 Every publish, configure and promote is an `operation` row (`operations.ts`), and `runOperations`
-is the only thing that advances one. What it promises — and what this file proves — is that the
+advances one unless withdrawal supersedes it. What this file proves is that the
 spine is a queue per `(resource, environment)`: an operation's snapshot is written only once every
 earlier operation for the same API in the same stage has settled, so an older snapshot can never be
 applied over a newer one, and a promotion is never applied before the operation it was captured
 from has completed.
 
 The model is the whole table, indexed by `rowid` (the order `runOperations` and the `earlier` guard
-both use). Its steps are the four writers:
+both use). Its steps are the five writers:
 
-* `enqueue` — `queue()`, called by publish / configure / promote. A promotion records the source
+* `enqueue` — `queue()`, called by publish / configure / promote and confirmed operating-limit restore. A promotion records the source
   stage's latest operation as `sourceOperationId`, which was read *before* the insert, so it is
   always an earlier row.
 * `apply` — the success path of the apply transaction: `state = 'waiting-for-gateways'`.
+* `withdraw` — `withdrawal.ts` settles unfinished operations for a removed stage and the
+  unfinished snapshots that depend on them, or the whole resource on deletion. One step
+  models one update inside that transaction. Arbitrary selection overapproximates this loop.
 * `fail` — the `catch`: `retrying`, or `blocked` from the fifth attempt. Both are picked up again
   (`state IN ('queued','retrying','blocked')`), so `blocked` is a slower `retrying`, not an end.
 * `converge` — the second loop: once `fleetApplied(environment)`, every `waiting-for-gateways` row
@@ -26,6 +29,9 @@ both use). Its steps are the four writers:
 either: no earlier row with the same key that is neither `complete` nor `superseded`
 (`operations.ts`, the `earlier` query) and, for a promotion, a `complete` parent. When either check
 fails the transaction returns without writing, which is a stutter and needs no step.
+The runner now selects eligible heads before taking its batch of thirty, then rechecks
+those same guards in the transaction. The batch policy limits the choice of ready rows.
+Likewise the final authority and idempotency checks can only prevent an enqueue.
 
 Legacy promotions with a `sourceEnvironment` but no `sourceOperationId` are gated on
 `fleetApplied(sourceEnvironment)` instead, an oracle about the fleet rather than about a row; they
@@ -90,6 +96,15 @@ def failed (o : Op) : Op :=
 def completeIf (selected : Bool) (o : Op) : Op :=
   if o.state = .waiting ∧ selected then { o with state := .complete } else o
 
+/-- One entry for each live or retiring placement. A missing fresh acknowledgement
+    blocks completion even when all other counted instances agree. -/
+def completePlaced (counted : Bool) (fresh : List Bool) (o : Op) : Op :=
+  completeIf (counted && fresh.all id) o
+
+theorem missing_target (pre post : List Bool) (counted : Bool) (o : Op) :
+    completePlaced counted (pre ++ false :: post) o = o := by
+  simp [completePlaced, List.all_append, completeIf]
+
 @[simp] theorem completeIf_key (b : Bool) (o : Op) : (completeIf b o).key = o.key := by
   unfold completeIf; split <;> rfl
 
@@ -122,6 +137,8 @@ inductive Step : Sys → Sys → Prop
       Step s (s.update i fun o => { o with state := .waiting })
   | fail (s : Sys) (i : Nat) (h : ready s i) :
       Step s (s.update i failed)
+  | withdraw (s : Sys) (i : Nat) (hi : i < s.n) (h : (s.op i).state.settled = false) :
+      Step s (s.update i fun o => { o with state := .superseded })
   | converge (s : Sys) (sel : Nat → Bool) :
       Step s { s with op := fun k => completeIf (sel k) (s.op k) }
 
@@ -246,6 +263,30 @@ theorem inv_step {s t : Sys} (hs : Inv s) (st : Step s t) : Inv t := by
       by_cases hai : a = i
       · subst hai; simp only [failed] at hp; exact hs.parentEarlier a p ha hp
       · simp only [hai] at hp; exact hs.parentEarlier a p ha hp
+  | withdraw i _ h =>
+    constructor
+    · intro a b hba ha hk happ
+      simp only [Sys.update] at ha hk happ ⊢
+      by_cases hai : a = i
+      · simp [hai, State.applied] at happ
+      by_cases hbi : b = i
+      · simp [hbi, State.settled]
+      simp only [hai, hbi] at hk happ ⊢
+      exact hs.ordered a b hba ha hk happ
+    · intro a p ha hp happ
+      simp only [Sys.update] at ha hp happ ⊢
+      by_cases hai : a = i
+      · simp [hai, State.applied] at happ
+      simp only [hai] at hp happ
+      have hc := hs.parent a p ha hp happ
+      by_cases hpi : p = i
+      · subst hpi; simp [hc, State.settled] at h
+      simp [hpi, hc]
+    · intro a p ha hp
+      simp only [Sys.update] at ha hp
+      by_cases hai : a = i
+      · subst hai; simp at hp; exact hs.parentEarlier a p ha hp
+      · simp [hai] at hp; exact hs.parentEarlier a p ha hp
   | converge sel =>
     constructor
     · intro a b hba ha hk happ
@@ -310,11 +351,66 @@ theorem complete_stays {s t : Sys} (st : Step s t) (i : Nat) (hi : i < s.n)
     by_cases hij : i = j
     · subst hij; have := h.2.1; rw [hc] at this; simp [State.pending] at this
     · simp [hij, hc]
+  | withdraw j _ h =>
+    by_cases hij : i = j
+    · subst hij; simp [hc, State.settled] at h
+    exact ⟨hi, by simp [Sys.update, hij, hc]⟩
   | converge sel => exact ⟨hi, completeIf_complete _ _ hc⟩
+
+theorem superseded_stays {s t : Sys} (st : Step s t) (i : Nat) (hi : i < s.n)
+    (hc : (s.op i).state = .superseded) : (t.op i).state = .superseded := by
+  cases st with
+  | enqueue => simp [Nat.ne_of_lt hi, hc]
+  | apply j h | fail j h =>
+    by_cases hij : i = j
+    · subst hij; have := h.2.1; simp [hc, State.pending] at this
+    simp [Sys.update, hij, hc]
+  | withdraw j _ _ => by_cases hij : i = j <;> simp [Sys.update, hij, hc]
+  | converge sel => simp [completeIf, hc]
 
 /-- `blocked` is not an end: a blocked row whose guards hold is applied like any other. -/
 theorem blocked_is_retried (s : Sys) (i : Nat) (h : ready s i) (_hb : (s.op i).state = .blocked) :
     ∃ t, Step s t ∧ (t.op i).state = .waiting :=
   ⟨_, .apply s i h, by simp [Sys.update]⟩
 
+-- A restore is an ordinary configure enqueue with a fresh snapshot and no promotion parent.
+-- Additional acceptance guards restrict the model's possible steps. A refused confirmation
+-- cannot change any queued row, including a previously completed operation.
+def restoreOutcome (s t : Sys) (accepted : Prop) : Prop :=
+  (accepted ∧ Step s t) ∨ (¬ accepted ∧ t = s)
+
+theorem restore_preserves_inv {s t : Sys} {accepted : Prop} (h : Inv s)
+    (action : restoreOutcome s t accepted) : Inv t := by
+  rcases action with ⟨_, step⟩ | ⟨_, rfl⟩
+  · exact inv_step h step
+  · exact h
+
+-- Closing the pending schedule and enqueueing happen in one transaction. Replaying a closed
+-- schedule must be a no-op, even after the eligibility checks later become true again.
+def dispatchSchedule (pending due authorized matchesPlan : Bool) : Bool × Bool :=
+  if pending && due && authorized && matchesPlan then (false, true) else (pending, false)
+
+theorem scheduled_enqueue_guard (pending due authorized matchesPlan : Bool)
+    (h : (dispatchSchedule pending due authorized matchesPlan).2 = true) :
+    (pending && due && authorized && matchesPlan) = true ∧
+    (dispatchSchedule (dispatchSchedule pending due authorized matchesPlan).1 true true true).2 = false := by
+  cases pending <;> cases due <;> cases authorized <;> cases matchesPlan <;> simp_all [dispatchSchedule]
+
 end Operation
+
+namespace LocalWriter
+
+-- SQLite grants a single exclusive transaction on the common writer file. Admission has no
+-- transition based on a timeout or a probe. Process exit releases the transaction.
+def acquire (current : Option Nat) (candidate : Nat) : Option Nat :=
+  match current with
+  | none => some candidate
+  | some holder => some holder
+
+theorem no_preemption (holder candidate : Nat) :
+    acquire (some holder) candidate = some holder := rfl
+
+theorem one_after_exit (first second : Nat) :
+    acquire (acquire none first) second = some first := rfl
+
+end LocalWriter

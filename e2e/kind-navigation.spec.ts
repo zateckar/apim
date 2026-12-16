@@ -145,7 +145,7 @@ test("Products opens a subscription with the publisher's trail and the member's 
   await expect(page.locator("nav.page-trail a")).toHaveAttribute("href", products);
   await expect(page.locator("h1")).toContainText(product.name);
   const member = await (await page.request.get(`/api/catalog/${product.members[0].id}`)).json();
-  await expect(page.locator("main .api-kind-badge").first()).toHaveText(member.kind.toUpperCase());
+  await expect(page.locator("main .api-kind-badge").first()).toHaveText(member.kafkaTopic ? "KAFKA PROXY" : member.kind.toUpperCase());
 });
 
 test("Subscribe again carries the previous product and stage into the Catalog", async ({ page }) => {
@@ -162,7 +162,7 @@ test("Subscribe again carries the previous product and stage into the Catalog", 
   await expect(page.locator("h1")).toContainText("New subscription");
   const resourceId = new URL(page.url()).pathname.split("/")[2];
   const listing = await (await page.request.get(`/api/catalog/${resourceId}`)).json();
-  await expect(page.locator("main .api-kind-badge").first()).toHaveText(listing.kind.toUpperCase());
+  await expect(page.locator("main .api-kind-badge").first()).toHaveText(listing.kafkaTopic ? "KAFKA PROXY" : listing.kind.toUpperCase());
   expect(new URL(page.url()).searchParams.get("product")).toBe(previous.productId);
   await expect(page.locator("main [aria-pressed=true]").first()).toHaveText(previous.environment.toUpperCase());
 });
@@ -220,5 +220,5 @@ test("a publisher's old subscriber bookmark recovers the owning Products trail",
   await expect(page.locator("nav.page-trail a")).toHaveAttribute("href", base + "/products");
   await expect(page.locator("main dt").filter({ hasText: "key owner" })).toHaveCount(1);
   const member = await (await page.request.get(`/api/catalog/${product.members[0].id}`)).json();
-  await expect(page.locator("main .api-kind-badge").first()).toHaveText(member.kind.toUpperCase());
+  await expect(page.locator("main .api-kind-badge").first()).toHaveText(member.kafkaTopic ? "KAFKA PROXY" : member.kind.toUpperCase());
 });

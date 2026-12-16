@@ -27,6 +27,11 @@ reports/
 test/
 ui/test/
 tools/
+# Only the disposable qualification runner copies these protocol fixtures.
+!tools/backend/server.ts
+!tools/backend/petstore.wsdl
+!tools/mcp/server.ts
+!test/x509.ts
 *.log
 
 # `scripts/` is deliberately absent from this list: `scripts/mint-instance.ts` runs inside the

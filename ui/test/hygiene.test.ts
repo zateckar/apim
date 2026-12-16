@@ -396,7 +396,7 @@ describe("interaction hygiene", () => {
     for (const file of [...sources, ...files(join(SRC, "lib"), ".ts")]) {
       if (relative(SRC, file) === join("lib", "routes.ts")) continue;
       const text = withoutComments(readFileSync(file, "utf8"));
-      for (const match of text.matchAll(/\/(?:apis|mcp|a2a)\/\$\{|["'`]\/(?:apis|mcp|a2a)\/["'`]\s*\+/g)) {
+      for (const match of text.matchAll(/\/(?:apis|mcp|a2a|kafka-proxy)\/\$\{|["'`]\/(?:apis|mcp|a2a|kafka-proxy)\/["'`]\s*\+/g)) {
         const line = text.slice(0, match.index!).split("\n").length;
         offenders.push(`${relative(SRC, file)}:${line} ${match[0]} — use resourceAddress()`);
       }
@@ -496,4 +496,41 @@ test("publisher subscription links go through the route builder", () => {
     expect(withoutComments(readFileSync(file, "utf8")), relative(SRC, file)).not.toContain("/products/subscriptions/");
   }
   expect(readFileSync(join(SRC, "views/ProductsView.tsx"), "utf8")).toContain("publisherSubscriptionAddress(");
+});
+
+test("Catalog detail and subscription badges keep the Kafka topic discriminator", () => {
+  for (const file of ["MarketView", "MarketListing", "SubscribeWizard", "SubscriptionView"]) {
+    const text = withoutComments(readFileSync(join(SRC, "views", file + ".tsx"), "utf8"));
+    for (const tag of text.match(/<KindBadge\b[^>]+>/g) ?? []) {
+      expect(tag, file).toContain("kafkaTopic=");
+    }
+  }
+});
+
+test("member-facing roster links must check roster access", () => {
+  for (const file of ["views/ApplicationsView.tsx", "views/TrustView.tsx", "portal/integrations.tsx"]) {
+    const text = withoutComments(readFileSync(join(SRC, file), "utf8"));
+    expect(text, file).not.toMatch(/<Link\s+to=\{\x60\/applications\/\$\{/);
+  }
+});
+
+test("owner visibility follows the selected application across workspaces", () => {
+  for (const screen of ["apis", "kafka"]) {
+    const source = withoutComments(readFileSync(join(SRC, "portal", screen + ".tsx"), "utf8"));
+    expect(source).not.toMatch(/!s\.user\.applications\??\.includes\((?:topic|d\.resource)\.applicationId\)/);
+  }
+});
+test("guidance describes subscriptions to products and does not promise a single key", () => {
+  for (const file of files(SRC, ".tsx")) {
+    const source = withoutComments(readFileSync(file, "utf8"));
+    expect(source, relative(SRC, file)).not.toMatch(/subscribe to (?:a resource|an API)\b|one subscription, one key/i);
+  }
+});
+
+test("the dependency map and unprefixed corrections only navigate to selectable applications", () => {
+  for (const screen of ["portal/Portal", "portal/integrations", "portal/apis"]) {
+    const source = withoutComments(readFileSync(join(SRC, screen + ".tsx"), "utf8"));
+    expect(source, screen).toContain("canOpenApplication(");
+    expect(source, screen).not.toContain("/applications/$" + "{r.owner}");
+  }
 });

@@ -56,6 +56,7 @@ export const OUTCOMES = [
   /** Every backend in the pool is open at the circuit breaker (goal G7). */
   "pool-open",
   /** Refused by an ipAllow range. */
+  "config-blocked",
   "ip-denied",
   /** Authentication failed for a method other than the subscription key. */
   "bad-credential",
@@ -290,6 +291,13 @@ export interface InstanceProcess {
 
 /** The poll request body (deviation D11: one bidirectional round trip, as design section 8.5 says). */
 export interface PollRequest {
+  acceptsPollVersion?: number;
+  acceptsQuotaGzip?: boolean;
+  acceptsQuotaPatch?: boolean;
+  quotaSnapshot?: string;
+  acceptsChunks?: boolean;
+  acceptsOrderReuse?: boolean;
+  simulationResult?: { id: string; decision: string };
   wireVersion: number;
   instance: {
     name: string;
@@ -324,6 +332,7 @@ export interface PollRequest {
 }
 
 export interface PollResponse {
+  simulation?: { id: string; resource: string; host: string; path: string; method: string; ip: string };
   wireVersion: number;
   unchanged: boolean;
   digest: string;
@@ -337,7 +346,13 @@ export interface PollResponse {
    */
   delta?: unknown;
   /** The fleet's quota counts as of this poll, for the subscriptions this environment carries. */
+  quotaSnapshot?: string;
+  quotaGzip?: string;
+  /** Absolute counts since a confirmed snapshot. Never apply as increments. */
+  quotaPatch?: { base: string; checksum: string; gzip: string };
   quotaAggregates?: QuotaAggregate[];
+  quotaIncomplete?: boolean;
+  manifest?: { generation: string; bytes: number; hashes: string[] };
   /**
    * The `seq` of the quota report this answer applied, or had applied before (a retransmission).
    * Present exactly when the request carried a `seq`; the gateway clears its report only up to it.

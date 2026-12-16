@@ -10,7 +10,8 @@ stands for it — a correction always writes a new one, and one digest is never 
   to).
 * `write i` — the same handler after the body is read and the definition fetched, which may take as
   long as a `specUrl` takes to answer. Fixed, the `UPDATE` re-states all three checks as its own
-  `WHERE`; unguarded, it wrote whatever the revision had become.
+  `WHERE`. The update, compiled artifact, search projection and audit now commit together.
+  A failed audit rolls back the transaction and leaves the modeled row unchanged.
 * `refuse i` — that `UPDATE` changed nothing, and the handler answers 409.
 * `release` — `api/promotion.ts`: `frozen_at = COALESCE(frozen_at, ?)`, in the transaction that
   inserts the release. It refuses a pruned revision, and has no `await` between that check and the
@@ -31,6 +32,9 @@ and while an operation waits, the revision holds exactly what it was confirmed a
 pruned (`waits_for_what_was_confirmed`). The `Unguarded` section is the regression proof for each.
 -/
 
+/- Migration 036 and compactRevisions change only physical encoding and a byte
+   count. They preserve logical content, freeze and prune state and version digest.
+   The prune step also clears original_bytes in the same statement. -/
 namespace Revision
 
 structure Sys where

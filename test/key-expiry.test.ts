@@ -181,3 +181,33 @@ describe("a subscription key that has aged out", () => {
     expect(keyHashes(api.subscriptionId!)).toHaveLength(0);
   });
 });
+
+test("each expired slot commits with its own audit and delivery or retries intact", async () => {
+  const api = await publishApi(cp, { backendUrl: backend.url });
+  const id = api.subscriptionId!;
+  const db = cp.app.db;
+  const rotate = (which: string) => cp.call("POST", "/api/subscriptions/" + id + "/rotate", {
+    cookie: api.clara, body: { which },
+  });
+  await rotate("secondary");
+  for (const slot of ["primary", "secondary"] as const) ageSlot(id, slot, 700);
+  const count = (table: string, field: string) => db.query<{n:number},[]>(
+    `SELECT count(*) n FROM ${table} WHERE ${field}='subscription.key-expired'`,
+  ).get()!.n;
+  for (const table of ["audit", "integration_event"]) {
+    db.exec(`CREATE TRIGGER reject_expiry BEFORE INSERT ON ${table}
+      BEGIN SELECT RAISE(ABORT, 'reject expiry'); END`);
+    expect(() => runKeyExpiry(cp.app)).toThrow("reject expiry");
+    expect(keyHashes(id)).toHaveLength(2);
+    expect(count("audit","action")).toBe(0);
+    expect(count("integration_event","kind")).toBe(0);
+    db.exec("DROP TRIGGER reject_expiry");
+  }
+  expect(runKeyExpiry(cp.app).expired).toBe(2);
+  expect(runKeyExpiry(cp.app).expired).toBe(0);
+  await rotate("primary");
+  ageSlot(id, "primary", 800);
+  expect(runKeyExpiry(cp.app).expired).toBe(1);
+  expect(count("audit","action")).toBe(3);
+  expect(count("integration_event","kind")).toBe(3);
+});

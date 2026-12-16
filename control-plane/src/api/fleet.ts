@@ -1,3 +1,4 @@
+import {chunks,MAX_DOCUMENT_BYTES,PART_BYTES} from "../config-chunks.ts";
 import { writeAudit } from "../audit.ts";
 import { hashToken, mintInstanceToken } from "../crypto.ts";
 import { newId, nowIso, type DB } from "../db.ts";
@@ -446,18 +447,20 @@ export function registerFleetRoutes(router: Router): void {
 
     const token = mintInstanceToken();
     const id = newId("gwi");
-    ctx.app.db.run(
-      `INSERT INTO gateway_instance (id, target_id, name, token_hash, created_at, created_by)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [id, target.id, name, hashToken(token), nowIso(), user.id],
-    );
-    writeAudit(ctx.app.db, {
-      actor: user.id,
-      action: "instance.mint",
-      subject: `instance:${id}`,
-      outcome: "ok",
-      detail: { environment, gateway: target.name, name },
-    });
+    ctx.app.db.transaction(() => {
+      ctx.app.db.run(
+        `INSERT INTO gateway_instance (id, target_id, name, token_hash, created_at, created_by)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [id, target.id, name, hashToken(token), nowIso(), user.id],
+      );
+      writeAudit(ctx.app.db, {
+        actor: user.id,
+        action: "instance.mint",
+        subject: `instance:${id}`,
+        outcome: "ok",
+        detail: { environment, gateway: target.name, name },
+      });
+    })();
     // Shown exactly once: only the hash is stored, so it cannot be recovered.
     return json(
       { id, name, environment, gateway: target.name, token },
@@ -475,14 +478,16 @@ export function registerFleetRoutes(router: Router): void {
       .get(id);
     if (!row) throw notFound(`no gateway instance ${id}`);
 
-    ctx.app.db.run("UPDATE gateway_instance SET revoked_at = ? WHERE id = ?", [nowIso(), id]);
-    writeAudit(ctx.app.db, {
-      actor: user.id,
-      action: "instance.revoke",
-      subject: `instance:${id}`,
-      outcome: "ok",
-      detail: { name: row.name },
-    });
+    ctx.app.db.transaction(() => {
+      ctx.app.db.run("UPDATE gateway_instance SET revoked_at = ? WHERE id = ?", [nowIso(), id]);
+      writeAudit(ctx.app.db, {
+        actor: user.id,
+        action: "instance.revoke",
+        subject: `instance:${id}`,
+        outcome: "ok",
+        detail: { name: row.name },
+      });
+    })();
     // Design section 8.5: revocation fails closed, at that instance's next poll and no sooner.
     return json({ id, revoked: true, effective: "at that instance's next poll" });
   });
@@ -524,22 +529,45 @@ export function registerFleetRoutes(router: Router): void {
     const publicUrl = readPublicUrl(body.publicUrl);
     const intranetUrl = readPublicUrl(body.intranetUrl, "intranetUrl");
     const id = newId("tgt");
-    ctx.app.db.run(
-      `INSERT INTO target (id, environment, name, adapter, enforce, paused,
-                           public_url, intranet_url, label)
-       VALUES (?, ?, ?, 'standalone', 1, 0, ?, ?, ?)`,
-      [id, environment, name, publicUrl, intranetUrl, (body.label ?? "").trim() || null],
-    );
-    writeAudit(ctx.app.db, {
-      actor: user.id,
-      action: "gateway.create",
-      subject: `target:${id}`,
-      outcome: "ok",
-      detail: { environment, name, publicUrl, intranetUrl, label: body.label ?? null },
-    });
+    ctx.app.db.transaction(() => {
+      ctx.app.db.run(
+        `INSERT INTO target (id, environment, name, adapter, enforce, paused,
+                             public_url, intranet_url, label)
+         VALUES (?, ?, ?, 'standalone', 1, 0, ?, ?, ?)`,
+        [id, environment, name, publicUrl, intranetUrl, (body.label ?? "").trim() || null],
+      );
+      writeAudit(ctx.app.db, {
+        actor: user.id,
+        action: "gateway.create",
+        subject: `target:${id}`,
+        outcome: "ok",
+        detail: { environment, name, publicUrl, intranetUrl, label: body.label ?? null },
+      });
+    })();
     // Deliberately empty: nothing already published in this environment moves onto a gateway that
     // did not exist when it was published. An API arrives here when somebody decides it belongs.
     return json(gatewayView(ctx, gatewayIn(ctx, environment, name)), { status: 201 });
+  });
+
+  // Explicit preflight so an ordinary fleet listing never builds every environment.
+  router.add("GET", "/api/gateways/:environment/:name/capacity", admin("gateway management is admin-only"), (ctx) => {
+    const target=gatewayIn(ctx,ctx.params.environment!,ctx.params.name!);
+    const config=ctx.app.gatewayConfig.forTarget(target.environment,target.id);
+    const {manifest}=chunks(config);
+    const assets=new Map(config.routes.flatMap(route=>route.artifacts.map(a=>[a.digest,a.sizeBytes] as const)));
+    const artifactBytes=[...assets.values()].reduce((total,bytes)=>total+bytes,0);
+    const active = instancesFor(ctx, target.environment).filter(instance =>
+      instance.targetId === target.id && !instance.revoked);
+    const legacy = active.filter(instance => instance.process?.acceptsChunks !== true);
+    const quotaLegacy = active.filter(instance => instance.process?.acceptsQuotaGzip !== true);
+    return json({
+      digest:config.digest, documentBytes:manifest.bytes, maxDocumentBytes:MAX_DOCUMENT_BYTES,
+      artifactBytes, partBytes:PART_BYTES, parts:manifest.hashes.length, legacyOrUnknown:legacy.map(instance=>instance.name),
+      quotaLegacyOrUnknown: quotaLegacy.map(instance => instance.name),
+      quotaEntryLimit: ctx.app.config.maxQuotaEntries,
+      withinLimit:manifest.bytes<=MAX_DOCUMENT_BYTES,
+      requiresUpgrade:manifest.bytes>=128*1024*1024 && legacy.length>0,
+    });
   });
 
   router.add("PATCH", "/api/gateways/:environment/:name", admin("changing a gateway is admin-only"), async (ctx) => {
@@ -567,17 +595,19 @@ export function registerFleetRoutes(router: Router): void {
     const label =
       body.label === undefined ? target.label : (String(body.label ?? "").trim() || null);
     const paused = body.paused === undefined ? Boolean(target.paused) : Boolean(body.paused);
-    ctx.app.db.run(
-      `UPDATE target SET public_url = ?, intranet_url = ?, label = ?, paused = ? WHERE id = ?`,
-      [publicUrl, intranetUrl, label, paused ? 1 : 0, target.id],
-    );
-    writeAudit(ctx.app.db, {
-      actor: user.id,
-      action: "gateway.update",
-      subject: `target:${target.id}`,
-      outcome: "ok",
-      detail: { environment, name: target.name, publicUrl, intranetUrl, label, paused },
-    });
+    ctx.app.db.transaction(() => {
+      ctx.app.db.run(
+        `UPDATE target SET public_url = ?, intranet_url = ?, label = ?, paused = ? WHERE id = ?`,
+        [publicUrl, intranetUrl, label, paused ? 1 : 0, target.id],
+      );
+      writeAudit(ctx.app.db, {
+        actor: user.id,
+        action: "gateway.update",
+        subject: `target:${target.id}`,
+        outcome: "ok",
+        detail: { environment, name: target.name, publicUrl, intranetUrl, label, paused },
+      });
+    })();
     return json(gatewayView(ctx, gatewayIn(ctx, environment, target.name)));
   });
 
@@ -608,14 +638,16 @@ export function registerFleetRoutes(router: Router): void {
           "move them to another gateway or withdraw them first",
       );
     }
-    ctx.app.db.run("DELETE FROM target WHERE id = ?", [target.id]);
-    writeAudit(ctx.app.db, {
-      actor: user.id,
-      action: "gateway.delete",
-      subject: `target:${target.id}`,
-      outcome: "ok",
-      detail: { environment, name: target.name },
-    });
+    ctx.app.db.transaction(() => {
+      ctx.app.db.run("DELETE FROM target WHERE id = ?", [target.id]);
+      writeAudit(ctx.app.db, {
+        actor: user.id,
+        action: "gateway.delete",
+        subject: `target:${target.id}`,
+        outcome: "ok",
+        detail: { environment, name: target.name },
+      });
+    })();
     return json({ environment, name: target.name, removed: true });
   });
 

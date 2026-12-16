@@ -13,6 +13,8 @@ registry says which component answers each of them. The shell resolves nothing o
 
 ### Requirement: Give members a relevant alternative on restricted screens
 
+The platform SHALL give members a relevant alternative on restricted screens.
+
 #### Scenario: A member opens Gateway settings or External systems
 
 - GIVEN a reader without administration rights
@@ -22,6 +24,25 @@ registry says which component answers each of them. The shell resolves nothing o
 - AND both SHALL explain which actions require an administrator
 
 ### Requirement: Keep the route and its navigation context together
+
+The platform SHALL keep the route and its navigation context together.
+
+#### Scenario: A reader follows an alias, a fragment or a damaged bookmark
+
+- GIVEN a link to a screen with a sidebar entry
+- WHEN a reader opens an alias such as `/health`, `/fixme`, `/certificates` or `/discover`
+- THEN the sidebar SHALL select the canonical entry from the matched route
+- AND the simulation link SHALL open How this works, scroll to the simulated definition and focus it, including on reload
+- AND an unrecognised address or malformed parameter escape SHALL show Not found with no highlighted section or Publish action
+
+#### Scenario: An attention link requests an environment
+
+- GIVEN an environment-scoped route with an explicit `environment` parameter in its available chain
+- WHEN a reader follows it, reloads it or returns through history
+- THEN the selected control and the first screen read SHALL use that stage
+- AND a manual stage switch SHALL replace the requested stage in the address, preserving the panel and other query parameters
+- AND an unsupported stage SHALL NOT override the session
+- AND a query belonging to an independent form such as Subscribe SHALL NOT change the shell stage
 
 #### Scenario: The page loads or its address is reloaded
 
@@ -35,6 +56,8 @@ registry says which component answers each of them. The shell resolves nothing o
 - AND The guide SHALL describe recent mail and both pending and decided approvals.
 
 ### Requirement: Keep screen state attached to its context
+
+The platform SHALL keep screen state attached to its context.
 
 #### Scenario: The displayed context changes
 
@@ -57,17 +80,19 @@ registry says which component answers each of them. The shell resolves nothing o
 - WHEN the guidance renders
 - THEN publishing SHALL describe Identify, Define and Route in order
 - AND promotion SHALL describe saved configuration, the target backend and deployment progress
-- AND new-version guidance SHALL explain the copied settings and product-based access
-- AND subscription guidance SHALL explain use of the application selected in the main menu, pending or activating access and later key reveal
+- AND new-version guidance SHALL explain the saved definition, optional replacement file, copied settings and product-based access
+- AND subscription guidance SHALL identify the product as the object of a subscription and explain use of the application selected in the main menu, pending or activating access and later key reveal
 - AND the journeys that only an administrator can complete — running the platform, letting somebody
   in — SHALL be shown only to an administrator
 - AND the journey count SHALL be derived from the rendered journeys, so a member is not promised a
   journey the page does not show them
-- AND it SHALL open with one paragraph on the one thing worth knowing first — everything is per
+- AND it SHALL open with one paragraph on the one thing worth knowing first — releases, access and limits are per
   environment — and SHALL list, under *Where things are*, every sidebar entry the reader has with
   its one-line purpose from the route table, each a link to that screen
 
 ### Requirement: Render a two-column shell around every screen
+
+The platform SHALL render a two-column shell around every screen.
 
 #### Scenario: Any screen is opened
 
@@ -102,8 +127,11 @@ registry says which component answers each of them. The shell resolves nothing o
 - AND Escape and a backdrop control SHALL close it and restore focus to the menu button
 - AND while open, keyboard focus SHALL remain within the drawer and background scrolling SHALL stop
 - AND while closed, the drawer's controls SHALL be hidden from keyboard navigation
+- AND widening past 700px while open SHALL end the drawer focus trap and restore page scrolling
 
 ### Requirement: Route by parsing the address, with no router dependency
+
+The platform SHALL route by parsing the address, with no router dependency.
 
 #### Scenario: A navigation happens
 
@@ -127,6 +155,14 @@ registry says which component answers each of them. The shell resolves nothing o
   history entry — so the picker, the sidebar and the trail name the API's own application
 - AND an address that names an application SHALL be left as it is, because a consumer opens an API
   it subscribes to under its own application on purpose
+
+#### Scenario: A workspace address disagrees with the resource
+
+- GIVEN a resource that has resolved to a topic proxy, REST or SOAP API, agent or server
+- WHEN the address uses a different listing, including a proxy prefix on an ordinary resource
+- THEN the workspace SHALL correct its section in place and keep the requested panel and query
+- AND a proxy opened without an application SHALL follow the same owner correction as an API
+- AND links with known topic metadata SHALL use the proxy section directly
 
 #### Scenario: A segment names something that is not an API
 
@@ -234,6 +270,8 @@ The rule SHALL be enforced structurally rather than by review.
 
 ### Requirement: Scope the shell to one application at a time
 
+The platform SHALL scope the shell to one application at a time.
+
 #### Scenario: An application is chosen
 
 - GIVEN the application picker
@@ -273,6 +311,8 @@ The rule SHALL be enforced structurally rather than by review.
 
 ### Requirement: Group the sidebar by what a person is doing
 
+The platform SHALL group the sidebar by what a person is doing.
+
 #### Scenario: The sidebar renders
 
 - GIVEN a signed-in user
@@ -310,6 +350,7 @@ The rule SHALL be enforced structurally rather than by review.
 - THEN it SHALL show, as the predecessor did, their display name; their directory username with an
   *ADMIN* marker for an administrator (a member's line carries *Member* for a screen reader); their
   email when the directory has one; and a *Log out* button with its icon
+- AND the identity SHALL have visible space above Log out in the sidebar and the open drawer
 - AND the name SHALL be the link to *Your account*, which SHALL have no sidebar entry of its own —
   an entry beside the name was the same link twice
 - AND the word SHALL be *Member* rather than *Developer*, because membership of an application is
@@ -319,6 +360,8 @@ The rule SHALL be enforced structurally rather than by review.
 
 ### Requirement: The topbar answers four standing questions
 
+The platform SHALL keep the four context indicators in the top bar.
+
 #### Scenario: Activity is opened
 
 - GIVEN the selected application's operations
@@ -327,6 +370,7 @@ The rule SHALL be enforced structurally rather than by review.
   control
 - AND In progress SHALL use the same state definition as the topbar count, excluding complete and superseded operations
 - AND an empty In progress view SHALL offer a return to All changes
+- AND each operation SHALL offer an on-demand timeline alongside current gateway convergence
 - AND each change SHALL say what happened in words — *Published*, *Settings changed*, *Promoted* —
   rather than the operation's `kind`, with its environment, when, its state and any error
 - AND the API it changed SHALL link to that API's workspace wherever the API still exists
@@ -357,7 +401,9 @@ The rule SHALL be enforced structurally rather than by review.
 - WHEN the topbar renders
 - THEN the activity count SHALL count operations that are neither `complete` nor `superseded`,
   SHALL say what it counts ("2 changes rolling out") and SHALL be a link to Activity
-- AND it SHALL be absent when that count is zero, because a permanent "0" beside the bell read as a
+- AND in compact layouts the shell MAY shorten the visible simulation link to *Simulated* and the rollout link to its icon and count, preserving full accessible names and keeping the bell on screen
+- AND unread operation data SHALL NOT produce zero Activity filter counts, empty History or convergence text, and a failed read SHALL offer retry
+- AND the Activity link SHALL be absent when that count is zero, because a permanent "0" beside the bell read as a
   second, broken notification count
 - AND the bell SHALL count **unread** notifications, which is a different question, and SHALL open
   a popover rather than a parallel toast stack
@@ -366,9 +412,18 @@ The rule SHALL be enforced structurally rather than by review.
 
 - GIVEN the light/dark toggle
 - WHEN it is pressed
-- THEN the choice SHALL be applied to the document and remembered in `localStorage`
+- THEN the choice SHALL be applied to the document and remembered in `localStorage` when available
+
+#### Scenario: Browser storage is unavailable
+
+- GIVEN a signed-in user whose browser denies storage access or writes
+- WHEN the portal opens or preferences change
+- THEN the portal SHALL use available defaults and allow application selection, theme changes and notifications without persistence
+- AND failure to access browser storage SHALL NOT prevent sign-out
 
 ### Requirement: Offer the environment switcher on every screen that has one
+
+The platform SHALL offer the environment switcher on every screen that has one.
 
 #### Scenario: The page head renders
 
@@ -400,6 +455,8 @@ The rule SHALL be enforced structurally rather than by review.
 
 ### Requirement: Reach the catalogue from anywhere
 
+The platform SHALL reach the catalogue from anywhere.
+
 #### Scenario: A consumer looks for a resource
 
 - GIVEN any signed-in user
@@ -415,6 +472,8 @@ The rule SHALL be enforced structurally rather than by review.
 - AND the address that second list answered on SHALL still resolve, to the one catalogue
 
 ### Requirement: Refuse to lose an unsaved edit
+
+The platform SHALL refuse to lose an unsaved edit.
 
 #### Scenario: A user navigates away from a dirty editor
 

@@ -220,6 +220,12 @@ export interface OidcConfig {
 export interface CpConfig {
   port: number;
   dbPath: string;
+  standby: boolean;
+  telemetryPath?: string;
+  backupDir?: string;
+  backupReplicaDir?: string;
+  backupIntervalSec: number;
+  backupKeep: number;
   publicUrl: string;
   kekPath: string;
   promotionChain: string[];
@@ -311,7 +317,7 @@ export interface CpConfig {
    * every gateway in the environment downloads it, so a bundle nobody bounded is a fleet-wide cost.
    */
   artifactMaxBytes: number;
-  /** Usage flush interval; also the quota RPO, because a lost flush is what quota can be behind by. */
+  /** Consolidation interval. Only legacy unsequenced usage is vulnerable before flush. */
   usageFlushIntervalSec: number;
   /** Quota rows exchanged per poll, in each direction. */
   maxQuotaEntries: number;
@@ -615,6 +621,16 @@ export async function assertGatewayUrlsAllowed(config: CpConfig): Promise<void> 
   }
 }
 
+// An isolated recovery host needs only the matching snapshot and key. Do not load
+// authentication, network targets or integration credentials during inspection.
+export function recoveryInputs() {
+  if (!boolFromEnv("CONTROL_PLANE_RECOVERY_ONLY", false)) return null;
+  return {
+    dbPath: process.env.DB_PATH ?? ".data/apim.sqlite",
+    kekPath: process.env.KEK_PATH ?? ".data/kek.key",
+  };
+}
+
 export function loadConfig(overrides: Partial<CpConfig> = {}): CpConfig {
   const targetsFile = process.env.TARGETS_FILE ?? "config/targets.json";
   const integrationsFile = process.env.INTEGRATIONS_FILE ?? "config/integrations.json";
@@ -633,6 +649,12 @@ export function loadConfig(overrides: Partial<CpConfig> = {}): CpConfig {
 
   const config: CpConfig = {
     port: intFromEnv("PORT", 8080),
+    standby: boolFromEnv("CONTROL_PLANE_STANDBY", false),
+    telemetryPath: process.env.TELEMETRY_DB_PATH || undefined,
+    backupDir: process.env.BACKUP_DIR || undefined,
+    backupReplicaDir: process.env.BACKUP_REPLICA_DIR || undefined,
+    backupKeep: intFromEnv("BACKUP_KEEP", 48),
+    backupIntervalSec: intFromEnv("BACKUP_INTERVAL_SEC", 3600),
     dbPath: process.env.DB_PATH ?? ".data/apim.sqlite",
     publicUrl: process.env.PUBLIC_URL ?? "http://localhost:8080",
     kekPath: process.env.KEK_PATH ?? ".data/kek.key",
@@ -756,6 +778,12 @@ export function loadConfig(overrides: Partial<CpConfig> = {}): CpConfig {
 
   // Zero is a legal integer and a destructive value for these three, so it is refused by name
   // rather than accepted quietly: no revision kept, no anchor registrable, no window to report on.
+  if (config.backupKeep < 2) throw new Error("BACKUP_KEEP must preserve at least two generations");
+  if (config.maxQuotaEntries < 1 || config.maxQuotaEntries > MAX_QUOTA_ENTRIES) throw new Error("MAX_QUOTA_ENTRIES must be between 1 and 200000");
+  if (config.backupReplicaDir && !config.backupDir) throw new Error("BACKUP_REPLICA_DIR requires BACKUP_DIR");
+  if (config.backupIntervalSec < 60 || config.backupIntervalSec > 86400) {
+    throw new Error("BACKUP_INTERVAL_SEC must be between 60 and 86400");
+  }
   if (config.revisionKeepCount < 1) {
     throw new Error("REVISION_KEEP_COUNT: expected at least 1 — retention keeps the newest N revisions");
   }

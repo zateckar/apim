@@ -39,6 +39,10 @@ interface SubscriptionRow {
   created_at: string;
 }
 
+type SubscriptionSummary = Omit<SubscriptionRow, "primary_key_enc" | "secondary_key_enc"> & {
+  has_secondary: number;
+};
+
 export interface KeyState {
   which: "primary" | "secondary";
   /** Null for a secondary slot nobody has rotated into yet: there is no key, so there is no age. */
@@ -58,7 +62,7 @@ export interface KeyState {
  * promise, which is why the expiring itself *is* recorded: `expiredAt` is what happened,
  * `expiresAt` is what is expected to.
  */
-function keyStatesOf(ctx: Ctx, row: SubscriptionRow): KeyState[] {
+function keyStatesOf(ctx: Ctx, row: SubscriptionSummary): KeyState[] {
   const warnDays = ctx.app.config.subscriptionKeyWarnDays;
   const expireDays = ctx.app.config.subscriptionKeyExpireDays;
   const now = Date.now();
@@ -89,7 +93,7 @@ function keyStatesOf(ctx: Ctx, row: SubscriptionRow): KeyState[] {
   };
   return [
     slot("primary", true, row.primary_key_at, row.primary_key_expired_at),
-    slot("secondary", row.secondary_key_enc !== null, row.secondary_key_at, row.secondary_key_expired_at),
+    slot("secondary", row.has_secondary !== 0, row.secondary_key_at, row.secondary_key_expired_at),
   ];
 }
 
@@ -103,7 +107,7 @@ function keyStatesOf(ctx: Ctx, row: SubscriptionRow): KeyState[] {
  */
 function subscriptionView(
   ctx: Ctx,
-  row: SubscriptionRow,
+  row: SubscriptionSummary,
   applications: { appApplication: string; productApplication: string },
   extra: object = {},
 ) {
@@ -278,18 +282,19 @@ export function registerCatalogRoutes(router: Router): void {
     async (ctx) => {
     const user = ctx.user;
     const body = await readJson<{ resourceIds?: string[] }>(ctx);
-    // After the body, so the members written are checked against the product as it is now.
-    const product = productOr404(ctx, ctx.params.id!);
-    const resourceIds = body.resourceIds ?? [];
-    for (const resourceId of resourceIds) {
-      const resource = ctx.app.db
-        .query<{ application_id: string }, [string]>("SELECT application_id FROM resource WHERE id = ?")
-        .get(resourceId);
-      if (!resource) throw notFound(`no resource ${resourceId}`);
-      assertCan(user, resource.application_id, `add ${resourceId} to a product`);
-      if (resource.application_id !== product.application_id) throw conflict("a product can contain only its owning application’s APIs");
-    }
-    ctx.app.db.transaction(() => {
+    return ctx.app.db.transaction(() => {
+      // After the body, so the members written are checked against the product as it is now.
+      const product = productOr404(ctx, ctx.params.id!);
+      assertCan(user, product.application_id, "change this product's members");
+      const resourceIds = body.resourceIds ?? [];
+      for (const resourceId of resourceIds) {
+        const resource = ctx.app.db
+          .query<{ application_id: string }, [string]>("SELECT application_id FROM resource WHERE id = ?")
+          .get(resourceId);
+        if (!resource) throw notFound(`no resource ${resourceId}`);
+        assertCan(user, resource.application_id, `add ${resourceId} to a product`);
+        if (resource.application_id !== product.application_id) throw conflict("a product can contain only its owning application’s APIs");
+      }
       ctx.app.db.run("DELETE FROM product_member WHERE product_id = ?", [product.id]);
       for (const resourceId of resourceIds) {
         ctx.app.db.run("INSERT INTO product_member (product_id, resource_id) VALUES (?, ?)", [
@@ -297,15 +302,15 @@ export function registerCatalogRoutes(router: Router): void {
           resourceId,
         ]);
       }
-    })();
-    writeAudit(ctx.app.db, {
-      actor: user.id,
-      action: "product.members",
-      subject: `product:${product.id}`,
-      outcome: "ok",
-      detail: { resourceIds },
-    });
-    return json({ id: product.id, resourceIds });
+      writeAudit(ctx.app.db, {
+        actor: user.id,
+        action: "product.members",
+        subject: `product:${product.id}`,
+        outcome: "ok",
+        detail: { resourceIds },
+      });
+      return json({ id: product.id, resourceIds });
+    }).immediate();
     },
   );
 
@@ -316,28 +321,30 @@ export function registerCatalogRoutes(router: Router): void {
    */
   router.add("DELETE", "/api/products/:id", owner("delete this product", productOwner), (ctx) => {
     const user = ctx.user;
-    const product = productOr404(ctx, ctx.params.id!);
+    return ctx.app.db.transaction(() => {
+      const product = productOr404(ctx, ctx.params.id!);
 
-    const active = ctx.app.db
-      .query<{ n: number }, [string]>(
-        "SELECT COUNT(*) AS n FROM subscription WHERE product_id = ? AND state = 'active'",
-      )
-      .get(product.id)!.n;
-    if (active > 0) {
-      throw conflict(
-        `${product.name} has ${active} active subscription(s); revoke them first, or their next ` +
-          "call would become an unexplained 404",
-      );
-    }
-    ctx.app.db.run("DELETE FROM product WHERE id = ?", [product.id]);
-    writeAudit(ctx.app.db, {
-      actor: user.id,
-      action: "product.delete",
-      subject: `product:${product.id}`,
-      outcome: "ok",
-      detail: { name: product.name },
-    });
-    return new Response(null, { status: 204 });
+      const open = ctx.app.db
+        .query<{ n: number }, [string]>(
+          "SELECT COUNT(*) AS n FROM subscription WHERE product_id = ? AND state IN ('pending','activating','active','revoking')",
+        )
+        .get(product.id)!.n;
+      if (open > 0) {
+        throw conflict(
+          `${product.name} has ${open} open subscription${open === 1 ? '' : 's'}. Cancel or revoke them and wait for confirmation. A live ` +
+            "call could become an unexplained 404",
+        );
+      }
+      ctx.app.db.run("DELETE FROM product WHERE id = ?", [product.id]);
+      writeAudit(ctx.app.db, {
+        actor: user.id,
+        action: "product.delete",
+        subject: `product:${product.id}`,
+        outcome: "ok",
+        detail: { name: product.name },
+      });
+      return new Response(null, { status: 204 });
+    }).immediate();
   });
 
   router.add("GET", "/api/subscriptions", READ, (ctx) => {
@@ -350,7 +357,11 @@ export function registerCatalogRoutes(router: Router): void {
     const environment = ctx.url.searchParams.get("environment");
     if (environment) assertEnvironment(ctx.app.config, environment);
     let sql =
-      `SELECT s.*, a.id AS app_application, a.name AS app_name,
+      `SELECT s.id, s.product_id, s.application_id, s.environment, s.state, s.purpose,
+              s.requested_by, s.decision_by, s.decision_at, s.created_at, s.key_rotated_at,
+              s.primary_key_at, s.secondary_key_at, s.primary_key_expired_at, s.secondary_key_expired_at,
+              s.secondary_key_enc IS NOT NULL AS has_secondary,
+              a.id AS app_application, a.name AS app_name,
               p.application_id AS product_application, p.name AS product_name
          FROM subscription s JOIN application a ON a.id = s.application_id
          JOIN product p ON p.id = s.product_id WHERE 1 = 1`;
@@ -367,22 +378,34 @@ export function registerCatalogRoutes(router: Router): void {
       sql += " AND s.environment = ?";
       args.push(environment);
     }
-    sql += " ORDER BY s.created_at DESC";
+    if (!user.isAdmin) {
+      const owned = JSON.stringify(user.applications);
+      sql += " AND (s.application_id IN (SELECT value FROM json_each(?)) OR p.application_id IN (SELECT value FROM json_each(?)))";
+      args.push(owned, owned);
+    }
+    sql += " ORDER BY s.created_at DESC, s.id";
+    // Existing clients request the whole list. Opt-in pages apply after authorization.
+    const page = ctx.url.searchParams.has("limit") || ctx.url.searchParams.has("cursor") ? pageOf(ctx) : null;
+    if (page) {
+      sql += " LIMIT ? OFFSET ?";
+      args.push(page.limit, page.offset);
+    }
     // A subscription is a credential relationship, not a discovery surface — but it has two sides,
     // and both of them are entitled to know it exists. You see the ones your application's applications
     // hold, and the ones somebody holds against your application's products. Never anybody else's, and in
     // neither case any key material: `/reveal` is what carries a key and it stays consumer-only.
     const rows = (
       ctx.app.db.query(sql).all(...(args as never[])) as Array<
-        SubscriptionRow & {
+        SubscriptionSummary & {
           app_application: string;
           app_name: string;
           product_application: string;
           product_name: string;
         }
       >
-    ).filter((row) => can(user, row.app_application) || can(user, row.product_application));
+    );
     return json({
+      ...(page ? { cursor: nextCursor(page, rows.length) } : {}),
       items: rows.map((row) =>
         subscriptionView(ctx, row, { appApplication: row.app_application, productApplication: row.product_application }, {
           applicationName: row.app_name,
@@ -528,34 +551,37 @@ function registerSubscriptionRoutes(router: Router): void {
     async (ctx) => {
     const user = ctx.user;
     const body = await readJson<{ which?: string }>(ctx);
-    // After the body, so the key rotated belongs to the subscription as it is now.
-    const row = subscriptionOr404(ctx, ctx.params.id!);
-    if (row.state !== "active") throw conflict("only active subscription keys can be rotated");
-    const which = body.which ?? "primary";
-    if (which !== "primary" && which !== "secondary") {
-      throw badRequest('which: expected "primary" or "secondary"');
-    }
-    const key = mintSubscriptionKey(row.environment);
-    const column = which === "primary" ? "primary_key_enc" : "secondary_key_enc";
-    const mintedAt = which === "primary" ? "primary_key_at" : "secondary_key_at";
-    // Rotating is how a slot comes back from expiry: the new key is not the old one, so the mark
-    // that retired the old one has nothing left to describe. `key_rotated_at` is still written,
-    // because it answers a question the per-slot dates do not — when was this subscription last
-    // touched at all — and the dashboard and the audit trail both read it.
-    const expiredAt =
-      which === "primary" ? "primary_key_expired_at" : "secondary_key_expired_at";
-    ctx.app.db.run(
-      `UPDATE subscription SET ${column} = ?, ${mintedAt} = ?, ${expiredAt} = NULL, key_rotated_at = ? WHERE id = ?`,
-      [encrypt(key, ctx.app.kek), nowIso(), nowIso(), row.id],
-    );
-    writeAudit(ctx.app.db, {
-      actor: user.id,
-      action: "subscription.rotate",
-      subject: `subscription:${row.id}`,
-      outcome: "ok",
-      detail: { which },
-    });
-    return json({ id: row.id, which, key }, { headers: { "cache-control": "no-store" } });
+    return ctx.app.db.transaction(() => {
+      // After the body, so the key rotated belongs to the subscription as it is now.
+      const row = subscriptionOr404(ctx, ctx.params.id!);
+      assertCan(user, row.app_application, "rotate this subscription's keys");
+      if (row.state !== "active") throw conflict("only active subscription keys can be rotated");
+      const which = body.which ?? "primary";
+      if (which !== "primary" && which !== "secondary") {
+        throw badRequest('which: expected "primary" or "secondary"');
+      }
+      const key = mintSubscriptionKey(row.environment);
+      const column = which === "primary" ? "primary_key_enc" : "secondary_key_enc";
+      const mintedAt = which === "primary" ? "primary_key_at" : "secondary_key_at";
+      // Rotating is how a slot comes back from expiry: the new key is not the old one, so the mark
+      // that retired the old one has nothing left to describe. `key_rotated_at` is still written,
+      // because it answers a question the per-slot dates do not — when was this subscription last
+      // touched at all — and the dashboard and the audit trail both read it.
+      const expiredAt =
+        which === "primary" ? "primary_key_expired_at" : "secondary_key_expired_at";
+      ctx.app.db.run(
+        `UPDATE subscription SET ${column} = ?, ${mintedAt} = ?, ${expiredAt} = NULL, key_rotated_at = ? WHERE id = ?`,
+        [encrypt(key, ctx.app.kek), nowIso(), nowIso(), row.id],
+      );
+      writeAudit(ctx.app.db, {
+        actor: user.id,
+        action: "subscription.rotate",
+        subject: `subscription:${row.id}`,
+        outcome: "ok",
+        detail: { which },
+      });
+      return json({ id: row.id, which, key }, { headers: { "cache-control": "no-store" } });
+    }).immediate();
     },
   );
 
@@ -565,25 +591,27 @@ function registerSubscriptionRoutes(router: Router): void {
     owner("revoke this subscription", subscriptionRevokeOwners),
     (ctx) => {
     const user = ctx.user;
-    const row = subscriptionOr404(ctx, ctx.params.id!);
-    const state = row.state === "pending" ? "cancelled" : ["cancelled", "rejected", "revoked"].includes(row.state) ? row.state : "revoking";
-    ctx.app.db.run("UPDATE subscription SET state = ? WHERE id = ?", [state,row.id]);
-    emitIntegration(ctx.app,row.application_id,"email","subscription.revoked",row.id,{subject:"Access withdrawn"});
-    writeAudit(ctx.app.db, {
-      actor: user.id,
-      action: "subscription.revoke",
-      subject: `subscription:${row.id}`,
-      outcome: "ok",
-      // Which side ended it, on the row. "Our key stopped working and nobody here did it" is the
-      // question this answers, and it is only answerable if the audit says so at the time.
-      detail: {
-        by: can(user, row.app_application) ? "consumer" : "publisher",
-        application: row.app_name,
-        product: row.product_name,
-      },
-    });
-    // Revocation fails closed at the next config poll (design section 8.5).
-    return json({ id: row.id, state });
+    return ctx.app.db.transaction(() => {
+      const row = subscriptionOr404(ctx, ctx.params.id!);
+      const state = row.state === "pending" ? "cancelled" : ["cancelled", "rejected", "revoked"].includes(row.state) ? row.state : "revoking";
+      ctx.app.db.run("UPDATE subscription SET state = ? WHERE id = ?", [state,row.id]);
+      emitIntegration(ctx.app,row.application_id,"email","subscription.revoked",row.id,{subject:"Access withdrawn"});
+      writeAudit(ctx.app.db, {
+        actor: user.id,
+        action: "subscription.revoke",
+        subject: `subscription:${row.id}`,
+        outcome: "ok",
+        // Which side ended it, on the row. "Our key stopped working and nobody here did it" is the
+        // question this answers, and it is only answerable if the audit says so at the time.
+        detail: {
+          by: can(user, row.app_application) ? "consumer" : "publisher",
+          application: row.app_name,
+          product: row.product_name,
+        },
+      });
+      // Revocation fails closed at the next config poll (design section 8.5).
+      return json({ id: row.id, state });
+    }).immediate();
     },
   );
 

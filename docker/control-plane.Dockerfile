@@ -64,7 +64,7 @@ ENV DB_PATH=/data/apim.sqlite \
 # here it is what flushes the telemetry and quota buffers and closes the database instead of leaving a
 # WAL behind.
 
-RUN mkdir -p /data /etc/apim && chown -R bun:bun /data /app
+RUN mkdir -p /data /metrics /etc/apim && chown -R bun:bun /metrics /data /app
 
 EXPOSE 8080
 VOLUME ["/data"]

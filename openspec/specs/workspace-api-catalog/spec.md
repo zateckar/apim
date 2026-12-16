@@ -12,6 +12,8 @@ They are two lists because they answer two questions, and each is exactly one sc
 
 ### Requirement: Explain availability and partial results
 
+The platform SHALL explain availability and partial results.
+
 #### Scenario: A reader inspects the list
 
 - GIVEN a subscribed resource, unavailable stage or folded domain
@@ -21,6 +23,8 @@ They are two lists because they answer two questions, and each is exactly one sc
 - AND Each truncated domain read SHALL state how many rows are shown and how to search for more.
 
 ### Requirement: Keep catalog filters and calling guidance truthful
+
+The platform SHALL keep catalog filters and calling guidance truthful.
 
 #### Scenario: Filters are cleared
 
@@ -38,6 +42,8 @@ They are two lists because they answer two questions, and each is exactly one sc
 - THEN it SHALL direct the reader to addresses and release status in Overview rather than infer that no route exists
 
 ### Requirement: Keep the catalogue's question in its address
+
+The platform SHALL keep the catalogue's question in its address.
 
 #### Scenario: A search or filter is changed
 
@@ -59,6 +65,8 @@ They are two lists because they answer two questions, and each is exactly one sc
   mistyped bookmark opens the catalogue instead of an error
 
 ### Requirement: List what an application publishes and what it may call
+
+The platform SHALL list what an application publishes and what it may call.
 
 #### Scenario: The APIs section is opened
 
@@ -112,8 +120,10 @@ They are two lists because they answer two questions, and each is exactly one sc
 - WHEN the list renders
 - THEN an empty state SHALL be shown naming the next action — publishing a first API
 - AND the section SHALL still be present, because sections follow capability rather than inventory
-- AND the empty-state publish action SHALL preserve the resource kind on MCP Servers and A2A Agents, matching the page-head action
-- AND it SHALL be a link, because it goes somewhere
+- AND the page-head link SHALL be the only publish action, preserving the resource kind on MCP Servers and A2A Agents
+- AND an unfiltered empty list SHALL offer the Catalog without an idle search field
+- AND a filtered empty result SHALL retain search and clearing filters
+- AND counts and empty states SHALL await resources, products and subscriptions. A failed inventory read SHALL offer retry
 
 #### Scenario: A row is opened
 
@@ -125,6 +135,8 @@ They are two lists because they answer two questions, and each is exactly one sc
 - AND a card in the cross-application Catalog SHALL open that same read-only listing
 
 ### Requirement: Show each API's health beside its name
+
+The API list SHALL include health alongside each name.
 
 The owner's list says how each API is doing over the last day, so an owner does not open every API
 to find the broken one. The figures come from `GET /api/dashboard/resources`, one request for the
@@ -181,6 +193,8 @@ whole list (dashboard-health, "Serve per-API health for one application's list")
 
 ### Requirement: Offer the catalogue as one screen
 
+The platform SHALL offer the catalogue as one screen.
+
 #### Scenario: A reader looks for an API somebody else publishes
 
 - GIVEN any signed-in user
@@ -210,6 +224,8 @@ whole list (dashboard-health, "Serve per-API health for one application's list")
 
 ### Requirement: Decide catalogue visibility by three rules
 
+The platform SHALL decide catalogue visibility by three rules.
+
 #### Scenario: A resource has reached a fleet
 
 - GIVEN a resource with at least one converged release
@@ -231,6 +247,8 @@ whole list (dashboard-health, "Serve per-API health for one application's list")
 - AND the same switch SHALL make an A2A agent's card private, so it is one decision rather than two
 
 ### Requirement: Answer "where is this live" from releases, never from typed text
+
+The platform SHALL answer "where is this live" from releases, never from typed text.
 
 #### Scenario: A listing shows its environments
 
@@ -255,6 +273,8 @@ whole list (dashboard-health, "Serve per-API health for one application's list")
   written and read DEV · PROD · TEST
 
 ### Requirement: Group the catalogue by domain
+
+The platform SHALL group the catalogue by domain.
 
 #### Scenario: The Catalog screen renders
 
@@ -294,6 +314,8 @@ whole list (dashboard-health, "Serve per-API health for one application's list")
 
 ### Requirement: Search, filter and sort the catalogue
 
+The platform SHALL search, filter and sort the catalogue.
+
 #### Scenario: A search is run
 
 - GIVEN a query
@@ -327,12 +349,9 @@ whole list (dashboard-health, "Serve per-API health for one application's list")
 
 #### Scenario: The result set is very large
 
-- GIVEN more candidates than the ranking ceiling of 2000
-- WHEN the search runs
-- THEN the response SHALL report `truncated: true`
-- AND truncation SHALL be reported from the **candidate** query rather than from the surviving
-  count, because filters run after the ceiling and a search that fetched 2000 rows and kept 40 has
-  still lost everything past the 2000th
+- GIVEN more than 50,000 eligible candidates
+- WHEN a search or facet read runs
+- THEN it SHALL report truncation only on finding an extra eligible row after visibility and requested filters, with stable identity ties
 
 #### Scenario: Results are paged
 
@@ -341,6 +360,8 @@ whole list (dashboard-health, "Serve per-API health for one application's list")
 - THEN it SHALL carry `items`, `total`, `truncated` and a cursor for the next page
 
 ### Requirement: Show a consumer what they need before subscribing
+
+The platform SHALL show a consumer what they need before subscribing.
 
 #### Scenario: A resource listing is opened from the catalogue
 
@@ -403,6 +424,7 @@ whole list (dashboard-health, "Serve per-API health for one application's list")
 - GIVEN a listing
 - WHEN its primary action renders
 - THEN it SHALL be a link named **New subscription** to the subscription form
+- AND when access is already held the header SHALL clarify the product scope and live environments for the form
 - AND when the resource is in no product it SHALL be a disabled button with the reason written
   beside it
 
@@ -421,6 +443,8 @@ whole list (dashboard-health, "Serve per-API health for one application's list")
 
 ### Requirement: Reassign an API's owning application
 
+The platform SHALL reassign an API's owning application.
+
 #### Scenario: An owner is changed
 
 - GIVEN an administrator, or a member of the current owning application
@@ -428,10 +452,14 @@ whole list (dashboard-health, "Serve per-API health for one application's list")
 - THEN the change SHALL apply to the resource across every environment, because ownership is not a
   per-environment fact
 - AND it SHALL be audited with both applications named
+- AND pending promotion schedules and migration notices involving the transferred API SHALL be retired before the new owner takes control
+- AND a transfer SHALL wait for unapplied publish, configure and promote operations on every version to settle or be withdrawn, so the former publisher cannot apply a change afterwards
 - AND everything the resource owns — its products' membership, its certificates' usability — SHALL
   be re-evaluated against the new owner
 
 ### Requirement: Delete only what the caller owns, and say what is attached
+
+The platform SHALL delete only what the caller owns, and say what is attached.
 
 #### Scenario: A deletion is attempted
 
@@ -447,6 +475,8 @@ whole list (dashboard-health, "Serve per-API health for one application's list")
 
 ### Requirement: Keep the workspace and the catalogue in one vocabulary
 
+The platform SHALL keep the workspace and the catalogue in one vocabulary.
+
 #### Scenario: The same API appears in both lists
 
 - GIVEN an API in the owner's list and in the catalogue
@@ -454,3 +484,15 @@ whole list (dashboard-health, "Serve per-API health for one application's list")
 - THEN the kind badge, lifecycle chip, version and environment chips SHALL be identical, drawn from
   the same status vocabulary
 - AND the two screens SHALL differ only in what they let the reader do
+
+### Requirement: Rank the eligible catalog before paging
+
+The reader SHALL apply visibility and filters before the ranking limit and use stable identity ties.
+
+#### Scenario: Rank the eligible catalog before paging
+
+- WHEN a reader browses a catalog with 15,000 eligible versions
+- THEN every eligible version SHALL be reachable through deterministic pages and active subscribers SHALL be counted once per application even across overlapping products
+- AND a listing's sibling versions and the facet totals SHALL obey the same ownership, publication and unlisted visibility rules
+- AND reindexing one resource SHALL replace its search entry and removing that resource SHALL also remove its search entry
+- AND resource creation and metadata edits SHALL commit with their audit and search changes or leave the previous listing and ETag intact

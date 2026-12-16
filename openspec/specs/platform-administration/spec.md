@@ -10,6 +10,8 @@ Administration group.
 
 ### Requirement: Describe the records that are present
 
+The platform SHALL describe the records that are present.
+
 #### Scenario: The reader checks what the record represents
 
 - GIVEN an application, gateway detail or integration list
@@ -20,6 +22,8 @@ Administration group.
 - AND Log search SHALL explain why its direct reads have no entry in Recent exchanges.
 
 ### Requirement: Keep administration actions consistent with their prerequisites
+
+The platform SHALL keep administration actions consistent with their prerequisites.
 
 #### Scenario: A member sees an empty application directory
 
@@ -51,8 +55,11 @@ Administration group.
 - GIVEN an unsuccessful read
 - WHEN the page renders
 - THEN it SHALL show the failure without claiming the directory or audit is empty
+- AND People and Applications SHALL withhold result counts while their reads are pending or failed
 
 ### Requirement: A member at an administration address is either shown the state or sent to their own
+
+The portal SHALL restrict non-administrators to permitted views.
 
 The Administration group is offered only to administrators. A member still reaches its addresses
 through an old link or a typed address, and what they meet depends on whether the state behind the
@@ -70,6 +77,14 @@ screen explains something about their own APIs.
 - AND whoever wrote a row — an exception, a deny rule, a global unit, a downgrade — SHALL be shown
   by display name, resolved by the control plane, with the principal id only as a tooltip: a
   member cannot read the directory, so an id on these screens is one they cannot look up
+
+#### Scenario: A name identifies an application outside the reader's memberships
+
+- GIVEN an application shown in the directory, Trust or a dependency or impact view
+- WHEN the reader is neither an administrator nor a member of it
+- THEN the name SHALL remain readable without offering a restricted roster link
+- AND a direct roster bookmark SHALL explain who can open it and offer the application directory without sending a forbidden roster request
+- AND the directory's Yours label SHALL mean actual membership even for administrators
 
 #### Scenario: A member deep-links into any other administration screen
 
@@ -90,6 +105,16 @@ screen explains something about their own APIs.
 - AND it SHALL show who changed what, when, and what happened as a result
 
 ### Requirement: Manage people in one directory, whichever provider authenticated them
+
+The platform SHALL manage people in one directory, whichever provider authenticated them.
+
+#### Scenario: Sign-in guidance matches the provider
+
+- GIVEN development sign-in without a password
+- WHEN a member reads session advice or an administrator reads a profile
+- THEN the portal SHALL NOT suggest changing a password or attribute the account to a directory
+- AND session advice SHALL refer to sessions because one browser can hold successive sessions
+- AND People SHALL describe local account creation only when enabled
 
 #### Scenario: The People screen renders
 
@@ -178,6 +203,8 @@ screen explains something about their own APIs.
 
 ### Requirement: Every owned thing belongs to exactly one application
 
+The platform SHALL assign each owned object to one application.
+
 #### Scenario: The Applications screen renders
 
 - GIVEN an administrator
@@ -216,6 +243,8 @@ screen explains something about their own APIs.
 
 ### Requirement: A gateway is a named deployment; its replicas are an operational fact
 
+The platform SHALL distinguish a named gateway from its running replicas.
+
 #### Scenario: The Gateways screen renders
 
 - GIVEN an administrator
@@ -236,6 +265,8 @@ screen explains something about their own APIs.
 
 ### Requirement: A gateway has a page of its own
 
+The portal SHALL provide a dedicated page for each gateway.
+
 The gateway's page is `/gateways/:environment/:gateway`. It is one screen with the gateway's addresses,
 replicas, settings and uptime, and the controls that belong to the gateway as a whole.
 
@@ -243,7 +274,8 @@ replicas, settings and uptime, and the controls that belong to the gateway as a 
 
 - GIVEN an administrator and a gateway in an environment
 - WHEN its page renders
-- THEN it SHALL show its internet and intranet addresses with copy buttons, its locality, and how
+- THEN the page title SHALL identify the gateway and environment together
+- AND it SHALL show its internet and intranet addresses with copy buttons, its locality, and how
   many APIs are published on it
 - AND it SHALL show whether its deployments are paused, with the pause or resume control
 - AND it SHALL list its replicas as Health Status does (config digest, last seen, requests, TLS key
@@ -315,6 +347,8 @@ replicas, settings and uptime, and the controls that belong to the gateway as a 
 
 ### Requirement: Mint an instance token once, show it once, and cap how many there are
 
+The platform SHALL mint an instance token once, show it once, and cap how many there are.
+
 #### Scenario: A replica's token is minted
 
 - GIVEN an administrator and a gateway
@@ -361,6 +395,8 @@ replicas, settings and uptime, and the controls that belong to the gateway as a 
 
 ### Requirement: Inspect what a gateway would be served
 
+The platform SHALL inspect what a gateway would be served.
+
 #### Scenario: An environment's configuration is read
 
 - GIVEN an administrator
@@ -371,6 +407,8 @@ replicas, settings and uptime, and the controls that belong to the gateway as a 
 
 ### Requirement: The estate's screens follow capability, not inventory
 
+The platform SHALL base estate navigation on available capabilities.
+
 #### Scenario: An estate has nothing configured yet
 
 - GIVEN a fresh deployment
@@ -380,6 +418,8 @@ replicas, settings and uptime, and the controls that belong to the gateway as a 
 - AND no administration screen SHALL disappear because it has nothing in it yet
 
 ### Requirement: Make audit events easy to scan
+
+The platform SHALL make audit events easy to scan.
 
 #### Scenario: The audit table renders
 
@@ -431,6 +471,8 @@ replicas, settings and uptime, and the controls that belong to the gateway as a 
 
 ### Requirement: Check directory and gateway drafts before submission
 
+The platform SHALL check directory and gateway drafts before submission.
+
 #### Scenario: A draft is edited
 
 - GIVEN an application, local account, gateway or replica creation form
@@ -439,3 +481,38 @@ replicas, settings and uptime, and the controls that belong to the gateway as a 
 - AND complete name lists SHALL be used for directory creation checks
 - AND local account passwords SHALL be masked and validated against the advertised minimum length and the 200-character maximum
 - AND optional email and gateway URL fields SHALL show syntax errors before saving
+
+### Requirement: Open readiness for one environment
+
+Gateways SHALL offer administrators an explicit readiness action per environment.
+
+#### Scenario: An administrator opens readiness
+
+- WHEN the action is selected
+- THEN the inspection and rollout actions SHALL use that environment independently of the application dashboard selection
+
+### Requirement: Commit fleet writes with their audit events
+
+The mutation SHALL roll back and no token SHALL be returned.
+
+#### Scenario: Commit fleet writes with their audit events
+
+- WHEN an audit insert fails during replica or gateway administration
+- THEN the mutation SHALL roll back and no token SHALL be returned
+
+#### Scenario: Check gateway capacity
+
+- WHEN an administrator reads the capacity endpoint for a target
+- THEN the response SHALL include the current encoded document size, part count, budget and names of unrevoked replicas without confirmed chunk support
+- AND the ordinary gateway list SHALL NOT force document rendering
+- AND the response SHALL include the configured quota entry limit and separately identify unrevoked replicas without confirmed compressed quota support
+
+### Requirement: Commit application directory edits atomically
+
+Application writes SHALL preserve the prior directory and metadata on failure.
+
+#### Scenario: A combined rename and remap conflicts
+
+- WHEN a new application name is available but the requested source group is already taken
+- THEN both original fields SHALL remain unchanged
+- AND application creation, modification or deletion SHALL roll back associated metadata, membership and application writes on audit failure

@@ -348,6 +348,24 @@ export class KafkaRestBroker {
   }
 
   /** Only a missing topic proves absence. A proxy or cluster lookup failure is retryable. */
+  /** Report only literal topic ALLOW bindings. Broader grants are outside this comparison. */
+  async observeTopic(name: string) {
+    const base = await this.base();
+    const meta = await this.call("GET", `${base}/topics/${encodeURIComponent(name)}`) as { partitions_count?: number };
+    if (!Number.isInteger(meta?.partitions_count)) throw new Error("Missing partition count");
+    const filters = new URLSearchParams({ resource_type: "TOPIC", resource_name: name,
+      pattern_type: "LITERAL", host: "*", operation: "ANY", permission: "ALLOW" });
+    const acl = await this.call("GET", `${base}/acls?${filters}`).catch(() => null) as {
+      data?: Array<{ principal: string; resource_type: string; resource_name: string; operation: string;
+        permission: string; pattern_type: string; host: string }>; metadata?: { next?: string };
+    } | null;
+    const grants = !Array.isArray(acl?.data) || acl.metadata?.next ? null : acl.data
+      .filter(a => a.resource_type === "TOPIC" && a.resource_name === name && a.permission === "ALLOW"
+        && a.pattern_type === "LITERAL" && a.host === "*")
+      .map(a => JSON.stringify([a.principal, a.operation]));
+    return { partitions: meta.partitions_count!, grants };
+  }
+
   async topicExists(name: string): Promise<boolean> {
     try {
       await this.call("GET", `${await this.base()}/topics/${encodeURIComponent(name)}`);
@@ -572,6 +590,14 @@ export class SchemaRegistry {
 
   private call(method: string, path: string, body?: unknown) {
     return restCall("the schema registry", this.url, this.tls, method, path, body, REGISTRY_JSON, REGISTRY_JSON);
+  }
+
+  async latest(subject: string) {
+    const result = await this.call("GET", `/subjects/${encodeURIComponent(subject)}/versions/latest`) as {
+      schema?: string; schemaType?: string;
+    };
+    if (typeof result?.schema !== "string") throw new Error("Missing registry schema");
+    return { schema: result.schema, schemaType: result.schemaType ?? "AVRO" };
   }
 
   /** The level first, then the version; answers the version the subject's latest now is. */

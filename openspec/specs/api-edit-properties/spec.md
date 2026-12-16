@@ -10,6 +10,8 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
 
 ### Requirement: Keep the selected pool rule consistent
 
+The platform SHALL keep the selected pool rule consistent.
+
 #### Scenario: Fewer than two addresses remain
 
 - GIVEN an editable backend pool
@@ -19,6 +21,8 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
 - AND When there are no gateways, administrators SHALL have a link to Gateways and members to Health Status.
 
 ### Requirement: Open one workspace with eight panels, in reading order
+
+The platform SHALL open one workspace with eight panels, in reading order.
 
 #### Scenario: The workspace is opened
 
@@ -38,8 +42,8 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
 - THEN the page heading SHALL be the resource's name and version, so two workspaces open side by
   side can be told apart
 - AND the head SHALL carry the kind, the version, the domain, the products and, when it is not
-  active, the lifecycle chip; the owning application SHALL be named only when it is not one of the
-  reader's own, because the picker already says it otherwise
+  active, the lifecycle chip; the workspace SHALL identify the owning application when it differs from the picker,
+  including for a member of both applications. A read-only notice naming it suffices
 - AND the head SHALL NOT carry an *Answers at* address box: the Route tab lists every final address
   per gateway, and the box repeated its first line on every tab (ui-review D3)
 - AND the head SHALL NOT be a card, and no panel of any tab SHALL be drawn inside another panel:
@@ -106,6 +110,8 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
 
 ### Requirement: Load the workspace from one endpoint
 
+The platform SHALL load the workspace from one endpoint.
+
 #### Scenario: The workspace payload is fetched
 
 - GIVEN a resource id and an environment
@@ -115,6 +121,8 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
   route, its binding, its policy, its release state and the caller's capabilities
 
 ### Requirement: Gate every write to the owning application, visibly
+
+The platform SHALL gate every write to the owning application, visibly.
 
 #### Scenario: A reader who cannot edit opens the workspace
 
@@ -135,7 +143,9 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
 
 - GIVEN a caller who is not a member of the owning application and not an administrator
 - WHEN they read the API outside the workspace
-- THEN `GET /api/resources/:id` SHALL list which environments have a binding and mark each
+- THEN the promotion preview SHALL redact both the current and proposed backend addresses
+- AND the environment comparison SHALL omit backend addresses and policy values
+- AND `GET /api/resources/:id` SHALL list which environments have a binding and mark each
   `redacted: true`, with no pool
 - AND `GET /api/resources/:id/binding` and `GET /api/resources/:id/policy` SHALL be refused as
   owner reads
@@ -149,6 +159,8 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
   call the API and what they are agreeing to
 
 ### Requirement: Edit the definition in place, with local validation
+
+The platform SHALL edit the definition in place, with local validation.
 
 #### Scenario: The definition panel renders
 
@@ -201,6 +213,8 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
 
 ### Requirement: Show the operations the definition declares
 
+The platform SHALL show the operations the definition declares.
+
 #### Scenario: Operations are listed
 
 - GIVEN a normalized model
@@ -221,6 +235,8 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
 
 ### Requirement: Edit the description as Markdown, with a preview
 
+The platform SHALL edit the description as Markdown, with a preview.
+
 #### Scenario: The properties panel renders the description
 
 - GIVEN the properties panel
@@ -231,6 +247,8 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
   textarea as a second activation
 
 ### Requirement: Carry exactly one documentation link
+
+The platform SHALL carry exactly one documentation link.
 
 #### Scenario: A documentation link is set
 
@@ -260,6 +278,8 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
 
 ### Requirement: Edit the backend as a pool
 
+The platform SHALL edit the backend as a pool.
+
 #### Scenario: The backend panel renders
 
 - GIVEN a resource with one backend
@@ -278,6 +298,8 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
   and another here
 
 ### Requirement: Lay the properties tab out as three panels, none inside another
+
+The platform SHALL lay the properties tab out as three panels, none inside another.
 
 #### Scenario: The properties panel renders
 
@@ -316,6 +338,8 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
 
 ### Requirement: Change the taxonomy without breaking the address
 
+The platform SHALL change the taxonomy without breaking the address.
+
 #### Scenario: The domain is changed
 
 - GIVEN a resource with a base path under its current domain's prefix
@@ -346,6 +370,8 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
 
 ### Requirement: Save properties as a durable configure operation
 
+The platform SHALL save properties as a durable configure operation.
+
 #### Scenario: Properties are saved
 
 - GIVEN edited properties
@@ -367,6 +393,8 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
   log search is a table about something else on every screen but the one named after it
 
 ### Requirement: Say what Save would write, and what stops it
+
+The platform SHALL say what Save would write, and what stops it.
 
 #### Scenario: Edits are held on more than one tab
 
@@ -405,6 +433,8 @@ an edit becomes a revision. See *Published Path Derivation* and *The Authorizati
 - THEN it SHALL be accepted idempotently rather than producing a second identical revision
 
 ### Requirement: Show the history of a resource, and roll back from it
+
+The platform SHALL show the history of a resource, and roll back from it.
 
 #### Scenario: The history panel renders
 

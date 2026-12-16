@@ -1,4 +1,5 @@
-import { useState, type ReactNode } from "react";
+import { readLocal, savePreference } from "../lib/storage";
+import { useRef, useState, type ReactNode } from "react";
 import type { Session } from "../App";
 import { api, type AttentionRow, type Dashboard } from "../api";
 import {
@@ -15,6 +16,7 @@ import {
   useAsync,
 } from "../components";
 import * as I from "./icons";
+import { IntegrationMap } from "./integrations";
 import { formatDuration } from "../lib/datetime";
 import { addressOf, resourceAddress, ROUTES } from "../lib/routes";
 
@@ -72,7 +74,7 @@ export function Dashboard({
   tick,
 }: {
   session: Session;
-  operations: any[];
+  operations: any[] | null;
   /** True until the shell's first read of the operations has answered: "0 in progress" before
    *  then would be a claim nobody has checked. */
   operationsLoading: boolean;
@@ -98,7 +100,8 @@ export function Dashboard({
   const sinceMin = chosen ?? d?.sinceMin ?? null;
   const traffic = d?.owner.traffic;
   const previous = traffic?.previous ?? null;
-  const inFlight = operations.filter((row) => !["complete", "superseded"].includes(row.state));
+  const inFlight = operations?.filter((row) => !["complete", "superseded"].includes(row.state)) ?? [];
+  const attentionHeading = useRef<HTMLHeadingElement>(null);
   const env = envLabel(s.environment);
 
   // Every attention row the caller has, in one list. Splitting them by hat made a publisher who is
@@ -204,12 +207,13 @@ export function Dashboard({
         />
         <Kpi
           label="Changes in progress"
-          value={operationsLoading ? null : String(inFlight.length)}
+          value={operationsLoading ? null : operations ? String(inFlight.length) : "—"}
           tone={inFlight.length > 0 ? "warn" : undefined}
           onOpen={() => go(`/${s.application}/activity`)}
           hint={
             operationsLoading
               ? undefined
+              : !operations ? "Activity unavailable"
               : inFlight.length > 0
                 ? "still settling across the gateways"
                 : "everything has converged"
@@ -219,9 +223,23 @@ export function Dashboard({
           label="Needs attention"
           value={shown(d ? String(attention.length + truncated) : null)}
           tone={attention.some((row) => row.severity === "blocker") ? "err" : attention.length ? "warn" : undefined}
-          hint={!d ? undefined : attention.length === 0 ? "nothing is waiting on you" : "listed below"}
+          hint={!d ? undefined : attention.length === 0 ? "nothing is waiting on you" : "Review items"}
+          onOpen={attention.length ? () => {
+            attentionHeading.current?.focus({ preventScroll: true });
+            attentionHeading.current?.scrollIntoView({ block: "start" });
+          } : undefined}
         />
       </div>
+
+      {attention.length > 0 && (
+        <Panel title="Needs attention" className="dashboard-attention" headingRef={attentionHeading}>
+          <AttentionList
+            rows={attention}
+            truncated={truncated}
+            more="Fixing the ones above usually clears them."
+          />
+        </Panel>
+      )}
 
       <QuickActions applicationId={s.application} />
 
@@ -283,21 +301,13 @@ export function Dashboard({
         )}
       </Panel>
 
-      {attention.length > 0 && (
-        <Panel title="Needs attention">
-          <AttentionList
-            rows={attention}
-            truncated={truncated}
-            more="Fixing the ones above usually clears them."
-          />
-        </Panel>
-      )}
+      <IntegrationMap session={s} />
 
       <Panel
         title="Recent activity"
         actions={
           // The panel shows eight; the rest were reachable only from the sidebar.
-          operations.length > 8 ? (
+          operations && operations.length > 8 ? (
             <Link className="btn sm" to={`/${s.application}/activity`}>All changes</Link>
           ) : undefined
         }
@@ -306,6 +316,8 @@ export function Dashboard({
             screen beside the quick action and the head's (ui-review D6). */}
         {operationsLoading ? (
           <Skeleton rows={3} />
+        ) : !operations ? (
+          <p className="muted">Activity unavailable.</p>
         ) : operations.length === 0 ? (
           <p className="muted">No changes yet. Publishing, configuring or promoting records one here.</p>
         ) : (
@@ -349,7 +361,7 @@ function QuickActions({ applicationId }: { applicationId: string }) {
     {
       label: "APIs",
       actions: [
-        { icon: I.Upload, title: "Publish API", sub: "OpenAPI, SOAP, MCP or A2A", to: href("publish") },
+        { icon: I.Upload, title: "Publish API", sub: "REST (OpenAPI) or SOAP (WSDL)", to: href("publish") },
         // A subscription is to a product, chosen in the Catalog (api-subscription-management). The
         // predecessor said "Subscribe to API"; renamed by the owner's decision (ui-review D11).
         { icon: I.Key, title: "Subscribe to a product", sub: "Find one in the Catalog and request access", to: href("catalog") },
@@ -398,13 +410,13 @@ function QuickActions({ applicationId }: { applicationId: string }) {
  */
 function useWindowChoice(): [number | null, (next: number) => void] {
   const [sinceMin, setSinceMin] = useState<number | null>(() => {
-    const stored = Number(localStorage.getItem("portal-dashboard-since-min"));
+    const stored = Number(readLocal("portal-dashboard-since-min"));
     return WINDOWS.some((entry) => entry.sinceMin === stored) ? stored : null;
   });
   return [
     sinceMin,
     (next) => {
-      localStorage.setItem("portal-dashboard-since-min", String(next));
+      savePreference("portal-dashboard-since-min", String(next));
       setSinceMin(next);
     },
   ];

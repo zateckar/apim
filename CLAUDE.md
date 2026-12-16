@@ -6,7 +6,7 @@ and a fleet of data-plane gateways polls it, applies one complete configuration 
 never decides anything.
 
 TypeScript on [Bun](https://bun.sh) for the control plane, with no runtime dependencies there, and
-one embedded SQLite file. The gateway is Rust (Tokio, hyper, rustls) in `data-plane-rust/`, the only
+one authoritative SQLite file and a separate telemetry database. The gateway is Rust (Tokio, hyper, rustls) in `data-plane-rust/`, the only
 gateway this repository ships. React + Vite for the portal.
 
 ## `openspec/` is the behavioural source of truth
@@ -143,7 +143,7 @@ the test owns. Point it elsewhere with `E2E_BASE_URL`, `E2E_USER` and `E2E_PASSW
   in the same change and running `cd formal && lake
   build`. A proof that no longer goes through is a finding: fix the code, or say in the model why
   the property changed. A new state machine whose mistakes would not show up in a single request
-  gets a model of its own. `lake build` is deliberately not in CI; running it is part of the change.
+  gets a model of its own. Run `lake build` locally for these changes. CI checks the proofs again.
 - **One authorization rule.** You may change what your applications own, you may read everything,
   an administrator may change anything. Enforce it on the server on every request; the application
   picker in the browser is context, not proof.

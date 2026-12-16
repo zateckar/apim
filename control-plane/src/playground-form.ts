@@ -1,3 +1,4 @@
+import { readSource, type StoredText } from "./revision-source.ts";
 import type { ConfigOperation, ConfigRoute } from "../../shared/config-doc.ts";
 import type { FormOperation, FormParameter, FormSubscription } from "../../shared/playground.ts";
 import type { ApiModel, ApiOperation, ApiParameter } from "../../shared/types.ts";
@@ -124,11 +125,11 @@ export function buildPlaygroundForm(app: App, user: User, resourceId: string, en
 
 function modelFor(app: App, revisionId: string): ApiModel | null {
   const row = app.db
-    .query<{ model: string }, [string]>("SELECT model FROM revision WHERE id = ?")
+    .query<{ model: StoredText }, [string]>("SELECT model FROM revision WHERE id = ?")
     .get(revisionId);
   if (!row?.model) return null;
   try {
-    return JSON.parse(row.model) as ApiModel;
+    return JSON.parse(readSource(row.model)) as ApiModel;
   } catch {
     // A pruned or malformed model costs the prefill, not the form: the operation list comes from
     // the index, which is what the gateway is actually serving.

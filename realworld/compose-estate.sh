@@ -150,13 +150,18 @@ gateways() {
       - $lab/ca-bundle.crt:/etc/ssl/certs/ca-certificates.crt:ro
     logging: { driver: json-file, options: { max-size: 10m, max-file: \"2\" } }"$'\n'
     local path=$name; [[ $name == dev-* ]] || path=${name%%-*}
-    locations+="    location /$path/ { set \$to http://$name:8081; rewrite ^/$path(/.*)\$ \$1 break; proxy_pass \$to; }"$'\n'
+    locations+="    location /$path/ { js_header_filter server_header.name; set \$to http://$name:8081; rewrite ^/$path(/.*)\$ \$1 break; proxy_pass \$to; }"$'\n'
   done
   cat >"$lab/edge.conf" <<EOF
+load_module modules/ngx_http_js_module.so;
 worker_processes 2;
 events { worker_connections 4096; }
 http {
   access_log off;
+  # "Server: APIM", as config/ingress/nginx.conf.template has it.
+  server_tokens off;
+  js_path /etc/nginx/njs/;
+  js_import server_header from server-header.js;
   resolver \${NGINX_LOCAL_RESOLVERS} valid=5s ipv6=off;
   map \$http_upgrade \$connection_upgrade { default upgrade; '' ''; }
   server {
@@ -173,8 +178,10 @@ http {
     proxy_request_buffering off;
     proxy_next_upstream off;
     proxy_read_timeout 300s;
-$locations    location /origins/a/ { set \$to http://rw-origin-a:19083; rewrite ^/origins/a(/.*)\$ \$1 break; proxy_pass \$to; }
-    location /origins/b/ { set \$to http://rw-origin-b:19083; rewrite ^/origins/b(/.*)\$ \$1 break; proxy_pass \$to; }
+    error_page 400 404 405 413 414 494 497 500 501 502 503 504 505 /.ingress-refusal;
+    location = /.ingress-refusal { internal; client_max_body_size 0; js_header_filter server_header.name; default_type application/problem+json; return 400 '{"type":"about:blank","title":"Request Refused","status":\$status}'; }
+$locations    location /origins/a/ { js_header_filter server_header.name; set \$to http://rw-origin-a:19083; rewrite ^/origins/a(/.*)\$ \$1 break; proxy_pass \$to; }
+    location /origins/b/ { js_header_filter server_header.name; set \$to http://rw-origin-b:19083; rewrite ^/origins/b(/.*)\$ \$1 break; proxy_pass \$to; }
   }
 }
 EOF
@@ -186,7 +193,7 @@ $services  edge:
     restart: unless-stopped
     ports: ["${INGRESS_BIND_ADDRESS:-0.0.0.0}:$RW_PORT:443"]
     environment: { NGINX_ENTRYPOINT_LOCAL_RESOLVERS: "1", NGINX_ENVSUBST_OUTPUT_DIR: /etc/nginx, NGINX_ENVSUBST_FILTER: "^NGINX_LOCAL_RESOLVERS\$\$" }
-    volumes: ["$lab/edge.conf:/etc/nginx/templates/nginx.conf.template:ro", "$lab/tls:/tls:ro"]
+    volumes: ["$lab/edge.conf:/etc/nginx/templates/nginx.conf.template:ro", "$PWD/config/ingress/server-header.js:/etc/nginx/njs/server-header.js:ro", "$lab/tls:/tls:ro"]
     networks: [apim]
 $(origins)
 networks: { apim: {} }

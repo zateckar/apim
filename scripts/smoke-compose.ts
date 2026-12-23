@@ -56,6 +56,12 @@ console.log("ok  the bootstrap administrator signs in and replaces the first pas
 const refused = async (path: string) => (await call(path)).status;
 check("readiness and gauges are not public", (await refused("/readyz")) === 404 && (await refused("/healthz")) === 404);
 
+const anonymous = async (response: Response) =>
+  response.headers.get("server") === "APIM" && !(await response.text()).includes("nginx");
+check("the ingress does not name NGINX, in an answer or in a refusal of its own",
+  (await anonymous(await fetch(reach(PORTAL) + "/", { headers: { host: new URL(PORTAL).host } }))) &&
+  (await anonymous(await call("/readyz"))));
+
 await api("POST", "/api/applications", { id: "smoke", name: "Smoke" });
 const { id } = await api("POST", "/api/resources", {
   kind: "rest", name: "smoke", applicationId: "smoke", apiVersion: "v1", domain: "IT", subdomain: "Solution",

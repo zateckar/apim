@@ -199,6 +199,11 @@ failures (no gateway to reach, a body over `client_max_body_size`) in JSON with 
 may be sent again. Copy its `error_page` lines, the three locations they name and the two `map`s of
 `$unreached` and `$come_back`: NGINX's default is an HTML page.
 
+NGINX names itself in the `Server` header and on its error pages, and `server_tokens off` hides only the version.
+The template answers `Server: APIM` instead, with the `njs` module of the official image and
+[`config/ingress/server-header.js`](../config/ingress/server-header.js) mounted in `/etc/nginx/njs`. Copy its
+`load_module` and `js_` lines and `/.ingress-refusal` too. Every `location` that answers needs its own `js_header_filter`.
+
 #### Client certificates from several authorities
 
 With the `http` layout, NGINX verifies client certificates against any number of private authorities and

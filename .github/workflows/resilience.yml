@@ -42,6 +42,7 @@ jobs:
       - name: Qualify both contract sizes, cache recovery and edge drain
         run: |
           bash scripts/test-edge.sh
+          bash scripts/test-ingress-name.sh
           bash scripts/test-client-crl.sh
           for operations in 10 60; do
             docker run --rm -v "$PWD":/repo:ro -w /repo apim-lifecycle bun scripts/qualify-scale.ts 5000 "$operations"

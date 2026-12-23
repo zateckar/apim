@@ -8,6 +8,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
   -out "$pki/gateway.pem" -keyout "$pki/gateway.key" 2>/dev/null
 docker run --rm --network none -v "$pki":/pki:ro \
   -v "$PWD/realworld/edge-nginx.conf":/etc/nginx/edge-template.conf:ro \
+  -v "$PWD/config/ingress/server-header.js":/etc/nginx/njs/server-header.js:ro \
   -v "$PWD/realworld/edge-readiness.sh":/edge.sh:ro \
   --entrypoint sh nginx:1.30.9-alpine -ec '
 mkdir /drain
@@ -56,6 +57,11 @@ check ""
 [ "$(status ping)" = 200 ]
 [ "$(status readyz)" = 404 ]
 [ "$(status healthz)" = 404 ]
+for path in ping readyz; do
+  answer=$(curl -ski --max-time 3 "https://127.0.0.1/dev/$path")
+  echo "$answer" | grep -qi "^server: APIM"
+  if echo "$answer" | grep -qi nginx; then exit 1; fi
+done
 curl -kfSsN --max-time 45 -o /tmp/received https://127.0.0.1/dev/slow &
 transfer=$!
 for i in $(seq 1 5); do

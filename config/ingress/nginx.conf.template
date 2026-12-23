@@ -2,6 +2,7 @@
 # The NGINX image fills in the INGRESS_ variables at start. The proxy settings and their reasons are in
 # data-plane/README.md, "NGINX `http`"; a limit changed here is declared to the portal as well
 # (README.md, "The two mounted files").
+load_module modules/ngx_http_js_module.so;
 worker_processes auto;
 worker_rlimit_nofile 32768;
 # A WebSocket open across a reload is cut after this long rather than holding old workers for ever.
@@ -13,7 +14,11 @@ events { worker_connections 16384; }
 http {
   # The gateway writes the one access line for each request.
   access_log off;
+  # Callers see "Server: APIM" and never NGINX's name or version. js_header_filter works in a location only, so
+  # every location that answers has it, and NGINX's own error pages, which name it too, are replaced.
   server_tokens off;
+  js_path /etc/nginx/njs/;
+  js_import server_header from server-header.js;
   # Finite, so connections are recycled; clients must reconnect after GOAWAY.
   keepalive_requests 10000;
   keepalive_min_timeout 1s;
@@ -76,33 +81,64 @@ http {
   server {
     listen 443 ssl default_server reuseport;
     ssl_reject_handshake on;
+    # Plain HTTP sent to this port is answered here, and a Host other than the two after a good handshake.
+    error_page 400 404 405 413 414 421 494 495 496 497 500 501 503 505 /.ingress-refusal;
+    location / { return 404; }
+    location = /.ingress-refusal {
+      internal;
+      client_max_body_size 0;   # over HTTP/2 the limit is applied again here, and NGINX's own page is sent
+      js_header_filter server_header.name;
+      default_type application/problem+json;
+      return 400 '{"type":"about:blank","title":"Request Refused","status":$status,"detail":"the ingress could not serve this request","requestId":"$request_id"}';
+    }
   }
   server {
     listen 443 ssl;
     server_name ${INGRESS_PORTAL_HOST};
-    location / { proxy_pass http://portal; }
+    location / { js_header_filter server_header.name; proxy_pass http://portal; }
+    error_page 400 404 405 413 414 421 494 495 496 497 500 501 502 503 504 505 /.ingress-refusal;
+    location = /.ingress-refusal {
+      internal;
+      client_max_body_size 0;   # over HTTP/2 the limit is applied again here, and NGINX's own page is sent
+      js_header_filter server_header.name;
+      default_type application/problem+json;
+      return 400 '{"type":"about:blank","title":"Request Refused","status":$status,"detail":"the ingress could not serve this request","requestId":"$request_id"}';
+    }
   }
   server {
     listen 443 ssl;
     server_name ${INGRESS_GATEWAY_HOST};
     # Readiness and process gauges are for the private network.
     location ~ ^/(healthz|readyz)$ { return 404; }
-    location / { proxy_pass http://gateway; }
+    location / { js_header_filter server_header.name; proxy_pass http://gateway; }
 
     # NGINX's own refusals, in the form of the gateway's: a client that reads JSON cannot read an HTML page. What
     # the gateway answers passes as it is (proxy_intercept_errors is off).
+    # A request NGINX could not parse, or whose target is too long, has no URI, and a named location answers that with a 500: hence the two paths.
+    error_page 400 404 405 421 494 495 496 497 501 503 505 /.ingress-refusal;
+    location = /.ingress-refusal {
+      internal;
+      client_max_body_size 0;   # over HTTP/2 the limit is applied again here, and NGINX's own page is sent
+      js_header_filter server_header.name;
+      default_type application/problem+json;
+      return 400 '{"type":"about:blank","title":"Request Refused","status":$status,"detail":"the ingress could not serve this request","requestId":"$request_id"}';
+    }
     error_page 413 @too_large;
-    error_page 414 @long_uri;
+    error_page 414 /.long-uri;
     error_page 500 502 504 = @no_answer;
     location @too_large {
+      js_header_filter server_header.name;
       default_type application/problem+json;
       return 413 '{"type":"about:blank","title":"Payload Too Large","status":413,"detail":"the request body is larger than this ingress accepts","requestId":"$request_id"}';
     }
-    location @long_uri {
+    location = /.long-uri {
+      internal;
+      js_header_filter server_header.name;
       default_type application/problem+json;
       return 414 '{"type":"about:blank","title":"URI Too Long","status":414,"detail":"the request target is longer than this ingress accepts","requestId":"$request_id"}';
     }
     location @no_answer {
+      js_header_filter server_header.name;
       default_type application/problem+json;
       add_header Retry-After $come_back always;
       if ($unreached) {

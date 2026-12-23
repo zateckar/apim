@@ -216,6 +216,7 @@ gateways() {
 front() {
   mkdir -p "$RW/state/drain"
   run rw-edge-nginx -v "$RW/config/edge-nginx.conf:/etc/nginx/edge-template.conf:ro" \
+    -v "$RW/repo/config/ingress/server-header.js:/etc/nginx/njs/server-header.js:ro" \
     -v "$RW/repo/realworld/edge-readiness.sh:/edge-readiness.sh:ro" \
     -v "$RW/state/drain:/drain:ro" -v "$RW/pki:/pki:ro" "$NGINX_IMAGE" sh /edge-readiness.sh
   wait_ok https://127.0.0.1/readyz "the portal through NGINX"

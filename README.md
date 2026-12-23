@@ -1237,6 +1237,13 @@ samples, a minted gateway, and one API published and called through the TLS ingr
 Compose and removes what it started.
 
 ```bash
+bash scripts/test-ingress-name.sh
+```
+
+That the ingress answers `Server: APIM` and never names NGINX, in every kind of answer and refusal it gives. Half a
+minute, in one container without a network.
+
+```bash
 cd formal && lake build
 ```
 

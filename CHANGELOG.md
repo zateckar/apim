@@ -20,6 +20,19 @@ Conventions, enforced by [`test/changelog.test.ts`](test/changelog.test.ts):
   bullet arrives as its brackets. This preamble is not an entry, so it may use whatever it likes.
 - Newest version first.
 
+## 1.5.6 - 24.12.2026
+
+The ingress no longer says what it runs on. Take the new `docker-compose.ingress.yml` and the whole of `config/ingress`,
+and recreate the ingress container.
+
+### Changed
+
+- The ingress answers `Server: APIM` and no longer names NGINX, in the header or on an error page.
+
+### Fixed
+
+- The ingress answers an over-long address with 414. It answered 500.
+
 ## 1.5.5 - 23.12.2026
 
 Defaults for large bodies and slow backends. A gateway container needs 2.5 GiB of memory. In one of 1.5 GiB set **Body

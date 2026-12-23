@@ -25,6 +25,7 @@ services:
       NGINX_ENVSUBST_FILTER: ^(INGRESS_|NGINX_LOCAL_RESOLVERS$$)
     volumes:
       - ./config/ingress/nginx.conf.template:/etc/nginx/templates/nginx.conf.template:ro
+      - ./config/ingress/server-header.js:/etc/nginx/njs/server-header.js:ro
       # tls.crt (the chain, leaf first) and tls.key, for both names. `docker compose exec ingress nginx -s
       # reload` picks up a renewed pair.
       - ${INGRESS_TLS_DIR:-./.secrets/ingress}:/etc/nginx/tls:ro

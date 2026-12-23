@@ -303,6 +303,12 @@ The gateway SHALL bound blocking request and response buffers and validate suppo
 - **AND** `Retry-After: 1` SHALL be sent with every 503 of this kind, and with the 502 only when the method is GET, HEAD or OPTIONS
 - **AND** a body or request target larger than the ingress accepts SHALL be refused with 413 or 414 in the same format
 
+#### Scenario: The ingress does not say what it runs on
+
+- **WHEN** the shipped NGINX ingress sends any HTTP answer, whether the portal's, the gateway's or a refusal of its own, a request it could not parse included
+- **THEN** the `Server` header SHALL be `APIM`, once
+- **AND** no header or body that NGINX writes SHALL contain NGINX's name or version
+
 #### Scenario: A large or unknown-length body is buffered for blocking validation
 
 - **GIVEN** a blocking request or identity-coded response body of unknown length, or of a declared length of at least 4 MiB

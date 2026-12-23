@@ -8,6 +8,8 @@ import {
   type RevisionRow,
 } from "../api";
 import {
+  ReadNotice,
+  Unread,
   Action,
   Panel,
   EmptyState,
@@ -19,7 +21,9 @@ import {
   useAction,
   useAsync,
   useLeaveGuard,
+  IconButton,
 } from "../components";
+import { Download, X } from "../portal/icons";
 import type { Permission } from "../lib/capabilities";
 import { blockedBecause, first } from "../lib/capabilities";
 import { diffChangeChip, releasedInChip } from "../lib/status";
@@ -79,16 +83,20 @@ export function RevisionsPanel({
   /** Where "there is no definition yet" sends the reader: the tab that imports one. */
   onOpenDefinition?: () => void;
 }) {
-  const list = useAsync(() => api.get<RevisionList>(`/api/resources/${resourceId}/revisions`), [resourceId]);
+  const list = useAsync(() => api.get<RevisionList>(`/api/resources/${resourceId}/revisions`), [resourceId], resourceId);
   const [older, setOlder] = useState<RevisionList | null>(null);
   const more = useAction();
   const [compare, setCompare] = useState<{ from: string; to: string } | null>(null);
   const [rollback, setRollback] = useState<RevisionRow | null>(null);
 
-  if (list.error) return <Notice kind="error">{list.error}</Notice>;
-  if (!list.data) return <Skeleton rows={5} />;
+  if (!list.data) return <Unread read={list} rows={5} />;
   const items = [...list.data.items, ...(older?.items ?? [])];
   const cursor = older ? older.nextCursor : list.data.nextCursor;
+  // The older pages go too: kept, their rows still said where a revision was before the change.
+  function readAgain() {
+    setOlder(null);
+    list.reload();
+  }
   function loadOlder() {
     if (!cursor || more.busy) return;
     void more.run(async () => {
@@ -121,6 +129,7 @@ export function RevisionsPanel({
 
   return (
     <>
+      <ReadNotice read={list} />
       <Panel
         title="Revisions"
         className="revision-history"
@@ -199,12 +208,14 @@ export function RevisionsPanel({
                       />
                     )}
                     <a
-                      className="btn ghost sm"
+                      className="icon-btn action-icon"
+                      aria-label={`Download revision ${revision.rev}`}
+                      title={`Download revision ${revision.rev}`}
                       href={`/api/revisions/${revision.id}/spec?format=original`}
                       target="_blank"
                       rel="noreferrer"
                     >
-                      Download
+                      <span aria-hidden="true"><Download size={18} /></span>
                     </a>
                   </span>
                 </td>
@@ -235,12 +246,12 @@ export function RevisionsPanel({
           key={`${rollback.id}:${environment}`}
           resourceId={resourceId}
           revision={rollback}
-          live={items.find((row) => row.releasedIn[environment] === "live") ?? null}
+          live={list.data.live[environment] ?? null}
           environment={environment}
           onClose={() => setRollback(null)}
           onDone={() => {
             setRollback(null);
-            list.reload();
+            readAgain();
             onReleased?.();
           }}
         />
@@ -250,7 +261,7 @@ export function RevisionsPanel({
         revisions={items}
         canEdit={canEdit}
         onCorrected={() => {
-          list.reload();
+          readAgain();
           setCompare(null);
         }}
       />
@@ -342,7 +353,8 @@ function RollBackCard({
 }: {
   resourceId: string;
   revision: RevisionRow;
-  live: RevisionRow | null;
+  /** The number of the revision live here now, which may be older than every row loaded. */
+  live: number | null;
   environment: string;
   onClose: () => void;
   onDone: () => void;
@@ -373,7 +385,7 @@ function RollBackCard({
         <>
           <p className="muted small">
             {live
-              ? `Revision ${live.rev} is live in ${envLabel(environment)} and stays in the history as "was live".`
+              ? `Revision ${live} is live in ${envLabel(environment)} and stays in the history as "was live".`
               : `Nothing is currently live in ${envLabel(environment)}.`}
           </p>
           <Notice kind="error">{dryRun.error ?? confirm.error}</Notice>
@@ -530,11 +542,7 @@ function DiffCard({
     <Panel
       title={`What changed in revision ${toRev?.rev ?? "?"}`}
       hint="Compared as a contract, so a reformatted or converted document shows as no change."
-      actions={
-        <button className="btn sm" onClick={onClose}>
-          Close
-        </button>
-      }
+      actions={<IconButton icon={X} label="Close comparison" onClick={onClose} />}
     >
       <div className="row wrap revision-diff-from">
         <div className="field">
@@ -551,7 +559,7 @@ function DiffCard({
         </div>
       </div>
 
-      <Notice kind="error">{diff.error}</Notice>
+      <ReadNotice read={diff} />
       {!diff.data && !diff.error && <Skeleton rows={4} />}
       {diff.data && <DiffBody diff={diff.data} />}
     </Panel>

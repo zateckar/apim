@@ -1,4 +1,4 @@
-import { emitIntegration, requestApproval } from "../integrations.ts";
+import { emitIntegration, requestApproval, withdrawApproval } from "../integrations.ts";
 import { writeAudit } from "../audit.ts";
 import { capabilitiesFor, can } from "../auth.ts";
 import { decrypt, encrypt, mintSubscriptionKey } from "../crypto.ts";
@@ -206,10 +206,41 @@ export function registerCatalogRoutes(router: Router): void {
 
   router.add("GET", "/api/products", READ, (ctx) => {
     const page = pageOf(ctx);
+    const params = ctx.url.searchParams;
+    const filters: string[] = [];
+    const args: string[] = [];
+    for (const [param, column] of [
+      ["id", "id"],
+      ["application", "application_id"],
+      ["lifecycle", "lifecycle"],
+    ] as const) {
+      const value = params.get(param);
+      if (value) {
+        filters.push(column + "=?");
+        args.push(value);
+      }
+    }
+    const search = params.get("q")?.trim();
+    if (search) {
+      filters.push("instr(lower(name), lower(?)) > 0");
+      args.push(search);
+    }
+    const where = filters.length ? "WHERE " + filters.join(" AND ") : "";
+    const total = (ctx.app.db.query("SELECT count(*) n FROM product " + where).get(...args) as { n: number })
+      .n;
+    const memberDetails = params.get("details") === "1"
+      ? ", r.kind, r.kafka_topic AS kafkaTopic, r.api_version AS apiVersion"
+      : "";
     const rows = ctx.app.db
-      .query("SELECT * FROM product ORDER BY name LIMIT ? OFFSET ?")
-      .all(page.limit, page.offset) as Array<{ id: string; name: string; application_id: string; lifecycle: string }>;
+      .query("SELECT * FROM product " + where + " ORDER BY name,id LIMIT ? OFFSET ?")
+      .all(...args, page.limit, page.offset) as Array<{
+      id: string;
+      name: string;
+      application_id: string;
+      lifecycle: string;
+    }>;
     return json({
+      total,
       items: rows.map((p) => ({
         id: p.id,
         name: p.name,
@@ -217,7 +248,7 @@ export function registerCatalogRoutes(router: Router): void {
         lifecycle: p.lifecycle,
         members: ctx.app.db
           .query(
-            `SELECT r.id, r.name FROM product_member pm JOIN resource r ON r.id = pm.resource_id
+            `SELECT r.id, r.name${memberDetails} FROM product_member pm JOIN resource r ON r.id = pm.resource_id
               WHERE pm.product_id = ? ORDER BY r.name`,
           )
           .all(p.id),
@@ -239,6 +270,7 @@ export function registerCatalogRoutes(router: Router): void {
     const body = await readJson<{ name?: string; applicationId?: string; resourceIds?: string[] }>(ctx);
     assertName(body.name);
     const applicationId = body.applicationId ?? user.applications[0];
+    const members = [...new Set(body.resourceIds ?? [])];
 
     return ctx.app.db.transaction(() => {
     const id = newId("prod");
@@ -252,7 +284,7 @@ export function registerCatalogRoutes(router: Router): void {
       if (String(err).includes("UNIQUE")) throw conflict(`a product named ${body.name} already exists`);
       throw err;
     }
-    for (const resourceId of body.resourceIds ?? []) {
+    for (const resourceId of members) {
       const resource = ctx.app.db
         .query<{ application_id: string }, [string]>("SELECT application_id FROM resource WHERE id = ?")
         .get(resourceId);
@@ -266,9 +298,9 @@ export function registerCatalogRoutes(router: Router): void {
       action: "product.create",
       subject: `product:${id}`,
       outcome: "ok",
-      detail: { name: body.name, members: body.resourceIds ?? [] },
+      detail: { name: body.name, members },
     });
-    return json({ id, name: body.name, applicationId, members: body.resourceIds ?? [] }, { status: 201 });
+    return json({ id, name: body.name, applicationId, members }, { status: 201 });
     })();
     },
   );
@@ -281,12 +313,22 @@ export function registerCatalogRoutes(router: Router): void {
     owner("change this product's members", productOwner),
     async (ctx) => {
     const user = ctx.user;
-    const body = await readJson<{ resourceIds?: string[] }>(ctx);
+    const body = await readJson<{ resourceIds?: string[]; was?: string[] }>(ctx);
     return ctx.app.db.transaction(() => {
       // After the body, so the members written are checked against the product as it is now.
       const product = productOr404(ctx, ctx.params.id!);
       assertCan(user, product.application_id, "change this product's members");
-      const resourceIds = body.resourceIds ?? [];
+      const resourceIds = [...new Set(body.resourceIds ?? [])];
+      // The list replaces the whole one, so a caller says which one it was made from: without that, the
+      // second of two people to save undid the first (review 2026-12-23, round 5).
+      if (Array.isArray(body.was)) {
+        const now = ctx.app.db
+          .query<{ id: string }, [string]>("SELECT resource_id AS id FROM product_member WHERE product_id = ?")
+          .all(product.id)
+          .map((member) => member.id);
+        if (now.length !== new Set(body.was).size || now.some((id) => !body.was!.includes(id)))
+          throw conflict("What is in this product was changed meanwhile. Check the list and save again.");
+      }
       for (const resourceId of resourceIds) {
         const resource = ctx.app.db
           .query<{ application_id: string }, [string]>("SELECT application_id FROM resource WHERE id = ?")
@@ -356,16 +398,30 @@ export function registerCatalogRoutes(router: Router): void {
     // shape a filter can have.
     const environment = ctx.url.searchParams.get("environment");
     if (environment) assertEnvironment(ctx.app.config, environment);
-    let sql =
-      `SELECT s.id, s.product_id, s.application_id, s.environment, s.state, s.purpose,
-              s.requested_by, s.decision_by, s.decision_at, s.created_at, s.key_rotated_at,
-              s.primary_key_at, s.secondary_key_at, s.primary_key_expired_at, s.secondary_key_expired_at,
-              s.secondary_key_enc IS NOT NULL AS has_secondary,
-              a.id AS app_application, a.name AS app_name,
-              p.application_id AS product_application, p.name AS product_name
-         FROM subscription s JOIN application a ON a.id = s.application_id
-         JOIN product p ON p.id = s.product_id WHERE 1 = 1`;
-    const args: unknown[] = [];
+    const params = ctx.url.searchParams;
+    let sql = " FROM subscription s WHERE 1=1";
+    const args: string[] = [];
+    const id = params.get("id"),
+      resource = params.get("resource");
+    if (id) {
+      sql += " AND s.id=?";
+      args.push(id);
+    }
+    const publisher = params.get("publisher");
+    if (publisher) {
+      sql += " AND s.product_id IN (SELECT id FROM product WHERE application_id=?)";
+      args.push(publisher);
+    }
+    const products = params.getAll("products");
+    if (products.length) {
+      if (products.length > 200) throw badRequest("Select up to 200 products");
+      sql += " AND s.product_id IN (SELECT value FROM json_each(?))";
+      args.push(JSON.stringify(products));
+    }
+    if (resource) {
+      sql += " AND s.product_id IN (SELECT product_id FROM product_member WHERE resource_id=?)";
+      args.push(resource);
+    }
     if (applicationId) {
       sql += " AND s.application_id = ?";
       args.push(applicationId);
@@ -380,37 +436,95 @@ export function registerCatalogRoutes(router: Router): void {
     }
     if (!user.isAdmin) {
       const owned = JSON.stringify(user.applications);
-      sql += " AND (s.application_id IN (SELECT value FROM json_each(?)) OR p.application_id IN (SELECT value FROM json_each(?)))";
+      sql +=
+        " AND (s.application_id IN (SELECT value FROM json_each(?)) OR s.product_id IN (SELECT id FROM product WHERE application_id IN (SELECT value FROM json_each(?))))";
       args.push(owned, owned);
     }
-    sql += " ORDER BY s.created_at DESC, s.id";
-    // Existing clients request the whole list. Opt-in pages apply after authorization.
-    const page = ctx.url.searchParams.has("limit") || ctx.url.searchParams.has("cursor") ? pageOf(ctx) : null;
-    if (page) {
-      sql += " LIMIT ? OFFSET ?";
-      args.push(page.limit, page.offset);
+    const facets = params.get("counts") === "1";
+    const counts = facets
+      ? (ctx.app.db
+          .query("SELECT state,count(*) n" + sql + " GROUP BY state ORDER BY state")
+          .all(...args) as { state: string; n: number }[])
+      : [];
+    const state = params.get("state"),
+      q = params.get("q")?.trim();
+    if (state) {
+      sql += " AND s.state=?";
+      args.push(state);
     }
+    if (q) {
+      sql +=
+        " AND instr(lower((SELECT name FROM product WHERE id=s.product_id)||' '||s.id||' '||coalesce(s.purpose,'')),lower(?))>0";
+      args.push(q);
+    }
+    const total = counts.reduce((sum, c) => sum + c.n, 0);
+    const matched =
+      facets && (state || q)
+        ? (ctx.app.db.query("SELECT count(*) n" + sql).get(...args) as { n: number }).n
+        : total;
+    // Continue from the last visible key even if a newer subscription was just inserted.
+    // Older clients may still send an encoded numeric offset.
+    const cursorText = params.get("cursor");
+    const after = cursorText?.startsWith("s.") ? cursorText.slice(2) : null;
+    const page =
+      params.has("limit") || params.has("cursor") ? pageOf(ctx, after === null ? cursorText : null) : null;
+    if (after !== null) {
+      let key: unknown;
+      try {
+        key = JSON.parse(Buffer.from(after, "base64url").toString("utf8"));
+      } catch {}
+      if (!Array.isArray(key) || key.length !== 2 || !key.every((k) => typeof k === "string"))
+        throw badRequest("Invalid subscription cursor");
+      sql += " AND s.created_at<=? AND (s.created_at<? OR s.id>?)";
+      args.push(key[0]!, key[0]!, key[1]!);
+    }
+    const pageArgs = page ? [page.limit + 1, page.offset] : [];
+    // Keep display joins off the ordered scan. All predicates above apply before LIMIT.
+    sql = `WITH selected AS MATERIALIZED (SELECT s.id${sql} ORDER BY s.created_at DESC,s.id ${page ? "LIMIT ? OFFSET ?" : ""})
+      SELECT s.id,s.product_id,s.application_id,s.environment,s.state,s.purpose,
+        s.requested_by,s.decision_by,s.decision_at,s.created_at,s.key_rotated_at,
+        s.primary_key_at,s.secondary_key_at,s.primary_key_expired_at,s.secondary_key_expired_at,
+        EXISTS(SELECT 1 FROM usage_activity u WHERE u.kind='subscription' AND u.id=s.id AND u.suspended IS NOT NULL) AS suspended,
+        s.secondary_key_enc IS NOT NULL AS has_secondary,a.id AS app_application,a.name AS app_name,
+        p.application_id AS product_application,p.name AS product_name,
+        (SELECT resource_id FROM product_member WHERE product_id=p.id ORDER BY resource_id LIMIT 1) first_member
+      FROM selected k JOIN subscription s ON s.id=k.id JOIN application a ON a.id=s.application_id
+      JOIN product p ON p.id=s.product_id ORDER BY s.created_at DESC,s.id`;
     // A subscription is a credential relationship, not a discovery surface — but it has two sides,
     // and both of them are entitled to know it exists. You see the ones your application's applications
     // hold, and the ones somebody holds against your application's products. Never anybody else's, and in
     // neither case any key material: `/reveal` is what carries a key and it stays consumer-only.
-    const rows = (
-      ctx.app.db.query(sql).all(...(args as never[])) as Array<
-        SubscriptionSummary & {
-          app_application: string;
-          app_name: string;
-          product_application: string;
-          product_name: string;
-        }
-      >
-    );
+    const rows = ctx.app.db.query(sql).all(...args, ...pageArgs) as Array<
+      SubscriptionSummary & {
+        suspended: number;
+        first_member: string | null;
+        app_application: string;
+        app_name: string;
+        product_application: string;
+        product_name: string;
+      }
+    >;
+    let cursor: string | null = null;
+    if (page && rows.length > page.limit) {
+      rows.pop();
+      const last = rows.at(-1)!;
+      cursor = "s." + Buffer.from(JSON.stringify([last.created_at, last.id])).toString("base64url");
+    }
     return json({
-      ...(page ? { cursor: nextCursor(page, rows.length) } : {}),
+      ...(facets ? { total, matched, states: counts.map((c) => c.state) } : {}),
+      ...(page ? { cursor, nextCursor: cursor } : {}),
       items: rows.map((row) =>
-        subscriptionView(ctx, row, { appApplication: row.app_application, productApplication: row.product_application }, {
-          applicationName: row.app_name,
-          productName: row.product_name,
-        }),
+        subscriptionView(
+          ctx,
+          row,
+          { appApplication: row.app_application, productApplication: row.product_application },
+          {
+            applicationName: row.app_name,
+            productName: row.product_name,
+            suspended: Boolean(row.suspended),
+            firstMemberId: row.first_member,
+          },
+        ),
       ),
     });
   });
@@ -475,7 +589,8 @@ export function createSubscription(
       .query<{ name: string; api_version: string; lifecycle: string; live: number }, [string, string]>(
         `SELECT r.name, r.api_version, r.lifecycle,
                 (SELECT COUNT(*) FROM release rel
-                  WHERE rel.resource_id = r.id AND rel.environment = ? AND rel.state = 'converged') AS live
+                  WHERE rel.resource_id = r.id AND rel.environment = ? AND rel.state = 'converged'
+                    AND NOT EXISTS(SELECT 1 FROM usage_activity u WHERE u.kind='api' AND u.id=r.id AND u.suspended IS NOT NULL)) AS live
            FROM product_member pm JOIN resource r ON r.id = pm.resource_id
           WHERE pm.product_id = ?`,
       )
@@ -484,7 +599,7 @@ export function createSubscription(
     if (usable.length === 0) {
       throw conflict(
         `product ${product.name} has no active published API in ${environment}` +
-          (members.length === 0 ? " (it has no members)" : " (every member is retired or unpublished)"),
+          (members.length === 0 ? " (it has no members)" : " (every member is retired, suspended or unpublished)"),
       );
     }
     const retired = members.filter((m) => m.lifecycle === "retired");
@@ -595,6 +710,7 @@ function registerSubscriptionRoutes(router: Router): void {
       const row = subscriptionOr404(ctx, ctx.params.id!);
       const state = row.state === "pending" ? "cancelled" : ["cancelled", "rejected", "revoked"].includes(row.state) ? row.state : "revoking";
       ctx.app.db.run("UPDATE subscription SET state = ? WHERE id = ?", [state,row.id]);
+      if (state === "cancelled") withdrawApproval(ctx.app.db, row.id);
       emitIntegration(ctx.app,row.application_id,"email","subscription.revoked",row.id,{subject:"Access withdrawn"});
       writeAudit(ctx.app.db, {
         actor: user.id,

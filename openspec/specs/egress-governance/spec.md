@@ -207,6 +207,7 @@ The platform SHALL make a deny rule an administrator object with a reason and a 
 - THEN an exact host SHALL match that host only
 - AND a `*.suffix` pattern SHALL match any host under that suffix and SHALL NOT match the bare
   suffix itself
+- AND a host written with its final dot SHALL be the same host
 - AND matching SHALL be case-insensitive and SHALL NOT resolve DNS
 - AND the reason SHALL be that `denyCidrs` already owns the resolved-address question, and a rule
   whose verdict can be read off the screen is one that can be explained in a refusal

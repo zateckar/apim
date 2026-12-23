@@ -1,8 +1,10 @@
-import { Children, cloneElement, createContext, Fragment, isValidElement, type ReactElement, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { Children, cloneElement, createContext, Fragment, isValidElement, type ComponentType, type ReactElement, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { Check, Copy, Refresh, X } from "./portal/icons";
 import { createPortal } from "react-dom";
 import { command } from "./portal/client";
 import { api, ApiError } from "./api";
-import { bySeverity, labelFor, severityTone, SEVERITY_LABEL, type AttentionRow } from "./lib/attention";
+import { answered, failed, unread, type Settled } from "./lib/async-state";
+import { bySeverity, labelFor, sameSentence, severityTone, SEVERITY_LABEL, type AttentionRow } from "./lib/attention";
 import { define } from "./lib/glossary";
 import type { Permission } from "./lib/capabilities";
 import { operationChip, type Chip as StatusChipModel } from "./lib/status";
@@ -182,32 +184,23 @@ export interface Async<T> {
 }
 
 export function useAsync<T>(fn: () => Promise<T>, deps: unknown[], scope?: unknown): Async<T> {
-  const [data, setData] = useState<T | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [cause, setCause] = useState<unknown>(null);
+  // A changed query must not label the previous result as its own, and a refresh of the same one
+  // must not lose it: not while it runs, and not when it fails (portal-shell-navigation, "A refresh
+  // fails"; review 2026-12-23 §H8). `scope` is what tells the two apart, so a call whose
+  // dependencies name an object or a filter has to pass one; `hygiene.test.ts` holds that.
+  const [settled, setSettled] = useState<Settled<T>>(() => unread(scope));
   const [loading, setLoading] = useState(true);
   const [tick, setTick] = useState(0);
-  // A changed query must not label the previous result as its own. Background refreshes within
-  // one scope retain their data; see portal-shell-navigation, asynchronous context changes.
-  const [loadedScope, setLoadedScope] = useState<unknown>(scope);
 
   useEffect(() => {
     let live = true;
     setLoading(true);
     fn()
       .then((result) => {
-        if (!live) return;
-        setData(result);
-        setError(null);
-        setCause(null);
-        setLoadedScope(scope);
+        if (live) setSettled(answered(scope, result));
       })
       .catch((err) => {
-        if (!live) return;
-        setError(describe(err));
-        setCause(err);
-        setData(null);
-        setLoadedScope(scope);
+        if (live) setSettled((last) => failed(last, scope, err, describe(err)));
       })
       .finally(() => live && setLoading(false));
     return () => {
@@ -217,8 +210,8 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[], scope?: unkno
   }, [...deps, tick, scope]);
 
   const reload = useCallback(() => setTick((t) => t + 1), []);
-  const current = Object.is(scope, loadedScope);
-  return { data: current ? data : null, error: current ? error : null, cause: current ? cause : null, loading: loading || !current, reload };
+  const current = Object.is(scope, settled.scope) ? settled : unread<T>(scope);
+  return { data: current.data, error: current.error, cause: current.cause, loading: loading || current !== settled, reload };
 }
 
 export function describe(err: unknown): string {
@@ -252,6 +245,32 @@ export function Notice({
       {children}
     </div>
   );
+}
+
+/**
+ * The failure of a read, and whether what is under it is still an answer.
+ *
+ * With nothing read yet it is the error and a way to try again. With an earlier answer still on
+ * screen it says that too, because figures that quietly stopped moving are worse than none
+ * (portal-shell-navigation, "A refresh fails"; review 2026-12-23 §H8). `asOf` is when that answer
+ * was made, on the screens whose data carries it.
+ */
+export function ReadNotice({ read, asOf }: { read: Async<unknown>; asOf?: string | null }) {
+  if (!read.error) return null;
+  return (
+    <Notice kind="error">
+      {read.error}{" "}
+      {read.data !== null && (
+        <>This could not be refreshed. The last answer{asOf ? `, from ${formatDateTime(asOf)},` : ""} is shown. </>
+      )}
+      <button type="button" className="btn sm" disabled={read.loading} onClick={read.reload}>Try again</button>
+    </Notice>
+  );
+}
+
+/** A read with no answer yet: still coming, or failed and offering another try. */
+export function Unread({ read, rows }: { read: Async<unknown>; rows?: number }) {
+  return read.error ? <ReadNotice read={read} /> : <Skeleton rows={rows} />;
 }
 
 /**
@@ -295,7 +314,9 @@ export function Panel({
     <section className={className ? `card ${className}` : "card"}>
       {(title || actions) && (
         <div className="card-head">
-          {title && <h3 ref={headingRef} tabIndex={headingRef ? -1 : undefined}>{title}</h3>}
+          {/* An `h2`: the shell's title is the page's `h1`, and the level between them was missing
+              on nearly every screen (review 2026-12-23, Low). */}
+          {title && <h2 ref={headingRef} tabIndex={headingRef ? -1 : undefined}>{title}</h2>}
           {actions}
         </div>
       )}
@@ -429,6 +450,73 @@ export function envLabel(environment: string | null | undefined): string {
   return environment ? environment.toUpperCase() : "—";
 }
 
+const VERTICES = {
+  first: [[0, 0], [86, 0], [100, 14], [86, 28], [0, 28]],
+  middle: [[0, 0], [86, 0], [100, 14], [86, 28], [0, 28], [14, 14]],
+  last: [[0, 0], [100, 0], [100, 28], [0, 28], [14, 14]],
+} as const;
+
+type Position = keyof typeof VERTICES;
+
+function chevronPath(vertices: ReadonlyArray<ReadonlyArray<number>>, radius: number): string {
+  const n = vertices.length;
+  if (n < 3) return "";
+  const segments: string[] = [];
+  for (let i = 0; i < n; i++) {
+    const previous = vertices[(i - 1 + n) % n]!;
+    const current = vertices[i]!;
+    const next = vertices[(i + 1) % n]!;
+    const dx1 = previous[0]! - current[0]!;
+    const dy1 = previous[1]! - current[1]!;
+    const dx2 = next[0]! - current[0]!;
+    const dy2 = next[1]! - current[1]!;
+    // Both edges axis-aligned means this is a corner of the bounding box, and only those round.
+    if ((dx1 === 0 || dy1 === 0) && (dx2 === 0 || dy2 === 0)) {
+      const len1 = Math.hypot(dx1, dy1);
+      const len2 = Math.hypot(dx2, dy2);
+      const r = Math.min(radius, len1 / 2.1, len2 / 2.1);
+      const ax = current[0]! + (dx1 / len1) * r;
+      const ay = current[1]! + (dy1 / len1) * r;
+      const bx = current[0]! + (dx2 / len2) * r;
+      const by = current[1]! + (dy2 / len2) * r;
+      segments.push(`${i === 0 ? "M" : "L"} ${ax.toFixed(2)} ${ay.toFixed(2)}`);
+      segments.push(`A ${r.toFixed(2)} ${r.toFixed(2)} 0 0 1 ${bx.toFixed(2)} ${by.toFixed(2)}`);
+    } else {
+      segments.push(`${i === 0 ? "M" : "L"} ${current[0]!.toFixed(2)} ${current[1]!.toFixed(2)}`);
+    }
+  }
+  segments.push("Z");
+  return segments.join(" ");
+}
+
+const PATHS: Record<Position, string> = {
+  first: chevronPath(VERTICES.first, 2),
+  middle: chevronPath(VERTICES.middle, 2),
+  last: chevronPath(VERTICES.last, 2),
+};
+
+/** The same outline marks stage destinations in lists and the selection inside a proxy. */
+export function StageChevron({ position, children }: { position: Position; children: ReactNode }) {
+  return (
+    <>
+      <svg className="env-btn-shape" viewBox="0 0 100 28" preserveAspectRatio="none" aria-hidden="true">
+        <path d={PATHS[position]} />
+      </svg>
+      <span className="env-btn-label">{children}</span>
+    </>
+  );
+}
+
+/** A pointer parked on another option must not mask a keyboard user's explanation. */
+export function disabledOptionReason<T extends string>(
+  options: ReadonlyArray<{ value: T; disabled?: boolean; reason?: string }>,
+  focused: T | null,
+  pointed: T | null,
+) {
+  const reasonFor = (value: T | null) => options.find((option) => option.disabled && option.value === value)?.reason;
+  return reasonFor(focused) ?? reasonFor(pointed);
+}
+
 /**
  * A small exclusive choice drawn as one control: a window, a filter, an environment.
  *
@@ -441,7 +529,9 @@ export function Segmented<T extends string>({
   value,
   onChange,
   options,
+  chevrons = false,
 }: {
+  chevrons?: boolean;
   /** What is being chosen, for assistive technology: "Environment", "Window". */
   label: string;
   value: T;
@@ -454,35 +544,58 @@ export function Segmented<T extends string>({
   // (ui-review D4). `aria-disabled` rather than `disabled`, so the option can still take focus and
   // a keyboard reaches the reason a mouse gets by hovering.
   const [pointed, setPointed] = useState<T | null>(null);
+  const [focused, setFocused] = useState<T | null>(null);
   const reasonId = useId();
-  const reason = options.find((option) => option.value === pointed && option.disabled)?.reason;
+  const reason = disabledOptionReason(options, focused, pointed);
   return (
     <div className="seg-wrap">
-      <div className="seg" role="group" aria-label={label}>
-        {options.map((option) => (
+      <div className={chevrons ? "env-buttons" : "seg"} role="group" aria-label={label}>
+        {options.map((option, index) => (
           <button
             type="button"
             key={option.value}
-            className={option.value === value ? "active" : ""}
+            className={chevrons
+              ? `env-btn ${option.disabled ? "unavailable" : "available"}`
+              : option.value === value ? "active" : ""}
             aria-pressed={option.value === value}
             aria-disabled={option.disabled || undefined}
-            aria-describedby={option.disabled && option.reason ? reasonId : undefined}
+            aria-describedby={option.disabled && option.reason && option.reason === reason ? reasonId : undefined}
             title={option.reason}
             onMouseEnter={() => setPointed(option.value)}
             onMouseLeave={() => setPointed(null)}
-            onFocus={() => setPointed(option.value)}
-            onBlur={() => setPointed(null)}
+            onFocus={() => setFocused(option.value)}
+            onBlur={() => setFocused(null)}
             onClick={() => {
               if (!option.disabled) onChange(option.value);
             }}
           >
-            {option.label}
+            {chevrons ? (
+              <StageChevron position={index === 0 ? "first" : index === options.length - 1 ? "last" : "middle"}>
+                {option.label}
+              </StageChevron>
+            ) : option.label}
           </button>
         ))}
       </div>
       <span className="seg-reason" id={reasonId} aria-live="polite">{reason ?? ""}</span>
     </div>
   );
+}
+
+/** A mounted workspace can host the shell's single selector. Unmounting restores the default. */
+export interface EnvironmentSlot {
+  element: HTMLDivElement;
+  stages: readonly string[];
+}
+const EnvironmentSlotContext = createContext<((slot: EnvironmentSlot | null) => void) | null>(null);
+export const EnvironmentSlotProvider = EnvironmentSlotContext.Provider;
+
+export function WorkspaceEnvironmentSlot({ stages }: { stages: readonly string[] }) {
+  const register = useContext(EnvironmentSlotContext);
+  const attach = useCallback((element: HTMLDivElement | null) => {
+    register?.(element ? { element, stages } : null);
+  }, [register, stages]);
+  return <div className="workspace-environment" ref={attach} />;
 }
 
 /**
@@ -509,34 +622,60 @@ export function EnvironmentPicker({
   );
 }
 
+type IconAction = {
+  label: string;
+  onClick: () => void;
+  disabled?: boolean;
+};
+
+export function IconButton({ icon: Icon, label, onClick, disabled }: IconAction & { icon: ComponentType<{ size?: number }> }) {
+  return (
+    <button
+      type="button"
+      className="icon-btn action-icon"
+      aria-label={label}
+      title={label}
+      onClick={onClick}
+      disabled={disabled}
+    >
+      <span aria-hidden="true"><Icon size={18} /></span>
+    </button>
+  );
+}
+
+export function RefreshButton({ label = "Refresh", ...props }: Omit<IconAction, "label"> & { label?: string }) {
+  return <IconButton icon={Refresh} label={label} {...props} />;
+}
+
 /**
- * Copy a value the reader is about to paste somewhere else: a key, a URL, a token, a curl line.
- *
- * There was not one anywhere in the portal, so every subscription key and every minted replica
- * token was a triple-click and a hope. The clipboard can refuse (an insecure origin, a browser
- * policy); when it does, the button says so and the value stays on screen to select by hand.
+ * A clipboard icon for the adjacent value. Supply a visible label only to distinguish
+ * an alternative format, such as a curl command next to a URL.
  */
-export function CopyButton({ value, label = "Copy", what }: { value: string; label?: string; what?: string }) {
+export function CopyButton({ value, label, what }: { value: string; label?: string; what?: string }) {
   const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
   useEffect(() => {
     if (state === "idle") return;
     const id = setTimeout(() => setState("idle"), 2000);
     return () => clearTimeout(id);
   }, [state]);
+  const name = what ? `Copy ${what}` : label ?? "Copy";
+  const copy = () => void writeClipboard(value).then(
+    () => setState("copied"),
+    () => setState("failed"),
+  );
   return (
-    <button
-      type="button"
-      className="btn sm copy-btn"
-      aria-label={what ? `Copy ${what}` : label}
-      onClick={() =>
-        void writeClipboard(value).then(
-          () => setState("copied"),
-          () => setState("failed"),
-        )
-      }
-    >
-      {state === "copied" ? "Copied" : state === "failed" ? "Copy failed — select it by hand" : label}
-    </button>
+    <span className="copy-btn">
+      {label ? (
+        <button type="button" className="btn sm" aria-label={name} title={name} onClick={copy}>
+          {state === "copied" ? "Copied" : label}
+        </button>
+      ) : (
+        <IconButton icon={state === "copied" ? Check : Copy} label={name} onClick={copy} />
+      )}
+      <span role="status" className={state === "failed" ? "small copy-error" : "sr-only"}>
+        {state === "failed" ? "Copy failed — select it by hand" : state === "copied" ? "Copied" : ""}
+      </span>
+    </span>
   );
 }
 
@@ -731,13 +870,13 @@ export function EmptyState({
   action,
 }: {
   title: string;
-  detail: string;
+  detail?: string;
   action?: ReactNode;
 }) {
   return (
     <div className="empty">
       <strong>{title}</strong>
-      <p>{detail}</p>
+      {detail && <p>{detail}</p>}
       {action}
     </div>
   );
@@ -762,10 +901,26 @@ export function AttentionList({
     <div className="attention">
       {bySeverity(rows).map((group) => (
         <div key={group.severity} className={`attention-group sev-${group.severity}`}>
-          <h4>{SEVERITY_LABEL[group.severity]}</h4>
+          <h3>{SEVERITY_LABEL[group.severity]}</h3>
           <ul className="plain">
-            {group.rows.map((row, index) => {
+            {sameSentence(group.rows).map((rows, index) => {
+              const row = rows[0]!;
               const label = labelFor(row.code);
+              // One sentence true of several objects is said once, with each of them after it. The
+              // dashboard repeated "No concurrency limit in DEV…" word for word for every API.
+              if (rows.length > 1) return (
+                <li key={`${row.code}-${row.environment ?? ""}-${index}`}>
+                  <span className={`chip-status tone-${severityTone(row.severity)}`}>{label.title}</span>{" "}
+                  {row.environment && <span className="chip">{envLabel(row.environment)}</span>}
+                  <div className="attention-detail">{row.detail}</div>
+                  <div className="attention-detail">
+                    {label.action}:{" "}
+                    {rows.map((each, at) => (
+                      <Fragment key={each.subject.id}>{at > 0 && ", "}<Link to={each.href}>{each.subject.name}</Link></Fragment>
+                    ))}
+                  </div>
+                </li>
+              );
               return (
                 <li key={`${row.code}-${row.subject.id}-${row.environment ?? ""}-${index}`}>
                   <span className={`chip-status tone-${severityTone(row.severity)}`}>{label.title}</span>{" "}
@@ -974,9 +1129,7 @@ export function Modal({
     >
       <div className="card-head">
         <h2>{title}</h2>
-        <button className="btn sm" aria-label="Close dialog" onClick={close}>
-          ×
-        </button>
+        <IconButton icon={X} label="Close dialog" onClick={close} />
       </div>
       <div className="card-body">{children}</div>
     </dialog>
@@ -1065,7 +1218,7 @@ export function useTicker(busy = false) {
 }
 
 // Beside its one user rather than in the block above, so the processes pass edits one hunk here.
-import { operationKindLabel } from "./lib/status";
+import { canCancelOperation, operationKindLabel } from "./lib/status";
 import { resourceAddress } from "./lib/routes";
 
 /**
@@ -1076,7 +1229,13 @@ import { resourceAddress } from "./lib/routes";
  * the date first and the API last, with nothing to follow. `linked={false}` is for the API's own
  * history tab, where the link would be to the page already open.
  */
-export function OperationList({ items, linked = true }: { items: any[]; linked?: boolean }) {
+export function OperationList({ items, linked = true, onChanged }: {
+  items: any[];
+  linked?: boolean;
+  /** Re-reads the list. A list that cannot be re-read offers no action that would change it. */
+  onChanged?: () => void;
+}) {
+  const [cancelling, setCancelling] = useState<any | null>(null);
   if (items.length === 0) {
     // On a resource's own History tab (`linked={false}`) publishing something else is not the
     // next step; the application's other changes are.
@@ -1114,11 +1273,49 @@ export function OperationList({ items, linked = true }: { items: any[]; linked?:
               {operation.error && <small className="field-error">{operation.error}</small>}
               {operation.id && <ChangeTimeline id={operation.id} updated={operation.updatedAt} />}
             </div>
-            <StatusChip chip={operationChip(operation.state)} />
+            <div className="native-actions">
+              {onChanged && canCancelOperation(operation.state) && (
+                <button type="button" className="btn sm" onClick={() => setCancelling(operation)}>Cancel change…</button>
+              )}
+              <StatusChip chip={operationChip(operation.state, operation.error)} />
+            </div>
           </div>
         );
       })}
+      {cancelling && onChanged && (
+        <CancelChange operation={cancelling} close={() => setCancelling(null)} onChanged={onChanged} />
+      )}
     </div>
+  );
+}
+
+/**
+ * Giving up on a change that has not been applied.
+ *
+ * A blocked one holds back every later change to the same API and stage, and only a withdrawal could
+ * end it (review 2026-12-23 §M4). The list is read again after a refusal too: that means the change
+ * was applied, or cancelled by somebody else, while the question was open.
+ */
+function CancelChange({ operation, close, onChanged }: { operation: any; close: () => void; onChanged: () => void }) {
+  const action = useAction();
+  return (
+    <Modal title="Cancel this change?" close={close}>
+      <p>
+        {operationKindLabel(operation.kind)} <strong>{operation.resourceName ?? "something that no longer exists"}</strong>{" "}
+        in {envLabel(operation.environment)} has not been applied, and will not be. Later changes to{" "}
+        {envLabel(operation.environment)} that were built on it, and promotions waiting for it, are cancelled
+        too. What is serving now stays as it is.
+      </p>
+      <Notice kind="error">{action.error}</Notice>
+      <div className="native-actions">
+        <button type="button" className="btn" onClick={close}>Keep the change</button>
+        <button type="button" className="btn danger" disabled={action.busy} onClick={async () => {
+          const ok = await action.run(() => api.post(`/api/operations/${encodeURIComponent(operation.id)}/cancel`));
+          onChanged();
+          if (ok) close();
+        }}>Cancel change</button>
+      </div>
+    </Modal>
   );
 }
 
@@ -1138,8 +1335,8 @@ function ChangeTimeline({ id, updated }: { id: string; updated: string }) {
 function TimelineRows({ id, updated }: { id: string; updated: string }) {
   const result = useAsync(() => api.get<Timeline>(`/api/operations/${encodeURIComponent(id)}/timeline`), [id, updated], id);
   return <>
-    <Notice kind="error">{result.error}</Notice>
-    {result.loading && <Skeleton rows={2} />}
+    <ReadNotice read={result} />
+    {result.loading && !result.data && <Skeleton rows={2} />}
     {result.data && <>
       <ol>{result.data.events.map(e => <li key={e.source + e.id + e.label}>
         {formatDateTime(e.at)} &middot; {e.source === "email" ? <Link to="/mail">Mail</Link> :
@@ -1151,7 +1348,7 @@ function TimelineRows({ id, updated }: { id: string; updated: string }) {
       {result.data.fleet.map(g => <p key={g.name}>{g.name} &middot; {g.paused ? "Paused" : g.inSync ? "In sync" :
         !g.expectedReplicas ? "No replicas" : `${g.behindReplicas} of ${g.expectedReplicas} behind`}</p>)}
     </>}
-    <button className="btn sm" type="button" onClick={result.reload} disabled={result.loading}>Refresh timeline</button>
+    <RefreshButton label="Refresh timeline" onClick={result.reload} disabled={result.loading} />
   </>;
 }
 

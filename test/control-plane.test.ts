@@ -3,7 +3,7 @@ import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openDb } from "../control-plane/src/db.ts";
 import { CONFIG_VERSION, type GatewayConfig } from "../shared/config-doc.ts";
-import { denyRule, getWithoutHost, makeCp, MINI_SPEC, poll, publishApi, serveCp, type TestCp } from "./helpers.ts";
+import { globalRules, denyRule, getWithoutHost, makeCp, MINI_SPEC, poll, publishApi, serveCp, type TestCp } from "./helpers.ts";
 
 let cp: TestCp;
 
@@ -584,19 +584,20 @@ describe("input handling", () => {
       },
     });
     const path = `/api/resources/${published.resourceId}/policy/units/${encodeURIComponent("auth.subscriptionKey")}`;
-    // The owner may not detach the key at all (api-publish-flow, §P2): refused before the document is judged.
+    // The key is the environment's rule, so there is nothing of the API's own to detach.
     const owner = await cp.call("DELETE", path, { cookie: published.pavel });
-    expect(owner.status).toBe(403);
-    expect((await owner.json()).detail).toContain("only an administrator can change whether this API requires");
+    expect(owner.status).toBe(409);
 
-    // An administrator may, and then the document it would leave is judged: a rate limit counts by subscription.
+    // An administrator may exempt the API, and then the document it would leave is judged: a rate limit
+    // counts by subscription. Confirming does not get round that.
     const alice = await cp.login("alice");
-    const response = await cp.call("DELETE", path, { cookie: alice });
+    const [key] = await globalRules(cp);
+    const response = await cp.call("PUT", `/api/policy/global/rules/${key!.id}/exceptions/${published.resourceId}`, {
+      cookie: alice,
+      body: { kind: "off", reason: "INFRA-1", confirm: true },
+    });
     expect(response.status).toBe(409);
-    const detail = (await response.json()).detail;
-    expect(detail).toContain("detaching auth.subscriptionKey would leave an invalid document");
-    // v3 names the global tier too: the unit may be satisfied from the environment's policy.
-    expect(detail).toContain("only auth.subscriptionKey resolves to one");
+    expect((await response.json()).detail).toContain("only auth.subscriptionKey resolves to one");
   });
 
   test("a subscription key round-trips through reveal and rotate", async () => {

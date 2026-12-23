@@ -32,6 +32,43 @@ export const KAFKA_PROXY_NAME = "kafka-rest-proxy";
  */
 export const PLATFORM_KAFKA_KEY_REF = "platform:kafka-proxy";
 
+/**
+ * How a topic's API authenticates to the shared proxy: the platform's own subscription key, in the
+ * header the shared proxy's `auth.subscriptionKey` reads.
+ */
+export const TOPIC_BACKEND_AUTH = {
+  type: "api-key",
+  credentialRef: PLATFORM_KAFKA_KEY_REF,
+  in: "header",
+  name: "X-Api-Key",
+} as const;
+
+/**
+ * How a consumer authenticates to a topic's API: its subscription key in `X-Api-Key`, with its other
+ * credentials forwarded. A topic whose writers authenticate with OAuth needs the consumer's bearer
+ * token at the shared proxy, which decides (kafka-rest-proxy, "The shared proxy produces only for a
+ * topic's writers"); a subscription key that does not forward strips `Authorization` on the way. The
+ * consumer's own key does not travel: `backendAuth` writes the platform's into the same header.
+ */
+export const TOPIC_SUBSCRIPTION_KEY = { in: "header", name: "X-Api-Key", forwardCredentials: true } as const;
+
+/**
+ * The units the platform sets on an API it generates, or nothing for an ordinary one. They are the
+ * highest level of the policy (`policy-resolve.ts`): no global rule and no owner's value replaces one.
+ *
+ *  - a topic's API reads the consumer's key and presents the platform's to the shared proxy;
+ *  - the shared proxy reads that key, from the header every topic's API writes it to. An environment
+ *    whose own key rule names another header would otherwise cut every topic off from it.
+ */
+export function platformUnitsFor(row: { kafka_topic?: string | null; platform_role?: string | null }): Record<string, unknown> | undefined {
+  if (row.kafka_topic) {
+    return { "auth.subscriptionKey": { ...TOPIC_SUBSCRIPTION_KEY }, backendAuth: { ...TOPIC_BACKEND_AUTH } };
+  }
+  if (row.platform_role === KAFKA_PROXY_ROLE) {
+    return { "auth.subscriptionKey": { in: TOPIC_BACKEND_AUTH.in, name: TOPIC_BACKEND_AUTH.name } };
+  }
+  return undefined;
+}
 /** A reference only the platform may write into a policy. */
 export function isPlatformRef(ref: unknown): boolean {
   return typeof ref === "string" && ref.startsWith("platform:");

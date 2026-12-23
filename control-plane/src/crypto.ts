@@ -180,6 +180,11 @@ export function mintSubscriptionKey(environment: string): string {
 export { hashSubscriptionKey as hashKey } from "../../shared/keys.ts";
 
 /** Per-instance bearer token for the config poll, hashed at rest. */
+/** What the session cookie carries. Only its digest is stored (`auth.ts`, `sessionIdFor`). */
+export function mintSessionToken(): string {
+  return `ses_${randomBytes(32).toString("base64url")}`;
+}
+
 export function mintInstanceToken(): string {
   return `gwt_${randomBytes(32).toString("base64url")}`;
 }

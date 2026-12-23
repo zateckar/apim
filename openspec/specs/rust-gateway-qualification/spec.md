@@ -73,6 +73,7 @@ The Rust gateway SHALL offer direct TLS when supplied local server credentials a
 - **GIVEN** a key-exchange policy of `hybrid-preferred`, `classical` or `hybrid-only`
 - **WHEN** a TLS leg is built with it
 - **THEN** it SHALL be built on the aws-lc-rs provider offering the groups of that policy in this order: `hybrid-preferred` X25519MLKEM768, X25519, secp256r1, secp384r1; `classical` X25519, secp256r1, secp384r1; `hybrid-only` X25519MLKEM768 alone
+- **AND** a listener SHALL choose the first group of that order the client offers, so secp384r1 only for a client that offers none before it
 - **AND** the direct TLS listener and every origin connection SHALL take the policy from the active document's `tlsKeyExchange` setting (`gateway-settings`), and `hybrid-preferred` while no document is active
 - **AND** the control-plane connection SHALL take it from `GATEWAY_CP_TLS_KEY_EXCHANGE`, `hybrid-preferred` when unset, because the poll that delivers the setting cannot depend on it
 - **AND** a `GATEWAY_CP_TLS_KEY_EXCHANGE` of any other value, including an empty or non-UTF-8 one, SHALL fail startup with a message that names the variable and its three legal values
@@ -144,6 +145,7 @@ The Rust gateway SHALL report bounded per-resource telemetry through its normal 
 - **GIVEN** an active capture expiry on a route with access logging enabled
 - **WHEN** an exchange arrives before the expiry on the instance clock
 - **THEN** the gateway SHALL record redacted previews of readable bodies up to the shared 8 KiB limit
+- **AND** redaction SHALL cover credential-shaped JSON members, form fields, XML elements and XML attributes alike, a form field up to its `&` or line end even when it holds spaces
 - **AND** it SHALL request an identity-coded response and SHALL stop taking new previews when the window expires or is removed
 - **AND** when an origin still sends gzip, deflate, Brotli or Zstandard, the gateway SHALL decode only a bounded prefix for its preview and forward the original encoded body
 
@@ -166,6 +168,8 @@ The Rust gateway SHALL report bounded per-resource telemetry through its normal 
 - **WHEN** a gateway validates the representation
 - **THEN** it SHALL apply the constraints from the artifact and retain the JSON structural limits in every validation mode
 - **AND** reference evaluation and assertion evaluation SHALL remain bounded
+- **AND** a schema or XSD whose references would expand past 16,384 rules SHALL be evaluated from its definitions instead of being written out, with the same verdicts (review 2026-12-23 §H3)
+- **AND** a JSON body whose alternatives re-read more than 64 times its size plus 1 MiB SHALL be refused, whatever encloses the alternatives, a `not` included
 - **AND** a property name longer than 4096 bytes SHALL match no pattern property, as an over-long string fails a `pattern`, and a schema without length keywords SHALL NOT measure string length
 
 #### Scenario: An upgraded WebSocket session closes
@@ -223,6 +227,7 @@ The Rust qualification gateway SHALL activate a v6 configuration and the corresp
 - **WHEN** its first poll cannot reach or obtain a usable configuration from the control plane
 - **THEN** it SHALL authenticate the saved snapshot against its gateway name, control-plane origin and current token
 - **AND** it SHALL verify all required artifacts and backend TLS material before activating it
+- **AND** a saved snapshot this build does not speak the wire version of SHALL be left unused without ending the poll loop
 - **AND** it SHALL remove the saved snapshot when a poll rejects its gateway credential and serve no routes
 - **AND** it SHALL report when its current configuration was restored from disk
 
@@ -404,6 +409,8 @@ The gateway SHALL activate supported REST, SOAP 1.1 and 1.2 document/literal, MC
 - **WHEN** a required path, query or header parameter is missing or fails a supported schema
 - **THEN** the gateway SHALL return HTTP 400 before proxying
 - **AND** a present header whose value is not visible text SHALL fail its declared schema rather than count as absent
+- **AND** every occurrence of a repeated query parameter SHALL be held to its schema, because the origin receives every one
+- **AND** the occurrences of a query parameter declared as an array SHALL be read as one list, so `ids=1&ids=2` is the array `[1, 2]`
 - **AND** it SHALL accept undeclared parameters
 
 #### Scenario: An OpenAPI number declares bounds or a multiple
@@ -461,7 +468,7 @@ authentication, per-route concurrency and static header API keys for backends.
 - **GIVEN** ordered header, query, method or client-certificate preconditions
 - **WHEN** a request reaches those preconditions
 - **THEN** the gateway SHALL use the first failed rule's denial before any origin exchange
-- **AND** pattern checks SHALL apply the bounded input limit and query checks SHALL use the first decoded value
+- **AND** pattern checks SHALL apply the bounded input limit and a query check SHALL hold every decoded occurrence of its key, because the origin receives every one
 - **AND** client-certificate checks SHALL accept verified evidence only from a configured trusted proxy
 
 #### Scenario: An API rewrites its outgoing request and headers
@@ -471,7 +478,7 @@ authentication, per-route concurrency and static header API keys for backends.
 - **THEN** it SHALL render the variables available at that phase and substitute an empty value for absent variables
 - **AND** rewritten path parameters SHALL be encoded as components and query edits SHALL be applied after stripping subscription credentials
 - **AND** validation and templates SHALL use decoded parameter values from matched segments without changing the route boundaries
-- **AND** a template reading a repeated query key SHALL use its first occurrence, the one validation and preconditions read
+- **AND** a template reading a repeated query key SHALL use its first occurrence; validation and preconditions check every one
 - **AND** `${header.<name>}` SHALL read the caller's header as it arrived, before credentials are stripped, and a route naming a framing header or a credential its authentication strips SHALL be refused at activation (`unsupported request header template`, `request header template reads a credential`)
 - **AND** a matched operation carrying its own rewrite SHALL use it in place of the route's, and the pinning tests are `migrated::an_operation_rewrites_its_own_path_and_reads_the_callers_headers` and `migrated::a_template_may_not_read_a_stripped_credential_or_a_framing_header`
 
@@ -586,6 +593,7 @@ The gateway SHALL stream REST operations with explicitly disabled request and re
 
 - **WHEN** a supported REST operation forwards a request or response body
 - **THEN** the gateway SHALL forward data incrementally while enforcing the configured request byte cap and exchange deadline
+- **AND** a compressed response decoded for the caller SHALL be decoded in bounded steps and refused at the byte that passes the cap, so what one frame inflates to is never held whole (review 2026-12-23 §M14)
 - **AND** reject upgrades outside a configured WebSocket route, and a WebSocket upgrade that carries a body, with HTTP 400 `Unsupported protocol upgrade` (hardening: such a request is otherwise forwarded as an ordinary one, `upgradeFor`)
 
 ### Requirement: Supervise event streams and WebSockets
@@ -721,6 +729,7 @@ namespace SHALL agree with the published binding version.
 - **WHEN** a SOAP body is validated against a supported XSD sequence
 - **THEN** the gateway SHALL enforce each direct child's expanded name, order, minimum and maximum occurrence count
 - **AND** unbounded declarations SHALL remain subject to the XML depth and element limits
+- **AND** a required group every member of which may be absent SHALL accept a parent with no children, however deeply groups are nested
 
 #### Scenario: A compiled WSDL contract uses a complex content model
 
@@ -728,7 +737,9 @@ namespace SHALL agree with the published binding version.
 - **WHEN** the gateway checks a SOAP request or response body
 - **THEN** it SHALL apply the XSD model to the namespace-resolved payload while maintaining the envelope, depth, element and byte limits
 - **AND** it SHALL check mandatory and fixed complex-type attributes and reject an `xsi:nil` payload with content
-- **AND** XML whitespace SHALL be space, tab, carriage return and line feed only, and an `INF` or `-INF` numeric value SHALL compare as an infinity against its bounds while a NaN SHALL fail any present bound
+- **AND** a `fixed` value SHALL be compared as a value of its type, with that type's whitespace, and an empty element that has one SHALL stand for it
+- **AND** the facets of a union SHALL be checked on the value as the member it matched reads it, and a `Name`, `NCName` or `NMTOKEN` SHALL allow the letters of XML 1.0 in any script
+- **AND** XML whitespace, including that between the items of a list, SHALL be space, tab, carriage return and line feed only, and an `INF`, `+INF` or `-INF` numeric value SHALL compare as an infinity against its bounds while a NaN SHALL fail any present bound
 
 ### Requirement: Observe supported warning-mode schemas
 
@@ -1019,6 +1030,13 @@ Routes in one active snapshot SHALL share a JWKS cache by registered issuer.
 - AND no caller SHALL hold a shared cache lock while the provider is asked, so a slow provider SHALL NOT delay other tokens
 - AND a provider that cannot be asked or does not answer SHALL refuse with `503` and `the token could not be introspected`, which is not the refusal an invalid token gets: nothing is known about the token, so the client SHALL NOT be told to discard it
 
+#### Scenario: Unknown tokens flood an introspected route
+
+- GIVEN more lookups of tokens never seen before than the gateway asks the provider about at once
+- WHEN a signed-token route or a backend credential needs a request of its own to an identity provider
+- THEN the lookups SHALL NOT take that request's slot, because anyone can send an unknown token (review 2026-12-23 §M13)
+- AND a token there is no slot to ask about SHALL be refused with `503` as one that could not be introspected
+
 #### Scenario: An identity provider verifies an eligible token
 
 - **WHEN** a signed token meets its algorithm, issuer, audience and time constraints or the configured introspection endpoint returns an active, unexpired token
@@ -1031,6 +1049,7 @@ Routes in one active snapshot SHALL share a JWKS cache by registered issuer.
 - **WHEN** a refresh returns an entry with unusable key material or a duplicated key identifier, or the refresh fails
 - **THEN** the gateway SHALL skip the unusable or ambiguous entries and verify with the remaining keys
 - **AND** it SHALL fail the refresh only when no usable key remains, and keep answering from the last good set for a bounded grace period after its expiry
+- **AND** a token whose key is not held while the key set cannot be read SHALL be refused with `503` and `the token could not be verified`, for the reason an unanswered introspection is
 - **AND** a token whose key is already cached SHALL NOT wait for an identity-provider request that another token started
 
 #### Scenario: An issuer allows multiple signing algorithms
@@ -1043,7 +1062,9 @@ Routes in one active snapshot SHALL share a JWKS cache by registered issuer.
 
 - **WHEN** the effective signed-token policy selects no audiences
 - **THEN** the gateway SHALL allow an absent audience claim
-- **AND** it SHALL reject a malformed or invalid expiration or not-before claim when that claim is present
+- **AND** it SHALL reject a token whose `exp` is absent, malformed or past, because a signed token without one would stay good until its key is withdrawn
+- **AND** it SHALL reject a malformed or future not-before claim when that claim is present
+- **AND** an introspected token MAY omit `exp` (RFC 7662 makes it optional), because the provider is asked about it again
 
 #### Scenario: A signed token names its key, and the key set is read strictly
 
@@ -1070,9 +1091,10 @@ Routes in one active snapshot SHALL share a JWKS cache by registered issuer.
 
 #### Scenario: A request path the gateway refuses to route
 
-- **WHEN** a request path contains an empty segment (`//`), a dot segment (`.` or `..`), or an encoded dot segment (`%2e`, `.%2e`, `%2e.`, `%2e%2e`, in any case)
+- **WHEN** a request path contains an empty segment (`//`), a dot segment (`.` or `..`), an encoded dot segment (`%2e`, `.%2e`, `%2e.`, `%2e%2e`, in any case), a dot segment carrying `;parameters` (`..;`) or set off by an encoded separator (`..%2f`, `%5c..`), or a raw backslash
 - **THEN** the gateway SHALL answer `400` with the detail "Unsupported path encoding" and call no backend
 - **AND** the gateway SHALL do so before it matches a route, so no route's policy is applied to a path it would have to normalise
+- **AND** an encoded separator that sets off no dot segment, as in `a%2Fb`, SHALL be forwarded as the data it is
 
 #### Scenario: A compressed request body reaches a single-endpoint route
 

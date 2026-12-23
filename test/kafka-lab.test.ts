@@ -116,7 +116,7 @@ describe.skipIf(!ready)("the lab's real broker", () => {
     const acls = (await rest(`/acls?principal=${encodeURIComponent(`User:${principal}`)}`)).data.filter(
       (a) => a.resource_name === topic.name || a.resource_name === grants[0]!.groupId,
     );
-    expect(acls.map((a) => `${a.resource_type} ${a.operation}`).sort()).toEqual(["GROUP READ", "TOPIC DESCRIBE", "TOPIC READ", "TOPIC WRITE"]);
+    expect(acls.map((a) => `${a.resource_type} ${a.operation}`).sort()).toEqual(["GROUP READ", "TOPIC DELETE", "TOPIC DESCRIBE", "TOPIC READ", "TOPIC WRITE"]);
 
     // mTLS: the playground presents the application's certificate whose subject is the principal.
     const clientCert = await created(
@@ -185,7 +185,7 @@ describe.skipIf(!ready)("the lab's real broker", () => {
     // Revoking the parents takes their companions; a companion is not revoked on its own.
     const describe = grants.find((g) => g.operation === "describe")!;
     expect((await cp.call("DELETE", `/api/kafka/access/${describe.id}`, { cookie: pavel })).status).toBe(409);
-    for (const item of [readGrant, write, ...(oauth.items as Array<{ id: string }>)])
+    for (const item of [readGrant, write, ...(oauth.items as typeof grants).filter((g) => g.operation === "read")])
       expect((await cp.call("DELETE", `/api/kafka/access/${item.id}`, { cookie: pavel })).status).toBe(200);
     await runKafkaBroker(cp.app);
     expect(stateOf("kafka_access", describe.id)).toBe("revoked");
@@ -210,4 +210,55 @@ describe.skipIf(!ready)("the lab's real broker", () => {
     expect((await rest(`/topics/${topic.name}`)).data).toEqual([]);
     expect((await rest(`/acls?resource_type=TOPIC&resource_name=${encodeURIComponent(topic.name)}`)).data).toEqual([]);
   }, 90_000);
+
+  // What the portal tells its own topic by is a pair of size settings read back from the broker
+  // (kafka-workspace, "A stage names a Kafka REST Proxy"), so the real proxy has to answer them.
+  test("a topic whose create was never confirmed is taken off the broker when it is deleted", async () => {
+    const pavel = await cp.login("pavel");
+    const alice = await cp.login("alice");
+    await created(await cp.call("POST", "/api/trust/anchors", { cookie: alice, body: { environment: "test", name: "kafka-lab-ca", pem: read("ca.crt") } }));
+    const superUser = await created(
+      await cp.call("POST", "/api/certificates", {
+        cookie: alice,
+        body: { environment: "test", applicationId: "platform", name: "kafka-super-user", certPem: read("portal-admin.crt"), keyPem: read("portal-admin.key") },
+      }),
+    );
+    await created(
+      await cp.call("POST", "/api/kafka/proxy/shared", {
+        cookie: alice,
+        headers: { "idempotency-key": `lab-${Math.random()}` },
+        body: { environment: "test", backendUrl: REST, clusterId: read("cluster-id").trim(), certificateId: superUser.id },
+      }),
+      202,
+    );
+    runDueJobs(cp.app);
+    const topic = await created(
+      await cp.call("POST", "/api/kafka/topics", {
+        cookie: pavel,
+        body: {
+          applicationId: "application_platform",
+          displayName: `Lab Lost ${Math.random().toString(36).slice(2, 8)}`,
+          domain: "Sales",
+          schemaType: "json",
+          schemaDefinition: JSON.stringify({ type: "object" }),
+          partitions: 1,
+          retentionDays: 1,
+        },
+      }),
+      202,
+    );
+    await runKafkaBroker(cp.app);
+    expect((await rest(`/topics/${topic.name}`)).topic_name).toBe(topic.name);
+
+    // An administrator's list of what else the broker holds: never the portal's own topic.
+    const unowned = await created(await cp.call("GET", "/api/kafka/unowned", { cookie: alice }));
+    expect(unowned.stages).toEqual([{ environment: "test", error: null }]);
+    expect(unowned.items.map((t: { name: string }) => t.name)).not.toContain(topic.name);
+
+    // As a create whose answer was lost leaves the row.
+    cp.app.db.run("UPDATE kafka_topic SET broker_claim=4, state='provisioning' WHERE id=?", [topic.id]);
+    expect((await cp.call("DELETE", `/api/kafka/topics/${topic.id}`, { cookie: pavel })).status).toBe(200);
+    await runKafkaBroker(cp.app);
+    expect((await rest(`/topics/${topic.name}`)).data).toEqual([]);
+  }, 60_000);
 });

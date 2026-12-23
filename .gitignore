@@ -1,5 +1,5 @@
-# Everything the local stack generates: the SQLite database and its key encryption key, one env
-# file per gateway and each gateway's artifact cache. All of it is rebuilt by `bun run seed` and `scripts/stack.ps1 -Up`; none of it is input.
+# What the local stack kept in the checkout before it moved to ~/apim-stack (scripts/stack.sh), and what the
+# Kafka lab and the walkthrough still put there. None of it is input.
 .data/
 node_modules/
 formal/.lake/
@@ -17,6 +17,9 @@ ui/dist/
 reports/*
 !reports/gateway-capacity.md
 !reports/ui-review.md
+
+# The addresses of one estate's own certificate authorities. config/client-crl-urls.example is committed.
+config/client-crl-urls
 
 # Private keys, wherever they land. Deploying to a host puts its SSH key next to the compose file
 # it deploys, and a working tree that quietly stages one is a worse outcome than a noisy pattern.

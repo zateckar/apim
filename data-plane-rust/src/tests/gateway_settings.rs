@@ -5,6 +5,7 @@
 //! the body cap is set to 1 KiB, and the document after the fleet's response cache and telemetry change.
 
 use super::*;
+use crate::wire::WIRE_VERSION;
 
 const DEFAULTS: &str = include_str!("../testdata/gateway_settings.json");
 const CAPPED: &str = include_str!("../testdata/gateway_settings_phase1.json");
@@ -38,6 +39,64 @@ async fn a_changed_setting_applies_on_the_next_poll_with_no_restart() {
         StatusCode::PAYLOAD_TOO_LARGE
     );
     assert_eq!(plane.health().await["settings"]["maxBodyBytes"], 1024);
+}
+
+/// A snapshot saved by a build of another wire version is nothing to restore. The poll loop used to stop on
+/// it for good, so the instance answered 503 until someone restarted it (review 2026-12-23 §H1).
+#[tokio::test]
+async fn a_snapshot_saved_by_another_version_does_not_stop_the_poll_loop() {
+    let backend = Backend::echo().await;
+    for control_plane_down in [true, false] {
+        let mut other = fixture(FLEET, backend.addr);
+        other["configVersion"] = json!(WIRE_VERSION - 1);
+        let other = sealed(other);
+        let fake = FakeControl::start(vec![other.clone(), fixture(FLEET, backend.addr)]).await;
+        if control_plane_down {
+            fake.refuse(502, "text/plain", "down");
+        }
+        let path = scratch_path("other-version.json");
+        let cache = snapshot_cache::SnapshotCache::new(
+            path.clone(),
+            &fake.url,
+            "data-plane",
+            CONTROL_AUTH.as_bytes(),
+        )
+        .unwrap();
+        cache
+            .write(
+                serde_json::value::RawValue::from_string(other.to_string()).unwrap(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let gateway = test_gateway("data-plane").build_arc();
+        let (address, _listener) = listen(gateway.clone()).await;
+        let poller = tokio::spawn({
+            let gateway = gateway.clone();
+            let control = fake
+                .control("data-plane")
+                .with_cache(Some(cache))
+                .with_status(gateway.poll.clone());
+            async move { gateway.poll(control, Duration::from_millis(10)).await }
+        });
+        // Past the restore, which only the first failed poll makes.
+        eventually(async || fake.polls().len() >= 3).await;
+        assert!(!poller.is_finished());
+        assert_eq!(
+            call(address, "GET", "/readyz", &[], "").await.status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // The upgrade finishes: the next document this build can read is served.
+        fake.resume();
+        fake.serve(1);
+        eventually(async || {
+            call(address, "GET", "/readyz", &[], "").await.status == StatusCode::OK
+        })
+        .await;
+        poller.abort();
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 #[tokio::test]

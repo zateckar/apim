@@ -1,13 +1,13 @@
+import { observeUsage, validateUsage } from "../usage-observation.ts";
 import { windowStart } from "../../../shared/quota.ts";
 import {metricsPartial} from "../metrics-store.ts";
-import { chunks, hasArtifact, MAX_DOCUMENT_BYTES, PART_BYTES } from "../config-chunks.ts";
+import { project } from "../projections.ts";
 import { canonicalJson } from "../../../shared/canonical.ts";
 import { offerDiagnostics } from "../poll-rollout.ts";
-import { exchangeSimulation } from "../simulation.ts";
+import { exchangeSimulation,simulationResources } from "../simulation.ts";
 import { CONFIG_VERSION, DIAGNOSTIC_POLL_VERSION } from "../../../shared/config-doc.ts";
 import type { PollRequest, PollResponse } from "../../../shared/telemetry.ts";
 import { readArtifact } from "../artifacts.ts";
-import { buildConfig } from "../config-build.ts";
 import { canonicalDeltaText, canonicalDocumentText } from "../config-text.ts";
 import { decrypt } from "../crypto.ts";
 import { nowIso } from "../db.ts";
@@ -20,6 +20,7 @@ import {
   json,
   notFound,
   PUBLIC,
+  readBounded,
   reauthorize,
   Router,
   type Ctx,
@@ -38,15 +39,14 @@ import {
  * the fleet view lags exactly one poll. That is design section 8.7's intent, not a defect.
  */
 async function readReport(ctx: Ctx): Promise<PollRequest> {
-  const declared = Number(ctx.req.headers.get("content-length") ?? "0");
   const max = ctx.app.config.maxReportBytes;
-  if (Number.isFinite(declared) && declared > max) {
-    throw new HttpError(413, "Payload Too Large", `poll report larger than ${max} bytes`);
-  }
-  const text = await ctx.req.text();
-  if (Buffer.byteLength(text, "utf8") > max) {
-    throw new HttpError(413, "Payload Too Large", `poll report larger than ${max} bytes`);
-  }
+  // Counted as it arrives: a chunked report declares no length, and reading it whole to measure it
+  // is the allocation the cap is for (review 2026-12-23 §M5).
+  const text = await readBounded(
+    ctx.req,
+    max,
+    () => new HttpError(413, "Payload Too Large", `poll report larger than ${max} bytes`),
+  );
   try {
     return JSON.parse(text) as PollRequest;
   } catch (err) {
@@ -54,16 +54,6 @@ async function readReport(ctx: Ctx): Promise<PollRequest> {
   }
 }
 
-/**
- * Whether this instance's own environment currently references the digest.
- *
- * Asked of `buildConfig` rather than re-derived from `release` (plan `[R2-31]`, `[R4-03]`). A
- * second query that means to say the same thing as the config builder is a second source of truth,
- * and the two would drift the first time a route stopped being rendered for a reason the query did
- * not know about — an invalid effective policy, a missing binding, a lifecycle. Then an instance
- * could fetch a bundle for a route it will never be told about. The poll and fetch channels
- * share the same current target document.
- */
 /**
  * A cached document's canonical text, made once rather than once per replica per change. The
  * document is the multi-megabyte part of a poll answer and the cache hands every replica of a
@@ -78,14 +68,16 @@ const canonicalConfig = new WeakMap<object, string>();
  * same texts — so the bytes of a route inside a delta are exactly the bytes it has inside the whole
  * document, which is what lets an instance rebuild the document's text without re-serialising it.
  */
-export function pollBody(response: PollResponse): string {
-  const members = response as unknown as Record<string, unknown>;
+export function pollBody(response: PollResponse, encoded?:string, delta=false): string {
+  const field=delta?"delta":"config";
+  const members = {...response,...(encoded?{[field]:encoded}:{})} as Record<string,unknown>;
   const parts: string[] = [];
   for (const key of Object.keys(members).sort()) {
     const value = members[key];
     if (value === undefined) continue;
     let text: string;
-    if (key === "config" && value !== null && typeof value === "object") {
+    if (encoded && key===field) text=encoded;
+    else if (key === "config" && value !== null && typeof value === "object") {
       text = canonicalConfig.get(value) ?? canonicalDocumentText(value);
       canonicalConfig.set(value, text);
     } else if (key === "delta" && value !== null && typeof value === "object") {
@@ -96,22 +88,6 @@ export function pollBody(response: PollResponse): string {
     parts.push(`${JSON.stringify(key)}:${text}`);
   }
   return `{${parts.join(",")}}`;
-}
-
-function artifactReachableFrom(ctx: Ctx, digest: string): boolean {
-  const config = ctx.app.gatewayConfig.forTarget(ctx.instance!.environment, ctx.instance!.targetId);
-  return hasArtifact(config,digest);
-}
-
-/**
- * Whether this instance's own document names the certificate — the same question, asked for the
- * same reason, as {@link artifactReachableFrom}. It used to be the environment alone, so any
- * instance token in an environment could fetch the decrypted private key of every client identity
- * uploaded there, bound to a route it serves or not.
- */
-function certificateReachableFrom(ctx: Ctx, id: string): boolean {
-  const config = ctx.app.gatewayConfig.forTarget(ctx.instance!.environment, ctx.instance!.targetId);
-  return config.certificates.some((certificate) => certificate.id === id);
 }
 
 /**
@@ -130,7 +106,7 @@ function recordActivationBlocked(ctx: Ctx, instanceId: string, reason: string): 
   } catch {
     process = {};
   }
-  ctx.app.db.run("UPDATE gateway_instance SET last_seen_at = ?, process_json = ? WHERE id = ?", [
+  ctx.app.db.run("UPDATE gateway_instance SET observed_since = NULL, last_seen_at = ?, process_json = ? WHERE id = ?", [
     nowIso(),
     JSON.stringify({ ...process, activationBlocked: reason, observedAt: nowIso() }),
     instanceId,
@@ -175,16 +151,22 @@ function validateCounters({ quota, telemetry }: PollRequest): void {
 }
 
 export function registerGatewayRoutes(router: Router): void {
-  router.add("GET", "/api/gateway/chunks/:generation/:part", INSTANCE, (ctx) => {
+  router.add("GET", "/api/gateway/chunks/:generation/:part", INSTANCE, async (ctx) => {
     const { environment, targetId } = ctx.instance!;
-    const config = ctx.app.gatewayConfig.forTarget(environment, targetId);
-    const {manifest,parts} = chunks(config);
-    const part = Number(ctx.params.part);
-    if (ctx.params.generation !== manifest.generation || !Number.isSafeInteger(part) || !parts[part])
-      throw notFound("Configuration generation unavailable");
-    return new Response(new Uint8Array(parts[part]), { headers: {
-      "content-type":"application/octet-stream", "cache-control":"no-store",
-    } });
+    const { part } = await project(ctx, {
+      environment,
+      targetId,
+      kind: "part",
+      generation: ctx.params.generation,
+      part: Number(ctx.params.part),
+    });
+    if (!part) throw notFound("Configuration generation unavailable");
+    return new Response(new Uint8Array(part), {
+      headers: {
+        "content-type": "application/octet-stream",
+        "cache-control": "no-store",
+      },
+    });
   });
 
   router.add("POST", "/api/gateway/poll", INSTANCE, async (ctx) => {
@@ -192,8 +174,7 @@ export function registerGatewayRoutes(router: Router): void {
     const body = await readReport(ctx);
     // The token was checked before the report was read, and an instance revoked while it trickled
     // the report in would otherwise be handed the document — backend secrets and all, including the
-    // ones rotated because it was revoked. Everything below is synchronous, so this check and the
-    // document share a tick (`formal/Formal/Revocation.lean`, `revocation_is_final`).
+    // ones rotated because it was revoked. project checks again after the worker handoff.
     reauthorize(ctx);
 
     if (!body || typeof body !== "object" || Array.isArray(body)) throw badRequest("expected a poll object");
@@ -219,6 +200,7 @@ export function registerGatewayRoutes(router: Router): void {
     }
 
     validateCounters(body);
+    validateUsage(body.usage);
     const reportSeq = body.quota?.seq;
 
     // The environment comes from the instance's target, never from the report: an instance
@@ -243,86 +225,101 @@ export function registerGatewayRoutes(router: Router): void {
       reportSeq === undefined ? undefined : { instanceId: instance.id, runId, seq: reportSeq },
     );
 
-    ctx.app.db.run(
-      `UPDATE gateway_instance
-          SET last_seen_at = ?, config_digest = ?, process_json = ?
-        WHERE id = ?`,
-      [
-        nowIso(),
-        body.instance?.activeDigest ?? null,
-        JSON.stringify({
-          ...(body.instance?.process ?? {}),
-          acceptsChunks: body.acceptsChunks === true,
-          acceptsQuotaGzip: body.acceptsQuotaGzip === true,
-          offeredPollVersion: diagnostics ? DIAGNOSTIC_POLL_VERSION : CONFIG_VERSION,
-          requestsTotal: body.instance?.requestsTotal ?? 0,
-          droppedSeries: body.telemetry?.droppedSeries ?? 0,
-          droppedWindows: body.telemetry?.droppedWindows ?? 0,
-          startedAt: body.instance?.startedAt ?? null,
-          // Why this instance is not on the digest below. Shown in the fleet view rather than
-          // leaving an instance looking merely slow to converge (plan `[R1-21]`).
-          activationBlocked: body.instance?.activationBlocked ?? null,
-          // Validation counters are per instance and not windowed, so they are held on the
-          // instance row beside the process gauges rather than rolled up per minute.
-          validation: body.telemetry?.validation ?? null,
-          runId,
-          observedAt: nowIso(),
-        }),
-        instance.id,
-      ],
+    // Account for use and replace the heartbeat in one commit before acknowledging the windows.
+    const { pollSeq, usageCheck } = observeUsage(
+      ctx.app,
+      instance,
+      body,
+      JSON.stringify({
+        ...(body.instance?.process ?? {}),
+        acceptsChunks: body.acceptsChunks === true,
+        acceptsQuotaGzip: body.acceptsQuotaGzip === true,
+        offeredPollVersion: diagnostics ? DIAGNOSTIC_POLL_VERSION : CONFIG_VERSION,
+        requestsTotal: body.instance?.requestsTotal ?? 0,
+        droppedSeries: body.telemetry?.droppedSeries ?? 0,
+        droppedWindows: body.telemetry?.droppedWindows ?? 0,
+        startedAt: body.instance?.startedAt ?? null,
+        // Why this instance is not on the digest below. Shown in the fleet view rather than
+        // leaving an instance looking merely slow to converge (plan `[R1-21]`).
+        activationBlocked: body.instance?.activationBlocked ?? null,
+        // Validation counters are per instance and not windowed, so they are held on the
+        // instance row beside the process gauges rather than rolled up per minute.
+        validation: body.telemetry?.validation ?? null,
+        runId,
+        observedAt: nowIso(),
+      }),
+      Date.now(),
     );
 
     // This gateway's config, not the environment's: an environment may hold several gateways and
     // an API says which of them it is published on, so handing a replica the whole environment
     // would have the on-premise gateway answering for routes nobody put there (v8).
-    const config = ctx.app.gatewayConfig.forTarget(environment, instance.targetId);
-    const activeDigest = body.instance?.activeDigest;
-    const unchanged = activeDigest === config.digest;
-    // A delta only to an instance that asked for one and holds a document this process served it;
-    // the instance verifies the rebuilt digest, so the worst a delta can do is be refused
-    // (incremental-config). The current document is remembered as a base for the next one — also on
-    // an unchanged answer, because an instance that restored it from its own cache, or got it from
-    // a control plane since restarted, holds it without this process ever having served it.
-    const delta =
-      !unchanged && body.instance?.acceptsDelta === true && typeof activeDigest === "string"
-        ? ctx.app.gatewayConfig.deltaFor(environment, instance.targetId, activeDigest, config, body.acceptsOrderReuse===true)
-        : null;
-    ctx.app.gatewayConfig.remember(environment, instance.targetId, config);
+    const active = body.instance?.activeDigest;
+    const projected = await project(ctx, {
+      environment,
+      targetId: instance.targetId,
+      kind: "poll",
+      active,
+      delta: body.instance?.acceptsDelta === true,
+      reuse: body.acceptsOrderReuse === true,
+      segmented: body.acceptsChunks === true,
+      simulations: diagnostics ? simulationResources(ctx.app, environment) : [],
+    });
+    const { summary: config, manifest, encoded, delta } = projected;
+    const unchanged = active === config.digest;
+    if (projected.tooLarge) {
+      const reason = "Gateway document exceeds the negotiated limit";
+      recordActivationBlocked(ctx, instance.id, reason);
+      throw new HttpError(503, "Unavailable", reason);
+    }
     const totals = ctx.app.quota.pollTotals(
-      environment, body.acceptsQuotaGzip === true, body.quotaSnapshot, body.acceptsQuotaPatch === true,
+      environment,
+      body.acceptsQuotaGzip === true,
+      body.quotaSnapshot,
+      body.acceptsQuotaPatch === true,
     );
     // A matching digest alone does not establish that the replica can serve the snapshot.
-    const simulation = unchanged && diagnostics && !body.instance?.activationBlocked
-      ? exchangeSimulation(ctx.app, instance.id, environment, config, body.simulationResult) : undefined;
+    const simulation =
+      unchanged && diagnostics && !body.instance?.activationBlocked
+        ? exchangeSimulation(
+            ctx.app,
+            instance.id,
+            environment,
+            { digest: config.digest, routes: projected.routes ?? [] },
+            body.simulationResult,
+          )
+        : undefined;
     const response: PollResponse = {
       wireVersion: diagnostics ? DIAGNOSTIC_POLL_VERSION : CONFIG_VERSION,
       ...(simulation ? { simulation } : {}),
       unchanged,
       digest: config.digest,
       acceptedWindows: accepted,
-      ...(unchanged ? {} : delta ? { delta } : { config }),
+      ...(body.usage ? { usageAck: body.usage.seq, usageCheck } : {}),
+      ...(manifest ? { manifest } : {}),
       // Sent even when nothing changed: an idle instance still needs the fleet's counts, because
       // the other instances have been counting.
       ...totals,
       // The gateway clears its report only up to this, so it is present exactly when one was sent.
       ...(quotaAck !== undefined ? { quotaAck } : {}),
     };
-    // Canonical body, so the bytes served and the digest inside them always agree.
-    // A delta also contains order vectors. Fall back to the same segmented full transfer
-    // if a large edit exceeds a part. Old clients retain their original envelope.
-    if (!unchanged && body.acceptsChunks === true &&
-        (!delta || Buffer.byteLength(canonicalDeltaText(delta)) > PART_BYTES)) {
-      const {manifest} = chunks(config);
-      if (manifest.bytes > MAX_DOCUMENT_BYTES) throw new HttpError(503,"Unavailable","Gateway document exceeds the negotiated limit");
-      if (manifest.bytes > PART_BYTES) {
-        delete response.config;
-        delete response.delta;
-        response.manifest = manifest;
-      }
+    const text = pollBody(response, encoded, delta);
+    if (Buffer.byteLength(text) > 128 * 1024 * 1024) {
+      const reason = "Poll response exceeds 128 MiB. Upgrade the replica or reduce its configuration.";
+      recordActivationBlocked(ctx, instance.id, reason);
+      throw new HttpError(503, "Unavailable", reason);
     }
-    const text = pollBody(response);
+    // A stale active digest can be serving routes the control plane has already removed.
+    // Bind this acknowledgement to both configuration generations and the exact poll.
+    if (unchanged && !body.instance.activationBlocked && !config.errors.length) {
+      const stamp = projected.stamp!;
+      ctx.app.db.run(
+        "UPDATE gateway_instance SET verified_epoch=?,verified_local=? WHERE id=? AND poll_seq=? AND observed_since IS NOT NULL",
+        [stamp.epoch, stamp.local, instance.id, pollSeq],
+      );
+    }
     const { delivery } = ctx.app.gatewayConfig;
-    if (response.delta) {
+    if (delta) {
       delivery.delta += 1;
       delivery.deltaBytes += Buffer.byteLength(text);
     } else if (!unchanged) {
@@ -345,9 +342,10 @@ export function registerGatewayRoutes(router: Router): void {
    * fleet credential, and without the check any instance could enumerate every contract in the
    * estate (plan `[R2-16]`).
    */
-  router.add("GET", "/api/gateway/artifacts/:digest", INSTANCE, (ctx) => {
+  router.add("GET", "/api/gateway/artifacts/:digest", INSTANCE, async (ctx) => {
     const digest = ctx.params.digest!;
-    if (!artifactReachableFrom(ctx, digest)) {
+    const {environment,targetId}=ctx.instance!;
+    if (!(await project(ctx,{environment,targetId,kind:"artifact",id:digest})).authorized) {
       // Not 403: whether the digest exists at all is exactly what an instance outside its scope
       // must not learn.
       throw notFound(`no artifact ${digest} is referenced by this instance's environment`);
@@ -372,8 +370,9 @@ export function registerGatewayRoutes(router: Router): void {
    * writes it `0600` into a directory design section 8.7 requires to be encrypted at rest
    * (deviation D22).
    */
-  router.add("GET", "/api/gateway/certificates/:id", INSTANCE, (ctx) => {
-    if (!certificateReachableFrom(ctx, ctx.params.id!)) {
+  router.add("GET", "/api/gateway/certificates/:id", INSTANCE, async (ctx) => {
+    const {environment,targetId}=ctx.instance!;
+    if (!(await project(ctx,{environment,targetId,kind:"certificate",id:ctx.params.id!})).authorized) {
       // Not 403, for the reason the artifact channel gives: existence is what is being withheld.
       throw notFound(`no certificate ${ctx.params.id} is referenced by this instance's routes`);
     }
@@ -422,11 +421,14 @@ export function registerGatewayRoutes(router: Router): void {
    * The projection, for humans. Admin-only: it is every subscription's key hash and every
    * route's policy in one document (review V2-08). The fleet view reads summary data from
    * `/api/targets/:environment/health` instead.
+   *
+   * The secrets in it are blanked (`withoutSecrets`): a stored secret is never readable again, by an
+   * administrator either (app-credentials; review 2026-12-23 §M1). The digest is the real document's.
    */
-  router.add("GET", "/api/environments/:environment/config", admin("the rendered gateway config is admin-only"), (ctx) => {
+  router.add("GET", "/api/environments/:environment/config", admin("the rendered gateway config is admin-only"), async (ctx) => {
     const environment = assertEnvironment(ctx.app.config, ctx.params.environment!, "path");
-    return json(buildConfig(ctx.app.db, ctx.app.kek, environment, ctx.app.config), {
-      headers: { "cache-control": "no-store" },
+    return new Response((await project(ctx,{environment,kind:"preview"})).encoded, {
+      headers: { "content-type":"application/json; charset=utf-8", "cache-control": "no-store" },
     });
   });
 

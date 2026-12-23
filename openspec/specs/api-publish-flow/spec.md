@@ -152,9 +152,29 @@ dialects: an OpenAPI `$ref` and a WSDL's `message` and body `element` are the sa
 - THEN it SHALL be refused, naming the pointer and saying that the operations using it would
   otherwise publish unvalidated
 - AND resolution SHALL be RFC 6901 over the **whole** document, including array indices, because a
-  reference into `paths` or into an `allOf` member is legal
+  reference into `paths` or into an `allOf` member is legal, and SHALL decode `%XX` as in any fragment
+- AND a `$ref` inside an example, a default or an `x-` extension SHALL be read as data
 - AND this SHALL apply to a definition corrected in place on an existing revision as well as to a
   first import
+
+#### Scenario: A parameter, body, response, header or path is a reference
+
+- GIVEN an OpenAPI or Swagger document whose operation names a shared parameter, request body, response,
+  response header or path item by `$ref`
+- WHEN it is normalized
+- THEN the model SHALL carry what the reference stands for, exactly as if it had been written in place
+- AND a `$ref` that leads back to itself SHALL be refused
+- AND an operation's own parameter SHALL replace the path's of the same name and location, and its own
+  `consumes` and `produces` SHALL replace the document's
+
+#### Scenario: Two operations share an operationId
+
+- GIVEN a document in which two operations declare the same `operationId`
+- WHEN it is normalized
+- THEN it SHALL be refused, naming both operations, because schemas are kept by `operationId` and one of
+  the two would be validated against the other's
+- AND operations without one SHALL each be given an id of their own, also where `/a-b` and `/a/b` would
+  be written alike
 
 #### Scenario: A WSDL names something it does not declare
 
@@ -292,6 +312,17 @@ The platform SHALL publish only into the first environment of the chain.
   final action
 - AND reaching any later environment SHALL be a promotion, never a second publish
 
+### Requirement: Show the HTTP front when choosing gateways
+
+The platform SHALL expose the declared NGINX limits for each gateway in the gateway picker.
+
+#### Scenario: A publisher reviews the destination
+
+- GIVEN the gateway selection for publication, configuration or promotion
+- WHEN the publisher reviews a gateway
+- THEN the request size, upload, read and send timeouts or the absence of an NGINX HTTP front SHALL be visible
+- AND promotion preview SHALL show the publisher any conflicts for the selected gateways as the selection changes
+
 ### Requirement: Carry the source's policy on promotion unit by unit
 
 The platform SHALL carry the source's policy on promotion unit by unit.
@@ -360,49 +391,38 @@ The platform SHALL validate the backend before accepting it.
   API's own application, and be one the caller may use
 - AND otherwise the publish SHALL be refused, naming which of those failed
 
-### Requirement: Require a subscription key by default, and let only an administrator remove it
+### Requirement: Require a subscription key through the environment's global rule
 
-The platform SHALL require a subscription key by default, and let only an administrator remove it.
+The platform SHALL require a subscription key by a global rule of each environment, which every API
+follows without storing anything of its own (api-policy-controls).
 
 #### Scenario: An API is published with no policy
 
 - GIVEN a publish that carries no policy document
-- WHEN the policy is decided
-- THEN it SHALL be `{"auth.subscriptionKey": {"in": "header", "name": "X-Api-Key"}}`
+- WHEN it is accepted
+- THEN the API SHALL store no policy of its own, and the environment's global rules SHALL apply
+- AND a subscription and its key SHALL therefore be needed to call it wherever the key rule is on
 
-#### Scenario: A non-administrator changes the subscription-key unit
+#### Scenario: An owner changes how the key is required
 
-- GIVEN a member who is not an administrator
-- WHEN their document carries an `auth.subscriptionKey` value different from the current one
-- THEN it SHALL be refused, saying only an administrator can change whether this API requires a
-  subscription key
+- GIVEN a caller who may edit the API, and an environment whose key rule is fixed
+- WHEN any write would change, switch off or replace the key on the API
+- THEN it SHALL be refused, naming the global rule, on every one of those paths
 - AND the reason SHALL be that an open route is the one policy change whose blast radius is the
   whole internet, and the owner is exactly the person with a reason to want it
 
-#### Scenario: The requirement is judged, not the stored row
-
-- GIVEN a member who is not an administrator
-- WHEN a write would leave the API without a subscription key the gateway enforces — by listing the
-  key in `disabled`, by deleting its unit, or by a save that drops it — whether the write is a whole
-  document, a single unit, a disabling or a deletion
-- THEN it SHALL be refused with the same sentence, on every one of those paths
-- AND the requirement SHALL be the one the gateway will enforce, which is the document with the
-  `disabled` units subtracted and the environment's global units merged under the API's own
-- AND the reason SHALL be that a stored key switched off by `disabled` is still stored, so judging the
-  row would let an owner open a route the row still says is protected (review 2026-12-11 §P2)
-
-#### Scenario: An administrator changes the requirement
+#### Scenario: An administrator opens one API
 
 - GIVEN an administrator
-- WHEN the same write is made
-- THEN it SHALL be accepted, and the requirement SHALL then be the one the administrator wrote
+- WHEN one API must be callable without a key
+- THEN they SHALL make an exception from the key rule for it, with a reason, after seeing that it opens
+  the API
 
-#### Scenario: A non-administrator saves something unrelated
+#### Scenario: An owner saves something unrelated
 
 - GIVEN a member saving a description, a backend or a gateway selection
-- WHEN the document does **not** carry the `auth.subscriptionKey` key at all
-- THEN the save SHALL succeed, keeping whatever the unit was
-- AND absence SHALL NOT be read as an attempt to remove it
+- WHEN the document does not name `auth.subscriptionKey`
+- THEN the save SHALL succeed and the key SHALL stay required, because it is not the API's to remove
 
 ### Requirement: Publish as one durable operation, all or nothing
 
@@ -464,3 +484,13 @@ The platform SHALL validate identity and URLs before leaving their step.
 - AND name and version errors SHALL be associated with their inputs for assistive technology
 - AND the domain and optional sub-domain SHALL appear in one group, stating the prerequisite once beside the disabled sub-domain and explaining that changing the domain clears the selected sub-domain
 - AND the definition-source alternatives SHALL remain visible as radio choices
+
+### Requirement: Bound publication lookups
+
+The portal SHALL check candidate names and browse active products without fetching the entire estate.
+
+#### Scenario: Check a name and choose a product in a large workspace
+
+- WHEN a publisher enters a valid API name
+- THEN the wizard SHALL check for that name within the selected application across all versions using a case-insensitive lookup
+- AND the new version dialog SHALL page and search active products owned by the application, keeping the chosen product available when browsing other pages

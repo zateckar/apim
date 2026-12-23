@@ -9,7 +9,7 @@ import { badRequest, forbidden, notFound, json, READ, Router } from "../router.t
  * never a silent clamp, which would answer a question nobody asked (design §11, `[P2-11]`).
  */
 export function registerDashboardRoutes(router: Router): void {
-  router.add("GET", "/api/dashboard", READ, (ctx) => {
+  router.add("GET", "/api/dashboard", READ, async (ctx) => {
     const user = ctx.user;
     const applicationId = ctx.url.searchParams.get("applicationId") ?? undefined;
     // Narrower than the route's own rule (READ, anybody signed in): filtering the dashboard down to
@@ -38,7 +38,7 @@ export function registerDashboardRoutes(router: Router): void {
       );
     }
 
-    return json(buildDashboard(ctx, { environment, sinceMin, applicationId }));
+    return json(await buildDashboard(ctx, { environment, sinceMin, applicationId }));
   });
 
   /**
@@ -51,7 +51,7 @@ export function registerDashboardRoutes(router: Router): void {
    * application gets a `200` with `visible: false` and the telemetry scope's zeros, not a `403`.
    * The one thing refused is an application that does not exist.
    */
-  router.add("GET", "/api/dashboard/resources", READ, (ctx) => {
+  router.add("GET", "/api/dashboard/resources", READ, async (ctx) => {
     const applicationId = ctx.url.searchParams.get("applicationId");
     if (!applicationId) throw badRequest("applicationId: expected the application whose APIs to read");
     if (!ctx.app.db.query("SELECT id FROM application WHERE id = ?").get(applicationId)) {
@@ -78,6 +78,9 @@ export function registerDashboardRoutes(router: Router): void {
       );
     }
 
-    return json(buildResourceHealth(ctx, { applicationId, environment, sinceMin }));
+    const selected = ctx.url.searchParams.getAll("resource");
+    return json(await buildResourceHealth(ctx, { applicationId, environment, sinceMin,
+      resourceIds: selected.length ? selected : undefined }));
+
   });
 }

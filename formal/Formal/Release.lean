@@ -8,7 +8,10 @@ and the model has one step per statement:
   queued for it, in one transaction with the plan's single-use check and the revision's freeze.
   Until that transaction existed the step was four autocommits, so the model's one atomic step was
   not what ran: a crash between the insert and the enqueue left a `pending` row no job would ever
-  settle, a state this model cannot reach.
+  settle, a state this model cannot reach. It is refused while an operation for the key is pending
+  (`assertNothingPending`), so a `spine` step never lands an operation queued before a later release.
+  That guard reads the operation table, which is outside this model: the model admits the step the
+  code refuses, and `NewestWins` is about release rows, not about what each was built from.
 * `reconcile` — `jobs.ts` `reconcile`, intent `apply`: every other `converged` release of the key
   becomes `superseded`, then this one becomes `converged`.
 * `goStale` — the same job, when a release inserted after this one has already reached the fleet:
@@ -116,6 +119,21 @@ theorem retire_unreached (to : State) (key : Nat) (r : Rel) (h : r.state.reached
 def reconciled (s : Sys) (i : Nat) : Sys :=
   ⟨s.n, fun k => if k = i then { s.rel i with state := .converged }
                  else retire .superseded (s.rel i).key (s.rel k)⟩
+
+/-- A failed full-document budget guard rolls back the transaction before job retry.
+    All live releases, including any previous version, remain unchanged. -/
+def sizedReconcile (s : Sys) (i : Nat) (bytes : List Nat) : Sys :=
+  if bytes.all (fun n => decide (n ≤ 512 * 1024 * 1024)) then reconciled s i else s
+
+theorem over_budget_keeps_live (s : Sys) (i n : Nat) (bytes : List Nat)
+    (mem : n ∈ bytes) (large : 512 * 1024 * 1024 < n) :
+    sizedReconcile s i bytes = s := by
+  unfold sizedReconcile
+  split
+  · next h =>
+      have bound := List.all_eq_true.mp h n mem
+      exact False.elim ((Nat.not_le.mpr large) (of_decide_eq_true bound))
+  · rfl
 
 /-- `UPDATE release SET state = <to>, reason = ? WHERE id = ?`: `stale` or `failed`. -/
 def settled (s : Sys) (i : Nat) (to : State) : Sys :=

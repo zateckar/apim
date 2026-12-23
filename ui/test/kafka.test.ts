@@ -436,7 +436,7 @@ describe("the screens", () => {
       expect(source("portal", file), file).not.toMatch(/meta\.chain\b/);
     }
     const shell = source("portal", "Portal.tsx");
-    expect(shell).toContain("kafkaScreen ? s.meta.kafkaChain : s.meta.chain");
+    expect(shell).toContain("kafkaScreen || environmentSlot ? s.meta.kafkaChain : s.meta.chain");
     // From the route table's one predicate, not a list of ids in the shell: the list missed a
     // proxy's own page, which offered DEV (ui-review, Kafka proxy). Which routes it answers for is
     // asserted in routes.test.ts.

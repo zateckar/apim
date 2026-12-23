@@ -41,7 +41,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
-. (Join-Path $PSScriptRoot "gateway.ps1")
+. (Join-Path $PSScriptRoot "wsl.ps1")
 
 $Gateways = @{ dev = "http://localhost:8081"; dev2 = "http://localhost:8082";
                test = "http://localhost:8083"; prod = "http://localhost:8084" }
@@ -126,12 +126,53 @@ function HeaderValue {
   return $null
 }
 
+# An API created step by step starts with no units, and whether it requires a subscription key is an
+# administrator's decision (policy-authority.ts, review 2026-12-11 P2), so alice attaches the key.
+function Set-SubscriptionKey {
+  param([string] $ResourceId)
+  Login "alice"
+  Api PUT "/api/resources/$ResourceId/policy/units/auth.subscriptionKey" @{
+    value = @{ in = "header"; name = "X-Api-Key"; forwardCredentials = $false }
+  } | Out-Null
+  Login "pavel"
+}
+
+# The consumer asks, the publisher approves, and the key can be read once the gateways hold it. Clara's
+# application comes with the seed: creating one is an administrator's decision. Signs in as Pavel again.
+$ConsumerApplication = "application_orders"
+function New-Subscription {
+  param([string] $ProductId, [string] $Environment = "dev", [string] $Path = "/api/subscriptions", [hashtable] $Extra = @{ productId = $ProductId })
+  Login "clara"
+  $asked = Api POST $Path ($Extra + @{ applicationId = $ConsumerApplication; environment = $Environment; purpose = "The walkthrough script" })
+  Login "pavel"
+  $deadline = (Get-Date).AddSeconds(60)
+  while ((Get-Date) -lt $deadline) {
+    # One job hands the request to SkoNET (simulated here) and another waits for the gateways.
+    $request = (Api GET "/api/integration-events?integration=skonet").items |
+      Where-Object { $_.subject -eq $asked.id -and $_.state -eq "awaiting-decision" } | Select-Object -First 1
+    if ($request) { Api POST "/api/integration-events/$($request.id)/decision" @{ decision = "approved" } | Out-Null }
+    if ((Api GET "/api/subscriptions?id=$($asked.id)").items[0].state -eq "active") {
+      Login "clara"
+      $keys = Api POST "/api/subscriptions/$($asked.id)/reveal"
+      Login "pavel"
+      return [pscustomobject]@{ id = $asked.id; state = "active"; primaryKey = $keys.primaryKey }
+    }
+    Start-Sleep -Milliseconds 400
+  }
+  throw "the $Environment subscription $($asked.id) did not become active within 60s"
+}
+
+# This stack's own replicas on the current configuration. Not the environment's `inSync`: that also
+# asks about gateways an administrator added and never started, and about every other API there.
 function Wait-Fleet {
   param([string] $Environment, [int] $TimeoutSec = 30)
   $deadline = (Get-Date).AddSeconds($TimeoutSec)
   while ((Get-Date) -lt $deadline) {
     $health = Api GET "/api/targets/$Environment/health"
-    if ($health.inSync) { return $health }
+    $wanted = ($health.gateways | Where-Object name -EQ "local").configDigest
+    $replicas = @($health.instances | Where-Object { $_.gateway -eq "local" -and -not $_.revoked })
+    $behind = @($replicas | Where-Object { $_.stale -or $_.configDigest -ne $wanted })
+    if ($wanted -and $replicas.Count -gt 0 -and $behind.Count -eq 0) { return $health }
     Start-Sleep -Milliseconds 400
   }
   throw "the $Environment fleet did not converge within ${TimeoutSec}s"
@@ -143,16 +184,21 @@ function Find-Resource {
   return $list.items | Where-Object { $_.apiVersion -eq $ApiVersion } | Select-Object -First 1
 }
 
+$DemoProducts = @("petstore-product", "petstore-soap-product", "agents-product", "walkthrough-product")
 function Remove-Demo {
   # Revoke first: a product holding live subscriptions refuses to be deleted, because a consumer's
   # next call would otherwise become an unexplained 404.
   Login "clara"
-  $subscriptions = Api GET "/api/subscriptions"
-  foreach ($subscription in $subscriptions.items) {
-    if ($subscription.state -eq "active") {
+  $deadline = (Get-Date).AddSeconds(60)
+  do {
+    # A revoked key stays "revoking" until every gateway has confirmed that it refuses it.
+    $open = @((Api GET "/api/subscriptions").items |
+      Where-Object { $_.productName -in $DemoProducts -and $_.state -in @("pending", "activating", "active", "revoking") })
+    foreach ($subscription in ($open | Where-Object state -NE "revoking")) {
       Api DELETE "/api/subscriptions/$($subscription.id)" -AllowFailure | Out-Null
     }
-  }
+    if ($open.Count -gt 0) { Start-Sleep -Milliseconds 500 }
+  } while ($open.Count -gt 0 -and (Get-Date) -lt $deadline)
   Login "pavel"
 
   foreach ($pair in @(@("petstore", "v1"), @("petstore", "v2"), @("petstore-soap", "v1"),
@@ -165,28 +211,23 @@ function Remove-Demo {
     }
   }
   $products = Api GET "/api/products"
-  foreach ($productName in @("petstore-product", "petstore-soap-product", "agents-product",
-                             "walkthrough-product")) {
+  foreach ($productName in $DemoProducts) {
+
     $product = $products.items | Where-Object { $_.name -eq $productName }
     if ($product) {
-      Api DELETE "/api/products/$($product.id)" -AllowFailure | Out-Null
+      Api DELETE "/api/products/$($product.id)" | Out-Null
       Write-Host "  removed product $productName"
     }
   }
-  Login "clara"
-  $applications = Api GET "/api/applications"
-  foreach ($applicationName in @("orders-app", "walkthrough-app")) {
-    $application = $applications.items | Where-Object { $_.name -eq $applicationName }
-    if ($application) {
-      Api DELETE "/api/applications/$($application.id)" -AllowFailure | Out-Null
-      Write-Host "  removed application $applicationName"
+
+  # A global rule outlives every resource it applies to, so a run that was stopped half way has left
+  # one behind. Only the one this script adds is removed: somebody else's CORS rule is theirs.
+  Login "alice"
+  foreach ($rule in (Api GET "/api/policy/global?environment=dev").rules) {
+    if ($rule.unit -eq "cors" -and $rule.value.origins -contains "https://portal.example") {
+      Api DELETE "/api/policy/global/rules/$($rule.id)?environment=dev&confirm=1" -AllowFailure | Out-Null
     }
   }
-
-  # The global tier outlives every resource in it — that is the point of it — so a run that
-  # attached one has to detach it, or the next run starts with dev already carrying a cors default.
-  Login "alice"
-  Api DELETE "/api/policy/global/units/cors?environment=dev" -AllowFailure | Out-Null
 
   # A trust anchor is dated rather than deleted, so a removed one is still listed and still counts
   # against nothing — but the previous run's certificate authority is one nobody trusts any more,
@@ -249,9 +290,7 @@ Api PUT "/api/resources/$($v1.id)/routes"  @{ environment = "dev"; host = "*"; b
 Api PUT "/api/resources/$($v1.id)/binding" @{ environment = "dev"; urls = @("https://petstore.swagger.io/v2") } | Out-Null
 
 Section "2. attach policies (check header, rate limit, key required)"
-Api PUT "/api/resources/$($v1.id)/policy/units/auth.subscriptionKey" @{
-  value = @{ in = "header"; name = "X-Api-Key"; forwardCredentials = $false }
-} | Out-Null
+Set-SubscriptionKey $v1.id
 Api PUT "/api/resources/$($v1.id)/policy/units/rewrite" @{ value = @{ stripBasePath = $true } } | Out-Null
 Api PUT "/api/resources/$($v1.id)/policy/units/preconditions" @{
   value = @(@{
@@ -277,9 +316,7 @@ Check "dev gateways in sync" $fleet.liveInstances 2
 Note "two DEV gateways, so the effective rate limit is calls x instances (design section 5.7)"
 
 Section "4. subscribe (a key per environment)"
-Login "clara"
-$application = Api POST "/api/applications" @{ name = "orders-app"; applicationId = "application_orders" }
-$subDev = Api POST "/api/subscriptions" @{ productId = $product.id; applicationId = $application.id; environment = "dev" }
+$subDev = New-Subscription $product.id
 $devKey = $subDev.primaryKey
 Check "dev subscription active" $subDev.state "active"
 Note "key shown once: $devKey"
@@ -340,8 +377,7 @@ foreach ($environment in @("test", "prod")) {
   Check "promoted to $environment" $promoted.state "converged"
   Wait-Fleet $environment | Out-Null
 
-  Login "clara"
-  $sub = Api POST "/api/subscriptions" @{ productId = $product.id; applicationId = $application.id; environment = $environment }
+  $sub = New-Subscription $product.id $environment
   Login "pavel"
   Start-Sleep -Seconds 3
   $call = Curl "$port/it/solution/petstore/v1/store/inventory" @(
@@ -391,16 +427,13 @@ $wsdl = (Invoke-WebRequest -Uri "$Backend/soap/petstore?wsdl").Content
 Api POST "/api/resources/$($soap.id)/revisions" @{ spec = $wsdl } | Out-Null
 Api PUT "/api/resources/$($soap.id)/routes"  @{ environment = "dev"; host = "*"; basePath = "/it/solution/petstore-soap" } | Out-Null
 Api PUT "/api/resources/$($soap.id)/binding" @{ environment = "dev"; urls = @("$Backend/soap/petstore") } | Out-Null
+Set-SubscriptionKey $soap.id
 Api PUT "/api/resources/$($soap.id)/policy/units/rewrite" @{ value = @{ stripBasePath = $true } } | Out-Null
-Api PUT "/api/resources/$($soap.id)/policy/units/auth.subscriptionKey" @{
-  value = @{ in = "header"; name = "X-Api-Key"; forwardCredentials = $false }
-} | Out-Null
 $soapProduct = Api POST "/api/products" @{ name = "petstore-soap-product"; applicationId = "application_platform"; resourceIds = @($soap.id) }
 $soapRelease = Api POST "/api/resources/$($soap.id)/releases" @{ revision = 1; environment = "dev" }
 Check "soap API published" $soapRelease.state "converged"
 
-Login "clara"
-$soapSub = Api POST "/api/subscriptions" @{ productId = $soapProduct.id; applicationId = $application.id; environment = "dev" }
+$soapSub = New-Subscription $soapProduct.id
 Login "pavel"
 Wait-Fleet "dev" | Out-Null
 Start-Sleep -Seconds 3
@@ -423,7 +456,7 @@ $soapMismatch = Curl "$($Gateways.dev)/it/solution/petstore-soap" @(
   "-X", "POST", "-H", "Content-Type: text/xml", "-H", "SOAPAction: `"urn:apim:petstore:AddPet`"",
   "-H", "X-Api-Key: $($soapSub.primaryKey)", "--data-binary", "@$envelopeFile")
 Check "SOAPAction disagreeing with the body -> 400" $soapMismatch.Status 400
-Check "and it is a SOAP Fault, not JSON" ($soapMismatch.Body -match "<soap:Fault>") $true
+Check "and it is a SOAP Fault, not JSON" ($soapMismatch.Body -match "<\w+:Fault>") $true
 
 $soapNoKey = Curl "$($Gateways.dev)/it/solution/petstore-soap" @(
   "-X", "POST", "-H", "Content-Type: text/xml", "-H", "SOAPAction: `"urn:apim:petstore:GetPet`"",
@@ -531,22 +564,23 @@ $recovered = Curl "$($Gateways.dev)/it/solution/petstore/v2/store/inventory" @(
   "-H", "X-Api-Key: $devKey", "-H", "X-Request-Origin: skoda-portal")
 Check "after openSec the half-open probe lets it back in -> 200" $recovered.Status 200
 
-# ------------------------------------------------------------------ the global tier (G2)
+# ------------------------------------------------------------------ global rules
 
-Section "13. one policy for every API in dev"
+Section "13. one rule for every API in dev"
 Login "alice"
-$global = Api PUT "/api/policy/global/units/cors?environment=dev" @{
-  value = @{ origins = @("https://portal.example"); methods = @("GET", "POST"); maxAgeSec = 600 }
-}
-Note "this one write applies to $($global.affectedResources) APIs in dev"
-Check "and no API overrides it yet" $global.overriddenBy 0
+$corsRule = @{ unit = "cors"; value = @{ origins = @("https://portal.example"); methods = @("GET", "POST"); maxAgeSec = 600 } }
+$preview = Api POST "/api/policy/global/rules?environment=dev" ($corsRule + @{ dryRun = $true })
+Note "before anything is written: $($preview.impact.changed) of $($preview.impact.apis) APIs in dev would change"
+Check "a preview writes nothing" $preview.applied $false
+$global = Api POST "/api/policy/global/rules?environment=dev" $corsRule
+$rule = "/api/policy/global/rules/$($global.rule.id)"
+Check "and it overrules no API's own setting" @($global.impact.overruled).Count 0
 Login "pavel"
 Start-Sleep -Seconds 3
 
 $effective = Api GET "/api/resources/$($v1.id)/policy/effective?environment=dev"
-$corsUnit = $effective.units | Where-Object { $_.unitKey -eq "cors" }
-Check "petstore v1 now has cors it never attached" $corsUnit.origin "global"
-Note "the API's own page names the origin, which is the only thing that makes an estate-wide tier bearable"
+Check "petstore v1 now has cors it never attached" ($effective.rules | Where-Object { $_.unit -eq "cors" }).state "applies"
+Note "the API's own page names the rule, so nobody has to guess where it came from"
 
 $preflight = Curl "$($Gateways.dev)/it/solution/petstore/v1/store/inventory" @(
   "-X", "OPTIONS", "-H", "Origin: https://portal.example",
@@ -554,22 +588,25 @@ $preflight = Curl "$($Gateways.dev)/it/solution/petstore/v1/store/inventory" @(
 Check "a browser preflight is answered at the gateway" $preflight.Status 204
 Check "with the global origin" (HeaderValue $preflight.Headers "Access-Control-Allow-Origin") "https://portal.example"
 
-# The resource always wins, and whole units at a time — half a cors is not a cors anybody wrote.
-Api PUT "/api/resources/$($v1.id)/policy/units/cors" @{
-  value = @{ origins = @("https://apps.example"); methods = @("GET"); maxAgeSec = 60 }
-} | Out-Null
+# The global rule comes first. An owner's own value is refused rather than stored and ignored.
+$ownCors = @{ origins = @("https://apps.example"); methods = @("GET"); maxAgeSec = 60 }
+$refused = Api PUT "/api/resources/$($v1.id)/policy/units/cors" @{ value = $ownCors } -AllowFailure
+Check "the owner cannot replace a fixed rule" ($null -eq $refused) $true
+
+# What the administrator has instead is an exception: one API, with a reason its owner can read.
+Login "alice"
+Api PUT "$rule/exceptions/$($v1.id)?environment=dev" @{ kind = "value"; value = $ownCors; reason = "Called from the apps portal" } | Out-Null
+Login "pavel"
 Start-Sleep -Seconds 3
-$overridden = Api GET "/api/resources/$($v1.id)/policy/effective?environment=dev"
-Check "the API's own value wins" (($overridden.units | Where-Object { $_.unitKey -eq "cors" }).origin) "resource"
+$excepted = Api GET "/api/resources/$($v1.id)/policy/effective?environment=dev"
+Check "the exception is on the API's page with its reason" ($excepted.rules | Where-Object { $_.unit -eq "cors" }).exception.reason "Called from the apps portal"
 $ownOrigin = Curl "$($Gateways.dev)/it/solution/petstore/v1/store/inventory" @(
   "-X", "OPTIONS", "-H", "Origin: https://apps.example", "-H", "Access-Control-Request-Method: GET")
-Check "and it is the one the gateway enforces" (HeaderValue $ownOrigin.Headers "Access-Control-Allow-Origin") "https://apps.example"
+Check "and it is what the gateway enforces" (HeaderValue $ownOrigin.Headers "Access-Control-Allow-Origin") "https://apps.example"
 
 Login "alice"
-Api DELETE "/api/policy/global/units/cors?environment=dev" | Out-Null
+Api DELETE "${rule}?environment=dev&confirm=1" | Out-Null
 Login "pavel"
-Api DELETE "/api/resources/$($v1.id)/policy/units/cors" | Out-Null
-
 # ------------------------------------------------------------------ MCP (G4)
 
 Section "14. publish an existing MCP server and call a tool through the gateway"
@@ -585,10 +622,8 @@ Check "re-discovering an unchanged server makes no new revision" $again.unchange
 
 Api PUT "/api/resources/$($mcp.id)/routes"  @{ environment = "dev"; host = "*"; basePath = "/it/solution/petstore-mcp" } | Out-Null
 Api PUT "/api/resources/$($mcp.id)/binding" @{ environment = "dev"; urls = @($McpServer) } | Out-Null
+Set-SubscriptionKey $mcp.id
 Api PUT "/api/resources/$($mcp.id)/policy/units/rewrite" @{ value = @{ stripBasePath = $true } } | Out-Null
-Api PUT "/api/resources/$($mcp.id)/policy/units/auth.subscriptionKey" @{
-  value = @{ in = "header"; name = "X-Api-Key"; forwardCredentials = $false }
-} | Out-Null
 
 $a2aResource = Api POST "/api/resources" @{ kind = "a2a"; name = "shelter-agent"; applicationId = "application_platform"; apiVersion = "v1"; domain = "IT"; subdomain = "Solution" }
 $agentsProduct = Api POST "/api/products" @{
@@ -597,8 +632,7 @@ $agentsProduct = Api POST "/api/products" @{
 $mcpRelease = Api POST "/api/resources/$($mcp.id)/releases" @{ revision = 1; environment = "dev" }
 Check "mcp API published" $mcpRelease.state "converged"
 
-Login "clara"
-$agentSub = Api POST "/api/subscriptions" @{ productId = $agentsProduct.id; applicationId = $application.id; environment = "dev" }
+$agentSub = New-Subscription $agentsProduct.id
 $agentKey = $agentSub.primaryKey
 Login "pavel"
 Wait-Fleet "dev" | Out-Null
@@ -652,10 +686,8 @@ $a2aRevision = Api POST "/api/resources/$($a2aResource.id)/revisions" @{ discove
 Check "the agent card was discovered" $a2aRevision.rev 1
 Api PUT "/api/resources/$($a2aResource.id)/routes"  @{ environment = "dev"; host = "*"; basePath = "/it/solution/shelter" } | Out-Null
 Api PUT "/api/resources/$($a2aResource.id)/binding" @{ environment = "dev"; urls = @($A2aAgent) } | Out-Null
+Set-SubscriptionKey $a2aResource.id
 Api PUT "/api/resources/$($a2aResource.id)/policy/units/rewrite" @{ value = @{ stripBasePath = $true } } | Out-Null
-Api PUT "/api/resources/$($a2aResource.id)/policy/units/auth.subscriptionKey" @{
-  value = @{ in = "header"; name = "X-Api-Key"; forwardCredentials = $false }
-} | Out-Null
 $a2aRelease = Api POST "/api/resources/$($a2aResource.id)/releases" @{ revision = 1; environment = "dev" }
 Check "a2a API published" $a2aRelease.state "converged"
 Wait-Fleet "dev" | Out-Null
@@ -688,6 +720,11 @@ Note "the agent's card advertises streaming; this route has not been given passt
 # ------------------------------------------------------------------ streaming (G7 / design 5.8)
 
 Section "16. server-sent events through the gateway"
+# The gateway serves only what the contract declares, and the public petstore declares no stream.
+$streaming = Invoke-RestMethod "https://petstore.swagger.io/v2/swagger.json" | ConvertTo-Json -Depth 100 | ConvertFrom-Json -AsHashtable
+$streaming.paths["/events"] = @{ get = @{ operationId = "events"; produces = @("text/event-stream"); responses = @{ "200" = @{ description = "a stream" } } } }
+$streamRev = Api POST "/api/resources/$($v2.id)/revisions" @{ spec = ($streaming | ConvertTo-Json -Depth 100) }
+Api POST "/api/resources/$($v2.id)/releases" @{ revision = $streamRev.rev; environment = "dev" } | Out-Null
 Api PUT "/api/resources/$($v2.id)/policy/units/passthrough" @{
   value = @{ sse = $true; streamIdleTimeoutSec = 30; maxConnectionSec = 60; maxConcurrentConnections = 10 }
 } | Out-Null
@@ -777,7 +814,8 @@ foreach ($stale in $existing) { Api DELETE "/api/instances/$($stale.id)" -AllowF
 Login "alice"
 $victim = Api POST "/api/targets/dev/instances" @{ name = $victimName }
 Login "pavel"
-$victimEnv = ".data/env/$victimName"
+New-Item -ItemType Directory -Force -Path ".data" | Out-Null
+$victimEnv = ".data/$victimName.env"
 @(
   "DP_NAME=$victimName"
   "DP_PORT=$victimPort"
@@ -788,7 +826,7 @@ $victimEnv = ".data/env/$victimName"
   ""
 ) | Set-Content -Path $victimEnv -Encoding utf8
 
-$victimProcess = Start-GatewayProcess -Name $victimName -EnvFile $victimEnv -Binary (Get-GatewayBinary)
+Start-Stack @("gateway", $victimName) -InputFile $victimEnv
 try {
   $deadline = (Get-Date).AddSeconds(20)
   while ((Get-Date) -lt $deadline) {
@@ -813,8 +851,8 @@ try {
   Check "the rest of the DEV fleet is untouched -> 200" $survivor.Status 200
   Note "revocation fails closed at the next poll; staleness never does (design section 8.5)"
 } finally {
-  Stop-Process -Id $victimProcess.Id -Force -ErrorAction SilentlyContinue
-  Remove-Item $victimEnv, ".data/dp-$victimName-config.json" -Force -ErrorAction SilentlyContinue
+  Invoke-Stack stop, $victimName | Out-Null
+  Remove-Item $victimEnv -Force -ErrorAction SilentlyContinue
 }
 
 # ==================================================================================================
@@ -896,10 +934,8 @@ Note "and it links to $($pending.href)"
 
 Api PUT "/api/resources/$($walk.id)/routes"  @{ environment = "dev"; host = "*"; basePath = "/it/solution/walkthrough/v1" } | Out-Null
 Api PUT "/api/resources/$($walk.id)/binding" @{ environment = "dev"; urls = @("$Backend/v2") } | Out-Null
+Set-SubscriptionKey $walk.id
 Api PUT "/api/resources/$($walk.id)/policy/units/rewrite" @{ value = @{ stripBasePath = $true } } | Out-Null
-Api PUT "/api/resources/$($walk.id)/policy/units/auth.subscriptionKey" @{
-  value = @{ in = "header"; name = "X-Api-Key"; forwardCredentials = $false }
-} | Out-Null
 Note "step 2: host *, base path /walkthrough/v1, backend $Backend/v2"
 
 $walkRelease = Api POST "/api/resources/$($walk.id)/releases" @{ revision = 1; environment = "dev" }
@@ -999,11 +1035,11 @@ Check "the consumer finds it in the catalog" $listing.title "walkthrough"
 Check "and the listing offers a product to subscribe to" ($listing.products.Count -gt 0) $true
 
 # The wizard's three steps, through the endpoints the wizard calls.
-$walkApp = Api POST "/api/applications" @{ name = "walkthrough-app"; applicationId = "application_orders" }
 Note "step 1: the application, because keys belong to a caller rather than to a person"
 $terms = Api GET "/api/resources/$($walk.id)/policy/effective?environment=dev"
 Note "step 3 reads the terms from what the gateway is running: $((($terms.units | ForEach-Object { $_.unitKey }) -join ', '))"
-$walkSub = Api POST "/api/catalog/$($walkProduct.id)/subscribe" @{ applicationId = $walkApp.id; environment = "dev" }
+$walkSub = New-Subscription -Path "/api/catalog/$($walkProduct.id)/subscribe" -Extra @{}
+Login "clara"
 $walkKey = $walkSub.primaryKey
 Check "the key is issued, once" ($walkKey.Length -gt 20) $true
 Note "shown here because this is a script; the UI shows it once and never again"
@@ -1077,10 +1113,7 @@ Login "pavel"
 $tlsPort = $TlsBackendPort
 $caPath = ".data/demo-backend-ca.pem"
 Remove-Item $caPath -Force -ErrorAction SilentlyContinue
-$tlsProcess = Start-Process -FilePath "bun" -NoNewWindow -PassThru `
-  -ArgumentList @("run", "tools/backend/server.ts", "--port=$tlsPort", "--tls",
-                  "--tls-ca-out=$caPath", "--instance=petstore-tls") `
-  -RedirectStandardOutput ".data/backend-tls.out.log" -RedirectStandardError ".data/backend-tls.err.log"
+Start-Stack @("tls-backend", "$tlsPort")
 try {
   $deadline = (Get-Date).AddSeconds(20)
   while ((Get-Date) -lt $deadline) {
@@ -1129,7 +1162,7 @@ try {
   # Left pointing at the plain backend, so what this run leaves behind still answers once the
   # throwaway TLS backend is gone.
   Api PUT "/api/resources/$($walk.id)/binding" @{ environment = "dev"; urls = @("$Backend/v2") } -AllowFailure | Out-Null
-  Stop-Process -Id $tlsProcess.Id -Force -ErrorAction SilentlyContinue
+  Invoke-Stack stop, tls-backend | Out-Null
 }
 
 Section "26. journey 6 of 6 - and what the platform now shows"
@@ -1156,8 +1189,13 @@ $anchorsNow = Api GET "/api/trust/anchors?environment=dev"
 Check "the trust screen lists the authority this run registered" (($anchorsNow.items | Where-Object { $_.name -eq "demo-backend-ca" }).Count) 1
 
 Section "27. the call, read back out of the platform"
-$walkTelemetry = Api GET "/api/telemetry/resources?environment=dev&sinceMin=30"
-$walkRow = $walkTelemetry.items | Where-Object { $_.name -eq "walkthrough" -and $_.apiVersion -eq "v1" }
+# A gateway reports a minute once it is over, so the last calls can take a little over one to appear.
+$deadline = (Get-Date).AddSeconds(90)
+do {
+  $walkTelemetry = Api GET "/api/telemetry/resources?environment=dev&sinceMin=30"
+  $walkRow = $walkTelemetry.items | Where-Object { $_.name -eq "walkthrough" -and $_.apiVersion -eq "v1" }
+  if (-not $walkRow) { Start-Sleep -Seconds 2 }
+} while (-not $walkRow -and (Get-Date) -lt $deadline)
 Check "the portal's own calls are in telemetry like any other" ($walkRow.requests -gt 0) $true
 Note ("walkthrough v1: {0} requests, {1} ok, p95 {2} ms" -f $walkRow.requests, $walkRow.ok, $walkRow.p95Ms)
 

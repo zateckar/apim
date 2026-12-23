@@ -6,7 +6,7 @@ import { GatewayConfigCache } from "../control-plane/src/gateway-config-cache.ts
 import { canonicalJson, digestOf, sha256Hex } from "../shared/canonical.ts";
 import { applyConfigDelta, type ConfigDelta } from "../shared/config-delta.ts";
 import type { GatewayConfig } from "../shared/config-doc.ts";
-import { denyRule, makeCp, poll, publishApi, type TestCp } from "./helpers.ts";
+import { addGlobalRule, globalRules, denyRule, makeCp, poll, publishApi, type TestCp } from "./helpers.ts";
 import { Normaliser, writeFixture } from "./fixtures.ts";
 
 /**
@@ -120,10 +120,20 @@ describe("the incremental build", () => {
     const pavel = api!.pavel;
     expectExact();
 
-    // The resource's own policy, and the environment's global policy merged under it.
+    // The resource's own policy, and a global rule above it.
     expect((await cp.call("PUT", `/api/resources/${id}/policy/units/timeoutMs`, { cookie: pavel, body: { value: 7_000 } })).status).toBe(200);
     expectExact();
-    expect((await cp.call("PUT", "/api/policy/global/units/timeoutMs?environment=dev", { cookie: alice, body: { value: 20_000 } })).status).toBe(200);
+    const rule = await addGlobalRule(cp, "timeoutMs", 5_000);
+    expectExact();
+    expect((await cp.call("PUT", `/api/policy/global/rules/${rule}/exceptions/${id}`, { cookie: alice, body: { kind: "value", value: 6_000, reason: "INFRA-1" } })).status).toBe(200);
+    expect(cached(devTarget()).routes.map((r) => (r.policy as Record<string, unknown>).timeoutMs).sort()).toEqual([5_000, 6_000]);
+    expectExact();
+    const kept = (await globalRules(cp)).map((entry) => entry.id).reverse();
+    expect((await cp.call("POST", "/api/policy/global/order?environment=dev", { cookie: alice, body: { rules: kept } })).status).toBe(200);
+    expectExact();
+    expect((await cp.call("DELETE", `/api/policy/global/rules/${rule}/exceptions/${id}`, { cookie: alice })).status).toBe(200);
+    expectExact();
+    expect((await cp.call("DELETE", `/api/policy/global/rules/${rule}`, { cookie: alice })).status).toBe(200);
     expectExact();
 
     // The binding and the route.

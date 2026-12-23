@@ -11,6 +11,16 @@ It also defines the other end of a process's life: how each plane stops when som
 
 ## Requirements
 
+### Requirement: Require an external mail relay for inactivity enforcement
+
+The service SHALL default to observation only.
+
+#### Scenario: An operator enables enforcement
+
+- WHEN INACTIVITY_ENFORCE is enabled
+- THEN startup SHALL require INACTIVITY_MAIL_URL with HTTPS and INACTIVITY_MAIL_TOKEN
+- AND the bearer token SHALL stay out of responses, logs and outbox payloads
+
 ### Requirement: The gateway deployment runs the Rust image
 
 The gateway Compose file SHALL run the Rust image, which is the only gateway image this repository builds.
@@ -140,6 +150,14 @@ The environment model SHALL be internally consistent at boot.
 - THEN startup SHALL fail, naming the file, the environment and the offending name
 - AND the message SHALL show the expected shape with an example
 
+#### Scenario: An operator declares HTTP proxy limits
+
+- GIVEN a target with `config.nginx` as defined in the project baseline
+- WHEN the control plane reads the file
+- THEN it SHALL resolve the declared overrides over the supplied NGINX defaults or accept `false` for direct access
+- AND a malformed value, unknown limit, fraction or non-positive integer SHALL fail startup naming the file and gateway
+- AND the metadata and gateway listings SHALL expose resolved limits or null for direct access
+
 #### Scenario: Public and intranet URLs are seeds only
 
 - GIVEN a target row already exists for `<environment>/<name>`
@@ -185,6 +203,14 @@ what this capability owns is that the check happens before the first request rat
 - THEN startup SHALL fail, listing every refused entry with its environment and label
 - AND the reason SHALL be that a playground that can reach nothing should say so at startup, not
   at the first click
+
+#### Scenario: A playground gateway does not resolve yet
+
+- GIVEN a `config.gatewayUrls` entry whose host name has no address when the control plane starts
+- WHEN the control plane starts
+- THEN startup SHALL succeed and log a warning naming the environment and the label
+- AND the playground SHALL check the address against the denied ranges on each request, because a
+  gateway starts after the control plane it polls and its name may exist only while it runs
 
 #### Scenario: An administrator's deny rule cannot prevent a restart
 

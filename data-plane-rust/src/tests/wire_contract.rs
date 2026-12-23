@@ -408,3 +408,55 @@ async fn a_blocking_response_cut_inside_its_coding_is_a_502_saying_the_body_ende
         );
     }
 }
+
+/// Review 2026-12-23 §M14: a streamed answer is decoded without a budget, so a small frame that inflates a
+/// thousandfold must not be written out before the cap is looked at. The caller never receives more than the
+/// route's cap, and the body ends in an error rather than as a shortened answer.
+#[tokio::test]
+async fn a_streamed_body_that_inflates_past_the_cap_ends_at_it() {
+    /// `budget-shed`'s own body cap.
+    const CAP: usize = 4 << 20;
+    let bomb = vec![0u8; 64 << 20];
+    let codings: [(&str, Vec<u8>); 2] = [
+        ("gzip", gzip(&bomb)),
+        ("zstd", zstd::encode_all(bomb.as_slice(), 1).unwrap()),
+    ];
+    let wide = with_budget(BUDGET, WIDE_BUDGET_BYTES);
+    for (coding, wire) in codings {
+        let origin = raw_origin(answer_with("application/octet-stream", Some(coding), &wire)).await;
+        let mut plane = plane_with_artifacts(&[wide.as_str()], &[BUDGET_BUNDLE], origin).await;
+        assert!(plane.poll().await.unwrap());
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!(
+                "http://{}{}",
+                plane.address,
+                at("/budget-shed/orders?channel=web")
+            ))
+            .header("x-api-key", fixture_key("budget-shed"))
+            .header("x-tenant", "acme")
+            .header("content-type", "application/json")
+            .body(full(Bytes::from_static(VALID.as_bytes())))
+            .unwrap();
+        let mut received = 0;
+        let mut failed = false;
+        // A gateway that has not sent its headers yet may drop the connection instead.
+        match client().request(request).await {
+            Err(_) => failed = true,
+            Ok(mut reply) => {
+                assert_eq!(reply.status(), Status::OK, "{coding}");
+                while let Some(frame) = reply.body_mut().frame().await {
+                    match frame {
+                        Ok(frame) => received += frame.into_data().map_or(0, |data| data.len()),
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failed, "{coding}: the body ended as if it were complete");
+        assert!(received <= CAP, "{coding}: {received} bytes");
+    }
+}

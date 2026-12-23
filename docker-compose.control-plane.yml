@@ -47,11 +47,9 @@ services:
     #   docker build -f docker/control-plane.Dockerfile -t apim-control-plane:local .
     #   APIM_VERSION=… docker compose … # or override `image:` in a docker-compose.override.yml
     #
-    # The tag is the minor line rather than an exact patch on purpose. CHANGELOG.md's newest
-    # heading is the portal's version and the repository keeps no second copy of it to disagree
-    # with; `1.2` follows the patch releases of that line without being a version number written
-    # down twice. Pin an exact one per deployment with APIM_VERSION when you want that.
-    image: ghcr.io/zateckar/apim/control-plane:${APIM_VERSION:-1.2}
+    # `main` moves with every push. A deployment that matters pins APIM_VERSION to a release or to
+    # `sha-<commit>`, the same one for both planes.
+    image: ghcr.io/zateckar/apim/control-plane:${APIM_VERSION:-main}
     restart: unless-stopped
     # Published on loopback only (review 2026-12-11 §R2). The intended public path is the TLS ingress
     # (NGINX, README.md "Exposure"), which reaches this port from the same host, or from another host
@@ -156,6 +154,13 @@ services:
       # When the portal starts asking for a rotation, and when the key leaves the configuration
       # document and the gateway refuses it. Raise the expiry before the first start against a
       # database whose keys predate this: a key past it stops working at that start.
+      INACTIVITY_ENFORCE: ${INACTIVITY_ENFORCE:-}
+      INACTIVITY_MAIL_URL: ${INACTIVITY_MAIL_URL:-}
+      INACTIVITY_MAIL_TOKEN: ${INACTIVITY_MAIL_TOKEN:-}
+      INACTIVITY_IDLE_DAYS: ${INACTIVITY_IDLE_DAYS:-}
+      INACTIVITY_WARNING_DAYS: ${INACTIVITY_WARNING_DAYS:-}
+      INACTIVITY_SUSPENDED_DAYS: ${INACTIVITY_SUSPENDED_DAYS:-}
+      INACTIVITY_FINAL_DAYS: ${INACTIVITY_FINAL_DAYS:-}
       SUBSCRIPTION_KEY_WARN_DAYS: ${SUBSCRIPTION_KEY_WARN_DAYS:-}
       SUBSCRIPTION_KEY_EXPIRE_DAYS: ${SUBSCRIPTION_KEY_EXPIRE_DAYS:-}
 
@@ -184,6 +189,8 @@ services:
       # quota can be behind by.
       TELEMETRY_FLUSH_INTERVAL_SEC: ${TELEMETRY_FLUSH_INTERVAL_SEC:-}
       TELEMETRY_RETENTION_HOURS: ${TELEMETRY_RETENTION_HOURS:-}
+      TELEMETRY_HOURLY_RETENTION_HOURS: ${TELEMETRY_HOURLY_RETENTION_HOURS:-}
+      TELEMETRY_BUDGET_MIB: ${TELEMETRY_BUDGET_MIB:-}
       JOB_RETENTION_HOURS: ${JOB_RETENTION_HOURS:-}
       MAX_REPORT_BYTES: ${MAX_REPORT_BYTES:-}
       MAX_INSTANCES_PER_TARGET: ${MAX_INSTANCES_PER_TARGET:-}
@@ -286,13 +293,13 @@ services:
       # without the database is a file of random bytes.
       - control-plane-data:/data
       - control-plane-metrics:/metrics
-      # Read-only, and not baked into the image: the repository's copies allow egress to loopback
-      # so the local stack works, which is not a default anybody should inherit. Deploying without
-      # a checkout, take the samples out of the image first and point APIM_CONFIG_DIR at them:
+      # Read-only, and not baked into the image. The default is the deployment sample, which denies
+      # loopback; ./config is the local stack's and does not. Copy the sample, put your own names in
+      # and point APIM_CONFIG_DIR at the copy. Without a checkout, take it out of the image:
       #
-      #   docker run --rm ghcr.io/zateckar/apim/control-plane:${APIM_VERSION:-1.2} \
-      #       sh -c 'cat /app/config.sample/integrations.json' > integrations.json
-      - ${APIM_CONFIG_DIR:-./config}:/etc/apim:ro
+      #   docker run --rm ghcr.io/zateckar/apim/control-plane:main \
+      #       tar -C /app/config.sample/production -c . | tar -x -C apim-config
+      - ${APIM_CONFIG_DIR:-./config/production}:/etc/apim:ro
     networks:
       - apim
     healthcheck:

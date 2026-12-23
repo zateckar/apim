@@ -4,6 +4,7 @@ import { formatDateTime } from "../lib/datetime";
 import * as I from "../portal/icons";
 import { api, type FleetHealth, type GatewayRow } from "../api";
 import {
+  ReadNotice,
   CopyButton,
   Digest,
   DangerZone,
@@ -16,6 +17,7 @@ import {
   TextField,
   useAction,
   useAsync,
+  IconButton,
 } from "../components";
 import { ALLOWED } from "../lib/capabilities";
 import { replicaChip, tlsHandshakeSummary } from "../lib/status";
@@ -90,12 +92,22 @@ export function ReplicaTable({
           // artifacts or certificates are not available is never activated, and the replica keeps
           // serving the last good one (plan `[R1-21]`).
           const refused = refusal(instance);
+          const held=instance.process?.telemetrySeriesHeld;
+          const limit=instance.process?.telemetrySeriesLimit;
+          const queued=instance.process?.quotaReportQueued;
+          const age=instance.process?.quotaReportAgeMs;
           return (
             <tr key={instance.id}>
               <td>{instance.name}</td>
               <td>
                 <Digest value={instance.configDigest} />
                 {refused && <p className="field-error">Not activated: {refused}</p>}
+                {typeof held==="number" && typeof limit==="number" && held>=limit && (
+                  <p className="field-error">Telemetry at capacity · {held.toLocaleString()} series held</p>
+                )}
+                {typeof queued==="number" && queued>0 && typeof age==="number" && age>=5000 && (
+                  <p className="muted small">{queued.toLocaleString()} quota updates queued for {Math.floor(age/1000)} s</p>
+                )}
               </td>
               <td className="muted">{instance.lastSeenAt ? formatDateTime(instance.lastSeenAt) : "never"}</td>
               <td className="muted">
@@ -142,9 +154,7 @@ export function EditGatewayButton({
   const [open, setOpen] = useState(false);
   return (
     <>
-      <button className="btn sm" onClick={() => setOpen(true)}>
-        Edit
-      </button>
+      <IconButton icon={I.Edit} label={`Edit gateway ${row.name}`} onClick={() => setOpen(true)} />
       {open && <EditGateway row={row} close={() => setOpen(false)} onChanged={onChanged} />}
     </>
   );
@@ -303,6 +313,7 @@ export function Replicas({ row, onChanged }: { row: GatewayRow; onChanged: () =>
   const health = useAsync(
     () => api.get<FleetHealth>(`/api/targets/${environment}/health`),
     [environment],
+    environment,
   );
   const [minting, setMinting] = useState(false);
   const [revoking, setRevoking] = useState<Instance | null>(null);
@@ -318,9 +329,11 @@ export function Replicas({ row, onChanged }: { row: GatewayRow; onChanged: () =>
 
   return (
     <>
-      <Notice kind="error">{health.error}</Notice>
-      {health.loading && !health.data ? (
-        <Skeleton rows={2} />
+      {/* A failed read is not a gateway without replicas: "Nothing serves this gateway" was said of
+          one that was serving (review 2026-12-23 §M21). */}
+      <ReadNotice read={health} />
+      {!health.data ? (
+        !health.error && <Skeleton rows={2} />
       ) : instances.length === 0 ? (
         <EmptyState
           title="No replicas yet"

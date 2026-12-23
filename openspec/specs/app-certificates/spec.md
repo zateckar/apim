@@ -79,6 +79,8 @@ The platform SHALL scope certificates by application and environment.
 - WHEN they upload a certificate with its chain and private key
 - THEN it SHALL be stored against that application and one environment
 - AND the private key SHALL be encrypted with the key-encryption key at `KEK_PATH`
+- AND a field larger than 128 KiB SHALL be refused before it is read, and reading PEM SHALL take time
+  proportional to its size, because the control plane does it on the thread every poll waits for
 - AND the subject, issuer, thumbprint, `notBefore` and `notAfter` SHALL be derived from the PEM and
   recorded
 

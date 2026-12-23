@@ -31,24 +31,22 @@ import {
 import { assertNotGenerated, revisionSource, writeRevision } from "./api/resources.ts";
 import { reauthorize } from "./router.ts";
 import { restorePlan } from "./restore-plan.ts";
-import { assertNoWithdrawal } from "./withdrawal.ts";
+import { assertNoWithdrawal, cancelOperation } from "./withdrawal.ts";
 import { timeline } from "./api/activity.ts";
 import { activationBlockedIn } from "./api/fleet.ts";
 import { newId, nowIso, retryAt, type DB } from "./db.ts";
-import { operationsFromIndex, type PolicyDocument, type PolicyOperation } from "../../shared/policy.ts";
-import { effectiveDocument, inheritedUnits } from "./globals.ts";
-import { authorizePolicy, DEFAULT_POLICY } from "./policy-authority.ts";
+import { operationsFromIndex, type PolicyOperation } from "../../shared/policy.ts";
+import { withoutRepeats } from "../../shared/policy-resolve.ts";
+import { globalRulesFor, resourceUnits, type ApiIdentity } from "./globals.ts";
+import { authorizePolicy, refused } from "./policy-authority.ts";
+import { consumerView, policyView } from "./policy-view.ts";
 import { domainError, domainPrefix, publishedPath } from "../../shared/domains.ts";
 import { normalizeBasePath, normalizeHost } from "../../shared/routing.ts";
 import { checkEgress } from "./egress.ts";
-import { denyRulesFor, egressScope } from "./deny-rules.ts";
+import {projectionSummary} from "./projections.ts";
+import {publication} from "./publication.ts";
+import { egressScope } from "./deny-rules.ts";
 import { assertIdentityOverHttps, readPool, type PoolInput } from "./backend-pool.ts";
-import {
-  buildConfig,
-  buildRoutes,
-  limitsFor,
-  policyFor,
-} from "./config-build.ts";
 import {
   boundGatewayNames,
   gatewaysIn,
@@ -60,8 +58,8 @@ import { reindexResource } from "./search.ts";
 import { emitIntegration } from "./integrations.ts";
 import { digestOf } from "../../shared/canonical.ts";
 import { resourceNoun } from "../../shared/resource-kind.ts";
-import { isKafkaProxyPath, KAFKA_PROXY_PATH_PREFIX, KAFKA_PROXY_ROLE } from "../../shared/kafka-proxy.ts";
-import { certificateUsable, ensurePlatformSubscription, managedUnitsFor, topicApiBinding } from "./kafka-proxy.ts";
+import { isKafkaProxyPath, KAFKA_PROXY_PATH_PREFIX, KAFKA_PROXY_ROLE, platformUnitsFor } from "../../shared/kafka-proxy.ts";
+import { certificateUsable, ensurePlatformSubscription, topicApiBinding } from "./kafka-proxy.ts";
 import { mergePromotedPolicy, sourceUnits, unitsWithOrigin } from "./promotion.ts";
 
 interface Snapshot {
@@ -69,6 +67,10 @@ interface Snapshot {
   host: string;
   basePath: string;
   backend: Record<string, unknown>;
+  /**
+   * The API's own units and nothing else. What the environment's global rules and the platform add is
+   * read when the document is built, so a rule changed while this waits in the queue is the one applied.
+   */
   policy: Record<string, unknown>;
   /**
    * Gateway *names*, not target ids. A snapshot travels along the promotion chain, and "published
@@ -154,14 +156,6 @@ interface Taxonomy {
 }
 
 /**
- * What an API starts with when nobody has said otherwise: a subscription key is required.
- *
- * Named rather than written inline, because it is now two facts in one place — the default *and*
- * the value a non-admin's save is held to.
- */
-export { DEFAULT_POLICY } from "./policy-authority.ts";
-
-/**
  * The taxonomy a write is asking for, refusing anything the closed list does not offer.
  *
  * `current` is what the resource already has, so a form that does not send the fields (the policy
@@ -195,11 +189,6 @@ export interface SpineOptions {
    * to give, and its retry is the edit's, so a fresh one per call is correct.
    */
   idempotencyKey?: string;
-  /**
-   * Units the platform writes on this resource and nobody else does, administrators included —
-   * forced into every document, whatever the request sent. See `managedUnitsFor`.
-   */
-  managed?: Record<string, unknown>;
   /** Set only by the platform's own regeneration: the definition and backend are its to change. */
   generated?: boolean;
   /** Columns a platform-created resource is born with (publish only). */
@@ -328,11 +317,12 @@ async function settings(
   environment: string,
   taxonomy: Taxonomy,
   apiVersion: string,
+  /** The API itself. A generated one has a topic, which decides where it may live and what the platform sets. */
+  api: ApiIdentity,
+  operations: PolicyOperation[],
   defaults?: Snapshot,
-  managed?: Record<string, unknown>,
-  operations: PolicyOperation[] = [],
-  /** The topic a generated API produces to (`resource.kafka_topic`), which decides where it may live. */
-  kafkaTopic: string | null = null,
+  /** A promotion's: the units it carries, and what this stage has now. Otherwise `defaults` is what it has. */
+  promotion?: { carried: Record<string, unknown>; before: Record<string, unknown> | null },
 ): Promise<Omit<Snapshot, "revisionId">> {
   const h = normalizeHost(body.host ?? defaults?.host ?? "*");
   // The domain is the first segment of the address, not a label filed beside it, so the default
@@ -354,7 +344,7 @@ async function settings(
   // A topic's API lives in the platform's Kafka proxy space, not under its domain — its address is
   // derived from the topic, not chosen (kafka-rest-proxy, "A topic's owner creates its API"). Nobody
   // else publishes there, so a `/kafka-proxy/…` address always means a Kafka proxy.
-  if (kafkaTopic) {
+  if (api.kafka_topic) {
     if (!isKafkaProxyPath(p.basePath) && !defaults)
       throw badRequest(`basePath: a topic's API is published under ${KAFKA_PROXY_PATH_PREFIX}`);
   } else if (isKafkaProxyPath(p.basePath)) {
@@ -404,91 +394,42 @@ async function settings(
     assertClientCertificate(ctx, String(backend.clientCertRef), environment, body.applicationId ?? "");
     assertIdentityOverHttps(backend.pool as ReadonlyArray<{ url: string }>, String(backend.clientCertRef));
   }
-  const policy = { ...(body.policy ?? defaults?.policy ?? DEFAULT_POLICY) };
-  // "Requires a subscription key" is the default, and whether an API may stop requiring one is an
-  // administrator's decision rather than its owner's: an open route is the one policy change whose
-  // blast radius is the whole internet, and the owner is exactly the person with a reason to want
-  // it. So a non-admin's document keeps whatever the unit was — including the default — and the
-  // control says so rather than the save failing later.
-  // A unit the platform manages is forced below whatever was sent, so it is no owner's change to make
-  // and none to refuse (a topic's API, kafka-rest-proxy).
-  if (!ctx.user?.isAdmin && managed?.["auth.subscriptionKey"] === undefined) {
-    // A document that does not carry the unit keeps the requirement the API serves: absence is not an
-    // attempt to remove it, so a save about a description or a backend is not refused over a key nobody
-    // touched. A new API (nothing served) gets the publish default. A document that carries a different
-    // key is refused by `authorizePolicy`, which judges the requirement the gateway will enforce (§P2).
-    const sent = body.policy?.["auth.subscriptionKey"];
-    const kept = defaults ? defaults.policy?.["auth.subscriptionKey"] : DEFAULT_POLICY["auth.subscriptionKey"];
-    if (sent === undefined && kept !== undefined) policy["auth.subscriptionKey"] = kept;
-  }
-  /**
-   * A unit the environment defines globally cannot be taken off one API from that API's own
-   * workspace — by anybody, an administrator included. It is the environment's decision, made once
-   * on the Global policy screen; the only thing an API may do about it is **override** it, which is
-   * sending a different value rather than sending none.
-   *
-   * This has to be checked rather than tolerated because the document the editor loads is the
-   * *effective* one, so a global unit is on screen looking exactly like the API's own. Removing its
-   * card and saving used to appear to work and then do nothing at all: the unit is not stored, so
-   * the global merges straight back in at the next read. Silently undoing somebody's edit is worse
-   * than refusing it.
-   */
-  if (body.policy !== undefined) {
-    const environmentWide = inheritedUnits(ctx.app.db, environment);
-    const dropped = [...environmentWide.keys()].filter(
-      (unit) => policy[unit] === undefined && defaults?.policy?.[unit] !== undefined,
-    );
-    if (dropped.length > 0) {
-      throw badRequest(
-        `${dropped.join(", ")}: ${dropped.length === 1 ? "this unit is" : "these units are"} set ` +
-          `for the whole of ${environment.toUpperCase()} and cannot be removed from one API. ` +
-          "Only a platform administrator can override it here, and it can be changed for every " +
-          "API on the Global policy screen.",
-      );
-    }
-  }
-  /**
-   * Everything else this write may change is judged once, by `authorizePolicy`, on the document the
-   * gateway would be given: the subscription key an owner cannot change (the requirement, not the
-   * stored row — a `disabled` entry switches a key off without touching it), an environment-wide
-   * unit an owner cannot override, a `platform:` reference, another application's credential, and
-   * validity. Judging the effective document is what lets a local rate limit stand on an environment's
-   * subscription key (review 2026-12-11 §P2, §P3). The same function answers the per-unit writer, the
-   * deletion and the release planner, so they cannot disagree.
-   */
+  // The API's own units, whatever the caller sent back beside them: the platform's are never stored, and
+  // a value a global rule already gives the API is inherited. A client that loaded the whole effective
+  // document and returned it would otherwise detach the API from every rule it repeated.
+  const platform = platformUnitsFor(api) ?? {};
+  const policy = withoutRepeats(
+    Object.fromEntries(
+      Object.entries(body.policy ?? defaults?.policy ?? {}).filter(([unit, value]) => value !== undefined && platform[unit] === undefined),
+    ),
+    globalRulesFor(ctx.app.db, api.id, environment),
+  );
+  // Judged once, by the function the per-unit writer, the copy and the release planner also ask.
+  const gateways = readGateways(ctx, environment, body.gateways ?? defaults?.gateways);
   const refusal = authorizePolicy(
-    ctx.app.db,
+    ctx.app,
     { isAdmin: Boolean(ctx.user?.isAdmin) },
     {
+      api,
       ownerApplicationId: body.applicationId ?? "",
       environment,
-      kind,
+      gateways,
       operations,
       own: policy,
-      managed,
-      served: (defaults?.policy as Record<string, unknown> | undefined) ?? null,
-      defaults: DEFAULT_POLICY as Record<string, unknown>,
+      before: promotion ? promotion.before : (defaults?.policy ?? null),
+      carried: body.policy === undefined ? promotion?.carried : undefined,
     },
   );
-  if (refusal) throw refusal.status === 403 ? forbidden(refusal.detail) : badRequest(refusal.detail);
-  /**
-   * The platform's units last, over whatever was sent, so no document — an administrator's
-   * included — can leave a topic's API without the key it reaches the shared Kafka proxy with.
-   * Forced rather than refused: the editor sends the whole effective document back on every save,
-   * and a save about a rate limit should not fail over a unit the owner never touched.
-   */
-  if (managed) Object.assign(policy, managed);
+  if (refusal) throw refused(refusal);
   return {
     host: h.host,
     basePath: p.basePath,
     backend,
     policy,
-    gateways: readGateways(ctx, environment, body.gateways ?? defaults?.gateways),
+    gateways,
   };
 }
 
-/** Re-exported: the definition moved to `policy-authority.ts`, with the rest of the write rules. */
-export { namesPlatformRef } from "./policy-authority.ts";
 
 /**
  * Which gateways this API answers on in this environment.
@@ -546,16 +487,20 @@ function environmentsOf(ctx: Ctx, id: string): string[] {
     (environment) => currentSnapshot(ctx, id, environment) !== null,
   );
 }
+/** The newest change to this stage that is not applied yet, which the next one starts from. */
+function pendingOperation(db: DB, id: string, environment: string): OperationRow | null {
+  return db
+    .query<OperationRow, string[]>(
+      "SELECT * FROM operation WHERE resource_id=? AND environment=? AND state IN ('queued','retrying','blocked') ORDER BY rowid DESC LIMIT 1",
+    )
+    .get(id, environment);
+}
 export function currentSnapshot(
   ctx: Ctx,
   id: string,
   environment: string,
 ): Snapshot | null {
-  const pending = ctx.app.db
-    .query<OperationRow, string[]>(
-      "SELECT * FROM operation WHERE resource_id=? AND environment=? AND state IN ('queued','retrying','blocked') ORDER BY rowid DESC LIMIT 1",
-    )
-    .get(id, environment);
+  const pending = pendingOperation(ctx.app.db, id, environment);
   if (pending) return JSON.parse(pending.input_json);
   const release = ctx.app.db
     .query<{ revision_id: string }, string[]>(
@@ -578,7 +523,7 @@ export function currentSnapshot(
     host: route.host,
     basePath: route.base_path,
     backend: JSON.parse(binding.backend_json),
-    policy: policyFor(ctx.app.db, id, environment),
+    policy: Object.fromEntries(resourceUnits(ctx.app.db, id, environment)),
     // Read back from the binding rows rather than remembered, so a configure that says nothing
     // about gateways leaves the API exactly where it is answering.
     gateways: boundGatewayNames(ctx.app.db, id, environment),
@@ -613,7 +558,7 @@ function assertRouteFree(
         JSON.parse(o.input_json).basePath === basePath,
     )
   )
-    throw conflict("another pending API already reserves this path");
+    throw conflict("another pending API already reserves this path", { retryable: true });
 }
 /**
  * The product one API is sold in when nobody said which.
@@ -703,10 +648,8 @@ export async function publishResource(
     environment,
     taxonomy,
     version,
-    undefined,
-    options?.managed,
+    { id: null, kind, kafka_topic: options?.columns?.kafka_topic, platform_role: options?.columns?.platform_role },
     operationsOfModel(source.model),
-    options?.columns?.kafka_topic ?? null,
   );
   return ctx.app.db.transaction(() => {
     confirmAuthority(ctx, applicationId, reviewedAsAdmin);
@@ -815,7 +758,7 @@ export async function publishResource(
  * A topic's API (kafka-rest-proxy) refuses a new definition, a new backend and a new certificate
  * from anybody but the platform's own regeneration: all three are derived from the topic and the
  * shared proxy, and an edit here would be undone — or worse, not undone — by the next change there.
- * Its policy is the owner's like any API's, less the one unit the platform manages.
+ * Its policy is the owner's like any API's, less the units the platform sets (`platformUnitsFor`).
  */
 export async function configureResource(
   ctx: Ctx,
@@ -856,6 +799,7 @@ export async function configureResource(
   const previous = currentSnapshot(ctx, row.id, environment);
   if (!previous)
     throw conflict("publish or promote to this environment first");
+  const builtOn = pendingOperation(ctx.app.db, row.id, environment)?.id;
   assertNoWithdrawal(ctx.app.db, row.id, environment);
   // Required from here on, including for a row published before domains existed: the save that
   // classifies it is also the save that moves its path, so both happen at once or neither does.
@@ -877,10 +821,9 @@ export async function configureResource(
     environment,
     taxonomy,
     row.api_version,
-    previous,
-    options?.managed ?? managedUnitsFor(row),
+    row,
     source ? operationsOfModel(source.model) : operationsFromIndex(revisionIndexOf(ctx.app.db, previous.revisionId)),
-    row.kafka_topic,
+    previous,
   );
   return ctx.app.db.transaction(() => {
     confirmAuthority(ctx, row.application_id, reviewedAsAdmin);
@@ -891,6 +834,9 @@ export async function configureResource(
     if (!options?.generated) assertIfMatch(ctx, current);
     assertNoWithdrawal(ctx.app.db, row.id, environment);
     if (!currentSnapshot(ctx, row.id, environment)) throw conflict("This stage was withdrawn");
+    // Given up while this one was being read: queued now, it would bring the cancelled change back.
+    if (builtOn && ctx.app.db.query("SELECT 1 FROM operation WHERE id=? AND state='superseded'").get(builtOn))
+      throw conflict("The change this one was built on was cancelled. Refresh and try again");
     assertRouteFree(ctx, row.id, environment, config.host, config.basePath);
     let revisionId = previous.revisionId;
     if (source) {
@@ -937,7 +883,7 @@ export function promotionFingerprint(ctx: Ctx, id: string, from: string, to: str
     stages: [from,to].map(stage => {
       const snapshot = currentSnapshot(ctx,id,stage);
       const revision = snapshot && db.query("SELECT version_digest,pruned_at FROM revision WHERE id=?").get(snapshot.revisionId);
-      return {stage, snapshot, revision, local:[...unitsWithOrigin(db,id,stage)], inherited:[...inheritedUnits(db,stage)]};
+      return {stage, snapshot, revision, local:[...unitsWithOrigin(db,id,stage)], rules:globalRulesFor(db,id,stage)};
     }),
   });
 }
@@ -992,17 +938,13 @@ export async function promoteResource(
     sourceEnvironment,
     environment,
   );
+  const carried = Object.fromEntries([...merge.units].map(([unit, entry]) => [unit, entry.value]));
   const defaults = {
     ...source,
     backend: target?.backend ?? {},
     host: target?.host ?? source.host,
     basePath: target?.basePath ?? source.basePath,
-    policy: effectiveDocument(
-      ctx.app.db,
-      row.id,
-      environment,
-      new Map([...merge.units].map(([unit, entry]) => [unit, entry.value])),
-    ) as Record<string, unknown>,
+    policy: carried,
     // Where it is already answering here, if anywhere. Not carried over from the source: the
     // gateway names may not line up across environments, and a promotion into a locality this
     // environment does not have is a decision, not a default.
@@ -1026,10 +968,10 @@ export async function promoteResource(
     environment,
     { domain: row.domain, subdomain: row.subdomain },
     row.api_version,
-    defaults,
-    options?.managed ?? managedUnitsFor(row),
+    row,
     operationsFromIndex(revisionIndexOf(ctx.app.db, source.revisionId)),
-    row.kafka_topic,
+    defaults,
+    { carried, before: target?.policy ?? null },
   );
   return ctx.app.db.transaction(() => {
     confirmAuthority(ctx, row.application_id, reviewedAsAdmin);
@@ -1134,8 +1076,8 @@ export function registerOperationRoutes(router: Router) {
     }
     const reviewedAsAdmin = ctx.user.isAdmin;
     const config = await settings(ctx, { ...plan.body, applicationId: row.application_id, name: row.name },
-      row.kind, environment, { domain: row.domain, subdomain: row.subdomain }, row.api_version, snapshot,
-      managedUnitsFor(row), operationsFromIndex(revisionIndexOf(ctx.app.db, snapshot.revisionId)));
+      row.kind, environment, { domain: row.domain, subdomain: row.subdomain }, row.api_version,
+      row, operationsFromIndex(revisionIndexOf(ctx.app.db, snapshot.revisionId)), snapshot);
     return ctx.app.db.transaction(() => {
       confirmAuthority(ctx, row.application_id, reviewedAsAdmin);
       if (!preview) {
@@ -1164,6 +1106,27 @@ export function registerOperationRoutes(router: Router) {
     if (!row) throw notFound("operation not found");
     return json(operationView(row));
   });
+  router.add("POST", "/api/operations/:id/cancel", owner("cancel this operation", operationOwner), (ctx) =>
+    ctx.app.db.transaction(() => {
+      const read = () => ctx.app.db.query<OperationRow, [string]>("SELECT * FROM operation WHERE id=?").get(ctx.params.id!);
+      const row = read();
+      if (!row) throw notFound("operation not found");
+      const cancelled = cancelOperation(ctx.app.db, row.id, ctx.user.id);
+      if (cancelled.length === 0) {
+        throw conflict(
+          row.state === "superseded" ? "This change was already cancelled or replaced" : "This change is already applied and cannot be cancelled",
+        );
+      }
+      writeAudit(ctx.app.db, {
+        actor: ctx.user.id,
+        action: "operation.cancel",
+        subject: "resource:" + row.resource_id,
+        outcome: "ok",
+        detail: { operationId: row.id, kind: row.kind, environment: row.environment, was: row.state, cancelled },
+      });
+      return json({ ...operationView(read()!), cancelled });
+    })(),
+  );
   router.add("POST", "/api/publish", publishOwner, async (ctx) =>
     publishResource(ctx, await readJson<PublishInput>(ctx, ctx.app.config.maxSpecBytes + 32768)),
   );
@@ -1221,6 +1184,7 @@ export function registerOperationRoutes(router: Router) {
         applicationId: row.application_id,
         applicationName: owner?.name ?? row.application_id,
         apiVersion: row.api_version,
+        suspended: !!ctx.app.db.query("SELECT 1 FROM usage_activity WHERE kind='api' AND id=? AND suspended IS NOT NULL").get(row.id),
         description: row.description,
         /** The one external documentation link, so the workspace can offer it as a header action. */
         docsUrl: row.docs_url ?? null,
@@ -1291,19 +1255,19 @@ export function registerOperationRoutes(router: Router) {
           })()
         : null,
       /**
-       * Which of the units in `settings.policy` are the environment's rather than this API's.
-       *
-       * The workspace loads the effective document, so without this the editor cannot tell a unit
-       * the owner wrote from one every API in the environment has — and it offered to remove
-       * both. Names only: the value is already in the document, and what the screen needs is the
-       * provenance.
+       * What runs here and where each part of it came from: the global rules that apply, the owner's
+       * settings one of them outranks, and the exceptions. `settings.policy` is the API's own part only.
        */
-      globalUnits: [...inheritedUnits(ctx.app.db, environment).keys()],
+      policy: snapshot
+        ? canEdit
+          ? policyView(ctx.app.db, row, environment, snapshot.policy)
+          : consumerView(policyView(ctx.app.db, row, environment, snapshot.policy))
+        : null,
       definition,
       validation,
       products: ctx.app.db
         .query(
-          "SELECT p.id,p.name FROM product p JOIN product_member pm ON pm.product_id=p.id WHERE pm.resource_id=?",
+          "SELECT p.id,p.name,p.lifecycle FROM product p JOIN product_member pm ON pm.product_id=p.id WHERE pm.resource_id=? ORDER BY p.name,p.id",
         )
         .all(row.id),
       // Every version of this API, so the workspace can offer the switcher and the next identifier
@@ -1378,7 +1342,7 @@ export function registerOperationRoutes(router: Router) {
  * digest alone said the replica was handed the document; the block says it is not serving it whole.
  */
 export function fleetApplied(app: App, environment: string): boolean {
-  if (app.gatewayConfig.forEnvironment(environment).errors.length) {
+  if (projectionSummary(app,environment)?.errors.length !== 0) {
     return false;
   }
   const targets = gatewaysIn(app.db, environment);
@@ -1386,8 +1350,9 @@ export function fleetApplied(app: App, environment: string): boolean {
   // environment-wide build used to stand in for it there, which differs as soon as that gateway has
   // a setting of its own: the replica's digest never matched and the environment never converged.
   const digests = new Map(
-    targets.map((t) => [t.id, app.gatewayConfig.forTarget(environment, t.id).digest]),
+    targets.map((t) => [t.id, projectionSummary(app,environment,t.id)?.digest]),
   );
+  if([...digests.values()].includes(undefined))return false;
   const freshAfter = Date.now() - app.config.instanceStaleAfterSec * 1000;
   const required = app.db.query<{ target_id: string }, [string,string]>(
     "SELECT DISTINCT target_id FROM route_gateway WHERE environment=? UNION SELECT target_id FROM gateway_retirement WHERE environment=?",
@@ -1466,7 +1431,7 @@ export function runOperations(app: App): void {
       const version = () => db.query<{data_version:number},[]>("PRAGMA data_version").get()!.data_version;
       const observed = source ? version() : undefined;
       if (source && !fleetApplied(app,source)) continue;
-      db.transaction(() => {
+      publication(app,operation.environment,({validate,environmentConfig}) => {
         if (source && version()!==observed) return;
         // Preserve captured promotions: a source operation cannot be skipped while a child waits for it.
         const earlier = db
@@ -1562,24 +1527,7 @@ export function runOperations(app: App): void {
           "DELETE FROM policy_entry WHERE resource_id=? AND environment=?",
           [operation.resource_id, operation.environment],
         );
-        /**
-         * Only the units this API actually owns are written back.
-         *
-         * The snapshot's policy is the *effective* document — the environment's globals merged
-         * under the API's own — because that is what the editor loaded and what was validated.
-         * Storing all of it as `policy_entry` rows made every configure silently detach the API
-         * from the global tier: the value was frozen at whatever it was that afternoon, and a
-         * later change on the Global policy screen reached every API except the ones somebody had
-         * saved. A unit whose value is exactly the environment's is inherited, so it is not
-         * stored; a unit whose value differs is an override, so it is.
-         */
-        const environmentWide = inheritedUnits(db, operation.environment);
         for (const [unit, value] of Object.entries(snapshot.policy)) {
-          if (
-            environmentWide.has(unit) &&
-            JSON.stringify(environmentWide.get(unit)) === JSON.stringify(value)
-          )
-            continue;
           const [origin, seededFrom] = originOf(unit, value);
           db.run(
             "INSERT INTO policy_entry(resource_id,environment,unit_key,value_json,origin,seeded_from_env,updated_by,updated_at) VALUES (?,?,?,?,?,?,?,?)",
@@ -1622,26 +1570,10 @@ export function runOperations(app: App): void {
           "UPDATE revision SET frozen_at=COALESCE(frozen_at,?) WHERE id=?",
           [nowIso(), snapshot.revisionId],
         );
-        const built = buildRoutes(
-          db,
-          operation.environment,
-          limitsFor(app.config.integrations),
-          denyRulesFor(db, app.config.publicUrl),
-        );
-        const route = built.routes.find(
-          (r) => r.resourceId === operation.resource_id,
-        );
-        if (!route || built.errors.length)
-          throw new Error(
-            "Configuration could not be activated: " +
-              JSON.stringify(built.errors),
-          );
-        const config = buildConfig(
-          db,
-          app.kek,
-          operation.environment,
-          app.config,
-        );
+        const config=environmentConfig();
+        if (!config.routes.some(r=>r.resourceId===operation.resource_id) || config.errors.length)
+          throw new Error("Configuration could not be activated: "+JSON.stringify(config.errors));
+        validate(operation.resource_id!);
         db.run(
           "UPDATE operation SET state='waiting-for-gateways',error=NULL,result_json=?,updated_at=? WHERE id=?",
           [
@@ -1650,7 +1582,7 @@ export function runOperations(app: App): void {
             operation.id,
           ],
         );
-      })();
+      });
     } catch (error) {
       const attempts = operation.attempts + 1;
       db.run(

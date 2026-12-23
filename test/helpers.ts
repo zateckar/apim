@@ -12,6 +12,7 @@ import { writeSettingOverrides } from "../control-plane/src/settings.ts";
 import {
   TELEMETRY_DEFAULTS,
   type PollResponse,
+  type UsageBatch,
   type TelemetryReport,
 } from "../shared/telemetry.ts";
 import { loadConfig } from "../control-plane/src/config.ts";
@@ -19,6 +20,7 @@ import { newId, nowIso } from "../control-plane/src/db.ts";
 import { invalidateDenyRules } from "../control-plane/src/deny-rules.ts";
 import { setResolverForTests } from "../control-plane/src/egress.ts";
 import { dispatch, type App, type Router } from "../control-plane/src/router.ts";
+import { sameEffect } from "../shared/policy-resolve.ts";
 import { seedBaseline } from "../control-plane/src/seed.ts";
 import { createApp, createRouter, startServer } from "../control-plane/src/server.ts";
 
@@ -193,6 +195,7 @@ export interface PollOptions {
   runId?: string;
   name?: string;
   telemetry?: TelemetryReport;
+  usage?: UsageBatch;
   requestsTotal?: number;
   /** An older gateway build, for the version-skew half of plan §10. Defaults to this build's. */
   wireVersion?: number;
@@ -219,6 +222,7 @@ export async function poll(cp: TestCp, options: PollOptions = {}) {
         : { activationBlocked: options.activationBlocked }),
       ...(options.acceptsDelta ? { acceptsDelta: true } : {}),
     },
+    usage: options.usage,
     telemetry: options.telemetry ?? { droppedSeries: 0, droppedWindows: 0, windows: [] },
   };
   const response = await cp.call("POST", "/api/gateway/poll", {
@@ -337,6 +341,41 @@ export const MINI_SPEC = {
   },
 };
 
+/** An environment's global rules, as an administrator reads them. */
+export async function globalRules(cp: TestCp, environment = "dev"): Promise<Array<{ id: string; unit: string; value: unknown; [field: string]: unknown }>> {
+  const response = await cp.call("GET", `/api/policy/global?environment=${environment}`, { cookie: await cp.login("alice") });
+  return (await response.json()).rules;
+}
+
+/** Adds a global rule as an administrator who has seen what it does, and answers with its id. */
+export async function addGlobalRule(
+  cp: TestCp,
+  unit: string,
+  value: unknown,
+  options: { environment?: string; ownerMay?: string } = {},
+): Promise<string> {
+  const response = await cp.call("POST", `/api/policy/global/rules?environment=${options.environment ?? "dev"}`, {
+    cookie: await cp.login("alice"),
+    body: { unit, value, confirm: true, ...(options.ownerMay ? { ownerMay: options.ownerMay } : {}) },
+  });
+  if (!response.ok) throw new Error(`global rule ${unit}: ${response.status} ${await response.text()}`);
+  return (await response.json()).rule.id;
+}
+
+/** Gives one API another subscription key than its environment's rule asks for, or none. */
+export async function keyException(cp: TestCp, resourceId: string, value: unknown): Promise<void> {
+  const cookie = await cp.login("alice");
+  for (const environment of cp.app.config.promotionChain) {
+    const rule = (await globalRules(cp, environment)).find((entry) => entry.unit === "auth.subscriptionKey");
+    if (!rule || (value !== undefined && sameEffect(rule.unit, rule.value, value))) continue;
+    const response = await cp.call("PUT", `/api/policy/global/rules/${rule.id}/exceptions/${resourceId}`, {
+      cookie,
+      body: { ...(value === undefined ? { kind: "off" } : { kind: "value", value }), reason: "Fixture", confirm: true },
+    });
+    if (!response.ok) throw new Error(`key exception: ${response.status} ${await response.text()}`);
+  }
+}
+
 /** The G2 + G3 walkthrough, as a fixture: create, import, route, bind, policy, publish, subscribe. */
 export async function publishApi(cp: TestCp, options: PublishOptions) {
   const pavel = await cp.login("pavel");
@@ -375,19 +414,17 @@ export async function publishApi(cp: TestCp, options: PublishOptions) {
     body: { environment: "dev", urls: [options.backendUrl] },
   });
 
-  const alice = await cp.login("alice");
+  // Every environment requires a subscription key by a global rule. A fixture that names no key, or
+  // another one, is an API an administrator has made an exception for, in every stage it may reach.
+  await keyException(cp, resourceId, options.policy?.["auth.subscriptionKey"]);
   for (const [unitKey, value] of Object.entries(options.policy ?? {})) {
     // `undefined` means "do not attach this unit", so a caller can spread over a helper's default
-    // and end up with the API carrying no such unit — which is a state worth being able to test,
-    // and the one a hand-published API is in.
-    if (value === undefined) continue;
-    // The subscription key's requirement is an administrator's to set on an owner's API: an owner's
-    // value for it is refused (api-publish-flow, "let only an administrator remove it").
-    const cookie = unitKey === "auth.subscriptionKey" ? alice : pavel;
+    // and end up with the API carrying no such unit — which is a state worth being able to test.
+    if (value === undefined || unitKey === "auth.subscriptionKey") continue;
     const response = await cp.call(
       "PUT",
       `/api/resources/${resourceId}/policy/units/${encodeURIComponent(unitKey)}`,
-      { cookie, body: { value } },
+      { cookie: pavel, body: { value } },
     );
     if (!response.ok) throw new Error(`policy ${unitKey}: ${response.status} ${await response.text()}`);
   }
@@ -496,6 +533,7 @@ export async function activeSubscription(cp: TestCp, cookie: string, productId: 
   const ack=await cp.call("POST","/api/gateway/poll",{headers:{authorization:`Bearer ${instance.token}`},body:{wireVersion:CONFIG_VERSION,instance:{name:instance.name,runId:"fixture",startedAt:new Date().toISOString(),activeDigest:digest,requestsTotal:0,process:{}}}});
   if(!ack.ok)throw new Error(await ack.text());
  }
+ await cp.app.projections?.read({kind:"summary",environment});
  runOperations(cp.app);
  const keys=await cp.call("POST",`/api/subscriptions/${sub.id}/reveal`,{cookie});
  if(!keys.ok)throw new Error(await keys.text());

@@ -11,6 +11,8 @@ import {
   type User,
 } from "../api";
 import {
+  ReadNotice,
+  Unread,
   Action,
   Panel,
   DangerZone,
@@ -67,7 +69,7 @@ export function UsersView({ user, canCreate }: { user: User; canCreate: boolean 
         hint={canCreate ? "Directory accounts appear on first sign-in. Local accounts are created here." : undefined}
         actions={canCreate && <button className={creating ? "btn" : "btn primary"} onClick={() => setCreating(open => !open)}>{creating ? <I.X /> : <I.Plus />}{creating ? "Cancel" : "Create a local account"}</button>}
       >
-        <Notice kind="error">{list.error}</Notice>
+        <ReadNotice read={list} />
         <div className="directory-toolbar">
           <TextField label="Search" value={query} onChange={setQuery} placeholder="name, username or email" />
           <div className="field">
@@ -106,7 +108,7 @@ export function UsersView({ user, canCreate }: { user: User; canCreate: boolean 
         {/* One state at a time: the empty table used to render under the skeleton and the error. */}
         {list.loading ? (
           <Skeleton rows={4} />
-        ) : list.error ? null : rows.length === 0 ? (
+        ) : !list.data ? null : rows.length === 0 ? (
           <EmptyState
             title="Nobody matches"
             detail="The search may be too narrow. Directory accounts appear the first time somebody signs in."
@@ -223,7 +225,7 @@ function CreateUser({ onCreated }: { onCreated: () => void }) {
 
 /** One account, with everything an administrator can do to it. */
 export function UserView({ userId, me }: { userId: string; me: User }) {
-  const detail = useAsync(() => api.get<DirectoryUserDetail>(`/api/users/${userId}`), [userId]);
+  const detail = useAsync(() => api.get<DirectoryUserDetail>(`/api/users/${userId}`), [userId], userId);
   const applications = useAsync(() => api.get<{ items: ApplicationRow[] }>("/api/applications"), []);
   const action = useAction();
   const [removing, setRemoving] = useState<{ applicationId: string; applicationName: string; fromIdp: boolean } | null>(null);
@@ -241,15 +243,12 @@ export function UserView({ userId, me }: { userId: string; me: User }) {
   usePageTitle(detail.data?.displayName);
 
   if (detail.loading) return <Skeleton rows={6} />;
-  if (detail.error || !detail.data) return <Notice kind="error">{detail.error}</Notice>;
+  if (!detail.data) return <Unread read={detail} />;
 
   const row = detail.data;
   const isSelf = row.id === me.id;
   const managed = row.provider !== "local";
-  const reload = () => {
-    detail.reload();
-    action.setMessage(null);
-  };
+  const reload = detail.reload;
 
   const patch = async (payload: Record<string, unknown>, okMessage?: string) => {
     let note: string | null = null;
@@ -270,6 +269,7 @@ export function UserView({ userId, me }: { userId: string; me: User }) {
       {/* No "← People" link and no name as this panel's title: the shell draws the trail back to
           People and, through `usePageTitle`, the name as the page's own title. Both were here
           twice. */}
+      <ReadNotice read={detail} />
       <Panel title="Profile" className="person-profile">
         <Notice kind="error">{action.error}</Notice>
         {action.message && <Notice kind="ok">{action.message}</Notice>}
@@ -343,7 +343,7 @@ export function UserView({ userId, me }: { userId: string; me: User }) {
             >
               Make a member
             </Action>
-          ) : (
+          ) : row.effectiveRole === "admin" ? null : (
             <button className="btn" disabled={action.busy} onClick={() => setConfirming("admin")}>
               Make an administrator…
             </button>
@@ -442,7 +442,7 @@ export function UserView({ userId, me }: { userId: string; me: User }) {
             reload();
           }}
         />
-        <Notice kind="error">{applications.error}</Notice>
+        <ReadNotice read={applications} />
         {removing && (
           <RemoveMembership
             userId={row.id}

@@ -178,10 +178,10 @@ test("Call it from here starts in the Catalog and opens a listing with its kind"
   await expect(page.locator("main .api-kind-badge").first()).toHaveText(badge);
 });
 
-test("the published total opens the application's mixed resource count", async ({ page }) => {
+test("the resource total opens the application's mixed resource count", async ({ page }) => {
   const app = await openPortal(page);
   await page.goto(`/${app}/dashboard`);
-  await page.getByRole("button", { name: /^Published resources/ }).click();
+  await page.getByRole("button", { name: /^Resources\b/ }).click();
   await expect(page).toHaveURL(new RegExp(`/applications/${app}$`));
   await expect(page.locator("aside [aria-current=page]")).toHaveText("Applications");
   await expect(page.locator("nav.page-trail a")).toHaveAttribute("href", "/applications");
@@ -212,7 +212,8 @@ test("a publisher's old subscriber bookmark recovers the owning Products trail",
   test.skip(!product, "no populated product with a subscriber");
   const subscription = data.items.find((row: any) => row.productId === product.id);
   // The suite's administrator can be both parties. Reproduce the publisher-only response locally.
-  await page.route("**/api/subscriptions", (route) =>
+  await page.route(url => url.pathname === "/api/subscriptions" &&
+    (!url.searchParams.has("id") || url.searchParams.get("id") === subscription.id), route =>
     route.fulfill({ json: { ...data, items: [{ ...subscription, viewerIs: "publisher" }] } }));
   const base = `/${product.applicationId}`;
   await page.goto(`${base}/subscriptions/${subscription.id}`);

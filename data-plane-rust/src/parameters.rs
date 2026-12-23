@@ -29,6 +29,16 @@ enum Location {
     Header(HeaderName),
 }
 
+impl Location {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Path(_) => "path",
+            Self::Query(_) => "query",
+            Self::Header(_) => "header",
+        }
+    }
+}
+
 enum Coercion {
     Text,
     Number,
@@ -74,6 +84,22 @@ impl Coercion {
             Self::Null if raw.is_empty() => Value::Null,
             _ => Value::String(raw.into()),
         }
+    }
+
+    /// The one list a parameter sent several times makes (`ids=1&ids=2`, OpenAPI's default for a
+    /// query array), or `None` when the declared type is not a list and each value stands alone. An
+    /// empty occurrence is an item here: the origin is sent it.
+    fn list(&self, occurrences: &[&str]) -> Option<Value> {
+        let Self::Array(items) = self else {
+            return None;
+        };
+        Some(Value::Array(
+            occurrences
+                .iter()
+                .flat_map(|raw| raw.split(','))
+                .map(|value| items.convert(value))
+                .collect(),
+        ))
     }
 }
 
@@ -135,9 +161,50 @@ impl Parameter {
             {
                 return valid;
             }
-            let value = coercion.convert(&raw);
-            serde_json::to_vec(&value).is_ok_and(|bytes| validator.check(&bytes, optimized).is_ok())
+            accepts(validator, &coercion.convert(&raw), optimized)
         })
+    }
+
+    /// The parameter's values beyond the usual one, when the query repeats it. Every occurrence is
+    /// forwarded and an origin may read any of them, so a check of the first alone is passed by
+    /// adding a second (rust-gateway-qualification, "An operation declares request parameters").
+    fn repeated<'a>(&self, query: &'a [(Cow<'_, str>, Cow<'_, str>)]) -> Option<Vec<&'a str>> {
+        let Location::Query(name) = &self.location else {
+            return None;
+        };
+        let values = || {
+            query
+                .iter()
+                .filter(|(key, _)| key == name.as_str())
+                .map(|(_, value)| value.as_ref())
+        };
+        values().nth(1).is_some().then(|| values().collect())
+    }
+
+    fn check_repeated(&self, occurrences: &[&str], optimized: bool) -> bool {
+        if let Some((coercion, validator)) = &self.schema
+            && let Some(list) = coercion.list(occurrences)
+        {
+            return accepts(validator, &list, optimized);
+        }
+        occurrences
+            .iter()
+            .all(|raw| self.check(Some(Cow::Borrowed(raw)), optimized))
+    }
+
+    fn repeated_issues(&self, occurrences: &[&str], result: &mut Issues) {
+        if let Some((coercion, validator)) = &self.schema
+            && let Some(list) = coercion.list(occurrences)
+        {
+            self.value_issues(validator, &list, false, result);
+            return;
+        }
+        for raw in occurrences {
+            self.issues(Some(Cow::Borrowed(raw)), false, false, result);
+            if result.full(Issues::LIMIT) {
+                return;
+            }
+        }
     }
 
     // A header that is present but whose value is not visible text is invalid, not absent.
@@ -171,11 +238,7 @@ impl Parameter {
         response: bool,
         result: &mut Issues,
     ) {
-        let location = match self.location {
-            Location::Path(_) => "path",
-            Location::Query(_) => "query",
-            Location::Header(_) => "header",
-        };
+        let location = self.location.label();
         let path = format!("{location}/{}", self.name);
         let limit = if response { usize::MAX } else { Issues::LIMIT };
         if undecodable {
@@ -202,24 +265,39 @@ impl Parameter {
             return;
         };
         if let Some((coercion, validator)) = &self.schema {
-            let limit = if response {
-                5
-            } else {
-                limit - result.items.len()
-            };
-            let issues = validator.value_issues(&coercion.convert(&raw), limit);
-            result
-                .items
-                .extend(issues.items.into_iter().map(|mut issue| {
-                    issue.path = if response || issue.path == "/" {
-                        path.clone()
-                    } else {
-                        format!("{path}{}", issue.path)
-                    };
-                    issue
-                }));
+            self.value_issues(validator, &coercion.convert(&raw), response, result);
         }
     }
+
+    fn value_issues(
+        &self,
+        validator: &Validation,
+        value: &Value,
+        response: bool,
+        result: &mut Issues,
+    ) {
+        let path = format!("{}/{}", self.location.label(), self.name);
+        let limit = if response {
+            5
+        } else {
+            Issues::LIMIT - result.items.len()
+        };
+        let issues = validator.value_issues(value, limit);
+        result
+            .items
+            .extend(issues.items.into_iter().map(|mut issue| {
+                issue.path = if response || issue.path == "/" {
+                    path.clone()
+                } else {
+                    format!("{path}{}", issue.path)
+                };
+                issue
+            }));
+    }
+}
+
+fn accepts(validator: &Validation, value: &Value, optimized: bool) -> bool {
+    serde_json::to_vec(value).is_ok_and(|bytes| validator.check(&bytes, optimized).is_ok())
 }
 
 #[derive(Default)]
@@ -314,12 +392,13 @@ impl Parameters {
         let query = self.has_query.then(|| {
             form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()).collect::<Vec<_>>()
         });
+        let query = query.as_deref().unwrap_or_default();
         self.entries.iter().all(|parameter| {
+            if let Some(occurrences) = parameter.repeated(query) {
+                return parameter.check_repeated(&occurrences, optimized);
+            }
             !parameter.undecodable(headers)
-                && parameter.check(
-                    parameter.raw(headers, query.as_deref().unwrap_or_default(), relative_path),
-                    optimized,
-                )
+                && parameter.check(parameter.raw(headers, query, relative_path), optimized)
         })
     }
 
@@ -337,14 +416,19 @@ impl Parameters {
         let query = self.has_query.then(|| {
             form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()).collect::<Vec<_>>()
         });
+        let query = query.as_deref().unwrap_or_default();
         let mut result = Issues::default();
         for parameter in &self.entries {
-            parameter.issues(
-                parameter.raw(headers, query.as_deref().unwrap_or_default(), relative_path),
-                parameter.undecodable(headers),
-                false,
-                &mut result,
-            );
+            if let Some(occurrences) = parameter.repeated(query) {
+                parameter.repeated_issues(&occurrences, &mut result);
+            } else {
+                parameter.issues(
+                    parameter.raw(headers, query, relative_path),
+                    parameter.undecodable(headers),
+                    false,
+                    &mut result,
+                );
+            }
             if result.full(Issues::LIMIT) {
                 break;
             }
@@ -430,6 +514,55 @@ mod tests {
         assert!(!params.check(&headers, &uri, "", false));
         assert_eq!(params.request_issues(&headers, &uri, "").items.len(), 1);
         assert_eq!(params.response_issues(&headers).items.len(), 1);
+    }
+
+    /// One query parameter `v` with `schema`, checked and explained: the two must agree.
+    fn query_passes(schema: Value, query: &str) -> bool {
+        let defs = Arc::new(serde_json::json!({ "V": schema }));
+        let wire: WireParameter = serde_json::from_value(
+            serde_json::json!({"name": "v", "in": "query", "required": true, "ref": "V"}),
+        )
+        .unwrap();
+        let params = Parameters::compile(&[wire], &defs, "/", 32, 1000).unwrap();
+        let uri: Uri = format!("/?{query}").parse().unwrap();
+        let headers = HeaderMap::new();
+        let passed = params.check(&headers, &uri, "", true);
+        assert_eq!(passed, params.check(&headers, &uri, "", false), "{query}");
+        assert_eq!(
+            passed,
+            params.request_issues(&headers, &uri, "").items.is_empty(),
+            "{query}"
+        );
+        passed
+    }
+
+    #[test]
+    fn every_occurrence_of_a_repeated_query_parameter_is_checked() {
+        let channel = || serde_json::json!({"type": ["string"], "enum": ["web", "app"]});
+        assert!(query_passes(channel(), "v=web"));
+        assert!(query_passes(channel(), "v=web&v=app"));
+        assert!(!query_passes(channel(), "v=web&v=fax"));
+        assert!(!query_passes(channel(), "v=web&x=1&%76=fax"));
+        let count = || serde_json::json!({"type": ["integer"], "maximum": 9});
+        assert!(query_passes(count(), "v=1&v=9"));
+        assert!(!query_passes(count(), "v=1&v=10"));
+        assert!(!query_passes(count(), "v=1&v="));
+        assert!(!query_passes(count(), "x=1"));
+    }
+
+    #[test]
+    fn a_repeated_array_parameter_is_one_list() {
+        let ids = || {
+            serde_json::json!({"type": ["array"], "minItems": 2, "maxItems": 3,
+                "items": {"type": ["integer"]}})
+        };
+        assert!(query_passes(ids(), "v=1,2"));
+        assert!(query_passes(ids(), "v=1&v=2"));
+        assert!(query_passes(ids(), "v=1,2&v=3"));
+        assert!(!query_passes(ids(), "v=1"));
+        assert!(!query_passes(ids(), "v=1&v=2&v=3&v=4"));
+        assert!(!query_passes(ids(), "v=1&v=2&v=x"));
+        assert!(!query_passes(ids(), "v=1&v=2&v="));
     }
 
     #[test]

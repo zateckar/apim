@@ -1,3 +1,4 @@
+use crate::pattern::{MAX_PATTERN_BYTES, Pattern};
 use crate::validation::{Issues, NumericBounds, same_json};
 use regress::Regex;
 use serde::Deserialize;
@@ -15,7 +16,6 @@ type Result<T> = std::result::Result<T, &'static str>;
 // separately from depth. A budget failure must propagate through negation and alternatives.
 const MAX_SCHEMA_DEPTH: usize = 64;
 const MAX_SCHEMA_VISITS: usize = 1_000_000;
-const MAX_PATTERN_BYTES: usize = 4096;
 
 pub(crate) struct Schema {
     root: Node,
@@ -167,7 +167,7 @@ struct Node {
     constant: Option<Value>,
     number: NumericBounds,
     format: Option<String>,
-    pattern: Option<(String, Regex)>,
+    pattern: Option<(String, Pattern)>,
     length: Count,
     object: Object,
     array: Array,
@@ -201,7 +201,7 @@ struct Object {
     count: Count,
     required: Vec<String>,
     children: BTreeMap<String, Node>,
-    patterns: Vec<(Regex, Node)>,
+    patterns: Vec<(Pattern, Node)>,
     names: Option<Box<Node>>,
     additional: Option<Box<Node>>,
 }
@@ -287,7 +287,7 @@ impl Node {
             format: wire.format,
             pattern: wire
                 .pattern
-                .map(|text| compile_pattern(&text).map(|pattern| (text, pattern)))
+                .map(|text| Pattern::compile(&text).map(|pattern| (text, pattern)))
                 .transpose()?,
             length: Count::new(wire.min_length, wire.max_length),
             object: Object {
@@ -301,7 +301,7 @@ impl Node {
                 patterns: wire
                     .pattern_properties
                     .into_iter()
-                    .map(|(pat, value)| Ok((compile_pattern(&pat)?, Node::compile(&value, refs)?)))
+                    .map(|(pat, value)| Ok((Pattern::compile(&pat)?, Node::compile(&value, refs)?)))
                     .collect::<Result<_>>()?,
                 names: boxed(wire.property_names, refs)?,
                 additional: boxed(wire.additional_properties, refs)?,
@@ -325,8 +325,9 @@ impl Node {
     }
 
     fn accepts(&self, value: &Value, depth: usize, ctx: &mut Evaluator<'_>) -> Result<bool> {
+        // An error and not a verdict: under a `not`, "does not match" let the document through.
         if depth > MAX_SCHEMA_DEPTH {
-            return Ok(false);
+            return Err("JSON schema evaluation nested too deep");
         }
         ctx.remaining = ctx
             .remaining
@@ -360,9 +361,7 @@ impl Node {
         let valid = match value {
             Value::String(text) => {
                 (self.length.unbounded() || self.length.accepts(text.chars().count()))
-                    && self.pattern.as_ref().is_none_or(|(_, p)| {
-                        text.len() <= MAX_PATTERN_BYTES && p.find(text).is_some()
-                    })
+                    && self.pattern.as_ref().is_none_or(|(_, p)| p.matches(text))
                     && self
                         .format
                         .as_deref()
@@ -456,7 +455,7 @@ impl Object {
             // A key over the value bound matches no pattern, as an over-long value fails a
             // `pattern` keyword, so it falls through to additionalProperties.
             for (pattern, rule) in &self.patterns {
-                if key.len() <= MAX_PATTERN_BYTES && pattern.find(key).is_some() {
+                if pattern.matches(key) {
                     matched = true;
                     if !rule.accepts(value, depth, ctx)? {
                         return Ok(false);
@@ -617,7 +616,7 @@ impl Node {
                             "pattern",
                             format!("longer than {MAX_PATTERN_BYTES} bytes, so it was not matched"),
                         );
-                    } else if pattern.find(text).is_none() {
+                    } else if !pattern.matches(text) {
                         out.add("pattern", format!("does not match {source}"));
                     }
                 }
@@ -761,7 +760,7 @@ impl Object {
                 out.nested(&path, rule, value, ctx)?;
             }
             for (pattern, rule) in &self.patterns {
-                if name.len() <= MAX_PATTERN_BYTES && pattern.find(name).is_some() {
+                if pattern.matches(name) {
                     matched = true;
                     out.nested(&path, rule, value, ctx)?;
                 }
@@ -914,15 +913,6 @@ impl Hash for Key<'_> {
     }
 }
 
-pub(crate) fn compile_pattern(pattern: &str) -> Result<Regex> {
-    // The control plane lints the artifact before publishing it. The length bound also
-    // applies to independently constructed artifacts read during development and tests.
-    if pattern.encode_utf16().count() > 200 {
-        return Err("schema pattern exceeds the configured length limit");
-    }
-    Regex::with_flags(pattern, "u").map_err(|_| "invalid compiled ECMA-262 pattern")
-}
-
 fn number_format(format: Option<&str>, n: f64) -> bool {
     match format {
         Some("int32") => n.fract() == 0.0 && (-2147483648.0..=2147483647.0).contains(&n),
@@ -954,8 +944,10 @@ fn string_format(format: &str, value: &str) -> bool {
         LazyLock::new(|| url::Url::parse("http://example.invalid").unwrap());
     match format {
         "date" => DATE.find(value).is_some() && real_date(value),
-        "time" => TIME.find(value).is_some(),
-        "date-time" => DATETIME.find(value).is_some() && real_date(&value[..10]),
+        "time" => TIME.find(value).is_some() && real_time(value),
+        "date-time" => {
+            DATETIME.find(value).is_some() && real_date(&value[..10]) && real_time(&value[11..])
+        }
         "duration" => DURATION.find(value).is_some(),
         "uuid" => UUID.find(value).is_some(),
         "hostname" => value.len() <= 253 && HOST.find(value).is_some(),
@@ -981,14 +973,33 @@ fn builtin(pattern: &str) -> Regex {
 
 fn real_date(value: &str) -> bool {
     let year = value[..4].parse::<i32>().unwrap_or_default();
-    // Date.UTC treats years 0–99 as offsets from 1900.
-    let year = if year < 100 { year + 1900 } else { year };
     let month = value[5..7]
         .parse::<u8>()
         .ok()
         .and_then(|n| time::Month::try_from(n).ok());
     let day = value[8..].parse::<u8>().unwrap_or_default();
     month.is_some_and(|month| time::Date::from_calendar_date(year, month, day).is_ok())
+}
+
+/// `hh:mm:ss` with an optional offset, whose form was checked. 60 seconds is a leap second, which there
+/// is only at the end of a UTC day (RFC 3339).
+fn real_time(value: &str) -> bool {
+    let number = |text: &str, limit: i32| text.parse::<i32>().ok().filter(|n| *n < limit);
+    let clock = |text: &str| Some(number(&text[..2], 24)? * 60 + number(&text[3..5], 60)?);
+    let offset = match value[8..].find(['+', '-']) {
+        None => Some(0),
+        Some(at) => clock(&value[at + 9..]).map(|offset| {
+            if value.as_bytes()[at + 8] == b'-' {
+                -offset
+            } else {
+                offset
+            }
+        }),
+    };
+    match (clock(value), number(&value[6..8], 61), offset) {
+        (Some(minutes), Some(60), Some(offset)) => (minutes - offset).rem_euclid(1440) == 1439,
+        (clock, second, offset) => clock.is_some() && second.is_some() && offset.is_some(),
+    }
 }
 
 fn ipv6(value: &str) -> bool {
@@ -1347,11 +1358,32 @@ mod subset_tests {
         assert!(issues.truncated);
     }
 
+    /// Review 2026-12-23, round 4.
+    #[test]
+    fn a_document_too_deep_to_judge_does_not_pass_a_negation() {
+        let node = json!({"type": ["object"], "properties": {"a": {"$ref": "node"}}, "additionalProperties": {"not": {}}});
+        let defs = json!({"node": node, "root": {"not": {"$ref": "node"}}});
+        let nested = |levels: usize| (0..levels).fold(json!({}), |inner, _| json!({"a": inner}));
+        let schema = Schema::compile(&defs, "root").unwrap();
+        assert!(schema.check(&nested(5)).is_err());
+        assert!(schema.check(&nested(100)).is_err());
+        assert!(schema.check(&json!({"b": 1})).is_ok());
+    }
+
     #[test]
     fn formats_assert_their_syntax_and_an_unknown_format_asserts_nothing() {
         assert!(!string_format("date", "2026-02-30"));
         assert!(string_format("date", "2026-02-28"));
         assert!(string_format("date-time", "2026-09-01T10:00:00Z"));
+        assert!(string_format("date", "0000-02-29"));
+        assert!(string_format("date-time", "2026-12-31T23:59:60.5Z"));
+        assert!(string_format("date-time", "2027-01-01T00:59:60+01:00"));
+        assert!(!string_format("date-time", "2026-12-31T23:59:60.5+01:00"));
+        assert!(!string_format("time", "10:00:60"));
+        assert!(!string_format("date-time", "2026-09-01T25:00:00Z"));
+        assert!(!string_format("date-time", "2026-09-01T10:00:00+01:60"));
+        assert!(string_format("time", "10:00:00"));
+        assert!(!string_format("time", "10:60:00"));
         assert!(!string_format("uuid", "not-a-uuid"));
         assert!(string_format("ipv4", "10.0.0.1"));
         assert!(!string_format("ipv4", "10.0.0.256"));

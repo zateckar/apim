@@ -43,16 +43,23 @@ test("published URLs follow gateway selection and are absent from Identify", asy
 test("copying policy requires a new preview after changing source", async ({ page }) => {
   await page.route("**/api/policy/global/copy-from?*", async route => {
     expect(route.request().postDataJSON().dryRun).toBe(true);
-    await route.fulfill({ json: { changes: [{ unitKey: "timeoutMs", before: 1000, after: 2000 }] } });
+    await route.fulfill({ json: {
+      environment: "dev", applied: false, changes: [{ unit: "timeoutMs", before: 1000, after: 2000 }],
+      impact: { apis: 3, changed: 2, conflicts: [], callers: [], skipped: [], overruled: [], shadowed: [], notes: [], needsConfirmation: false },
+    } });
   });
   await openPortal(page, "/policy");
   const card = page.locator("section.card").filter({ has: page.getByRole("heading", { name: "Copy from another environment", exact: true }) });
   const source = card.locator("select");
   test.skip(await source.locator("option").count() < 2, "two source environments required");
   await card.getByRole("button", { name: "Show what would change" }).click();
-  await expect(card.getByRole("button", { name: "Apply 1 change", exact: true })).toBeVisible();
+  // The plan is a dialog over the page: the source cannot change under it, and closing it forgets it.
+  const plan = page.getByRole("dialog");
+  await expect(plan).toContainText("2 of 3 resources");
+  await expect(plan.getByRole("button", { name: "Copy the rules", exact: true })).toBeEnabled();
+  await plan.getByRole("button", { name: "Cancel", exact: true }).click();
   await source.selectOption({ index: 1 });
-  await expect(card.getByRole("button", { name: /^Apply/ })).toHaveCount(0);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
 });
 
 test("gateway inheritance previews the parent and a separate switch preserves drafts", async ({ page }) => {

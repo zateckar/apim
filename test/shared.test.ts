@@ -5,7 +5,6 @@ import { canonicalIp, ipInCidr } from "../shared/net.ts";
 import {
   DEFAULT_TIMEOUT_MS,
   FRAMING_HEADERS,
-  isGloballyAttachable,
   lintDocument,
   lintPattern,
   MAX_TIMEOUT_MS,
@@ -272,13 +271,12 @@ describe("kafkaProduce", () => {
     ).toEqual([]);
   });
 
-  test("rest only, per-API only, and never per operation", () => {
+  test("rest only, and never per operation", () => {
     expect(validateDocument({ kafkaProduce: { clusterId: "c1" } }, { kind: "soap" }).join()).toContain(
       'kafkaProduce: only valid on a rest API (this one is "soap")',
     );
-    expect(isGloballyAttachable("kafkaProduce")).toBe(false);
     const entry = UNIT_CATALOGUE.find((unit) => unit.key === "kafkaProduce")!;
-    expect(entry).toMatchObject({ group: "backend", appliesToKinds: ["rest"], global: false });
+    expect(entry).toMatchObject({ group: "backend", appliesToKinds: ["rest"] });
     expect(validateUnit(operationUnitKey("produce", "kafkaProduce"), { clusterId: "c1" })[0]).toContain(
       "may be overridden per operation",
     );

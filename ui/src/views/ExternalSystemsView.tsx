@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { Session } from "../App";
 import { api } from "../api";
 import {
+  ReadNotice,
   EmptyState,
   Field,
   Notice,
@@ -31,6 +32,7 @@ interface System {
   simulated: boolean;
   direction: "outbound" | "read";
   detail?: string;
+  last: { state: Exchange["state"]; updatedAt: string; retrying: number } | null;
 }
 
 interface Exchange {
@@ -72,16 +74,22 @@ const PAGE = 50;
 
 export function ExternalSystemsView({ session: s }: { session: Session }) {
   const systems = useAsync(() => api.get<{ items: System[] }>("/api/integrations"), []);
-  const exchanges = useAsync(() => api.get<{ items: Exchange[] }>("/api/integration-events"), []);
   const [filter, setFilter] = useState("all");
+  const exchanges = useAsync(
+    () =>
+      api.get<{ items: Exchange[] }>(
+        "/api/integration-events" + (filter === "all" ? "" : `?integration=${encodeURIComponent(filter)}`),
+      ),
+    [filter],
+    filter,
+  );
   const [shown, setShown] = useState(PAGE);
-  const all = exchanges.data?.items ?? [];
-  const rows = filter === "all" ? all : all.filter((event) => event.integration === filter);
+  const rows = exchanges.data?.items ?? [];
 
   return (
     <>
       <Panel title="Systems" flush>
-        <Notice kind="error">{systems.error}</Notice>
+        <ReadNotice read={systems} />
         {systems.loading && !systems.data ? (
           <Skeleton rows={4} />
         ) : (
@@ -96,10 +104,7 @@ export function ExternalSystemsView({ session: s }: { session: Session }) {
             </thead>
             <tbody>
               {(systems.data?.items ?? []).map((system) => {
-                const last = all.find((event) => event.integration === system.name);
-                const retrying = all.filter(
-                  (event) => event.integration === system.name && event.state === "retrying",
-                ).length;
+                const last = system.last;
                 return (
                   <tr key={system.name}>
                     <th scope="row">{systemLabel(system.name)}</th>
@@ -118,11 +123,11 @@ export function ExternalSystemsView({ session: s }: { session: Session }) {
                       ) : last ? (
                         <>
                           <StatusChip chip={integrationEventChip(last.state)} />{" "}
-                          <span className="muted small" title={formatDateTime(last.updated_at)}>
-                            {formatAgo(last.updated_at)}
+                          <span className="muted small" title={formatDateTime(last.updatedAt)}>
+                            {formatAgo(last.updatedAt)}
                           </span>
-                          {retrying > 0 && (
-                            <div className="small">{retrying} retrying now</div>
+                          {last.retrying > 0 && (
+                            <div className="small">{last.retrying} retrying now</div>
                           )}
                         </>
                       ) : (
@@ -137,7 +142,7 @@ export function ExternalSystemsView({ session: s }: { session: Session }) {
         )}
       </Panel>
 
-      <AskPanel session={s} onAsked={exchanges.reload} />
+      <AskPanel session={s} onAsked={() => { exchanges.reload(); systems.reload(); }} />
 
       <Panel
         title="Recent exchanges"
@@ -163,7 +168,7 @@ export function ExternalSystemsView({ session: s }: { session: Session }) {
           </Field>
         }
       >
-        <Notice kind="error">{exchanges.error}</Notice>
+        <ReadNotice read={exchanges} />
         {exchanges.loading && !exchanges.data ? (
           <Skeleton rows={4} />
         ) : rows.length === 0 ? (
@@ -200,11 +205,11 @@ export function ExternalSystemsView({ session: s }: { session: Session }) {
                   </summary>
                   <div className="native-form-grid">
                     <div>
-                      <h4>Sent</h4>
+                      <h3>Sent</h3>
                       <pre>{JSON.stringify(event.payload, null, 2)}</pre>
                     </div>
                     <div>
-                      <h4>Answered</h4>
+                      <h3>Answered</h3>
                       <pre>
                         {event.result === null
                           ? "No answer yet."

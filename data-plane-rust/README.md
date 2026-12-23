@@ -31,7 +31,14 @@ TLS files are read at startup. Rotate certificates with a rolling restart.
 
 ## Production exposure: capacity and settings
 
-These are the measured zero-loss limits for one gateway on four vCPUs. The workload is the 1,000-route
+**NGINX `http` and the gateway together on four vCPUs carry 1,100/s with no loss** (2026-12-23): 660,000
+of 660,000 exchanges in ten minutes at 2.95 vCPU, NGINX included, with failing and slow backends in the
+mix. It takes the settings below, and two of them decide it: `reuseport`, and more CPU weight for NGINX
+than for the gateway. That was on workstation cores. On a cloud vCPU, half of a shared core, a request
+cost 1.3 to 1.7 times as much, so measure there before relying on the number
+([the capacity report](../reports/gateway-capacity.md)).
+
+These are the earlier zero-loss limits (2026-12-06) for one gateway on four vCPUs. The workload is the 1,000-route
 mixed estate with blocking validation in both directions, 500 KB to 40 MiB bodies, and 20 % of
 exchanges against a backend that waits 500 ms. Each limit held for a 10-minute soak with no failed
 exchange; the next step up failed within two minutes. The proxy ran on two physical cores of its
@@ -49,9 +56,11 @@ Choose by what the routes need:
   HTTP/2 flow control, multiplexing and body admission stay the gateway's own.
 - **NGINX `http`** when a route needs client-certificate attributes that NGINX verifies.
 
-Above the limit, NGINX `http` is the bottleneck: at 1,000/s it lost 755 exchanges while the gateway
-used 2.0 vCPU. Give either NGINX cores of its own. On the gateway's four vCPUs NGINX stalls whole
-HTTP/2 connections whenever it is descheduled.
+In those runs NGINX `http` was the bottleneck: at 1,000/s it lost 755 exchanges while the gateway used
+2.0 vCPU. An HTTP/2 connection stays with one NGINX worker, and without `reuseport` most connections went
+to the same one. On shared CPUs, give NGINX four times the gateway's weight (`cpu_shares: 4096` against
+the default 1024 in Compose, `--cpu-shares` in Docker): it stalls whole connections whenever it has to
+wait for a CPU, and at 1,200/s the weight was the difference between 21 lost exchanges and none.
 
 Set the gateway's blocking budget, the `blockingBufferBudgetBytes` gateway setting, to 512 MiB
 behind NGINX. At 384 MiB the half-budget share for bodies of 4 MiB and more is full often enough to
@@ -131,13 +140,17 @@ http {
         keepalive_timeout 5s;
     }
     server {
-        listen 443 ssl;
+        # A queue for each worker. Without it the kernel wakes the same worker first: after a round of
+        # GOAWAYs one held 11 of 16 connections at 77 % of a core while two others were idle, and a ten
+        # minute run at 1,100/s lost 0.7 % of its exchanges.
+        listen 443 ssl reuseport;
         http2 on;
         ssl_certificate     /etc/nginx/gateway.pem;
         ssl_certificate_key /etc/nginx/gateway.key;
         ssl_protocols TLSv1.3;
         ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;
         ssl_session_cache shared:TLS:10m;
+        keepalive_min_timeout 1s;       # requires NGINX 1.27.4 or newer
         client_max_body_size 48m;       # at least the largest route body limit
         client_body_timeout 180s;
         # NGINX streams an unbuffered HTTP/2 upload through this one buffer and reopens the
@@ -150,8 +163,8 @@ http {
             proxy_set_header Host $http_host;
             proxy_set_header X-Forwarded-Proto https;
             proxy_set_header X-Forwarded-For $remote_addr;
-            # Overwrite, never pass through: with ssl_verify_client, set these from
-            # $ssl_client_s_dn, $ssl_client_i_dn, $ssl_client_verify and $ssl_client_fingerprint.
+            # Overwrite, never pass through. "Client certificates from several authorities" below
+            # has the values for ssl_verify_client.
             proxy_set_header X-Client-Cert-Subject-DN "";
             proxy_set_header X-Client-Cert-Issuer-DN "";
             proxy_set_header X-Client-Cert-Verify "";
@@ -175,7 +188,86 @@ http {
 }
 ```
 
-WebSocket routes need their own location with the usual `Upgrade` and `Connection` mapping.
+WebSocket routes need the usual `Upgrade` and `Connection` mapping.
+[`config/ingress/nginx.conf.template`](../config/ingress/nginx.conf.template), which
+`docker-compose.ingress.yml` runs, has both, and the portal under a second name.
+
+#### Client certificates from several authorities
+
+With the `http` layout, NGINX verifies client certificates against any number of private authorities and
+refuses revoked ones ([contract](../openspec/specs/ingress-client-certificates/spec.md)). The gateway's
+own listener (`DP_TLS_CLIENT_CA_FILE`) checks no revocation. In the `server` block, add:
+
+```nginx
+ssl_client_certificate /etc/nginx/clients/ca.pem;   # every accepted root and intermediate
+ssl_verify_client optional;     # auth.mtls decides which routes need a certificate
+ssl_verify_depth 3;
+if ($client_certificate_refused) { return 403; }    # revoked, or an issuer with no CRL
+```
+
+and beside the `server` block, at `http` level:
+
+```nginx
+include /etc/nginx/clients/crl.conf;    # written by scripts/client-crl.sh
+```
+
+Do not use `ssl_crl` for this. NGINX then refuses every client of an authority as soon as that
+authority's CRL expires, so an outage of the CRL server would become an outage of the clients.
+
+In its `location`, forward what NGINX verified:
+
+```nginx
+proxy_set_header X-Client-Cert-Subject-DN $ssl_client_s_dn;
+proxy_set_header X-Client-Cert-Issuer-DN $ssl_client_i_dn;
+proxy_set_header X-Client-Cert-Verify $ssl_client_verify;
+proxy_set_header X-Client-Cert-Fingerprint $ssl_client_fingerprint;  # SHA-1: all NGINX offers
+proxy_set_header X-Client-Cert-San "";                               # NGINX has no variable for it
+```
+
+At the top level, set `worker_shutdown_timeout 300s;`. Every request is checked, but a WebSocket is one
+long request, checked when it opened. This ends it five minutes after the reload that revoked it.
+It ends every other open WebSocket too, at each reload. An authority with hundreds of thousands of revoked
+certificates publishes new ones in most passes, so choose the timer's interval and this timeout together.
+
+`scripts/client-crl.sh` downloads each authority's CRL, checks its signature and dates, merges them,
+tests the configuration and reloads NGINX when something changed. It needs bash, curl, OpenSSL and
+flock on the ingress host. List one full CRL address a line, `http` or `https`;
+[`config/client-crl-urls.example`](../config/client-crl-urls.example) is the format:
+
+```sh
+# /etc/client-crl.env
+CLIENT_CA_FILE=/etc/nginx/clients/ca.pem
+CLIENT_CRL_URLS=/etc/nginx/clients/crl-urls
+CLIENT_CRL_FILE=/etc/nginx/clients/crl.conf
+CLIENT_CRL_STATE=/var/lib/client-crl
+# NGINX in a container: mount the directory, not the file, or a replaced file is never seen.
+# NGINX_TEST=podman exec edge nginx -t -q
+# NGINX_RELOAD=podman exec edge nginx -s reload
+```
+
+```ini
+# /etc/systemd/system/client-crl.service
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/client-crl.env
+ExecStart=/usr/local/bin/client-crl.sh
+
+# /etc/systemd/system/client-crl.timer
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=15min
+[Install]
+WantedBy=timers.target
+```
+
+Run `client-crl.sh prepare` once before NGINX starts the first time, because NGINX does not start
+without the file. After that, alert on a failed `client-crl.service`:
+
+- The latest good CRL stays in force, also after its `nextUpdate`, and NGINX keeps running on it. The
+  failed service is how you learn that an address stopped working or a CRL has expired.
+- An authority with no CRL at all has its clients refused. Clients of the others are not affected.
+- Two authorities with one name, as after a key change, share one list of revoked serial numbers, and
+  each needs its own CRL.
 
 Both layouts above terminate client TLS in NGINX, so post-quantum key exchange with clients is NGINX's. The `ssl_ecdh_curve` line offers X25519MLKEM768 first and the classical groups after it. It needs NGINX built against OpenSSL 3.5 or later, such as an nginx image on Debian trixie. An NGINX built against an older OpenSSL fails its configuration test on that line; remove the line on such a build, and clients then get the classical groups only. The hop from NGINX to the gateway is clear HTTP on loopback, so no key exchange happens there. The **TLS key exchange** setting governs the gateway's origin legs and direct TLS, and `GATEWAY_CP_TLS_KEY_EXCHANGE` its control-plane leg; neither governs NGINX. The gateway's `tls.kxGroup` field is absent for these layouts because the gateway never sees the client's handshake.
 

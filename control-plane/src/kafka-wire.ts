@@ -232,6 +232,8 @@ class Reader {
     return Number(this.varlong());
   }
   take(n: number): Buffer {
+    // A negative length would move the reader backwards, and a loop over it would never end.
+    if (n < 0) throw new KafkaWireError("unknown", "a negative length in the broker's answer");
     this.need(n);
     const v = this.buf.subarray(this.offset, this.offset + n);
     this.offset += n;
@@ -396,6 +398,7 @@ function snappy(input: Buffer, limit: number): Buffer {
   let offset = 16; // magic, version, compatible version
   while (offset + 4 <= input.length) {
     const n = input.readInt32BE(offset);
+    if (n <= 0) throw new KafkaWireError("unknown", "a snappy block with no length");
     offset += 4;
     const part = snappyDecompress(input.subarray(offset, offset + n), limit - total);
     total += part.length;
@@ -549,6 +552,7 @@ export function decodeRecordSet(partition: number, data: Buffer, opts: DecodeOpt
     while (offset + 12 <= data.length) {
       const baseOffset = Number(data.readBigInt64BE(offset));
       const batchLength = data.readInt32BE(offset + 8);
+      if (batchLength < 0) throw new KafkaWireError("unknown", "a record batch with a negative length");
       if (offset + 12 + batchLength > data.length) break; // partial
       const batch = new Reader(data.subarray(offset + 12, offset + 12 + batchLength));
       offset += 12 + batchLength;
@@ -558,7 +562,7 @@ export function decodeRecordSet(partition: number, data: Buffer, opts: DecodeOpt
       const crc = batch.uint32();
       if (crc32c(batch.buf.subarray(batch.offset)) !== crc) throw new KafkaWireError("unknown", "a record batch failed its CRC check");
       const attributes = batch.int16();
-      batch.int32(); // last offset delta
+      const end = baseOffset + batch.int32() + 1; // last offset delta
       const baseTimestamp = batch.int64();
       batch.int64(); // max timestamp
       const producerId = batch.int64();
@@ -569,10 +573,14 @@ export function decodeRecordSet(partition: number, data: Buffer, opts: DecodeOpt
       if (attributes & 0x20) {
         // A transaction marker, not a record. An ABORT marker ends its producer's aborted transaction (§W7).
         if (controlType(inflate(codec, batch.take(batch.remaining), budget)) === 0) aborted.end(producerId);
+        opts.reached?.(end);
         continue;
       }
       // read_committed (§W7): an aborted transaction's records are not shown, from its first batch to its ABORT.
-      if (attributes & 0x10 && aborted.covers(producerId, baseOffset)) continue;
+      if (attributes & 0x10 && aborted.covers(producerId, baseOffset)) {
+        opts.reached?.(end);
+        continue;
+      }
       const records = new Reader(inflate(codec, batch.take(batch.remaining), budget));
       for (let i = 0; i < count && records.remaining > 0; i++) {
         if (--budget.records < 0) throw new OverBudget();
@@ -594,6 +602,7 @@ export function decodeRecordSet(partition: number, data: Buffer, opts: DecodeOpt
         }
         out.push({ partition, offset: baseOffset + offsetDelta, timestamp: baseTimestamp + timestampDelta, key, value, headers });
       }
+      opts.reached?.(end);
     }
   } catch (error) {
     // The bound is reached: what was decoded is a prefix of the partition, and it is kept (§W5).
@@ -614,6 +623,8 @@ export interface DecodeOptions {
   aborted?: readonly AbortedTransaction[];
   /** The read's budget, shared by every partition it decodes (§W5). */
   budget?: DecodeBudget;
+  /** Told the offset after each batch gone through, which one with no record to show has too. */
+  reached?: (offset: number) => void;
 }
 
 /**
@@ -775,23 +786,23 @@ class Connection {
   }
 
   private receive(chunk: Buffer) {
-    let frames: Buffer[];
+    // Everything a broker sends is read inside this: a throw from a socket's listener has no caller,
+    // and ended the whole control plane on a frame shorter than its correlation id (review
+    // 2026-12-23 §M3). A frame too large to read arrives here too. Every waiting request fails with
+    // the reason, and the socket goes.
     try {
-      frames = this.frames.push(chunk);
-    } catch (error) {
-      // A frame too large to read: every waiting request fails with the reason, and the socket goes.
-      this.fail(error);
-      this.close();
-      return;
-    }
-    for (const frame of frames) {
-      const r = new Reader(frame);
-      const id = r.int32();
-      const w = this.waiting.get(id);
-      if (w) {
-        this.waiting.delete(id);
-        w.resolve(r);
+      for (const frame of this.frames.push(chunk)) {
+        const r = new Reader(frame);
+        const id = r.int32();
+        const w = this.waiting.get(id);
+        if (w) {
+          this.waiting.delete(id);
+          w.resolve(r);
+        }
       }
+    } catch (error) {
+      this.fail(error instanceof KafkaWireError ? error : new KafkaWireError("unknown", "the broker sent an answer that is not Kafka's protocol"));
+      this.close();
     }
   }
 
@@ -938,6 +949,7 @@ export class WireClient {
     from: Map<number, number>,
     maxWaitMs: number,
     budget: DecodeBudget = new DecodeBudget(),
+    reached: Map<number, number> = new Map(),
   ): Promise<Map<number, WireRecord[]>> {
     const out = new Map<number, WireRecord[]>();
     for (const [leaderId, group] of byLeader(partitions)) {
@@ -967,7 +979,9 @@ export class WireClient {
       })))
         for (const p of t.partitions) {
           if (p.error !== 0 && p.error !== 1) throw brokerError(p.error, `${topic}[${p.partition}]`);
-          out.set(p.partition, p.records ? decodeRecordSet(p.partition, p.records, { aborted: p.aborted, budget }) : []);
+          out.set(p.partition, p.records ? decodeRecordSet(p.partition, p.records, {
+            aborted: p.aborted, budget, reached: (offset) => reached.set(p.partition, offset),
+          }) : []);
         }
     }
     return out;
@@ -991,6 +1005,8 @@ export class WireClient {
         if (p.error !== 0) throw brokerError(p.error, `${topic}[${p.partition}]`);
         offset = p.offset;
       }
+    // An answer that names no partition is not a confirmation that anything was written.
+    if (offset < 0) throw new KafkaWireError("unknown", "the broker did not confirm where the record was written");
     return offset;
   }
 
@@ -1120,7 +1136,8 @@ export async function readMessages(
     const ends = new Map<number, number>(partitions.map((p) => [p.partition, high.get(p.partition) ?? 0]));
     while (next.size > 0 && Date.now() < target.deadline && collected.length < cap && !budget.spent) {
       const active = partitions.filter((p) => next.has(p.partition));
-      const batch = await client.fetch(topic, active, next, 500, budget);
+      const reached = new Map<number, number>();
+      const batch = await client.fetch(topic, active, next, 500, budget, reached);
       let progressed = false;
       for (const p of active) {
         const from = next.get(p.partition)!;
@@ -1129,7 +1146,9 @@ export async function readMessages(
         const left = want.get(p.partition)!;
         const taken = records.slice(0, left);
         collected.push(...taken);
-        const last = records.length ? records[records.length - 1]!.offset + 1 : from;
+        // Past what was gone through and not only past what is shown: a fetch of nothing but an aborted
+        // transaction ended the read in front of the records behind it (review 2026-12-23, round 5).
+        const last = Math.max(from, reached.get(p.partition) ?? 0, records.length ? records[records.length - 1]!.offset + 1 : 0);
         if (last > from) progressed = true;
         const remaining = left - taken.length;
         if (remaining <= 0 || last >= end) {
@@ -1140,7 +1159,7 @@ export async function readMessages(
           want.set(p.partition, remaining);
         }
       }
-      // A compacted or transactional stretch can hold offsets with no record; nothing new twice is the end.
+      // The broker had no whole batch to give from here on, so there is nothing further to wait for.
       if (!progressed) break;
     }
     const windowed = windowRecords(collected, cap, opts.position.kind === "latest");
@@ -1205,6 +1224,8 @@ export async function oauthToken(
   try {
     response = await fetch(tokenUrl, {
       method: "POST",
+      // A redirect would carry the secret on with it, as in `auth-oidc.ts` (review 2026-12-23 §M10).
+      redirect: "manual",
       headers: {
         "content-type": "application/x-www-form-urlencoded",
         authorization: `Basic ${Buffer.from(`${encodeURIComponent(clientId)}:${encodeURIComponent(clientSecret)}`).toString("base64")}`,

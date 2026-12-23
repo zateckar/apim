@@ -1,9 +1,9 @@
 /**
  * Seeds the control plane and writes:
- *   .env.local          shared settings, loaded automatically by Bun from the repository root
+ *   .env.local          shared settings, loaded automatically by Bun from the directory it runs in
  *   .data/env/<name>    one file per gateway, each with its own token and port
  *
- * A token never reaches argv (review V1-12), so `stack.ps1` starts each gateway (the Rust gateway,
+ * A token never reaches argv (review V1-12), so `stack.sh` starts each gateway (the Rust gateway,
  * data-plane-rust/) with the variables of `.data/env/<name>` in its environment. Re-runnable: it
  * mints fresh tokens each time.
  *
@@ -22,7 +22,7 @@ const app = createApp(config);
 const { instances } = seedBaseline(app);
 
 const shared = [
-  "# written by scripts/seed.ts - Bun loads this automatically from the repository root",
+  "# written by scripts/seed.ts - Bun loads this automatically from the directory it runs in",
   "# The local stack signs in through the development bypass: three named users, no passwords.",
   "# A deployment sets AUTH_PROVIDERS=oidc or local,oidc instead - see README.md.",
   "AUTH_PROVIDERS=dev",
@@ -131,6 +131,6 @@ for (const instance of instances) {
   );
 }
 console.log("");
-console.log("next:  pwsh -File scripts/stack.ps1 -Up     (4 upstreams + control plane + 4 gateways)");
+console.log("next:  pwsh -File scripts/stack.ps1 -Up     (5 upstreams + control plane + 4 gateways)");
 console.log("       pwsh -File scripts/demo.ps1          (the walkthrough)");
 app.db.close();

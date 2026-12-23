@@ -20,31 +20,41 @@ Conventions, enforced by [`test/changelog.test.ts`](test/changelog.test.ts):
   bullet arrives as its brackets. This preamble is not an entry, so it may use whatever it likes.
 - Newest version first.
 
-**Unreleased.** Not yet a version, so it is written here as plain text rather than a `## ` heading:
-the portal reads its version from the newest heading, and this entry has none until it is cut.
+## 1.5.0 - 23.12.2026
 
-Added:
+Global rules an administrator can enforce, relax or except one resource from, and stricter checks on
+tokens and query parameters.
 
+### Added
+
+- **Global policy** holds an ordered list of rules of any type. Each says whether an owner may leave it,
+  make it stricter or replace it, and every change shows which resources it affects before it is made.
+- An administrator can make an exception from a global rule for one resource, with a reason, on its
+  **Policies** tab. **Trust** lists every exception.
+- The **Policies** tab lists the global rules that apply and marks each own policy one of them decides.
+- **Promote** lists the settings a global rule of the next stage will decide instead.
+- **Usage** shows which APIs and subscriptions have gone unused, and an administrator can have them
+  suspended after a warning.
 - **TLS key exchange** on **Gateway settings** chooses post-quantum hybrid, hybrid-only or classical
   key exchange for a fleet, an environment or one gateway, and takes effect without a restart.
-- Health Status shows each replica's direct TLS handshakes by key exchange, so the clients
+- **Health Status** shows each replica's direct TLS handshakes by key exchange, so the clients
   hybrid-only would refuse can be counted before choosing it.
+- Administrators see the topics on the Kafka broker that no application owns, below **Kafka Topics**.
+- A deleted Kafka topic shows **Deleting** until the broker has confirmed it is gone.
 
-Removed:
-
-- `APIM_RUST_TLS_KEY_EXCHANGE` stops a gateway at startup: set **TLS key exchange** on **Gateway
-  settings**, and `GATEWAY_CP_TLS_KEY_EXCHANGE` for the connection to the control plane.
-- The Bun gateway is gone. The Rust gateway in `data-plane-rust/` is the only gateway this
-  repository ships, and `scripts/gateway.ps1` builds and runs it for the local stack.
-- The settings `validateQueueDepth` and `artifactCacheMaxBytes`, and the `validate` keys
-  `maxConcurrent`, `onSaturated` and `logEvents`. Migration 23 drops any stored value; no gateway
-  read them.
-
-Changed:
+### Changed
 
 - **New subscription** opens the one subscribe form everywhere, with the environment you are looking at
   already chosen. Its button reads **Request access** when the publisher must approve, and **Subscribe**
   when your own application owns the product.
+- A global rule comes before a resource's own policies, on promoted resources too. It used to give way.
+- Rules are compared by what they do: two that set different headers both apply, and a header name is
+  the same in any case.
+- A rate limit or quota set both globally and on a resource applies twice, each counted on its own.
+- A signed token with no expiry is refused on a route that authenticates by JWT.
+- Every value of a repeated query parameter is checked, not only the first.
+- An identity-provider group takes over the manually created application of the same name.
+- Deleting a Kafka topic whose creation was never confirmed also removes it from the broker.
 - A rule, precondition or authentication unit that names the hop's own framing or encoding header
   is refused when it is saved, not when the configuration reaches a gateway.
 - A passthrough combination the gateway cannot serve is refused when it is saved.
@@ -54,10 +64,19 @@ Changed:
   makes every request private.
 - A client identity over an origin that is not HTTPS, a non-base64 backend signing key, and a
   `kafkaProduce` operation that is not a POST with a `{topic}` are refused when they are saved.
-- The container images are built for amd64 only.
-- The gateway's tests run under `cargo test` in `data-plane-rust/`; `bun test` covers the control
-  plane and the shared code.
 
+### Fixed
+
+- Signing in no longer fails when a group in the token has the name of an application somebody created
+  by hand under a different id.
+- Deleting an already deleted Kafka topic no longer removes a newer topic of the same name.
+
+### Removed
+
+- `APIM_RUST_TLS_KEY_EXCHANGE` stops a gateway at startup: set **TLS key exchange** on **Gateway
+  settings**, and `GATEWAY_CP_TLS_KEY_EXCHANGE` for the connection to the control plane.
+- The gateway settings `validateQueueDepth` and `artifactCacheMaxBytes`, and the `validate` keys
+  `maxConcurrent`, `onSaturated` and `logEvents`, which no gateway read.
 ## 1.4.1 - 21.09.2026
 
 The refusals that were not happening: a rate limit past its first hour, a backend that resolves

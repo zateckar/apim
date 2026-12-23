@@ -4,6 +4,7 @@ import { CertificateError, daysUntil, parseCertificate } from "../certificates.t
 import { encrypt } from "../crypto.ts";
 import { newId, nowIso } from "../db.ts";
 import { displayNames } from "../principals.ts";
+import { exceptionsIn, policyFacts, resourcesInEnvironment, storedRules } from "../globals.ts";
 import { checkEgressAt, DEFAULT_TLS_EXCEPTION_MAX_DAYS, pinnedRequest } from "../egress.ts";
 import {
   denyRulesFor,
@@ -1103,30 +1104,24 @@ export function registerTrustRoutes(router: Router): void {
       .all()
       .filter((row) => Date.parse(row.expires_at) > now);
 
-    const cnOnly = ctx.app.db
-      .query<
-        {
-          resource_id: string;
-          resource_name: string;
-          api_version: string;
-          environment: string;
-          value_json: string;
-        },
-        []
-      >(
-        `SELECT p.resource_id, r.name AS resource_name, r.api_version, p.environment, p.value_json
-           FROM policy_entry p JOIN resource r ON r.id = p.resource_id
-          WHERE p.unit_key = 'auth.mtls'
-          ORDER BY r.name`,
-      )
-      .all()
-      .filter((row) => {
-        try {
-          return (JSON.parse(row.value_json) as { acknowledgeCnOnly?: boolean }).acknowledgeCnOnly === true;
-        } catch {
-          return false;
-        }
+    const cnOnly = ctx.app.config.promotionChain.flatMap((environment) => {
+      const facts = policyFacts(ctx.app.db, environment);
+      return resourcesInEnvironment(ctx.app.db, environment)
+        .filter((resource) => facts.get(resource.id)?.cnOnly)
+        .map((resource) => ({ resource_id: resource.id, resource_name: resource.name, api_version: resource.api_version, environment }));
+    });
+
+    // Each API a global rule does not reach as it is written: an administrator's exception, or a rule
+    // that cannot run on it.
+    const rules = new Map(ctx.app.config.promotionChain.flatMap((environment) =>
+      storedRules(ctx.app.db, environment).map((rule) => [rule.id, { ...rule, environment }] as const)));
+    const ruleExceptions = ctx.app.config.promotionChain.flatMap((environment) => {
+      const apis = new Map(resourcesInEnvironment(ctx.app.db, environment).map((resource) => [resource.id, resource]));
+      return [...exceptionsIn(ctx.app.db, environment).values()].flat().flatMap((entry) => {
+        const api = apis.get(entry.resourceId);
+        return api ? [{ ...entry, environment, unit: rules.get(entry.rule)!.unit, api }] : [];
       });
+    });
 
     // Every rule, with what it is holding down. A rule blocking nothing is still listed: it is the
     // estate's stated position, and it is what a rule written ahead of an incident looks like.
@@ -1140,7 +1135,7 @@ export function registerTrustRoutes(router: Router): void {
       blocking: routesMatchingRule(ctx.app.db, rule),
     }));
 
-    const authors = displayNames(ctx.app.db, tls.map((row) => row.created_by));
+    const authors = displayNames(ctx.app.db, [...tls.map((row) => row.created_by), ...ruleExceptions.map((entry) => entry.createdBy)]);
     return json({
       denyRules,
       blockedRoutes: denyRules.flatMap((rule) =>
@@ -1158,6 +1153,17 @@ export function registerTrustRoutes(router: Router): void {
         createdByName: authors.get(row.created_by) ?? row.created_by,
         expiresAt: row.expires_at,
         expiresInDays: daysUntil(row.expires_at, now),
+      })),
+      ruleExceptions: ruleExceptions.map((entry) => ({
+        ruleId: entry.rule,
+        unit: entry.unit,
+        kind: entry.kind,
+        resourceId: entry.resourceId,
+        resourceName: `${entry.api.name} ${entry.api.api_version}`,
+        environment: entry.environment,
+        reason: entry.reason,
+        createdByName: authors.get(entry.createdBy) ?? entry.createdBy,
+        createdAt: entry.createdAt,
       })),
       cnOnlyRoutes: cnOnly.map((row) => ({
         resourceId: row.resource_id,

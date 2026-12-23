@@ -174,6 +174,7 @@ export class Client {
 
 export interface ControlPlaneOptions {
   env?: Record<string, string>;
+  nginxEnvironments?: string[];
 }
 
 export class ControlPlane {
@@ -191,6 +192,11 @@ export class ControlPlane {
     // portal itself denies the PUBLIC_URL host on every port, so upstreams use 127.0.0.1 and stay
     // reachable (see the memory note on local upstreams).
     const publicUrl = `http://localhost:${port}`;
+    const targets = await Bun.file(join(REPO, "config/targets.json")).json();
+    for (const target of targets.targets) {
+      if (options.nginxEnvironments?.includes(target.environment)) target.config.nginx = {};
+    }
+    writeFileSync(join(dir, "targets.json"), JSON.stringify(targets));
     const proc = ControlPlane.launch(dir, port, publicUrl, options.env);
     const cp = new ControlPlane(`http://127.0.0.1:${port}`, publicUrl, dir, proc);
     await cp.ready();
@@ -209,7 +215,7 @@ export class ControlPlane {
       DB_PATH: join(dir, "apim.sqlite"),
       KEK_PATH: join(dir, "kek.key"),
       UI_DIST: join(dir, "ui"),
-      TARGETS_FILE: join(REPO, "config/targets.json"),
+      TARGETS_FILE: join(dir, "targets.json"),
       INTEGRATIONS_FILE: join(REPO, "config/integrations.json"),
       LOGS_PROVIDER: "mock",
       TELEMETRY_FLUSH_INTERVAL_SEC: "1",

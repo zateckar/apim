@@ -1,7 +1,8 @@
 import { formatDate, formatDateTime } from "../lib/datetime";
 import { useState } from "react";
+import { plural } from "../lib/status";
 import { api, type AuthProviders, type Me, type SessionView } from "../api";
-import { Panel, EmptyState, Link, Notice, Skeleton, Term, TextField, useAction, useAsync } from "../components";
+import { ReadNotice, Modal, Panel, EmptyState, Link, Notice, Skeleton, Term, TextField, useAction, useAsync } from "../components";
 
 /**
  * Your own account (v5 plan §8).
@@ -134,7 +135,7 @@ export function AccountView({ me, reload }: { me: Me; reload: () => void }) {
         title="Where you are signed in"
         hint={sessionsHint(user.provider ?? "")}
       >
-        <Notice kind="error">{sessions.error}</Notice>
+        <ReadNotice read={sessions} />
         {/* A skeleton until the list arrives. The table used to render straight away with no rows,
             which for a moment said "signed in nowhere" — including not here. */}
         {sessions.data ? (
@@ -163,10 +164,11 @@ function providerLabel(provider: string | undefined): string {
 function SessionList({ items, onChanged }: { items: SessionView[]; onChanged: () => void }) {
   const action = useAction();
   const others = items.filter((session) => !session.current);
+  const [ending, setEnding] = useState(false);
 
   return (
     <>
-      <Notice kind="error">{action.error}</Notice>
+      <Notice kind="error">{!ending && action.error}</Notice>
       <table>
         <thead>
           <tr>
@@ -212,14 +214,37 @@ function SessionList({ items, onChanged }: { items: SessionView[]; onChanged: ()
           <button
             className="btn"
             disabled={action.busy}
-            onClick={async () => {
-              const ok = await action.run(() => api.post("/api/my/sessions/revoke-all"));
-              if (ok) onChanged();
-            }}
+            onClick={() => setEnding(true)}
           >
-            Revoke every other session ({others.length})
+            Revoke every other session ({others.length})…
           </button>
         </div>
+      )}
+      {/* Asked, and not typed: no named object goes, but one click used to sign every other browser
+          out, with whatever was half-written in them (review 2026-12-23, Low). */}
+      {ending && (
+        <Modal title={`Revoke ${plural(others.length, "other session")}?`} close={() => setEnding(false)}>
+          <p>
+            Every other browser you are signed in on is signed out, and anything unsaved there is lost.
+            This one stays signed in.
+          </p>
+          <Notice kind="error">{action.error}</Notice>
+          <div className="native-actions">
+            <button className="btn" onClick={() => setEnding(false)}>Cancel</button>
+            <button
+              className="btn danger"
+              disabled={action.busy}
+              onClick={async () => {
+                const ok = await action.run(() => api.post("/api/my/sessions/revoke-all"));
+                if (!ok) return;
+                setEnding(false);
+                onChanged();
+              }}
+            >
+              Revoke {plural(others.length, "session")}
+            </button>
+          </div>
+        </Modal>
       )}
     </>
   );

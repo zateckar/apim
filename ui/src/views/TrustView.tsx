@@ -1,6 +1,7 @@
 import { httpUrlError, integerError } from "../lib/form-validation";
-import { formatDate } from "../lib/datetime";
+import { formatDate, formatDateTime } from "../lib/datetime";
 import { useState } from "react";
+import { listAll } from "../portal/client";
 import {
   api,
   type BlockedRoute,
@@ -13,6 +14,8 @@ import {
   type User,
 } from "../api";
 import {
+  ReadNotice,
+  Unread,
   Panel,
   ChoiceField,
   DangerZone,
@@ -29,6 +32,7 @@ import {
   useAction,
   useAsync,
   useApplicationName,
+  RefreshButton,
 } from "../components";
 import { ALLOWED } from "../lib/capabilities";
 import { tlsExceptionChip, tlsModeChip } from "../lib/status";
@@ -174,7 +178,7 @@ function Exceptions({ user, environment }: { user: User; environment: string }) 
         Show expired and revoked
       </label>
 
-      <Notice kind="error">{exceptions.error}</Notice>
+      <ReadNotice read={exceptions} />
       {!exceptions.data ? (
         !exceptions.error && <Skeleton rows={3} />
       ) : items.length === 0 ? (
@@ -183,7 +187,7 @@ function Exceptions({ user, environment }: { user: User; environment: string }) 
           detail="A backend that fails verification here is refused, not excused."
           action={
             includeExpired ? (
-              <button type="button" className="btn sm" onClick={exceptions.reload}>Refresh</button>
+              <RefreshButton label="Refresh TLS exceptions" onClick={exceptions.reload} />
             ) : (
               <button type="button" className="btn sm" onClick={() => setIncludeExpired(true)}>
                 Show expired and revoked
@@ -334,7 +338,7 @@ function ExceptionRowView({ row, isAdmin, reload }: { row: TlsExceptionRow; isAd
 }
 
 function NewException({ environment, onDone }: { environment: string; onDone: () => void }) {
-  const resources = useAsync(() => api.get<{ items: Resource[] }>("/api/resources"), []);
+  const resources = useAsync(() => listAll<Resource>("/api/resources"), []);
   const [resourceId, setResourceId] = useState("");
   const [backendUrl, setBackendUrl] = useState("");
   const [mode, setMode] = useState("pin");
@@ -458,14 +462,14 @@ function DenyRules({ meta, environment }: { meta: Meta; environment: string }) {
   const rules = useAsync(() => api.get<DenyRuleList>("/api/trust/deny-rules"), []);
   const [creating, setCreating] = useState(false);
 
-  if (rules.error) return <Notice kind="error">{rules.error}</Notice>;
-  if (!rules.data) return <Skeleton rows={4} />;
+  if (!rules.data) return <Unread read={rules} rows={4} />;
 
   const items = rules.data.items;
   const blockedTotal = items.reduce((sum, rule) => sum + rule.blocking.length, 0);
 
   return (
     <>
+      <ReadNotice read={rules} />
       {blockedTotal > 0 && (
         <Notice kind="warn">
           {blockedTotal} route{blockedTotal === 1 ? " is" : "s are"} not being served because a rule
@@ -822,8 +826,7 @@ function NewDenyRule({
 function Report() {
   const applicationName = useApplicationName();
   const report = useAsync(() => api.get<GovernanceReport>("/api/governance/exceptions"), []);
-  if (report.error) return <Notice kind="error">{report.error}</Notice>;
-  if (!report.data) return <Skeleton rows={4} />;
+  if (!report.data) return <Unread read={report} rows={4} />;
 
   return (
     <>
@@ -910,6 +913,24 @@ function Report() {
             )}
           </tbody>
         </table>
+      </Panel>
+
+      <Panel
+        title="Exceptions from global rules"
+        hint="An administrator switched a global rule off for these, or gave them another value. Each is ended on the resource's Policies tab."
+      >
+        <ul className="units">
+          {report.data.ruleExceptions.map((row) => (
+            <li key={`${row.ruleId}:${row.resourceId}`}>
+              <Link to={resourceAddress({ id: row.resourceId })}>{row.resourceName}</Link>{" "}
+              <span className="muted">
+                {envLabel(row.environment)} · <span className="mono">{row.unit}</span>{" "}
+                {row.kind === "off" ? "off" : "another value"} · {row.reason} · {row.createdByName}, {formatDateTime(row.createdAt)}
+              </span>
+            </li>
+          ))}
+          {report.data.ruleExceptions.length === 0 && <li className="muted">None.</li>}
+        </ul>
       </Panel>
 
       <Panel

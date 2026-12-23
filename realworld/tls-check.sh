@@ -63,7 +63,7 @@ origin_tls() {
     conf=$RW/config/origin-nginx-classical.conf
   fi
   podman rm -f rw-origin-a-tls >/dev/null 2>&1
-  podman run -d --name rw-origin-a-tls --network host --restart unless-stopped -v "$conf:/etc/nginx/nginx.conf:ro" -v "$RW/pki:/pki:ro" docker.io/library/nginx:stable >/dev/null
+  podman run -d --name rw-origin-a-tls --network host --restart unless-stopped -v "$conf:/etc/nginx/nginx.conf:ro" -v "$RW/pki:/pki:ro" docker.io/library/nginx:1.30.9 >/dev/null
   for _ in $(seq 1 30); do curl -fsk -o /dev/null https://127.0.0.1:18443/healthz && return 0; sleep 1; done
 }
 

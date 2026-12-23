@@ -228,13 +228,13 @@ The platform SHALL decide catalogue visibility by three rules.
 
 #### Scenario: A resource has reached a fleet
 
-- GIVEN a resource with at least one converged release
+- GIVEN a resource with at least one converged release and no inactivity suspension
 - WHEN the catalogue is read by anybody
 - THEN it SHALL be visible
 
 #### Scenario: A resource has not been released yet
 
-- GIVEN a resource with no converged release
+- GIVEN a resource with no converged release or an inactivity suspension
 - WHEN the catalogue is read
 - THEN it SHALL be visible only to people who own it, badged as unpublished
 - AND the reason SHALL be that a publisher otherwise cannot see their own work until they release it
@@ -466,6 +466,7 @@ The platform SHALL delete only what the caller owns, and say what is attached.
 - GIVEN a resource
 - WHEN deletion is requested
 - THEN it SHALL be permitted only for a member of the owning application or an administrator
+- AND a version suspended for inactivity SHALL reject ordinary deletion and require the administrator review in `usage-inactivity`
 - AND it SHALL go through the typed confirmation, with the resource's name typed back
 - AND the confirmation SHALL name what will stop working — the live environments, the products it
   is in and the subscriptions through them — and SHALL be drawn open, with **Cancel** beside it
@@ -496,3 +497,18 @@ The reader SHALL apply visibility and filters before the ranking limit and use s
 - AND a listing's sibling versions and the facet totals SHALL obey the same ownership, publication and unlisted visibility rules
 - AND reindexing one resource SHALL replace its search entry and removing that resource SHALL also remove its search entry
 - AND resource creation and metadata edits SHALL commit with their audit and search changes or leave the previous listing and ETag intact
+
+### Requirement: Page workspace families with relationships
+
+Workspace pages SHALL preserve every eligible version of a selected family. Search SHALL keep stable document identifiers, phrase positions and facet tags without storing a second copy of operation text.
+
+#### Scenario: Page workspace families with relationships
+
+- WHEN a member requests a workspace page
+- THEN the server SHALL select eligible families before pagination and include the matching product relationships for each returned version
+
+#### Scenario: Select product members across multiple pages
+
+- WHEN a publisher opens the product editor
+- THEN the portal SHALL page the application's resources by name, version and identifier and retain selections across searches and pages
+- AND a product read with `details=1` SHALL include each member's version, kind and Kafka topic so the portal can link to the member without loading the complete resource list

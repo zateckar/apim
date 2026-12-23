@@ -8,6 +8,8 @@
 *.sqlite
 *.sqlite-*
 *.key
+# A deployment host's SSH key lands beside the compose file (.gitignore says the same).
+*.pem
 .env
 .env.*
 .secrets/
@@ -19,7 +21,10 @@ ui/node_modules/
 ui/dist/
 data-plane-rust/target/
 
-# History and tooling that has no runtime role.
+# History and tooling that has no runtime role. Agent worktrees alone were over a gigabyte of context.
+.claude/
+formal/
+openspec/
 .git/
 .github/
 .gitignore

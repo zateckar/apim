@@ -1,4 +1,4 @@
-import {metricsPartial} from "../metrics-store.ts";
+import {queryTraffic} from "../metrics-store.ts";
 import { objective, prometheus } from "../../../shared/objectives.ts";
 import { backupHealth } from "../backup-schedule.ts";
 import { CONFIG_VERSION, DIAGNOSTIC_POLL_VERSION } from "../../../shared/config-doc.ts";
@@ -8,7 +8,7 @@ import { writeAudit } from "../audit.ts";
 import { admin, badRequest, conflict, json, readJson, Router, type Ctx } from "../router.ts";
 import { assertEnvironment } from "./common.ts";
 import { healthFor } from "./fleet.ts";
-import { emptyTotals, fold, MAX_SCANNED_ROWS, rowsFor, summarise } from "./telemetry.ts";
+import { summarise } from "./telemetry.ts";
 
 function blockers(ctx: Ctx, environment: string, fleet: ReturnType<typeof healthFor>) {
   const issues: string[] = [];
@@ -47,17 +47,16 @@ export function registerObjectives(router: Router) {
       return json({mode, revision});
     })();
   });
-  router.add("GET", "/api/management/admin/objectives", admin("inspect service objectives and rollout readiness"), ctx => {
+  router.add("GET", "/api/management/admin/objectives", admin("inspect service objectives and rollout readiness"), async ctx => {
     const environment = assertEnvironment(ctx.app.config, ctx.url.searchParams.get("environment") ?? "");
     const candidate = Number(ctx.url.searchParams.get("candidateWire") ?? CONFIG_VERSION);
     if (!Number.isSafeInteger(candidate) || candidate < 1) throw badRequest("Expected a positive gateway wire version");
     const db = ctx.app.db;
     const since = evidenceStart(ctx.app);
     const now = new Date().toISOString();
-    const rows = rowsFor(ctx,environment,since,now);
-    const traffic = summarise(rows.reduce(fold, emptyTotals()));
-    const partial = metricsPartial(db) || rows.length >= MAX_SCANNED_ROWS;
-    const serverErrors = rows.reduce((sum,r) => sum + (r.status >= 500 ? r.count : 0), 0);
+    const {totals,minutes,statuses,truncated:partial}=await queryTraffic(db,{mode:"summary",environments:[environment],since,until:now,allowed:null});
+    const traffic = summarise(totals);
+    const serverErrors = [...statuses].reduce((sum,[status,n]) => sum + (status >= 500 ? n : 0), 0);
     const changes = db.query<{ completed: number; total: number; promotions: number; promoted: number; meanMs: number | null },string[]>(`
       SELECT COUNT(*) total, COUNT(*) FILTER(WHERE state='complete') completed,
         COUNT(*) FILTER(WHERE kind='promote') promotions, COUNT(*) FILTER(WHERE kind='promote' AND state='complete') promoted,
@@ -84,7 +83,7 @@ export function registerObjectives(router: Router) {
       current: i.configDigest === fleet.gateways.find(g => g.name === i.gateway)?.configDigest,
     })) ?? [];
     const availability = !partial && traffic.requests ? 100 * (1 - serverErrors/traffic.requests) : null;
-    const latest = partial ? null : rows.at(-1)?.window_start ?? null;
+    const latest = partial ? null : [...minutes.keys()].sort().at(-1) ?? null;
     const age = (time: string) => Math.floor((Date.parse(now) - Date.parse(time)) / 1000);
     const recovery = backupHealth(ctx.app);
     const p95Ms = partial || !traffic.requests ? null : traffic.p95Ms;

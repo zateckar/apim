@@ -25,7 +25,7 @@ describe("gateway settings, in units a person would type", () => {
     expect(formatValue(body, 1024)).toBe("1 KB");
     expect(formatValue(body, 1024 * MIB)).toBe("1 GB");
     expect(formatValue(body, 1536)).toBe("1.50 KB");
-    expect(formatValue(body, 1500)).toBe("1.46 KB");
+    expect(formatValue(body, 1500)).toBe("1500 bytes");
     expect(formatValue(body, 500)).toBe("500 bytes");
     expect(formatValue(cache, 0)).toBe("0 KB");
     expect(formatValue(jwks, 60)).toBe("1 min");

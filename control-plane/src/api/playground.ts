@@ -35,6 +35,7 @@ interface HistoryRow {
   query_json: string;
   headers_json: string;
   body: string | null;
+  body_truncated: number;
   gateway_label: string;
   status: number | null;
   status_text: string | null;
@@ -236,7 +237,8 @@ function historyView(
   subscriptions: Map<string, string>,
 ) {
   const reasons: string[] = [];
-  if (row.operation_id && !operations.get(row.environment)?.has(row.operation_id)) {
+  // An agent card is no operation of the revision, and is served with every one of them.
+  if (row.operation_id && row.operation_id !== "agent-card" && !operations.get(row.environment)?.has(row.operation_id)) {
     reasons.push(
       `the operation "${row.operation_id}" is not in the revision now serving ` +
         `${row.environment.toUpperCase()}`,
@@ -247,6 +249,8 @@ function historyView(
     if (state === "deleted") reasons.push("the subscription it used no longer exists");
     else if (state && state !== "active") reasons.push(`the subscription it used is ${state}`);
   }
+  // Sending the half that was kept would be another call than the one in the list.
+  if (row.body_truncated === 1) reasons.push("only the beginning of its body was kept");
 
   return {
     id: row.id,
@@ -338,10 +342,10 @@ function recordHistory(
     db.run(
       `INSERT INTO playground_call
          (id, user_id, resource_id, environment, subscription_id, key_kind, operation_id, method,
-          path, query_json, headers_json, body, gateway_label, status, status_text, duration_ms,
+          path, query_json, headers_json, body, body_truncated, gateway_label, status, status_text, duration_ms,
           response_headers_json, response_preview, response_encoding, response_truncated, error,
           created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         newId("pgc"),
         userId,
@@ -355,6 +359,7 @@ function recordHistory(
         querySignature,
         headerSignature,
         bodyStored,
+        bodyStored === composed.body ? 0 : 1,
         composed.gateway.label,
         result.status,
         result.statusText,

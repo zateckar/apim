@@ -3,6 +3,7 @@ import { isIP } from "node:net";
 import type { GatewayConfig } from "../../shared/config-doc.ts";
 import type { PollRequest, PollResponse } from "../../shared/telemetry.ts";
 import { getResource, assertEnvironment } from "./api/common.ts";
+import { resolvedFor } from "./globals.ts";
 import { unitsWithOrigin } from "./promotion.ts";
 import { badRequest, conflict, forbidden, json, notFound, owner, readJson, type App, type Router, type SessionCtx } from "./router.ts";
 
@@ -70,7 +71,11 @@ export function registerSimulations(router: Router) {
 
 // Never pass through gateway-provided display text, secrets, or arbitrary request headers.
 // Results are accepted only from the replica and digest that were offered the job.
-export function exchangeSimulation(app: App, instance: string, environment: string, config: GatewayConfig,
+export function simulationResources(app: App, environment: string) {
+  return [...jobs(app).values()].filter(j => !j.decision && j.environment === environment).map(j => j.resource);
+}
+
+export function exchangeSimulation(app: App, instance: string, environment: string, config: Pick<GatewayConfig, "routes"|"digest">,
   result: PollRequest["simulationResult"]): PollResponse["simulation"] | undefined {
   const queue = jobs(app);
   const completed = result && queue.get(result.id);
@@ -83,7 +88,10 @@ export function exchangeSimulation(app: App, instance: string, environment: stri
     const route = config.routes.find(r => r.resourceId === job.resource && r.kind === "rest");
     if (!route || !app.db.query("SELECT 1 FROM resource WHERE id=? AND application_id=?").get(job.resource, job.publisher)) continue;
     const units = unitsWithOrigin(app.db, job.resource, environment);
-    const sources = Object.fromEntries(Object.keys(route.policy).map(k => [k, units.get(k)?.origin ?? "inherited"]));
+    const { parts } = resolvedFor(app.db, job.resource, environment);
+    // Stored and running are different things: a unit a global rule decides came from the rule.
+    const sources = Object.fromEntries(Object.keys(route.policy).map(k =>
+      [k, parts.some(part => part.unit === k && part.api) ? (units.get(k)?.origin ?? "inherited") : "inherited"]));
     job.offered = { instance, digest: config.digest, rev: route.rev, at: performance.now(), sources };
     return { id: job.id, resource: job.resource, host: route.host, method: job.method, ip: job.ip,
       path: route.basePath.replace(/\/$/, "") + job.path };

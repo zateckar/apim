@@ -1,4 +1,11 @@
-import { ApiError } from "../api";
+import { answer, refusal } from "../api";
+
+async function bodyOf(response: Response): Promise<any> {
+  const text = await response.text();
+  if (!response.ok) throw refusal(response, text);
+  return answer(response, text) ?? undefined;
+}
+
 const pendingKeys = new Map<string, string>();
 export async function command<T = any>(
   path: string,
@@ -18,14 +25,8 @@ export async function command<T = any>(
     },
     body: JSON.stringify(body),
   });
-  const value = await response.json();
-  if (!response.ok)
-    throw new ApiError(
-      response.status,
-      value.title ?? "Request failed",
-      value.detail ?? "Request failed",
-      value,
-    );
+  // The key is kept on every failure, so a retry of a write that did land is recognised as one.
+  const value = await bodyOf(response);
   pendingKeys.delete(fingerprint);
   return value;
 }
@@ -37,8 +38,7 @@ export async function listAll<T = any>(path: string): Promise<{ items: T[] }> {
     url.searchParams.set("limit", "100");
     if (cursor) url.searchParams.set("cursor", cursor);
     const response = await fetch(url, { credentials: "same-origin" });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.detail ?? "Could not load list");
+    const data = await bodyOf(response);
     items.push(...data.items);
     cursor = data.nextCursor ?? null;
   } while (cursor);

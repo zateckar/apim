@@ -67,6 +67,8 @@ fn total(report: &Value, field: &str) -> f64 {
 /// The zeroed timings the recorded bodies carry (see the module note). The series and the windows come
 /// out of a map, so their order is not the gateway's to promise: the recorded body sorts them by content.
 fn zero_timings(report: &mut Value) {
+    assert!(report["completeBeforeMs"].is_i64());
+    report["completeBeforeMs"] = json!(120_000);
     for window in report["windows"].as_array_mut().unwrap() {
         window["windowStart"] = json!("1970-01-01T00:00:00.000Z");
         for row in window["series"].as_array_mut().unwrap() {
@@ -159,6 +161,11 @@ async fn the_gateway_counts_what_it_serves_and_reports_one_series_per_exit() {
         plane.get("/nothing-here", &[]).await.status,
         StatusCode::NOT_FOUND
     );
+    plane.gateway.telemetry.usage.acknowledge(Some(1), None);
+    let evidence = plane.gateway.telemetry.usage.report();
+    assert_eq!(evidence["calls"].as_array().unwrap().len(), 1);
+    assert!(evidence["calls"][0]["subscription"].is_string());
+    assert!(evidence["calls"][0]["product"].is_string());
     assert_eq!(plane.gateway.requests_total.load(Relaxed), 4);
 
     let report = closed_report(&plane);
@@ -200,6 +207,14 @@ async fn a_rejected_request_attributes_its_whole_duration_to_the_gateway() {
     let rows = series(&report);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["outcome"], "no-key");
+    plane.gateway.telemetry.usage.acknowledge(Some(1), None);
+    assert_eq!(
+        plane.gateway.telemetry.usage.report()["calls"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
     assert_eq!(rows[0]["backendCount"], 0);
     assert_eq!(rows[0]["backendMsSum"], 0.0);
     // Measured, not rounded up to a floor: the fraction of a millisecond it took.
@@ -413,6 +428,14 @@ async fn telemetry_switched_off_serves_traffic_and_reports_nothing() {
 
     let health = plane.health().await;
     assert_eq!(health["telemetry"]["enabled"], false);
+    plane.gateway.telemetry.usage.acknowledge(Some(1), None);
+    assert_eq!(
+        plane.gateway.telemetry.usage.report()["calls"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(series(&closed_report(&plane)).is_empty());
     assert_eq!(health["process"]["served"], 1);
 }
@@ -454,5 +477,44 @@ async fn past_the_series_cap_further_keys_fold_into_one_and_the_drop_is_counted(
     let report = closed_report(&plane);
     assert!(report["droppedSeries"].as_u64().unwrap() > 0, "{report}");
     assert!(series(&report).len() <= 3);
+    plane.gateway.telemetry.usage.acknowledge(Some(1), None);
+    let evidence = plane.gateway.telemetry.usage.report();
+    assert_eq!(evidence["calls"].as_array().unwrap().len(), 1);
+    assert_eq!(evidence["lost"], false);
     assert_eq!(total(&report, "count"), 4.0);
+}
+
+#[tokio::test]
+async fn usage_round_trip_retries_without_waiting_for_a_chart_minute() {
+    let backend = Backend::echo().await;
+    let mut plane = Plane::start(&[TELEMETRY], backend.addr)
+        .await
+        .reporting_telemetry();
+    plane.fake.serve_artifacts(&artifacts(TELEMETRY_ARTIFACTS));
+    assert!(plane.poll().await.unwrap());
+    let key = fixture_key("counted");
+    let headers = [("X-Api-Key", key.as_str())];
+    assert_eq!(
+        plane.get("/counted/pet", &headers).await.status,
+        StatusCode::OK
+    );
+    plane.fake.refuse(503, "text/plain", "unavailable");
+    assert!(plane.poll().await.is_err());
+    assert_eq!(
+        plane.get("/counted/pet", &headers).await.status,
+        StatusCode::OK
+    );
+    plane.fake.resume();
+    for _ in 0..3 {
+        plane.poll().await.unwrap();
+    }
+    let polls = plane.fake.polls();
+    assert_eq!(polls[1]["usage"]["check"], 7);
+    assert_eq!(polls[1]["usage"]["seq"], 2);
+    assert_eq!(polls[1]["usage"], polls[2]["usage"]);
+    assert_eq!(polls[2]["usage"]["calls"], polls[3]["usage"]["calls"]);
+    assert_eq!(polls[3]["usage"]["calls"].as_array().unwrap().len(), 1);
+    assert_eq!(polls[3]["instance"]["process"]["usageQueued"], 1);
+    assert_eq!(polls[4]["instance"]["process"]["usageQueued"], 0);
+    assert_eq!(polls[4]["usage"]["calls"], json!([]));
 }

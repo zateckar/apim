@@ -1,3 +1,4 @@
+use crate::backend_tls::{SecureBackend, TlsPolicy};
 use hyper::{Method, StatusCode as Status, Uri};
 use serde::Deserialize;
 use serde_json::Value;
@@ -270,6 +271,11 @@ impl Drop for Attempt<'_> {
 pub struct Origin {
     pub uri: Uri,
     pub breaker: Option<Arc<Breaker>>,
+    /// Present on an HTTPS origin: its own exception, or the route's policy. An exception naming one
+    /// backend must not relax the others (trust-store spec, "An exception names one backend of a pool").
+    pub tls: Option<TlsPolicy>,
+    /// The client built from `tls` at activation.
+    pub secure: Option<Arc<SecureBackend>>,
 }
 
 pub struct Rotation {

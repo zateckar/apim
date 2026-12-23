@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import * as I from "../icons";
-import { envLabel } from "../../components";
+import { envLabel, StageChevron } from "../../components";
 
 /**
  * The version selector and the promotion-chain buttons, as one cluster.
@@ -22,51 +22,6 @@ import { envLabel } from "../../components";
  * larger than the body; rounding the back notch would turn the V into a U and break the silhouette.
  */
 
-const VERTICES = {
-  first: [[0, 0], [86, 0], [100, 14], [86, 28], [0, 28]],
-  middle: [[0, 0], [86, 0], [100, 14], [86, 28], [0, 28], [14, 14]],
-  last: [[0, 0], [100, 0], [100, 28], [0, 28], [14, 14]],
-} as const;
-
-type Position = keyof typeof VERTICES;
-
-function chevronPath(vertices: ReadonlyArray<ReadonlyArray<number>>, radius: number): string {
-  const n = vertices.length;
-  if (n < 3) return "";
-  const segments: string[] = [];
-  for (let i = 0; i < n; i++) {
-    const previous = vertices[(i - 1 + n) % n]!;
-    const current = vertices[i]!;
-    const next = vertices[(i + 1) % n]!;
-    const dx1 = previous[0]! - current[0]!;
-    const dy1 = previous[1]! - current[1]!;
-    const dx2 = next[0]! - current[0]!;
-    const dy2 = next[1]! - current[1]!;
-    // Both edges axis-aligned means this is a corner of the bounding box, and only those round.
-    if ((dx1 === 0 || dy1 === 0) && (dx2 === 0 || dy2 === 0)) {
-      const len1 = Math.hypot(dx1, dy1);
-      const len2 = Math.hypot(dx2, dy2);
-      const r = Math.min(radius, len1 / 2.1, len2 / 2.1);
-      const ax = current[0]! + (dx1 / len1) * r;
-      const ay = current[1]! + (dy1 / len1) * r;
-      const bx = current[0]! + (dx2 / len2) * r;
-      const by = current[1]! + (dy2 / len2) * r;
-      segments.push(`${i === 0 ? "M" : "L"} ${ax.toFixed(2)} ${ay.toFixed(2)}`);
-      segments.push(`A ${r.toFixed(2)} ${r.toFixed(2)} 0 0 1 ${bx.toFixed(2)} ${by.toFixed(2)}`);
-    } else {
-      segments.push(`${i === 0 ? "M" : "L"} ${current[0]!.toFixed(2)} ${current[1]!.toFixed(2)}`);
-    }
-  }
-  segments.push("Z");
-  return segments.join(" ");
-}
-
-const PATHS: Record<Position, string> = {
-  first: chevronPath(VERTICES.first, 2),
-  middle: chevronPath(VERTICES.middle, 2),
-  last: chevronPath(VERTICES.last, 2),
-};
-
 export function VersionEnvPicker({
   selectedVersion,
   versions,
@@ -76,7 +31,6 @@ export function VersionEnvPicker({
   failedEnvironments,
   onSelectVersion,
   onSelectEnvironment,
-  hideVersion = false,
   trailing,
 }: {
   selectedVersion: string;
@@ -91,23 +45,12 @@ export function VersionEnvPicker({
   failedEnvironments?: ReadonlyMap<string, string>;
   onSelectVersion: (version: string) => void;
   onSelectEnvironment: (environment: string) => void;
-  /** A proxy workspace has a fixed version. Reserve its footprint to align the stages. */
-  hideVersion?: boolean;
   trailing?: ReactNode;
 }) {
   const many = versions.length > 1;
   return (
     <div className="version-env-picker">
-      {hideVersion ? (
-        // An invisible placeholder of exactly the picker's width, so the chevrons of a versionless
-        // row still line up with every other row's.
-        <span className="version-picker version-picker-placeholder" aria-hidden="true">
-          <span className="version-picker-value">v1</span>
-          <span className="version-picker-chev" data-hidden="true">
-            <I.ChevDown size={12} />
-          </span>
-        </span>
-      ) : many ? (
+      {many ? (
         <label className="version-picker" data-multi="true" title="Choose a version">
           <span className="version-picker-value">{selectedVersion || "(no version)"}</span>
           <span className="version-picker-chev" aria-hidden="true">
@@ -146,7 +89,7 @@ export function VersionEnvPicker({
           const failed = failure !== undefined;
           const loading = !failed && (loadingEnvironments?.has(environment) ?? false);
           const available = !failed && !loading && availableEnvironments.has(environment);
-          const position: Position =
+          const position =
             index === 0 ? "first" : index === chain.length - 1 ? "last" : "middle";
           const state = failed ? "failed" : loading ? "loading" : available ? "available" : "unavailable";
           const title = failed
@@ -177,10 +120,7 @@ export function VersionEnvPicker({
                 title={title}
                 onClick={() => available && onSelectEnvironment(environment)}
               >
-                <svg className="env-btn-shape" viewBox="0 0 100 28" preserveAspectRatio="none" aria-hidden="true">
-                  <path d={PATHS[position]} />
-                </svg>
-                <span className="env-btn-label">{envLabel(environment)}</span>
+                <StageChevron position={position}>{envLabel(environment)}</StageChevron>
               </button>
               {!available && <span className="env-help" aria-hidden="true">{title}</span>}
             </span>

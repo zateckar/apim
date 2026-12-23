@@ -401,15 +401,15 @@ describe("what only the platform writes", () => {
     }
   });
 
-  test("nor in the environment's global tier, where it would reach every API", async () => {
+  test("nor in a global rule, where it would reach every API", async () => {
     const alice = await cp.login("alice");
-    const response = await cp.call("PUT", "/api/policy/global/units/auth.basic?environment=dev", {
+    const response = await cp.call("POST", "/api/policy/global/rules?environment=dev", {
       cookie: alice,
-      body: { value: { credentialRef: PLATFORM_KAFKA_KEY_REF, realm: "x" } },
+      body: { unit: "auth.basic", value: { credentialRef: PLATFORM_KAFKA_KEY_REF, realm: "x" } },
     });
-    expect(response.status).toBe(403);
+    expect(response.status).toBe(400);
     expect(
-      cp.app.db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM global_policy_entry").get()!.n,
+      cp.app.db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM global_rule WHERE unit_key = 'auth.basic'").get()!.n,
     ).toBe(0);
   });
 
@@ -432,7 +432,7 @@ describe("what only the platform writes", () => {
       });
       expect(backend.status).toBe(409);
 
-      // A policy save that leaves the platform's unit out gets it back, not a route without a key.
+      // The platform's units are above the policy, so a save neither carries them nor loses them.
       const saved = await cp.call("POST", `/api/resources/${w.resourceId}/configure`, {
         cookie: w.pavel,
         headers: { ...idem(), "if-match": editor.resource.etag },
@@ -444,7 +444,8 @@ describe("what only the platform writes", () => {
       if (saved.status !== 202) throw new Error(await saved.text());
       runDueJobs(cp.app);
       const after = await w.etag();
-      expect(after.settings.policy.backendAuth.credentialRef).toBe(PLATFORM_KAFKA_KEY_REF);
+      expect(after.settings.policy.backendAuth).toBeUndefined();
+      expect(after.policy.document.backendAuth.credentialRef).toBe(PLATFORM_KAFKA_KEY_REF);
       expect(after.settings.policy.rateLimit).toEqual(RATE_LIMIT);
     } finally {
       w.stop();

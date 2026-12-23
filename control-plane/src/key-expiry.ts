@@ -60,14 +60,14 @@ export function keyAgeDays(mintedAt: string | null, createdAt: string, now: numb
   return Math.max(0, (now - at) / DAY_MS);
 }
 
-export function runKeyExpiry(app: App, now = Date.now()): KeyExpiryResult {
+export function runKeyExpiry(app: App, now = Date.now(), scheduled=false): KeyExpiryResult {
   const { expireDays, warnDays } = {
     expireDays: app.config.subscriptionKeyExpireDays,
     warnDays: app.config.subscriptionKeyWarnDays,
   };
   // Only `active` subscriptions. A revoked or rejected one has no working key to retire, and
   // marking it would put an expiry date on a row whose keys stopped mattering for another reason.
-  const cutoff = new Date(now - Math.min(warnDays,expireDays) * DAY_MS).toISOString();
+  const cutoff = new Date(now - (scheduled?expireDays:Math.min(warnDays,expireDays)) * DAY_MS).toISOString();
   const rows = app.db
     .query<AgingRow, [string,string]>(
       `SELECT s.id, s.application_id, s.environment, s.created_at,
@@ -80,8 +80,9 @@ export function runKeyExpiry(app: App, now = Date.now()): KeyExpiryResult {
         WHERE s.id IN (
           SELECT id FROM subscription WHERE state='active' AND application_id<>'platform'
             AND primary_key_expired_at IS NULL AND coalesce(primary_key_at,created_at)<=?
-          UNION SELECT id FROM subscription WHERE state='active' AND application_id<>'platform'
+          UNION ALL SELECT id FROM subscription WHERE state='active' AND application_id<>'platform'
             AND secondary_key_expired_at IS NULL AND secondary_key_enc IS NOT NULL AND coalesce(secondary_key_at,created_at)<=?
+          ${scheduled?"LIMIT 128":""}
         )`,
     )
     .all(cutoff,cutoff);

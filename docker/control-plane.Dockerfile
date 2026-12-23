@@ -1,12 +1,12 @@
 # The control plane: the API, the SQLite database, the job runner and the SPA it serves.
 #
-# `oven/bun:1.4.5-alpine`, pinned exactly rather than to a floating minor `[P1-21]`. The same
-# version is pinned in `.github/workflows/{ci,images,perf}.yml` and in the gateway's Dockerfile, and
-# a Dockerfile that floated would make a reproducible build stop being one without anybody changing
-# a line. README.md, "The two images", names all five places, because they move together.
+# `oven/bun:1.5.0-alpine`, pinned exactly rather than to a floating minor `[P1-21]`. The same
+# version is pinned everywhere else Bun runs, and `test/pins.test.ts` fails when one place is left behind. A
+# Dockerfile that floated would make a reproducible build stop being one without anybody changing a
+# line.
 
 # ---------------------------------------------------------------- stage 1: the SPA
-FROM oven/bun:1.4.5-alpine AS ui
+FROM oven/bun:1.5.0-alpine AS ui
 
 WORKDIR /build
 # The manifests first, so a change to a component does not invalidate the install layer.
@@ -25,7 +25,7 @@ RUN cd ui && bun run build
 
 
 # ---------------------------------------------------------------- stage 2: the runtime
-FROM oven/bun:1.4.5-alpine AS runtime
+FROM oven/bun:1.5.0-alpine AS runtime
 
 # `curl` for the healthcheck. Nothing else: the control plane has no runtime dependencies, which is
 # the property the whole design is built on and the reason this image is as small as it is.
@@ -48,7 +48,10 @@ COPY --from=ui /build/ui/dist/ ./ui/dist/
 COPY config/ ./config.sample/
 
 # The database and the key encryption key. `/data` is a volume, so neither survives in a layer.
-ENV DB_PATH=/data/apim.sqlite \
+# `NODE_USE_SYSTEM_CA`: outbound TLS trusts the image's CA store as well as the list built into Bun, as
+# the gateway does, so a company root installed there counts on both planes (trust-store).
+ENV NODE_USE_SYSTEM_CA=1 \
+    DB_PATH=/data/apim.sqlite \
     KEK_PATH=/data/kek.key \
     UI_DIST=/app/ui/dist \
     INTEGRATIONS_FILE=/etc/apim/integrations.json \

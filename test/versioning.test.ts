@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { makeCp, MINI_SPEC, poll, publishApi, startBackend, type TestCp } from "./helpers.ts";
+import { keyException, makeCp, MINI_SPEC, poll, publishApi, startBackend, type TestCp } from "./helpers.ts";
 import { FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
 
 /**
@@ -325,6 +325,8 @@ describe("the fixtures the Rust gateway loads", () => {
       body: { apiVersion: "v2", copyPolicyFrom: "dev", createRoutes: true },
     });
     const v2 = await created.json();
+    // An exception is one API's, so the new version starts under the key rule until it has its own.
+    await keyException(cp, v2.id, undefined);
     await cp.call("PUT", `/api/resources/${v2.id}/binding`, {
       cookie: v1.pavel,
       body: { environment: "dev", urls: [FIXTURE_ORIGIN] },

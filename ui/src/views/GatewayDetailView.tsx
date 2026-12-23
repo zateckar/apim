@@ -7,8 +7,10 @@ import {
   type SyntheticsMonitor,
   type SyntheticsSnapshot,
 } from "../api";
-import { EmptyState, envLabel, Link, Notice, Panel, Skeleton, StatusChip, useAsync, usePageTitle } from "../components";
+import { GatewayCapacity } from "./GatewayCapacity";
+import { ReadNotice, RefreshButton, EmptyState, envLabel, Link, Notice, PageActions, Panel, Skeleton, StatusChip, useAsync, usePageTitle } from "../components";
 import { PAUSED_CHIP } from "../lib/status";
+import { nginxSummary } from "../lib/nginx";
 import { Address, EditGatewayButton, PauseControl, Replicas } from "./GatewayParts";
 import { formatValue, fromLayer } from "./GatewaySettingsView";
 import { SimulatedNotice, UptimeRow } from "./UptimeRow";
@@ -47,18 +49,12 @@ export function GatewayDetailView({ environment, gateway }: { environment: strin
   return (
     <>
       {row && (
-        <header className="page">
-          <div>
-            <p className="muted">
-              What {gateway} in {envLabel(environment)} answers on, runs, is set to and has been up. Whether
-              the environment as a whole is serving what was published is on{" "}
-              <Link to="/fleet">Health Status</Link>.
-            </p>
-          </div>
-        </header>
+        <PageActions>
+          <Link className="btn sm" to={`/fleet?environment=${encodeURIComponent(environment)}`}>Health Status</Link>
+        </PageActions>
       )}
 
-      <Notice kind="error">{gateways.error}</Notice>
+      <ReadNotice read={gateways} />
       {gateways.loading && !gateways.data && <Skeleton rows={4} />}
       {gateways.data && !row && (
         <Panel>
@@ -90,6 +86,10 @@ export function GatewayDetailView({ environment, gateway }: { environment: strin
               <dd>{row.label ?? <span className="muted">Not recorded</span>}</dd>
               <dt>Resources published</dt>
               <dd>{row.published}</dd>
+              {row.nginx !== undefined && <>
+                <dt>Declared HTTP proxy</dt>
+                <dd>{nginxSummary(row.nginx)}</dd>
+              </>}
             </dl>
             {row.addresses.length === 0 && (
               <Notice kind="warn">
@@ -105,6 +105,7 @@ export function GatewayDetailView({ environment, gateway }: { environment: strin
             actions={row.paused && <StatusChip chip={PAUSED_CHIP} />}
           >
             <PauseControl row={row} onChanged={gateways.reload} />
+            <GatewayCapacity environment={environment} gateway={gateway} />
           </Panel>
 
           <Panel
@@ -125,7 +126,7 @@ export function GatewayDetailView({ environment, gateway }: { environment: strin
               )
             }
           >
-            <Notice kind="error">{settings.error}</Notice>
+            <ReadNotice read={settings} />
             {settings.loading && !settings.data ? (
               <Skeleton rows={4} />
             ) : settings.data ? (
@@ -156,9 +157,9 @@ export function GatewayDetailView({ environment, gateway }: { environment: strin
           </Panel>
 
           <Panel title="Gateway uptime" hint="The last 24 hours, one mark per interval, as Health Status draws it.">
-            <Notice kind="error">{uptime.error}</Notice>
             {uptime.data?.simulated && <SimulatedNotice admin />}
-            {uptime.loading && !uptime.data ? (
+            <ReadNotice read={uptime} asOf={uptime.data?.generatedAt} />
+            {uptime.error && !uptime.data ? null : uptime.loading && !uptime.data ? (
               <Skeleton rows={1} />
             ) : monitor ? (
               <div className="uptime-bars">
@@ -166,13 +167,8 @@ export function GatewayDetailView({ environment, gateway }: { environment: strin
               </div>
             ) : (
               <EmptyState
-                title="No uptime recorded for this gateway yet"
-                detail="Its strip is drawn from its own checks, and none has reported for it in the last day."
-                action={
-                  <Link className="btn" to="/fleet">
-                    Open Health Status
-                  </Link>
-                }
+                title="No uptime recorded for this gateway in the last 24 hours"
+                action={<RefreshButton label="Refresh uptime" onClick={uptime.reload} disabled={uptime.loading} />}
               />
             )}
           </Panel>

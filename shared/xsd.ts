@@ -17,7 +17,8 @@
  * Compilation produces plain JSON — the `xsd-set` artifact of design section 8.7 — so the data
  * plane never parses a WSDL.
  */
-import { regexFor } from "./regex.ts";
+import { lintPattern } from "./policy.ts";
+import { jsonDepth, MAX_ARTIFACT_DEPTH, MAX_XSD_NODES } from "./schema-bounds.ts";
 import { childrenNamed, parseDocument, qnameOf, resolveQName, XmlError, type XmlNode } from "./xml.ts";
 
 export const XSD_NS = "http://www.w3.org/2001/XMLSchema";
@@ -38,7 +39,10 @@ export class XsdUnsupported extends Error {
 
 export interface XsdFacets {
   enumeration?: string[];
+  /** Alternatives: a value matches one of them. */
   patterns?: string[];
+  /** The patterns of the types this one was derived from, a list per step. A value matches one of each. */
+  basePatterns?: string[][];
   length?: number;
   minLength?: number;
   maxLength?: number;
@@ -99,6 +103,9 @@ export interface XsdBundle {
   /** `{ns}name` for named types, `#N` for inline ones. */
   types: Record<string, XsdType>;
 }
+
+/** The built-ins that are lists, and what they are lists of. */
+const BUILTIN_LISTS: Record<string, string> = { NMTOKENS: "NMTOKEN", IDREFS: "IDREF", ENTITIES: "ENTITY" };
 
 /** `xs:anyType` — accepts anything, which is what an undeclared type means. */
 export const ANY_TYPE = `{${XSD_NS}}anyType`;
@@ -315,44 +322,47 @@ class XsdCompiler {
     }
 
     const baseAttr = restriction.attributes.base;
-    let builtin = "string";
-    let facets: XsdFacets = {};
-    if (baseAttr) {
-      const baseQName = resolveQName(restriction, baseAttr);
-      if (baseQName.startsWith(`{${XSD_NS}}`)) {
-        builtin = baseQName.slice(XSD_NS.length + 2);
-      } else {
-        // Facets are flattened along the derivation chain at compile time, so the runtime never
-        // walks a base chain and a cycle cannot exist in the compiled form.
-        const baseRef = this.namedType(baseQName);
-        const base = this.bundle.types[baseRef];
-        if (base && base.kind === "simple") {
-          builtin = base.builtin;
-          facets = { ...base.facets };
-        }
-      }
-    } else {
-      const inlineBase = childrenNamed(restriction, XSD_NS, "simpleType")[0];
-      if (inlineBase) {
-        const ref = this.inlineType(inlineBase, source, `${where}/restriction`);
-        const base = this.bundle.types[ref];
-        if (base && base.kind === "simple") {
-          builtin = base.builtin;
-          facets = { ...base.facets };
-        }
-      }
-    }
+    const inlineBase = childrenNamed(restriction, XSD_NS, "simpleType")[0];
+    const base = baseAttr
+      ? this.simpleOf(this.namedType(resolveQName(restriction, baseAttr)))
+      : this.simpleOf(inlineBase ? this.inlineType(inlineBase, source, `${where}/restriction`) : `{${XSD_NS}}string`);
+    return this.restricted(base, restriction, where);
+  }
 
+  /** The simple type a reference names, with the built-ins written out as one. */
+  private simpleOf(ref: string): XsdSimpleType {
+    if (ref.startsWith(`{${XSD_NS}}`)) {
+      const builtin = ref.slice(XSD_NS.length + 2);
+      const item = BUILTIN_LISTS[builtin];
+      return item
+        ? { kind: "simple", builtin: "string", variety: "list", facets: { minLength: 1 }, itemRef: `{${XSD_NS}}${item}` }
+        : { kind: "simple", builtin, variety: "atomic", facets: {} };
+    }
+    const type = this.bundle.types[ref];
+    return type?.kind === "simple" ? type : { kind: "simple", builtin: "string", variety: "atomic", facets: {} };
+  }
+
+  /**
+   * `base` with the facets `restriction` states. They are flattened along the derivation chain at compile
+   * time, so the runtime never walks a base chain and a cycle cannot exist in the compiled form. A list
+   * stays a list and a union a union: read as a string, "at most 3 items" was 3 characters, and a union of
+   * numbers took any text (review 2026-12-23, rounds 5 and 6).
+   */
+  private restricted(base: XsdSimpleType, restriction: XmlNode, where: string): XsdSimpleType {
+    const facets: XsdFacets = { ...base.facets };
+    // The base's arrays belong to the base, which other types derive from too: these are lists of their own.
+    const enumeration: string[] = [];
+    const patterns: string[] = [];
     for (const facet of restriction.children) {
       if (facet.ns !== XSD_NS) continue;
       const value = facet.attributes.value;
       if (value === undefined) continue;
       switch (facet.local) {
         case "enumeration":
-          (facets.enumeration ??= []).push(value);
+          enumeration.push(value);
           break;
         case "pattern":
-          (facets.patterns ??= []).push(xsdPatternToJs(value, where));
+          patterns.push(safePattern(value, where));
           break;
         case "length":
           facets.length = Number(value);
@@ -388,12 +398,45 @@ class XsdCompiler {
           break;
       }
     }
-    return { kind: "simple", builtin, variety: "atomic", facets };
+    // This step's values are the ones that are left. Its patterns are alternatives to each other, and what
+    // the base's patterns ask is still asked.
+    if (enumeration.length > 0) facets.enumeration = enumeration;
+    if (patterns.length > 0) {
+      if (facets.patterns) facets.basePatterns = [...(facets.basePatterns ?? []), facets.patterns];
+      facets.patterns = patterns;
+    }
+    return { ...base, facets };
   }
 
   // ------------------------------------------------------------------ complex types
 
+  private nodes = 0;
+
+  /**
+   * A group is copied where it is referenced, so groups that name the next one twice double at every
+   * level: 2 KB of WSDL became 47 MB of artifact (review 2026-12-23 §H3). The whole definition draws
+   * on one budget, checked as it is spent rather than once the copy exists.
+   */
+  private spend(count: number, where: string): void {
+    this.nodes += count;
+    if (this.nodes > MAX_XSD_NODES) {
+      throw new XsdUnsupported(
+        "group",
+        where,
+        `the definition expands to more than ${MAX_XSD_NODES} elements and attributes`,
+      );
+    }
+  }
+
   private complexType(node: XmlNode, source: SchemaSource, where: string): XsdComplexType {
+    const out = this.complexTypeOf(node, source, where);
+    if (jsonDepth(out) > MAX_ARTIFACT_DEPTH) {
+      throw new XsdUnsupported("complexType", where, "the content model is nested deeper than a gateway reads");
+    }
+    return out;
+  }
+
+  private complexTypeOf(node: XmlNode, source: SchemaSource, where: string): XsdComplexType {
     const out: XsdComplexType = {
       kind: "complex",
       particle: null,
@@ -413,6 +456,21 @@ class XsdCompiler {
       const base = resolveQName(derivation, derivation.attributes.base ?? "xs:string");
       out.textTypeRef = base.startsWith(`{${XSD_NS}}`) ? base : this.namedType(base);
       this.collectAttributes(derivation, source, out, where);
+      const from = this.bundle.types[out.textTypeRef];
+      if (from?.kind === "complex") {
+        // The base is itself text with attributes: the text is of its type, and its attributes come along.
+        out.textTypeRef = from.textTypeRef ?? `{${XSD_NS}}string`;
+        this.inheritAttributes(from, out, where);
+        if (derivation.local === "extension") out.anyAttribute ||= from.anyAttribute;
+      }
+      if (derivation.local === "restriction") {
+        // Its facets are about the text, which is then of a type of its own.
+        const inner = childrenNamed(derivation, XSD_NS, "simpleType")[0];
+        if (inner) out.textTypeRef = this.inlineType(inner, source, where);
+        const ref = `#${++this.inline}`;
+        this.bundle.types[ref] = this.restricted(this.simpleOf(out.textTypeRef), derivation, where);
+        out.textTypeRef = ref;
+      }
       return out;
     }
 
@@ -428,6 +486,8 @@ class XsdCompiler {
         const baseRef = this.namedType(baseQName);
         const base = this.bundle.types[baseRef];
         if (base && base.kind === "complex") {
+          // The base's model is written out again inside this one, so it is paid for again.
+          this.spend(base.attributes.length + particleCount(base.particle), where);
           out.attributes.push(...base.attributes);
           out.anyAttribute = out.anyAttribute || base.anyAttribute;
           out.mixed = out.mixed || base.mixed;
@@ -445,12 +505,25 @@ class XsdCompiler {
         out.particle = own;
       }
       this.collectAttributes(derivation, source, out, where);
+      // A restriction keeps the attributes it does not mention; only `prohibited` takes one away. A base
+      // from a schema nobody uploaded, such as SOAP's own array, has none to give.
+      if (restriction && this.namedTypeNodes.has(baseQName)) {
+        const base = this.bundle.types[this.namedType(baseQName)];
+        if (base?.kind === "complex") this.inheritAttributes(base, out, where);
+      }
       return out;
     }
 
     out.particle = this.particleOf(node, source, where, 0);
     this.collectAttributes(node, source, out, where);
     return out;
+  }
+
+  /** The base's attributes that the derived type does not declare itself. */
+  private inheritAttributes(base: XsdComplexType, into: XsdComplexType, where: string): void {
+    this.spend(base.attributes.length, where);
+    const own = new Set(into.attributes.map((attribute) => attribute.qname));
+    into.attributes.push(...base.attributes.filter((attribute) => !own.has(attribute.qname)));
   }
 
   private collectAttributes(
@@ -476,6 +549,7 @@ class XsdCompiler {
         continue;
       }
       if (child.local !== "attribute") continue;
+      this.spend(1, where);
 
       const use = (child.attributes.use ?? "optional") as XsdAttribute["use"];
       const ref = child.attributes.ref;
@@ -540,6 +614,7 @@ class XsdCompiler {
     const items: XsdParticle[] = [];
     for (const child of node.children) {
       if (child.ns !== XSD_NS) continue;
+      this.spend(1, where);
       switch (child.local) {
         case "element": {
           const min = occurs(child, "minOccurs", 1);
@@ -591,6 +666,11 @@ class XsdCompiler {
   }
 }
 
+function particleCount(particle: XsdParticle | null): number {
+  if (!particle) return 0;
+  return "items" in particle ? particle.items.reduce((sum, item) => sum + particleCount(item), 1) : 1;
+}
+
 function occurs(node: XmlNode, attribute: "minOccurs" | "maxOccurs", fallback: number): number {
   const raw = node.attributes[attribute];
   if (raw === undefined) return fallback;
@@ -600,43 +680,88 @@ function occurs(node: XmlNode, attribute: "minOccurs" | "maxOccurs", fallback: n
 }
 
 /**
+ * A pattern facet, translated and held to the rule every other pattern is (review 2026-12-23 §H2).
+ * The text it is matched against is the caller's, on the gateway: `([a-z]+)+X` took a second at 26
+ * characters and doubled with each one more, and the JSON path had always refused it.
+ */
+function safePattern(value: string, where: string): string {
+  const pattern = xsdPatternToJs(value, where);
+  const errors = lintPattern(pattern, "it");
+  if (errors.length > 0) throw new XsdUnsupported("pattern", where, errors.join("; "));
+  return pattern;
+}
+
+/**
  * XSD regular expressions are implicitly anchored and carry a few multi-character escapes JS does
  * not have. Translating rather than passing through is the difference between enforcing the
  * author's constraint and enforcing a different one.
  */
 export function xsdPatternToJs(pattern: string, where: string): string {
+  // A class body is copied as it is: brackets of its own around \i closed the class early, and an escaped
+  // leading `^` took exactly what the author had excluded (review 2026-12-23, round 6).
   let out = "";
+  let inClass = false;
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i]!;
     if (ch === "\\") {
-      const next = pattern[i + 1];
-      i++;
-      switch (next) {
-        case "i":
-          out += "[A-Za-z_:]";
-          break;
-        case "I":
-          out += "[^A-Za-z_:]";
-          break;
-        case "c":
-          out += "[A-Za-z0-9_:.\\-]";
-          break;
-        case "C":
-          out += "[^A-Za-z0-9_:.\\-]";
-          break;
-        case undefined:
-          throw new XsdUnsupported("pattern", where, "ends with a dangling backslash");
-        default:
-          out += "\\" + next;
-      }
+      const next = pattern[++i];
+      if (next === undefined) throw new XsdUnsupported("pattern", where, "ends with a dangling backslash");
+      const body = XSD_CLASSES[next];
+      const outside = XSD_CLASSES[next.toLowerCase()];
+      if (body !== undefined) out += inClass ? body : `[${body}]`;
+      else if (outside !== undefined) {
+        if (inClass) throw new XsdUnsupported("pattern", where, `\\${next} inside a character class`);
+        out += `[^${outside}]`;
+      } else if (next === "p" || next === "P") {
+        // A general category is written the same in both. A block, `\p{IsBasicLatin}`, is not one there and
+        // was matched as those letters.
+        const category = /^\{(?:L[ultmo]?|M[nce]?|N[dlo]?|P[cdseifo]?|S[mcko]?|Z[slp]?|C[cfno]?)\}/.exec(pattern.slice(i + 1))?.[0];
+        if (!category) throw new XsdUnsupported("pattern", where, `\\${next} with anything but a general category`);
+        out += `\\${next}${category}`;
+        i += category.length;
+      } else if (/[a-zA-Z0-9]/.test(next) && !/[nrtdD]/.test(next)) {
+        throw new XsdUnsupported("pattern", where, `\\${next} is not an escape of XSD`);
+      } else out += /[a-zA-Z^$\\.*+?()[\]{}|/]/.test(next) || (inClass && next === "-") ? "\\" + next : next;
       continue;
     }
-    if (ch === "^" || ch === "$") {
+    if (inClass && ch === "[") {
+      throw new XsdUnsupported("pattern", where, "one character class taken from another");
+    }
+    if (ch === "[") {
+      inClass = true;
+      if (pattern[i + 1] === "^") {
+        out += "[^";
+        i++;
+        continue;
+      }
+    } else if (ch === "]") {
+      inClass = false;
+    } else if (ch === "^" || ch === "$") {
       // Literal in XSD; anchors in JS.
       out += "\\" + ch;
       continue;
     }
     out += ch;
   }
-  return `^(?:${out})$`;
+  const js = `^(?:${out})$`;
+  // The gateway reads it with the `u` flag. What is no pattern there would be read as another one.
+  try {
+    new RegExp(js, "u");
+  } catch (err) {
+    throw new XsdUnsupported("pattern", where, (err as Error).message);
+  }
+  return js;
 }
+
+/**
+ * XSD's classes, which are about Unicode where JavaScript's are about ASCII: `\w+` refused "Škoda" and
+ * `\s` took a no-break space (review 2026-12-23, round 7). `\i` and `\c` are the characters of an XML
+ * name, by category. `\d` stays the ten digits.
+ */
+const XSD_CLASSES: Record<string, string> = {
+  i: "\\p{L}_:",
+  c: "\\p{L}\\p{M}\\p{Nd}_:.\\-\u00b7",
+  w: "\\p{L}\\p{M}\\p{N}\\p{S}",
+  W: "\\p{P}\\p{Z}\\p{C}",
+  s: " \\t\\n\\r",
+};

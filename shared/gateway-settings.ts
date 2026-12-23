@@ -197,7 +197,7 @@ export const GATEWAY_SETTING_DEFS: {
     min: 1,
     max: 1_000_000,
     label: "Telemetry series",
-    purpose: "Distinct series one replica keeps per window. Past it series are dropped and counted.",
+    purpose: "Distinct series held across all unacknowledged windows on one replica. Excess series are combined and counted.",
   },
   telemetryMaxWindowsPerReport: {
     env: "TELEMETRY_MAX_WINDOWS_PER_REPORT",

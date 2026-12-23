@@ -1,3 +1,4 @@
+import {Projections} from "./projections.ts";
 import { registerReconciliation, startReconciliation } from "./reconciliation.ts";
 import { registerCalendar, startCalendar } from "./promotion-calendar.ts";
 import { acquireWriter } from "./writer.ts";
@@ -22,6 +23,7 @@ import {
 import { ensureBootstrapAdmin } from "./auth-local.ts";
 import { loadKek } from "./crypto.ts";
 import { newId, openDb } from "./db.ts";
+import { seedKeyRules } from "./globals.ts";
 import { GatewayConfigCache } from "./gateway-config-cache.ts";
 import { startJobRunner } from "./jobs.ts";
 import { ensureDevDirectory } from "./principals.ts";
@@ -103,6 +105,7 @@ export function createApp(config: CpConfig): App {
   });
   const app: App = { db, config, kek, gatewayConfig, telemetry, quota };
   syncTargets(app);
+  seedKeyRules(db, config.promotionChain, () => newId("rule"));
   // The directory has to exist before anything can sign in, and both of these are idempotent and
   // no-ops unless their provider is enabled — so `AUTH_PROVIDERS=dev` on an empty database is
   // self-sufficient, and a `local` deployment comes up with exactly one account.
@@ -270,6 +273,15 @@ export function startServer(app: App, router = createRouter(), hostname?: string
       return serveStatic(url.pathname, app.config.uiDist);
     },
   });
+  if(app.config.dbPath!==":memory:"){
+    const projections=app.projections=new Projections(app);
+    const stop=server.stop.bind(server);
+    server.stop=async(force?:boolean)=>{
+      await stop(force);
+      await projections.stop();
+      if(app.projections===projections)delete app.projections;
+    };
+  }
   return server;
 }
 
@@ -298,7 +310,7 @@ if (import.meta.main) {
   const app = createApp(config);
   app.telemetry.separate(config.telemetryPath ?? config.dbPath + '.telemetry.sqlite',
     [config.kekPath, ...[config.dbPath, config.dbPath+'.writer.sqlite'].flatMap(file =>
-      [file, file+'-wal', file+'-shm', file+'-journal'])]);
+      [file, file+'-wal', file+'-shm', file+'-journal'])], config.telemetryBudgetMiB);
   await ensureBootstrapAdmin(app);
   const server = startServer(app);
   const jobs = startJobRunner(app);

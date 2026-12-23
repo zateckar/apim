@@ -47,7 +47,7 @@ means the section of that name here.
     hash of every unrevoked `gateway_instance`.
 - A wildcard SPA fallback serves `UI_DIST`'s `index.html` for any path that is not `/api/**`,
   `/auth/**`, `/healthz` or `/readyz`, so a client-side route survives a hard refresh.
-- Background jobs: the reconciler, telemetry flush, usage/quota flush, retention pruning, the
+- Background jobs: the reconciler, telemetry flush, usage/quota flush, inactivity review, retention pruning, the
   synthetic uptime probes and the integration outbox.
 
 ### Data Plane
@@ -71,9 +71,11 @@ means the section of that name here.
 
 ### Local Estate
 
-`scripts/stack.ps1 -Up` seeds the database and starts the whole estate — control plane, the
-gateways of every environment in the chain, and the local upstreams in `tools/`. The portal is at
-<http://localhost:8080>. `-Status` and `-Down` do the obvious things; `-Up` does not return.
+`scripts/stack.sh` seeds the database and runs the whole estate on Linux — control plane, the
+gateways of every environment in the chain, and the local upstreams in `tools/`. On Windows
+`scripts/stack.ps1 -Up` runs it in a WSL VM and returns once every piece has answered; `-Status` and
+`-Down` do the obvious things. The portal is at <http://localhost:8080>. Its state is under
+`APIM_STACK_DIR` (`~/apim-stack`), never in the checkout.
 
 ## Repository Map
 
@@ -113,8 +115,9 @@ CHANGELOG.md    the portal's version and what changed in it — see release-note
 
 Modules named by more than one capability spec:
 
-- `shared/policy.ts` — the closed policy vocabulary, its validators, the global tier allowlist and
-  the per-operation override allowlist.
+- `shared/policy.ts` — the closed policy vocabulary, its validators and the per-operation override
+  allowlist. `shared/policy-effects.ts` says what each unit touches, and `shared/policy-resolve.ts`
+  combines the platform's, the environment's and the API's rules by that. Nothing else combines them.
 - `shared/config-doc.ts` — the gateway configuration document, the only contract between planes.
 - `shared/gateway-settings.ts` — the fleet's operational settings, their bounds, and the one
   three-layer resolution both planes and the settings screen read.
@@ -149,6 +152,7 @@ Modules named by more than one capability spec:
 | `gateway-scale-qualification` | Reproducible large-estate delivery, recovery and backup exercises |
 | `incremental-config` | Re-rendering only the routes a write touched, the delta a gateway is sent instead of the whole document, and the digest checks that keep both exact |
 | `rust-gateway-qualification` | The production gateway: its contract, bounded body validation, PROXY protocol ingress |
+| `ingress-client-certificates` | Client certificates from several private authorities at the NGINX ingress, and their CRLs kept current |
 | `api-lifecycle-qualification` | The end-to-end suite: every lifecycle step through the management API, on Rust behind NGINX |
 | `gateway-settings` | The fleet's operational bounds, set centrally in three layers and applied without a restart |
 | `workspace-api-catalog` | My APIs, the Catalog, visibility, facets, search, ownership |
@@ -156,6 +160,7 @@ Modules named by more than one capability spec:
 | `api-edit-properties` | The eight workspace panels, the definition, the description, the docs link |
 | `api-policy-controls` | The closed vocabulary, the two tiers, the effective document |
 | `api-subscription-management` | Products, subscriptions, approval, keys, usage |
+| `usage-inactivity` | Usage observation, warnings, suspension, recovery and administrator deletion review |
 | `api-versioning-and-stage` | Versions, revisions, releases, promotion, rollback, divergence |
 | `api-testing-playground` | Calling a published API from the portal |
 | `request-logs` | Per-request access logs, from ELK or the mock, and the hour-long body capture window |
@@ -247,6 +252,7 @@ know the kind. A head's **Publish** opens the wizard on the listing's kind (`?ki
 | `catalog` | `/catalog` · `/discover` | Catalog | global | Global |
 | `listing` | `/catalog/:resourceId` | Resource | global | — |
 | `subscribe` | `/catalog/:resourceId/subscribe` | Subscribe | global | — |
+| `usage` | `/usage` | Usage | global | Global |
 | `how` | `/how` | How this works | global | Global |
 | `account` | `/account` | Your account | global | — *(the signed-in name in the sidebar footer)* |
 | `fleet` | `/fleet` · `/health` · `/fixme` | Health Status | global | Global |
@@ -349,14 +355,18 @@ Auth column: `pub` = public, `ses` = session cookie, `inst` = gateway instance t
 | PUT · DELETE | `/api/resources/:id/policy/units/:unitKey` | ses |
 | POST | `/api/resources/:id/policy/copy-from` | ses |
 | GET | `/api/policy/global` | ses |
-| PUT · DELETE | `/api/policy/global/units/:unitKey` | ses |
+| POST | `/api/policy/global/rules` | ses |
+| PUT · DELETE | `/api/policy/global/rules/:ruleId` | ses |
+| POST | `/api/policy/global/order` | ses |
+| PUT · DELETE | `/api/policy/global/rules/:ruleId/exceptions/:id` | ses |
 | POST | `/api/policy/global/copy-from` | ses |
 | GET | `/api/governance/exceptions` | ses |
 | GET | `/api/validation/downgrades` | ses |
 
-The global tier is administrator-only to write, and so is every per-API departure from it: the
-resource-level writes above refuse a non-administrator who would move a unit the environment
-defines — see *Policy Vocabulary* and `api-policy-controls`.
+Global rules and the exceptions to them are administrator-only to write. The resource-level writes
+above refuse a value that a global rule outranks, whoever sends it — see *Policy Vocabulary* and
+`api-policy-controls`. A write to a global rule that would open an API, change how its callers
+authenticate or leave the rule out somewhere answers 409 with what it would do until it is confirmed.
 
 ### Catalogue, products and subscriptions
 
@@ -368,12 +378,16 @@ defines — see *Policy Vocabulary* and `api-policy-controls`.
 | POST | `/api/catalog/:productId/subscribe` | ses |
 | GET · POST | `/api/products` | ses |
 | DELETE | `/api/products/:id` | ses |
-| PUT | `/api/products/:id/members` | ses |
+| PUT | `/api/products/:id/members` (`resourceIds`, and `was`: the list it was made from, 409 when that is no longer the product's) | ses |
 | GET · POST | `/api/subscriptions` | ses |
 | DELETE | `/api/subscriptions/:id` | ses |
 | POST | `/api/subscriptions/:id/reveal` | ses |
 | POST | `/api/subscriptions/:id/rotate` | ses |
 | GET | `/api/subscriptions/:id/usage` | ses |
+| GET | `/api/inactivity` | ses |
+| POST | `/api/inactivity/targets/:id/review` | ses (admin) |
+| POST | `/api/inactivity/:kind/:id/restore` | ses |
+| POST | `/api/inactivity/api/:id/delete` | ses (admin) |
 
 ### Estate
 
@@ -392,6 +406,7 @@ defines — see *Policy Vocabulary* and `api-policy-controls`.
 | GET | `/api/health/uptime` | ses |
 | GET | `/api/health/synthetics` | ses |
 | GET | `/api/telemetry/summary` | ses |
+| GET | `/api/telemetry/hourly` | ses |
 | GET | `/api/telemetry/resources` | ses |
 | GET | `/api/telemetry/consumers` | ses |
 | GET | `/api/telemetry/instances` | ses |
@@ -408,6 +423,7 @@ defines — see *Policy Vocabulary* and `api-policy-controls`.
 | GET | `/api/dashboard` | ses |
 | GET | `/api/dashboard/resources` | ses |
 | GET | `/api/operations` · `/api/operations/:id` | ses |
+| POST | `/api/operations/:id/cancel` | ses (owner) |
 | POST | `/api/operations/:id/restore` | ses (owner) |
 | GET | `/api/operations/:id/timeline` | ses (owner) |
 | GET | `/api/jobs/:id` | ses |
@@ -417,7 +433,7 @@ defines — see *Policy Vocabulary* and `api-policy-controls`.
 | DELETE | `/api/logs/body-capture/:id` | ses |
 | GET | `/api/notifications` | ses |
 | POST | `/api/notifications/read` · `/api/notifications/:id/read` | ses |
-| GET | `/api/integrations` · `/api/integration-events` | ses |
+| GET | `/api/integrations` · `/api/integration-events` (`?applicationId=` · `?integration=`) | ses |
 | POST | `/api/integration-events/:id/decision` | ses |
 | POST | `/api/applications/:id/integrations/:integration` | ses |
 
@@ -456,6 +472,7 @@ defines — see *Policy Vocabulary* and `api-policy-controls`.
 | GET · POST | `/api/kafka/topics` (`?name=` one topic's rows · `?summary=1` navigation fields only) | ses |
 | PATCH · DELETE | `/api/kafka/topics/:id` | ses |
 | POST | `/api/kafka/topics/:id/stage` | ses |
+| GET | `/api/kafka/unowned` | ses (admin) |
 | GET | `/api/kafka/limits` | ses |
 | GET | `/api/kafka/connection` | ses |
 | POST | `/api/kafka/topics/:id/subscribe` | ses |
@@ -497,13 +514,19 @@ active configuration document; an unmatched path is a `404` in RFC-7807 shape.
 
 Tables, by the capability that owns them:
 
-- **Directory** — `principal`, `application`, `membership`, `session`, `auth_flow`.
+- **Directory** — `principal`, `application`, `membership`, `session`, `auth_flow`. Schema 043 keys a
+  session by the SHA-256 of its cookie and ends every session from before it.
 - **Catalogue** — `resource`, `revision`, `route`, `route_gateway`, `binding`, `release`,
   `release_plan`, `artifact`. What is live is `release`; what a gateway has is the digest its
   replicas report on `gateway_instance`. Schema-019 dropped `applied`, a per-gateway copy of the
   first that nothing read.
+- **Inactivity** — schemas 040–042 keep dedicated usage receipts, loss incidents, historical attribution, suspension checks, replica reporting intervals, verified quiet time, notice delivery and suspension confirmation. The 61-second pass checkpoints observation in either mode and advances up to 128 due subjects when enabled.
 - **Selling** — `product`, `product_member`, `subscription`, `usage_counter`.
-- **Policy** — `policy_entry`, `global_policy_entry`. A `policy_entry` is `origin = 'local'` when it
+- **Policy** — `policy_entry`, `global_rule`, `global_rule_exception`, `global_rule_seed`.
+  `global_rule` holds an environment's rules in the administrator's order (`position`), each with
+  what an owner may do about it (`owner_may`); an exception switches one off or gives it another
+  value for one API; `global_rule_seed` records that an environment was given its key rule, so a
+  removed one stays removed. A `policy_entry` is `origin = 'local'` when it
   was set on its stage and `'seeded'` when a promotion carried it there (`seeded_from_env`); on the
   next promotion a `'seeded'` unit follows its predecessor (updated, or removed when dropped there)
   and a `'local'` one is never touched (`mergePromotedPolicy`; schema-018 dropped the
@@ -535,6 +558,7 @@ Tables, by the capability that owns them:
   (`notifications-and-mail`, schema-024). It holds no state machine; an absent row is unread.
 - **Scale and recovery** — schema-035 adds `gateway_retirement`, `gateway_local_epoch`, `quota_report`, `quota_inbox`, `backup_generation` and queue, window and expiry indexes. The original `telemetry_rollup` table is a migration source. Server rollups live in `TELEMETRY_DB_PATH`. Profitable original definitions use gzip BLOBs alongside legacy TEXT.
 - **Storage integrity** — schema-036 enforces revision and placement pairs, membership ownership and domain guards. It compacts policy entries, indexes catalog access and tracks uncompressed original_bytes. Model and index payloads may also use gzip BLOBs.
+- **Large estates** — schema-038 retains FTS5 positions and unindexed lookup fields, adds subscription ordering and requires SQLite support for contentless_delete and contentless_unindexed. Schema-039 maintains retained request totals in both core and separate metrics stores. GET /api/resources accepts workspace, section, showing and q to page by family. For individual resources, counts=1 requests a total and candidate checks an exact name without case distinctions. GET /api/products accepts application, id, lifecycle, q and details=1. GET /api/subscriptions accepts id, resource, publisher, repeated products, state, q and counts=1 in addition to the existing scope and paging parameters.
 - **Catalog and counter indexes** — schema-037 maps `resource_search_key.docid` to the FTS5 row for each resource, narrows artifact lookup to nonempty digests, removes the redundant window-start index and avoids rebuilding unchanged subscription projections on confirmation.
 - **Simulated Kafka** — `kafka_partition_offset` (schema-034) holds the next offset per topic partition and counts automatic unkeyed writes. Their sum modulo the partition count chooses the next automatic partition independently of message eviction. Upgrades seed offsets from surviving records and start a fresh rotation.
 - **Kafka value previews** — the wire client checks the complete value for NUL and invalid UTF-8 before taking a 64 KiB preview. Binary previews use base64 and text ends on a character boundary.
@@ -580,7 +604,7 @@ never hidden.**
 
 Two writes inside an object the caller owns are still an administrator's, because they decide what
 the platform *enforces* rather than what one application owns: whether an API requires a
-subscription key, and moving a policy unit the environment defines globally. Both are listed in
+subscription key, and everything about a global rule, its exceptions included. Both are listed in
 `auth-and-access`; the set is kept small enough to enumerate.
 
 ### Error Shape
@@ -702,9 +726,9 @@ A **unit** is the smallest thing that can independently exist or be absent; ever
 unit is its values and moves as one piece. Half a `rateLimit` is never merged.
 
 A unit is declared **once**, as one entry in `shared/policy.ts`'s `UNITS` registry — its
-validator, whether it is globally attachable, whether a per-operation override may carry it,
+validator, whether a per-operation override may carry it,
 whether it authenticates the caller, and (for the catalogue the UI reads) its title, description,
-default value, category and place in the gateway pipeline. `POLICY_UNITS`, `GLOBAL_UNITS`,
+default value, category and place in the gateway pipeline. `POLICY_UNITS`,
 `OPERATION_OVERRIDABLE`, `AUTH_UNITS`, `UNIT_CATALOGUE` and `validateUnit`'s dispatch are all
 derived from it, so adding a unit touches this one entry plus the pipeline stage that interprets
 it, rather than the roughly ten places a hand-kept list per fact used to require (`kafkaProduce`,
@@ -717,33 +741,32 @@ POLICY_UNITS = auth.subscriptionKey · auth.basic · auth.jwt · auth.introspect
                retries · circuitBreaker · concurrency · backendAuth · passthrough · errorFormat
 ```
 
-- `GLOBAL_UNITS` — the seventeen a whole environment may carry (`UNITS[key].global`). An
-  allowlist, so a unit added later is not globally attachable until somebody decides it should be.
-  The seven that are missing are per-API by nature: `errorFormat` is derived from the variant;
-  `rewrite`, `transform`, `kafkaProduce`, `backendAuth` and `cache` describe one backend and one
-  contract; `passthrough` changes what a route *is*.
+- Every unit may be a global rule. `EFFECTS` in `shared/policy-effects.ts` has an entry per unit, which
+  the type requires, so a unit cannot be added without somebody deciding what it touches and whether
+  "stricter" means anything for it.
 - `kafkaProduce` — `{ clusterId }`, `rest` only: turns `POST <base>/topics/{topic}` into a
   Confluent REST Proxy v3 produce call, and excludes `rewrite` (an operation's own included) and
   `transform` on the same document. See `api-policy-controls`.
 - `OPERATION_OVERRIDABLE` — `validate`, `rewrite`, `cache`, `rateLimit`, `quota`, `timeoutMs`
   (`UNITS[key].overridable`). An operation's `rewrite` replaces the route's whole rather than merging
   into it, because the migrated estate gave each operation its own backend path and query. A per-operation key is written `operations["getPet"].rateLimit`, and
-  no per-operation unit is globally attachable, because an operation id means nothing outside the
-  API that declares it. The data plane's `operationPolicy` reads this same list rather than
+  no global rule names an operation, because an operation id means nothing outside the API that
+  declares it. The data plane's `operationPolicy` reads this same list rather than
   restating it.
 - `disabled` is a reserved key holding the unit keys a document carries but the gateway must not
   apply — turning a policy off and losing its configuration are different things. It is subtracted
   in the control plane, in `activeDocument`, so a disabled unit never reaches the wire and no
-  gateway has to know the concept exists. Because it is subtracted from the **merged** document, a
-  resource-level `disabled` naming an inherited unit is an override of the global tier and carries
-  that tier's permission.
-- **Overriding a globally attached unit is administrator-only.** Giving one a different value on
-  one API, naming it in that API's `disabled`, and detaching the exception again are one permission
-  question, enforced in `globalUnitChanges` against what the save *moves* rather than what the
-  document contains — so an exception already granted does not lock the owner out of the rest of
-  their own document. **Removing** one is refused for everybody, administrators included, and that
-  is a different rule: nothing would be stored, so the environment's value merges straight back in.
-  See `api-policy-controls`.
+  gateway has to know the concept exists. It covers the API's own units only: a global rule is
+  switched off for one API by an administrator's exception.
+- **Levels.** What the platform forces on the APIs it generates stands above the environment's global
+  rules, and those above the API's own policy. Between two global rules the later one wins. Rules
+  meet only where they touch the same thing: one header in any case, one query parameter, one scope,
+  one limit's period. Everything else applies side by side. What an owner may do about a rule is the
+  rule's own `ownerMay`: `fixed`, `stricter` or `replace`. A save is judged by what it *moves*, so
+  a value that a newer rule outranks does not lock its owner out of the rest of their policy. See
+  `api-policy-controls`.
+- `rateLimit` and `quota` are one limit, or a list of limits of different periods or scopes where
+  levels combine. A list exists on the wire only: nobody stores one.
 - Bounds: `DEFAULT_TIMEOUT_MS = 120_000`, `MAX_TIMEOUT_MS = 240_000`,
   `MAX_PATTERN_LENGTH = 200`, `PATTERN_VALUE_MAX_BYTES = 1024`,
   `MAX_ROUTE_IN_FLIGHT = 100_000`.
@@ -778,8 +801,8 @@ GatewayConfig = { configVersion, environment, digest, generatedAt, limits, setti
   own configuration too. Two gateways in one environment can therefore differ, so a document is
   built per gateway and there is no such thing as an environment's digest.
 
-- `routes[]` carries the **effective** policy document — the environment's global tier merged
-  under the resource's own units — never the two tiers separately.
+- `routes[]` carries the **effective** policy document, already resolved from its levels — never the
+  levels separately, so no gateway knows that there are any.
 - Subscription keys travel as **sha256 hashes**. Plaintext keys never leave the control plane.
 - Compiled validators travel on a **separate channel** as `artifacts[]` references, because
   schemas reach megabytes; a config whose artifacts an instance has not fetched is not activated.
@@ -800,8 +823,8 @@ GatewayConfig = { configVersion, environment, digest, generatedAt, limits, setti
 ```
 PollRequest  = { wireVersion, acceptsChunks?, acceptsOrderReuse?, acceptsPollVersion?, simulationResult?, instance: { name, runId, startedAt, activeDigest, process,
                                           requestsTotal, activationBlocked?, acceptsDelta? },
-                 telemetry, acceptsQuotaGzip?, quotaSnapshot?, quota?: { deltas[], seq? } }
-PollResponse = { wireVersion, simulation?, unchanged, digest, acceptedWindows[], config? | delta? | manifest?,
+                 telemetry, usage?: { seq, check, lost, more, calls: [{ api, subscription?, product? }] }, acceptsQuotaGzip?, quotaSnapshot?, quota?: { deltas[], seq? } }
+PollResponse = { wireVersion, simulation?, unchanged, digest, acceptedWindows[], usageAck?, usageCheck?, config? | delta? | manifest?,
                  quotaAggregates?, quotaSnapshot?, quotaGzip?, quotaIncomplete?, quotaAck? }
 Manifest     = { generation, bytes, hashes[] }
 ConfigDelta  = { base, digest, generatedAt, set{}, unset[],
@@ -816,6 +839,10 @@ ConfigDelta  = { base, digest, generatedAt, set{}, unset[],
   document this process served it. The instance rebuilds the whole document and activates it only if
   it hashes to `digest`; a whole document is held to the same check (`incremental-config`). The
   digest covers every member except `digest` and `generatedAt`.
+- Usage pages are sequenced per replica and run. The server acknowledges a committed page with `usageAck`.
+  Each completed round echoes the generation offered before that round began. The gateway retries the
+  same page until acknowledged and drains remaining pages promptly. Loss holds the affected target
+  and subjects for administrator review even if the membership or placement changes.
 - `acceptedWindows` are the closed telemetry windows the control plane took responsibility for;
   the instance clears exactly those and no others.
 - Quota reports are **sequenced** (review 2026-12-11 §Q3): `quota.seq` numbers each report per
@@ -833,6 +860,8 @@ and uses a 16 MiB backlog watermark on established sockets.
 Bounds (`TELEMETRY_DEFAULTS`): `maxSeries 2000`, `maxWindowsPerReport 15`,
 `maxReportBytes 1 MiB`, `maxRunsPerInstanceWindow 16`, `flushIntervalSec 10`,
 `retentionHours 48`, `jobRetentionHours 168`, `maxInstancesPerTarget 16`.
+
+The independent metrics file uses its own SQLite user version. Version 1 stores windows, series and sources once, with one sample per integer key tuple. Sparse histogram BLOBs encode each nonzero bucket index as one byte followed by an unsigned base-128 little-endian count. Legacy JSON remains readable. Only expired detail contributes to optional hourly API history. Administrators read completed UTC hours for one environment and resource through `GET /api/telemetry/hourly?environment=dev&resourceId=…`. There is no subscription or instance dimension in that archive. Version 2 adds disposable `metric_block` summaries per ten-minute UTC interval. The server reads full retained windows on a dedicated reader, combining summaries with uncovered minutes in one snapshot. The partial flag indicates a failing or migrating metrics store. Series replacements and expiry invalidate affected blocks atomically.
 
 ### The Latency Histogram
 
@@ -1016,6 +1045,8 @@ Two constants bound what a line may contain:
 |---|---|---|
 | `MAX_LOGGED_BODY_BYTES` | 8 KiB | `shared/config-doc.ts` — the cap the gateway enforces on a captured body and the portal quotes when a window is opened |
 | `MAX_BODY_CAPTURE_MINUTES` | 60 | `control-plane/src/api/logs.ts` — the longest window the portal will open, refused rather than clamped past it |
+| `MAX_EXPANDED_SCHEMA` · `MAX_XSD_NODES` | 100 000 | `shared/schema-bounds.ts` — schemas one body, and elements and attributes one WSDL, may become once references are written out |
+| `MAX_REF_CHAIN` · `MAX_ARTIFACT_DEPTH` | 256 · 100 | `shared/schema-bounds.ts` — references one may lead through, and levels of JSON in one compiled schema |
 | `AUDIT_EXPORT_MAX_ROWS` | 5000 | `control-plane/src/audit.ts` — the most events one audit CSV export will hold; a filter that matches more is refused, not truncated |
 
 ## Environment Variables
@@ -1029,6 +1060,7 @@ variable, never a silent downgrade.
 |---|---|---|
 | `PORT` | `8080` | |
 | `DB_PATH` | `.data/apim.sqlite` | |
+| `NODE_USE_SYSTEM_CA` | `1` in the image | Bun's own switch: trust the operating system's certificate authorities beside the list compiled into it |
 | `CONTROL_PLANE_STANDBY` | `0` | wait for the local writer lock on an existing database and key |
 | `TELEMETRY_DB_PATH` | `DB_PATH.telemetry.sqlite` | Independent rollup store for the server |
 | `CONTROL_PLANE_RECOVERY_ONLY` | `0` | inspect a restored standalone snapshot without launching services |
@@ -1068,12 +1100,21 @@ variable, never a silent downgrade.
 | `SUBSCRIPTION_KEY_EXPIRE_DAYS` | `600` | key age at which the slot leaves the configuration document and the gateway refuses it |
 | `MAX_SPEC_BYTES` | `5 MiB` | |
 | `TELEMETRY_FLUSH_INTERVAL_SEC` | `10` | |
-| `TELEMETRY_RETENTION_HOURS` | `48` | |
+| `TELEMETRY_RETENTION_HOURS` | `48` | Minute detail for dashboards, including subscriptions and replicas |
+| `TELEMETRY_HOURLY_RETENTION_HOURS` | `0` | Total age of optional hourly API history. Set above minute retention to enable |
+| `TELEMETRY_BUDGET_MIB` | `0` | SQLite main file growth limit in MiB, zero disables. Reserve space separately for WAL |
 | `JOB_RETENTION_HOURS` | `168` | |
 | `MAX_REPORT_BYTES` | `1 MiB` | |
 | `MAX_INSTANCES_PER_TARGET` | `16` | |
 | `MAX_RUNS_PER_INSTANCE_WINDOW` | `16` | |
 | `ARTIFACT_MAX_BYTES` | *(see `artifacts.ts`)* | one compiled bundle's ceiling |
+| `INACTIVITY_ENFORCE` | `0` | Enable owner notices, automatic suspension and admin deletion review |
+| `INACTIVITY_MAIL_URL` | unset | HTTPS JSON mail relay required for enforcement |
+| `INACTIVITY_MAIL_TOKEN` | unset | Relay bearer credential required for enforcement |
+| `INACTIVITY_IDLE_DAYS` | `180` | Full observed days before a warning |
+| `INACTIVITY_WARNING_DAYS` | `30` | Minimum warning before suspension |
+| `INACTIVITY_SUSPENDED_DAYS` | `90` | Time suspended before final API notice |
+| `INACTIVITY_FINAL_DAYS` | `30` | Minimum final notice before an administrator can confirm API deletion |
 | `USAGE_FLUSH_INTERVAL_SEC` | `10` | consolidates acknowledged inbox rows and legacy pending usage |
 | `MAX_QUOTA_ENTRIES` | *(see `shared/quota.ts`)* | live counters per environment, 200,000 by default and at most (100,000 for legacy polls), with an explicit incomplete flag above the entry limit or 64 MiB of decoded quota JSON |
 | `CATALOG_PAGE_SIZE` | `24` | |
@@ -1129,7 +1170,8 @@ Refusals checked at boot, before anything serves:
 - `OIDC_REDIRECT_URI`'s origin must equal `PUBLIC_URL`'s, or the callback sets the session cookie
   on an origin that is never sent back and the user completes sign-in and arrives signed out.
 - `OIDC_ISSUER`, `ELK_URL` and every `gatewayUrls` entry are checked against the **denied ranges**
-  at boot, on the string, without a request. An administrator's deny rules are deliberately not
+  at boot, on the string, without a request. A `gatewayUrls` host that does not resolve yet is logged and
+  checked when the playground uses it. An administrator's deny rules are deliberately not
   consulted here: these three are operator-set, and a rule created in the portal must not be able to
   prevent the next restart.
 - Every target's environment must be in `PROMOTION_CHAIN`.
@@ -1176,7 +1218,7 @@ names it and the setting that replaced it.
 | `POLL_INTERVAL_SEC` | `5` (the Compose file and the gateway's default) | the one cadence that is not a central setting: it is the channel the settings arrive on, so a mistake in it slows down its own correction |
 | `TRUSTED_PROXY_CIDRS` | *(none)* | who may set forwarding headers. Deliberately not a central setting: whether a header counts as an identity is a fact about the network in front of one container, and getting it wrong fleet-wide is an authorization bypass |
 | `TRUSTED_PROXY_CLIENT_CERT_HEADERS` | *(none)* | the headers a terminating proxy presents a client certificate in |
-| `TRUST_SYSTEM_ROOTS` | `1` | `0` trusts only the environment's live anchors; with none, the platform roots apply. Read by both gateways |
+| `TRUST_SYSTEM_ROOTS` | `1` | `0` trusts only the environment's live anchors; with none, the platform roots apply |
 | `DP_ACCESS_LOG_PATH` | *(none)* | empty writes to stdout, for the container's log driver. A path makes this process append to it and rotate it itself, for a shipper — Logstash, Filebeat — that tails the file. **One path per instance**, which is why it is not a fleet setting |
 | `DP_REUSE_PORT` | `0` | `1` sets `SO_REUSEPORT` on the listener, so several instances can share one port |
 
@@ -1232,6 +1274,13 @@ TargetDef = { environment, adapter, name?, enforce, paused, config,
   environment. Labels are unique within the environment; each URL is an origin with an optional
   path prefix, no query, no fragment, no trailing slash. Absent is legitimate and disables the
   playground there, which the endpoint says in as many words.
+
+- `config.nginx` describes the HTTP front for this environment and gateway name. Omission
+  (including a gateway created in the portal) uses the supplied edge configuration. An object
+  overrides individual positive integer limits. Defaults are `clientMaxBodyBytes` 50331648,
+  `clientBodyTimeoutSec` 180, `proxyReadTimeoutSec` 250 and `proxySendTimeoutSec` 250.
+  `false` explicitly selects a gateway without an NGINX HTTP front. Invalid declarations and
+  unknown fields fail startup. These are operator declarations, independent of gateway polls.
 
 ### `INTEGRATIONS_FILE`
 
@@ -1340,7 +1389,7 @@ To recreate the system, implement in this order. The capability specs follow the
 11. The playground and per-request logs — `api-testing-playground`, `request-logs`
 12. Health, telemetry and the dashboard — `dashboard-health`
 13. Certificates, credentials and the trust store — `app-certificates`, `app-credentials`,
-    `trust-store`
+    `trust-store`, `ingress-client-certificates`
 14. The RPC variants — `ai-gateway-mcp-a2a`
 15. Kafka — `kafka-workspace`, `kafka-rest-proxy`, `kafka-playground`
 16. The surrounding systems — `integrations-and-mocks`, `skonet-integration`,

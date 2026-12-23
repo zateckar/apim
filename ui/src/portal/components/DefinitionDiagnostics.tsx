@@ -50,7 +50,7 @@ export function DefinitionDiagnostics({
     // and this section's whole purpose is to be the thing the author trusts before they publish.
     return (
       <section className="workspace-section definition-checks">
-        <h4>Definition checks</h4>
+        <h3>Definition checks</h3>
         <Notice kind="ok">
           No problems found. These are the checks publishing runs; they look at the structure, not
           at every schema.
@@ -61,10 +61,10 @@ export function DefinitionDiagnostics({
 
   return (
     <section className="workspace-section definition-checks">
-      <h4>
+      <h3>
         Definition checks · {errors} {errors === 1 ? 'error' : 'errors'}, {warnings}{' '}
         {warnings === 1 ? 'warning' : 'warnings'}
-      </h4>
+      </h3>
       {errors > 0 && (
         <Notice kind="error">
           Publishing refuses {errors === 1 ? 'a definition with this error' : 'a definition with these errors'}.

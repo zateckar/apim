@@ -16,6 +16,7 @@
     "acceptsDelta": false
   },
   "telemetry": {
+    "completeBeforeMs": 120000,
     "droppedSeries": 0,
     "droppedWindows": 0,
     "windows": [

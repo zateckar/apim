@@ -4,6 +4,8 @@ import type { AttentionRow } from "../../shared/attention.ts";
 import type { BlockedRoute } from "../../shared/deny-rules.ts";
 import type { ModelDiff } from "../../shared/diff.ts";
 import type { SettingDef, SettingScope, SettingSource, SettingValue } from "../../shared/gateway-settings.ts";
+import type { NginxLimits } from "../../shared/nginx.ts";
+import type { OwnerMay } from "../../shared/policy-resolve.ts";
 import type { HistogramBucket, LogEntry } from "../../shared/logs.ts";
 import type { FormOperation, FormSubscription, PlaygroundGateway } from "../../shared/playground.ts";
 import type { SubscriptionState } from "../../shared/types.ts";
@@ -100,6 +102,45 @@ export function onSessionLost(listener: () => void): () => void {
   };
 }
 
+/** What a status means when neither HTTP/2 nor the body says so. */
+const STATUS_TITLE: Record<number, string> = {
+  502: "Bad Gateway",
+  503: "Service Unavailable",
+  504: "Gateway Timeout",
+};
+
+/**
+ * A refused response as an error, and the one place that notices the session has gone.
+ *
+ * Every client goes through it: `portal/client.ts` had a reading of its own, so a write after the
+ * session ended showed a 401 beside its button instead of the sign-in screen, and a proxy's error
+ * page failed as a JSON syntax error that hid the status (review 2026-12-23, Low).
+ *
+ * A body that is not a problem document was not written by the control plane. Its text is kept when
+ * it is a sentence and dropped when it is a page: the Health screen printed a proxy's whole HTML
+ * document in its banner during the outage it exists for (§H8).
+ */
+export function refusal(response: Pick<Response, "status" | "statusText">, text: string): ApiError {
+  let data: any = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  const problem = data && typeof data === "object" ? data : {};
+  const plain = data === null && text.trim() !== "" && text.length <= 300 && !text.trim().startsWith("<");
+  const error = new ApiError(
+    response.status,
+    problem.title ?? (response.statusText || STATUS_TITLE[response.status] || "Request failed"),
+    problem.detail ?? (plain ? text.trim() : "The answer carried no explanation. It may have come from a proxy in front of the portal."),
+    problem,
+  );
+  // Announced before it is thrown, so the caller's own `catch` still runs and still renders the
+  // refusal it was written to render. Nothing here decides what happens next; `App` does.
+  if (isSessionLost(error)) for (const listener of sessionLostListeners) listener();
+  return error;
+}
+
 async function request<T>(
   method: string,
   path: string,
@@ -118,27 +159,19 @@ async function request<T>(
 
   if (response.status === 204) return undefined as T;
   const text = await response.text();
-  if (options.raw && response.ok) return text as unknown as T;
+  if (!response.ok) throw refusal(response, text);
+  if (options.raw) return text as unknown as T;
+  return answer(response, text) as T;
+}
 
-  let data: any = null;
+/** A successful answer's body. One that is not JSON was not the control plane's, so it is a failure. */
+export function answer(response: Pick<Response, "status">, text: string): unknown {
+  if (!text) return null;
   try {
-    data = text ? JSON.parse(text) : null;
+    return JSON.parse(text);
   } catch {
-    data = null;
+    throw new ApiError(response.status, "Unreadable answer", "The answer was not from the control plane. A proxy in front of the portal may have replaced it.");
   }
-  if (!response.ok) {
-    const error = new ApiError(
-      response.status,
-      data?.title ?? response.statusText,
-      data?.detail ?? text ?? "request failed",
-      data && typeof data === "object" ? data : {},
-    );
-    // Announced before it is thrown, so the caller's own `catch` still runs and still renders the
-    // refusal it was written to render. Nothing here decides what happens next; `App` does.
-    if (isSessionLost(error)) for (const listener of sessionLostListeners) listener();
-    throw error;
-  }
-  return data as T;
 }
 
 export const api = {
@@ -202,8 +235,6 @@ export interface Meta {
     description: string;
     defaultValue: unknown;
     appliesToKinds?: string[];
-    /** Whether this unit may be attached to a whole environment (goal G2). */
-    global: boolean;
   }>;
   authProviders: string[];
   publicUrl: string;
@@ -310,6 +341,7 @@ export interface ApplicationDetail {
 }
 
 export interface Resource {
+  suspended?: boolean;
   kafkaTopic?: string | null;
   id: string;
   kind: string;
@@ -464,6 +496,7 @@ export interface GatewayAddress {
 
 /** A gateway an API can be published on: one environment, one locality, one or two addresses. */
 export interface Locality {
+  nginx?: NginxLimits | null;
   name: string;
   label: string | null;
   addresses: GatewayAddress[];
@@ -471,6 +504,7 @@ export interface Locality {
 }
 
 export interface GatewayRow {
+  nginx?: NginxLimits | null;
   environment: string;
   name: string;
   id: string;
@@ -524,7 +558,7 @@ export interface Product {
   id: string;
   name: string;
   applicationId: string;
-  members: Array<{ id: string; name: string }>;
+  members: Array<{ id: string; name: string; kind?: string; kafkaTopic?: string | null; apiVersion?: string }>;
   capabilities: string[];
 }
 
@@ -548,6 +582,7 @@ export interface SubscriptionKey {
 }
 
 export interface Subscription {
+  suspended?: boolean;
   id: string;
   productId: string;
   applicationId: string;
@@ -681,38 +716,77 @@ export interface SubscriptionUsage {
   note: string;
 }
 
-// ------------------------------------------------------------------ the global tier (goal G2)
+// ------------------------------------------------------------------ global rules
 
 export interface GlobalPolicyView {
   environment: string;
-  document: Record<string, unknown>;
-  units: Array<{
-    unitKey: string;
+  /** In order: where two of them set the same thing, the later one decides. */
+  rules: Array<{
+    id: string;
+    unit: string;
     value: unknown;
-    updatedBy: string;
+    ownerMay: OwnerMay;
+    enabled: boolean;
     /** The display name, resolved by the control plane — a member cannot read the directory. */
-    updatedByName?: string;
+    updatedByName: string;
     updatedAt: string;
-    overriddenBy: number;
+    /** How many APIs have a setting of their own that this rule holds down. */
+    overrules: number;
+    skipped: Array<{ resourceId: string; resourceName: string; reason: string }>;
+    /** The parts a later rule decides instead; `by` is its policy type, or `null` for the platform. */
+    shadowed: Array<{ label: string; by: string | null }>;
+    exceptions: Array<{
+      resourceId: string;
+      resourceName: string;
+      kind: "off" | "value";
+      value?: unknown;
+      reason: string;
+      createdByName: string;
+      createdAt: string;
+    }>;
   }>;
   affectedResources: number;
-  attachable: string[];
+  types: Array<{ unit: string; canBeStricter: boolean; ownerMay: OwnerMay }>;
   warnings: string[];
   canEdit: boolean;
 }
 
+/** One API's policy: the document that runs, and which rule or owner each part of it came from. */
 export interface EffectivePolicyView {
   environment: string;
   document: Record<string, unknown>;
-  /** `resource` — this API set it; `global` — the environment did, and this API did not. */
-  units: Array<{ unitKey: string; value: unknown; origin: "resource" | "global" }>;
+  disabled: string[];
+  own: Record<string, unknown>;
+  rules: Array<{
+    id: string;
+    unit: string;
+    value: unknown;
+    ownerMay: OwnerMay;
+    state: "applies" | "off" | "skipped" | "covered";
+    exception: { kind: "off" | "value"; reason: string; createdBy: string; createdAt: string; globalValue: unknown } | null;
+    reason: string | null;
+  }>;
+  /** The API's own settings that are stored and do not run, because a global rule decides them. */
+  overruled: Array<{ unit: string; label: string; value: unknown; rule: string; ruleUnit: string; why: "fixed" | "limit" }>;
+  platform: Record<string, unknown>;
   warnings: string[];
-  globalUnits: string[];
   /**
    * The caller does not own the API, so only the units a consumer acts on are here — how to
    * authenticate and how much may be called — and `warnings` is empty.
    */
   redacted?: true;
+}
+
+/** One limit, or several where the environment and the API each set one. All of them apply. */
+export interface CallLimit {
+  calls: number;
+  periodSec: number;
+  scope?: string;
+}
+
+export function callLimits(document: Record<string, unknown> | null | undefined, unit: "rateLimit" | "quota"): CallLimit[] {
+  const value = document?.[unit];
+  return value === undefined || value === null ? [] : ((Array.isArray(value) ? value : [value]) as CallLimit[]);
 }
 
 // ------------------------------------------------------------------ trust (design section 5.4)
@@ -807,6 +881,18 @@ export interface GovernanceReport {
     expiresInDays: number;
   }>;
   cnOnlyRoutes: Array<{ resourceId: string; resourceName: string; environment: string }>;
+  /** The APIs an administrator excused from a global rule, or gave another value. */
+  ruleExceptions: Array<{
+    ruleId: string;
+    unit: string;
+    kind: "off" | "value";
+    environment: string;
+    resourceId: string;
+    resourceName: string;
+    reason: string;
+    createdByName: string;
+    createdAt: string;
+  }>;
   clientCaBundle: { description?: string; issuers?: string[] } | null;
 }
 
@@ -1161,6 +1247,8 @@ export interface RevisionRow {
 }
 
 export interface RevisionList {
+  /** The number of the revision live in each environment, on whichever page it is. */
+  live: Record<string, number>;
   resourceId: string;
   items: RevisionRow[];
   nextCursor: string | null;

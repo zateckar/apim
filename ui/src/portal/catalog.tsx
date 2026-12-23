@@ -1,7 +1,8 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import type { Session } from "../App";
 import { api, type ResourceHealth } from "../api";
 import {
+  ReadNotice,
   DangerZone,
   EmptyState,
   Field,
@@ -18,10 +19,11 @@ import {
   useAsync,
 } from "../components";
 import { permit, type Permission } from "../lib/capabilities";
-import { lifecycleChip } from "../lib/status";
+import { lifecycleChip, suspendedChip } from "../lib/status";
 import { resourceAddress } from "../lib/routes";
 import type { Lifecycle } from "../../../shared/types";
-import { command, listAll } from "./client";
+import {useInventoryPage} from "./InventoryPages";
+import { command } from "./client";
 import * as I from "./icons";
 import { KindBadge, legendOf, toneClassOf, type Kind } from "./components/KindBadge";
 import { VersionEnvPicker } from "./components/VersionEnvPicker";
@@ -69,6 +71,7 @@ interface ResourceRow {
   applicationId: string;
   apiVersion: string;
   family: string;
+  suspended?: boolean;
   lifecycle: string;
   summary: string | null;
   description: string | null;
@@ -79,20 +82,9 @@ interface ResourceRow {
   etag: string;
   /** Set on a topic's HTTP proxy, which this list leaves out. */
   kafkaTopic?: string | null;
-}
-
-/** Only the three fields this screen reads; the subscriptions screen owns the rest. */
-interface SubscriptionRow {
-  applicationId: string;
-  productId: string;
-  environment: string;
-  state: string;
-}
-
-interface ProductRow {
-  id: string;
-  name: string;
-  members: Array<{ id: string }>;
+  products?:string[];
+  soldBy?:string[];
+  environments?:string[];
 }
 
 interface Version {
@@ -100,6 +92,7 @@ interface Version {
   id: string;
   environments: Set<string>;
   description: string | null;
+  suspended?: boolean;
   lifecycle: string;
   capabilities: string[];
   etag: string;
@@ -191,16 +184,18 @@ export function toFamilies(rows: ResourceRow[]): Family[] {
       id: row.id,
       environments: new Set(row.liveIn ?? []),
       description: row.description ?? row.summary,
+      suspended: row.suspended,
       lifecycle: row.lifecycle,
       capabilities: row.capabilities ?? [],
       etag: row.etag,
     };
     const existing = byKey.get(row.family);
     if (existing) {
+      const newest = existing.versions.every((v) => compareVersionsDesc(row.apiVersion, v.apiVersion) < 0);
       existing.versions.push(version);
       // The newest version's taxonomy wins. The domain is the front of the address and does not
       // change between versions; where two rows disagree, the one being published to is the truth.
-      if (compareVersionsDesc(row.apiVersion, existing.versions[0]!.apiVersion) < 0) {
+      if (newest) {
         existing.domain = row.domain;
         existing.subdomain = row.subdomain;
       }
@@ -235,122 +230,61 @@ export function Catalog({
   const [search, setSearch] = useState("");
   const [showing, setShowing] = useState<Showing>("all");
 
-  const data = useAsync(() => listAll<ResourceRow>("/api/resources"), [tick]);
-  // Two more calls, because a subscription names a product and a product names the APIs in it, and
-  // neither side of that carries the other. Both are small and both are already cached by the
-  // screens beside this one.
-  const subscriptions = useAsync(
-    () => api.get<{ items: SubscriptionRow[] }>("/api/subscriptions"),
-    [tick],
+  const scope = { workspace: s.application, section, showing, q: search.trim() };
+  const page = useInventoryPage(JSON.stringify(scope));
+  const query = new URLSearchParams({ ...scope, ...page.query }).toString();
+  const data = useAsync(
+    () =>
+      api.get<{ items: ResourceRow[]; total: number; owned: number; matched: number }>(
+        "/api/resources?" + query,
+      ),
+    [tick, query],
+    // The whole question, not only the list it is asked of: "3 of 12" and the rows under a new
+    // search were the previous search's until the new one answered (review 2026-12-23, Low).
+    query,
   );
-  const products = useAsync(() => api.get<{ items: ProductRow[] }>("/api/products"), [tick]);
   // One request for the health beside every owned row, in the shell's environment: the row's
   // figures are for the environment the page is showing, and the chevrons already say which.
+  const healthParams = new URLSearchParams({applicationId:s.application,environment:s.environment});
+  for (const row of data.data?.items ?? []) {
+    if (row.applicationId === s.application) healthParams.append("resource",row.id);
+  }
+  const healthScope = healthParams.toString();
   const health = useAsync(
-    () =>
-      api.get<ResourceHealth>(
-        `/api/dashboard/resources?applicationId=${encodeURIComponent(s.application)}&environment=${encodeURIComponent(s.environment)}`,
-      ),
-    [tick, s.application, s.environment],
-    `${s.application}:${s.environment}`,
+    () => healthParams.has("resource")
+      ? api.get<ResourceHealth>("/api/dashboard/resources?" + healthScope)
+      : Promise.resolve(null),
+    [tick, healthScope],
+    healthScope,
   );
   const healthById = useMemo(
     () => new Map((health.data?.items ?? []).map((item) => [item.resourceId, item])),
     [health.data],
   );
 
-  /** Resource id → how this application reaches it, for every resource it does not publish. */
-  const reach = useMemo(() => {
-    const byId = new Map((products.data?.items ?? []).map((product) => [product.id, product]));
-    const found = new Map<string, Reach>();
-    for (const subscription of subscriptions.data?.items ?? []) {
-      if (subscription.applicationId !== s.application) continue;
-      // `active` works now and `activating` is approved and on its way. The four that are neither
-      // are the subscriptions screen's business: a rejected request is not access to an API, and a
-      // row for one here would be a listing of things you cannot call.
-      if (subscription.state !== "active" && subscription.state !== "activating") continue;
-      const product = byId.get(subscription.productId);
-      if (!product) continue;
-      for (const member of product.members ?? []) {
-        const entry = found.get(member.id) ?? { products: [], environments: new Set<string>() };
-        if (!entry.products.includes(product.name)) entry.products.push(product.name);
-        entry.environments.add(subscription.environment);
-        found.set(member.id, entry);
-      }
+  const { reach, soldBy, filtered } = useMemo(() => {
+    const reach = new Map<string, Reach>();
+    const soldBy = new Map<string, string[]>();
+    const rows = data.data?.items ?? [];
+    for (const row of rows) {
+      soldBy.set(row.id, row.soldBy ?? []);
+      if (row.products?.length)
+        reach.set(row.id, { products: row.products, environments: new Set(row.environments) });
     }
-    return found;
-  }, [subscriptions.data, products.data, s.application]);
-
-  /**
-   * Resource id → the products that sell it, for the deletion dialog. "Every subscription that
-   * reaches it through a product stops working" asked the publisher to work out which products
-   * those were; the dialog can name them.
-   */
-  const soldBy = useMemo(() => {
-    const found = new Map<string, string[]>();
-    for (const product of products.data?.items ?? []) {
-      for (const member of product.members ?? []) {
-        found.set(member.id, [...(found.get(member.id) ?? []), product.name]);
-      }
-    }
-    return found;
-  }, [products.data]);
-
-  const families = useMemo(() => {
-    // `apis` means REST and SOAP, not "everything": MCP servers and A2A agents have their own
-    // sidebar entries, and listing them here too put the same API under two headings.
-    const rows = (data.data?.items ?? []).filter((row) => {
-      // Somebody else's version is here only if a subscription reaches that exact version, so the
-      // picker offers the contracts this application may call and not the ones it may not.
-      if (row.applicationId !== s.application && !reach.has(row.id)) return false;
-      if (section === "mcp") return row.kind === "mcp";
-      if (section === "a2a") return row.kind === "a2a";
-      // A topic's HTTP proxy is listed on Kafka REST Proxy, never here, as the predecessor's owned
-      // list leaves it out (kafka-rest-proxy, "Proxies are kept out of the catalog unless asked for").
-      if (section === "apis") return (row.kind === "rest" || row.kind === "soap") && !row.kafkaTopic;
-      return true;
-    });
-    return toFamilies(rows);
-  }, [data.data, section, s.application, reach]);
-
-  const ours = useMemo(
-    () => families.filter((family) => family.applicationId === s.application),
-    [families, s.application],
-  );
-  const theirs = families.length - ours.length;
-
-  // One list, by name. The domain still answers the search box — somebody who thinks of an API by
-  // where it sits in the taxonomy can type that — but it no longer decides the shape of the screen.
-  const filtered = useMemo(() => {
-    const term = search.trim().toLowerCase();
-    const scoped =
-      showing === "ours"
-        ? ours
-        : showing === "theirs"
-          ? families.filter((family) => family.applicationId !== s.application)
-          : families;
-    const matched = !term
-      ? scoped
-      : scoped.filter((family) => {
-          const haystack = [
-            family.name,
-            family.domain ?? "",
-            family.subdomain ?? "",
-            s.applicationName(family.applicationId),
-            ...family.versions.map((version) => `${version.apiVersion} ${version.description ?? ""}`),
-          ]
-            .join(" ")
-            .toLowerCase();
-          return haystack.includes(term);
-        });
-    return [...matched].sort((a, b) => a.name.localeCompare(b.name));
-  }, [families, ours, search, showing, s]);
-
+    return { reach, soldBy, filtered: toFamilies(rows) };
+  }, [data.data]);
+  const inventory = data.data,
+    inventoryError = data.error;
+  // How many there are does not depend on what was searched for, so it is held while a search runs:
+  // without it the search box and the filter would leave the page under the reader's cursor.
+  const workspace = s.application + ":" + section;
+  const held = useRef({ workspace, total: 0, owned: 0 });
+  if (held.current.workspace !== workspace) held.current = { workspace, total: 0, owned: 0 };
+  if (inventory) held.current = { workspace, total: inventory.total, owned: inventory.owned };
+  const { total, owned } = held.current,
+    theirs = total - owned;
   const filtering = Boolean(search.trim()) || showing !== "all";
-  // A subscriber's rows depend on the product membership and access reads as well.
-  const inventory = data.data && products.data && subscriptions.data;
-  const inventoryError = data.error ?? subscriptions.error ?? products.error;
-  const showSearch = filtering || (inventory && families.length > 0);
+  const showSearch = filtering || total > 0;
   // One component draws three screens, so every noun on it is a variable. It used to say "API"
   // throughout — the MCP Servers screen offered a box placeholdered "Search APIs…" and an empty
   // state that told a reader with no MCP server to go and publish an API.
@@ -363,13 +297,13 @@ export function Catalog({
         // The heading says the one thing the shell's title and purpose cannot: how many there are,
         // and — while a search is narrowing them — how many of how many. Naming the section again
         // here is what it used to do, and the reader had just read that in the `<h1>` above it.
-        title={!inventory ? undefined : filtering ? `${filtered.length} of ${count(families.length)}` : count(families.length)}
+        title={!inventory ? (total > 0 ? count(total) : undefined) : filtering ? `${inventory.matched} of ${count(total)}` : count(total)}
         className="workspace-catalog"
         actions={showSearch && (
           <>
             {/* Offered only when there is something on both sides of it. A three-way filter over a
                 list that is entirely one of the three is a control that operates nothing. */}
-            {ours.length > 0 && theirs > 0 && (
+            {owned > 0 && theirs > 0 && (
               <Segmented
                 label={`Which ${noun.many} to show`}
                 value={showing}
@@ -377,7 +311,7 @@ export function Catalog({
                 options={(Object.keys(SHOWING) as Showing[]).map((option) => ({
                   value: option,
                   label: `${SHOWING[option]} ${
-                    option === "all" ? families.length : option === "ours" ? ours.length : theirs
+                    option === "all" ? total : option === "ours" ? owned : theirs
                   }`,
                 }))}
               />
@@ -398,13 +332,10 @@ export function Catalog({
       >
         {/* One notice for the list, whichever read failed: a failed health read is said once here,
             not repeated on every row (workspace-api-catalog, "The health read fails"). */}
-        <Notice kind="error">{inventoryError ?? health.error}</Notice>
+        {inventoryError ? <ReadNotice read={data} /> : <ReadNotice read={health} />}
 
-        {inventoryError ? (
-          <button className="btn sm" disabled={data.loading || subscriptions.loading || products.loading}
-            onClick={() => { data.reload(); products.reload(); subscriptions.reload(); }}>Try again</button>
-        ) : !inventory ? (
-          <Skeleton rows={4} />
+        {!inventory ? (
+          !inventoryError && <Skeleton rows={4} />
         ) : filtered.length === 0 ? (
           filtering ? (
             <EmptyState
@@ -454,6 +385,7 @@ export function Catalog({
             ))}
           </div>
         )}
+        {inventory && page.controls(inventory.matched)}
       </Panel>
     </>
   );
@@ -545,7 +477,7 @@ function CatalogRow({
               by {s.applicationName(family.applicationId)} via {via.products.join(", ")} in {[...via.environments].map(envLabel).join(", ")}
             </span>
           )}
-          <StatusChip chip={lifecycleChip(version.lifecycle as Lifecycle)} />
+          <StatusChip chip={version.suspended ? suspendedChip : lifecycleChip(version.lifecycle as Lifecycle)} />
           {/* No "not published" tag: every stage greyed in the picker on the right says it
               (ui-review D4). */}
         </div>
@@ -657,13 +589,13 @@ function RowHealth({ figures, sinceMin, href }: { figures: HealthFigures; sinceM
           </span>
           <span
             className={figures.gatewayRejections > 0 ? "di-health-refused" : undefined}
-            title="Refused by the gateway: rate limits, quotas, missing or invalid keys"
+            title="Refused by the gateway: limits, quotas, keys, or a backend that did not answer"
           >
             refused {percent(figures.gatewayRejectedShare)}
           </span>
           <span
             className={figures.upstreamErrors > 0 ? "di-health-failed" : undefined}
-            title="Failed upstream: your backend answered 5xx, or did not answer"
+            title="Failed upstream: your backend answered 4xx or 5xx"
           >
             failed {percent(figures.upstreamFailedShare)}
           </span>

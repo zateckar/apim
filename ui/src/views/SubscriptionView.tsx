@@ -1,5 +1,6 @@
 import {
   api,
+  callLimits,
   type EffectivePolicyView,
   type MarketListingDetail,
   type Product,
@@ -9,6 +10,8 @@ import {
 import { publisherSubscriptionAddress } from "../lib/routes";
 import { SubscriptionKeys } from "./SubscriptionKeys";
 import {
+  ReadNotice,
+  Unread,
   Panel,
   CopyButton,
   Redirect,
@@ -128,15 +131,14 @@ function resetsIn(seconds: number): string {
  * not on the screen — a reader with a key in hand still had to go and find the address it worked at.
  */
 export function SubscriptionView({ subscriptionId }: { subscriptionId: string }) {
-  const list = useAsync(() => api.get<{ items: Subscription[] }>("/api/subscriptions"), []);
+  const list = useAsync(() => api.get<{ items: Subscription[] }>("/api/subscriptions?id="+encodeURIComponent(subscriptionId)+"&limit=1"), [subscriptionId], subscriptionId);
   const action = useAction();
   const subscription = list.data?.items.find((row) => row.id === subscriptionId);
   usePageTitle(
     subscription ? `${subscription.productName ?? subscription.productId} in ${envLabel(subscription.environment)}` : null,
   );
 
-  if (list.error) return <Notice kind="error">{list.error}</Notice>;
-  if (!list.data) return <Skeleton rows={5} />;
+  if (!list.data) return <Unread read={list} rows={5} />;
   if (!subscription) {
     return (
       <EmptyState
@@ -158,10 +160,13 @@ export function SubscriptionView({ subscriptionId }: { subscriptionId: string })
 
   return (
     <>
+      <ReadNotice read={list} />
+      {subscription.suspended && <Notice kind="warn">Access is suspended for inactivity. {!asPublisher &&
+        <Link to={"/usage?id="+encodeURIComponent(subscription.id)}>Review usage and reactivate</Link>}</Notice>}
       <div className="object-head subscription-resource-head">
         <dl className="kv">
           <dt>State</dt>
-          <dd><StatusChip chip={subscriptionChip(subscription.state)} /></dd>
+          <dd><StatusChip chip={subscriptionChip(subscription.state, subscription.suspended)} /></dd>
           <dt>{asPublisher ? "Application (key owner)" : "Application"}</dt>
           <dd>{subscription.applicationName ?? subscription.applicationId}</dd>
           <dt>Product</dt>
@@ -199,7 +204,7 @@ export function SubscriptionView({ subscriptionId }: { subscriptionId: string })
             pending
               ? "The request is withdrawn before the publisher decides, and cannot be restored. Asking again means a new request."
               : asPublisher
-                ? "Their keys stop working once the gateways apply the change, and cannot be brought back. They are not told beyond the calls failing; the audit log records that you did it."
+                ? "Their keys stop working once the gateways apply the change, and cannot be brought back. They get an email saying that access was withdrawn, and the audit log records that you did it."
                 : "The keys stop working once the gateways apply the change, and cannot be brought back. Subscribing again issues new ones."
           }
           permission={
@@ -212,7 +217,7 @@ export function SubscriptionView({ subscriptionId }: { subscriptionId: string })
                   reason:
                     subscription.state === "revoking"
                       ? "This subscription is being revoked — the gateways have not stopped accepting its keys yet."
-                      : `This subscription is ${subscriptionChip(subscription.state).label.toLowerCase()}, so there is nothing left to end.`,
+                      : `This subscription is ${subscriptionChip(subscription.state, subscription.suspended).label.toLowerCase()}, so there is nothing left to end.`,
                 }
               : (subscription.capabilities ?? []).includes("delete")
                 ? ALLOWED
@@ -250,9 +255,10 @@ interface CallTarget {
  */
 function Entitlements({ subscription, consumer }: { subscription: Subscription; consumer: boolean }) {
   const environment = envLabel(subscription.environment);
-  const products = useAsync(() => listAll<Product>("/api/products"), []);
+  const products = useAsync(() => listAll<Product>("/api/products?id="+encodeURIComponent(subscription.productId)), [subscription.productId], subscription.productId);
   const product = products.data?.items.find((entry) => entry.id === subscription.productId) ?? null;
   const members = product?.members ?? [];
+  const memberIds = members.map((member) => member.id).join(",");
   const targets = useAsync(
     () =>
       Promise.all(
@@ -275,7 +281,8 @@ function Entitlements({ subscription, consumer }: { subscription: Subscription; 
           };
         }),
       ),
-    [product?.id, members.map((member) => member.id).join(","), subscription.environment],
+    [product?.id, memberIds, subscription.environment],
+    `${product?.id}:${memberIds}:${subscription.environment}`,
   );
   // The usage endpoint answers the consumer only; a publisher would read a 404 as "no such thing".
   const usage = useAsync(
@@ -284,8 +291,9 @@ function Entitlements({ subscription, consumer }: { subscription: Subscription; 
         ? api.get<SubscriptionUsage>(`/api/subscriptions/${subscription.id}/usage`)
         : Promise.resolve(null),
     [subscription.id, consumer],
+    `${subscription.id}:${consumer}`,
   );
-  const callable = CALLABLE.includes(subscription.state);
+  const callable = !subscription.suspended && CALLABLE.includes(subscription.state);
   if (!consumer && product) {
     const publisher = publisherSubscriptionAddress(product.applicationId, subscription.id);
     if (location.pathname !== publisher) return <Redirect to={publisher} />;
@@ -301,8 +309,8 @@ function Entitlements({ subscription, consumer }: { subscription: Subscription; 
             : `The resources in ${subscription.productName}, at their addresses in ${environment}.`
         }
       >
-        <Notice kind="error">{products.error}</Notice>
-        <Notice kind="error">{targets.error}</Notice>
+        <ReadNotice read={products} />
+        <ReadNotice read={targets} />
         {products.loading || (product && targets.loading && !targets.data) ? (
           <Skeleton rows={3} />
         ) : !product ? (
@@ -327,7 +335,7 @@ function Entitlements({ subscription, consumer }: { subscription: Subscription; 
 
       {consumer && (
         <Panel title="Quota usage" hint={`Counted across every gateway in ${environment} — the number the gateway enforces. Not a billing record.`}>
-          <Notice kind="error">{usage.error}</Notice>
+          <ReadNotice read={usage} />
           {!usage.data ? (
             !usage.error && <Skeleton rows={2} />
           ) : usage.data.windows.length === 0 ? (
@@ -382,12 +390,12 @@ function CallTargetBlock({
   const url = endpoint?.urls[0]?.url;
   return (
     <section className="call-target">
-      <h4>
+      <h3>
         <Link to={`/catalog/${member.id}`}>{listing?.title ?? member.name}</Link>
         {listing && <span className="mono muted">{listing.apiVersion}</span>}
         {listing && <KindBadge kind={listing.kind as Kind} kafkaTopic={listing.kafkaTopic} />}
         {listing && <StatusChip chip={endpointChip(Boolean(endpoint?.live))} />}
-      </h4>
+      </h3>
       {target.failed ? (
         <p className="muted">Its listing could not be read: {target.failed}</p>
       ) : !endpoint?.live ? (
@@ -462,18 +470,18 @@ function RateLimits({ targets }: { targets: CallTarget[] }) {
   const limited = targets
     .map((target) => ({
       target,
-      unit: target.document?.rateLimit as { calls: number; periodSec: number } | undefined,
+      limits: callLimits(target.document, "rateLimit"),
     }))
-    .filter((entry) => entry.unit);
+    .filter((entry) => entry.limits.length > 0);
   if (limited.length === 0) return null;
   return (
     <>
-      <h4>Rate limits</h4>
+      <h3>Rate limits</h3>
       <ul className="plain">
-        {limited.map(({ target, unit }) => (
+        {limited.map(({ target, limits }) => (
           <li key={target.member.id}>
-            <strong>{target.listing?.title ?? target.member.name}</strong>: {unit!.calls.toLocaleString()} calls{" "}
-            {perPeriod(unit!.periodSec)} on each gateway instance, so the total across instances is that many times higher.
+            <strong>{target.listing?.title ?? target.member.name}</strong>: {" "}
+            {limits.map((limit) => `${limit.calls.toLocaleString()} calls ${perPeriod(limit.periodSec)}`).join(", and ")} on each gateway instance, so the total across instances is that many times higher.
           </li>
         ))}
       </ul>

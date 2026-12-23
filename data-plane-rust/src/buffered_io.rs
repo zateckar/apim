@@ -1,4 +1,4 @@
-//! Transport wrappers: a userspace read buffer under rustls, and a write-stall limit on ingress.
+//! Transport wrappers: a userspace read buffer under rustls, and a write-stall limit on both legs.
 //!
 //! rustls asks its transport for at most 4 KiB per read (`DeframerVecBuffer::prepare_read`), so a
 //! full 16 KiB TLS record costs about four `read` system calls. At the four-vCPU target the origin
@@ -119,7 +119,7 @@ impl<T> WriteStall<T> {
         if timer.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "peer accepted no response bytes",
+                "peer accepted no bytes",
             )));
         }
         Poll::Pending
@@ -169,14 +169,31 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for WriteStall<T> {
     }
 }
 
-/// `HttpConnector` with the buffered transport, for the TLS connector to wrap.
-#[derive(Clone)]
-pub struct BufferedConnector(pub HttpConnector);
+impl<T: Connection> Connection for WriteStall<T> {
+    fn connected(&self) -> Connected {
+        self.inner.connected()
+    }
+}
 
-impl tower_service::Service<Uri> for BufferedConnector {
-    type Response = TokioIo<BufferedTcp>;
+/// How long an origin may accept no request byte: the longest `timeoutMs` a route can have
+/// (`MAX_TIMEOUT_MS` in `shared/policy.ts`), so no exchange still waiting for its answer is cut by it. It is
+/// what ends an upload whose origin answered early and then stopped reading: hyper does not poll a body while
+/// its socket is full, so the upload's own deadline never ran, and the exchange kept its slots until the
+/// origin closed (review 2026-12-23, round 2).
+const ORIGIN_WRITE_STALL: Duration = Duration::from_secs(if cfg!(test) { 12 } else { 240 });
+
+type Connecting<T> = Pin<
+    Box<dyn Future<Output = Result<TokioIo<T>, Box<dyn std::error::Error + Send + Sync>>> + Send>,
+>;
+
+/// `HttpConnector` whose connections have the write-stall limit.
+#[derive(Clone)]
+pub struct OriginConnector(pub HttpConnector);
+
+impl tower_service::Service<Uri> for OriginConnector {
+    type Response = TokioIo<WriteStall<TcpStream>>;
     type Error = Box<dyn std::error::Error + Send + Sync>;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    type Future = Connecting<WriteStall<TcpStream>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.0.poll_ready(cx).map_err(Into::into)
@@ -186,7 +203,32 @@ impl tower_service::Service<Uri> for BufferedConnector {
         let connecting = self.0.call(uri);
         Box::pin(async move {
             let stream = connecting.await?.into_inner();
-            Ok(TokioIo::new(BufferedTcp::new(stream)))
+            Ok(TokioIo::new(WriteStall::new(stream, ORIGIN_WRITE_STALL)))
+        })
+    }
+}
+
+/// The same with the buffered transport, for the TLS connector to wrap.
+#[derive(Clone)]
+pub struct BufferedConnector(pub HttpConnector);
+
+impl tower_service::Service<Uri> for BufferedConnector {
+    type Response = TokioIo<WriteStall<BufferedTcp>>;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Future = Connecting<WriteStall<BufferedTcp>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let connecting = self.0.call(uri);
+        Box::pin(async move {
+            let stream = connecting.await?.into_inner();
+            Ok(TokioIo::new(WriteStall::new(
+                BufferedTcp::new(stream),
+                ORIGIN_WRITE_STALL,
+            )))
         })
     }
 }

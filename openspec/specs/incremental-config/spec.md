@@ -33,7 +33,7 @@ The platform SHALL limit incremental rendering to affected routes.
 
 #### Scenario: A write touches every route of an environment or of the estate
 
-- GIVEN a write to an environment's global policy, or to an egress deny rule
+- GIVEN a write to an environment's global rules or their exceptions, or to an egress deny rule
 - WHEN the next build runs
 - THEN every route of that environment, or of every environment, SHALL be re-rendered
 - AND a scope the build does not recognise SHALL be treated as touching every route
@@ -137,7 +137,8 @@ The platform SHALL verify the digest before activation.
 
 - GIVEN a delta against a base the instance does not hold, missing a member or carrying one of the
   wrong type, naming an element neither document holds, listing an element twice, setting a
-  reserved member, or rebuilding to a different digest
+  reserved member, or rebuilding to a different digest, or to a document that fails any later check
+  the gateway makes of its length and digest
 - WHEN the instance receives it
 - THEN it SHALL change nothing that is serving
 - AND it SHALL report the refusal and send its next poll at once without `acceptsDelta`, so the
@@ -219,3 +220,22 @@ The control plane SHALL hash and segment the canonical document without requirin
 - THEN the semantic digest and reconstructed transfer bytes SHALL equal the canonical reference encoding, including every transfer hash
 - AND reuse of decoded operation indexes SHALL be bounded, require exact source equivalence and be scoped to one render
 - AND an independent verification render SHALL remain enabled according to the existing verification setting
+
+### Requirement: Keep cold reads off the HTTP loop
+
+File-backed servers SHALL validate committed projections against current epochs, secret files, time bounds and caller authority after asynchronous work.
+
+#### Scenario: Keep cold reads off the HTTP loop
+
+- WHEN a file-backed server projects a committed generation
+- THEN it SHALL run rendering and verification outside the HTTP loop, share warm results and reject obsolete results before serving them
+
+### Requirement: Apply inactivity consistently to full and incremental documents
+
+A change to effective suspension SHALL invalidate the relevant projection atomically.
+
+#### Scenario: Traffic resumes after an owner restores access
+
+- WHEN a suspension is placed or cleared
+- THEN an API SHALL invalidate its route membership and render, and a subscription SHALL invalidate the environment's subscription generation
+- AND last-use updates and notices alone SHALL NOT change the gateway document

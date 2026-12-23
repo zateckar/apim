@@ -89,7 +89,7 @@ describe("the XSD subset — compilation", () => {
   test("XSD patterns are translated, not passed through", () => {
     // XSD patterns are implicitly anchored, and ^ and $ are literals inside them.
     expect(xsdPatternToJs("[0-9]{3}", "t")).toBe("^(?:[0-9]{3})$");
-    expect(xsdPatternToJs("a\\ib", "t")).toBe("^(?:a[A-Za-z_:]b)$");
+    expect(xsdPatternToJs("a\\ib", "t")).toBe("^(?:a[\\p{L}_:]b)$");
     expect(xsdPatternToJs("a$b", "t")).toBe("^(?:a\\$b)$");
     const bundle = bundleOf(`
       <xs:element name="Vin" type="tns:VinType"/>

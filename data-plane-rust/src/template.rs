@@ -84,8 +84,8 @@ impl Context<'_> {
     }
 }
 
-// A repeated query key reads its first occurrence, the one request validation and the
-// precondition checks read. A template must not pick a different value from the same request.
+// A repeated query key reads its first occurrence. Request validation and the precondition checks
+// hold every occurrence to the same rule, so the one a template reads has passed them.
 pub(crate) fn first_query_value<'a>(query: &'a str, name: &str) -> Option<Cow<'a, str>> {
     form_urlencoded::parse(query.as_bytes())
         .find(|(key, _)| key == name)

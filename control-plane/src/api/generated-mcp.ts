@@ -255,8 +255,10 @@ function revisionOf(
   rest: ResourceRow,
 ): RevisionSource {
   const binding = generatedBinding(name, apiVersion, tools);
+  // Without the REST revision's number, which the provenance and the server's own record carry: it is part
+  // of what is digested, so a regeneration that derived the same tools wrote a new revision every time.
   const description =
-    `Generated from ${rest.name} ${rest.api_version}, revision ${source.rev}: ${tools.length} ` +
+    `Generated from ${rest.name} ${rest.api_version}: ${tools.length} ` +
     `${tools.length === 1 ? "tool" : "tools"}.`;
   const model = generatedModel(binding, description, source.model.servers);
   return {

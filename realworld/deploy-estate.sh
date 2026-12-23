@@ -22,7 +22,7 @@
 # A full round, after `up`:
 #   run realworld/estate.ts setup | publish | subscribe   (RW_FEATURES=mcp-from-rest where supported)
 #   run realworld/gw.ts verify                            gateway management, TLS, mTLS, telemetry
-#   run realworld/combos.ts                               every pair of policy units; limits; global tier
+#   run realworld/combos.ts                               every pair of policy units; limits; a global rule
 #   bash realworld/tls-check.sh (on the host, not `run`)  key exchange incl. X25519MLKEM768, per policy
 #   RW_RPS=100 RW_DURATION_SEC=300 run realworld/load.ts [--churn]
 #   run realworld/tidy.ts                                 what a failed publish left behind
@@ -31,8 +31,8 @@ RW=/opt/rw
 HOST=${RW_HOST:-epsilon.northeurope.cloudapp.azure.com}
 CP_IMAGE=${CP_IMAGE:-ghcr.io/zateckar/apim/control-plane:main}
 GW_IMAGE=${GW_IMAGE:-ghcr.io/zateckar/apim/data-plane-rust:main}
-BUN_IMAGE=docker.io/oven/bun:1.4.5
-NGINX_IMAGE=${NGINX_IMAGE:-docker.io/library/nginx:stable-alpine}
+BUN_IMAGE=docker.io/oven/bun:1.5.0
+NGINX_IMAGE=${NGINX_IMAGE:-docker.io/library/nginx:1.30.9-alpine}
 # name environment port tls
 REPLICAS=("dev-1 dev 18101 0" "dev-2 dev 18102 0" "dev-3 dev 18103 0" "edge-1 dev 8443 1" "test-1 test 18111 0" "prod-1 prod 18121 0")
 
@@ -124,7 +124,10 @@ pull() {
 
 control_plane() {
   pull "$CP_IMAGE"
-  run rw-cp --env-file "$RW/config/cp.env" -v rw-cp-data:/data -v "$RW/config:/etc/apim:ro" "$CP_IMAGE"
+  # The image default checks :8080. This host-network estate uses :18080.
+  run rw-cp --env-file "$RW/config/cp.env" -v rw-cp-data:/data -v "$RW/config:/etc/apim:ro" \
+    --health-cmd "curl -fsS -o /dev/null http://127.0.0.1:18080/readyz" \
+    --health-interval 15s --health-timeout 3s --health-start-period 20s "$CP_IMAGE"
   wait_ok http://127.0.0.1:18080/readyz "control plane"
 }
 
@@ -140,6 +143,17 @@ harness() {
     "$BUN_IMAGE" bun "$@"
 }
 
+# Wait until the active NGINX workers have loaded this membership.
+wait_membership() {
+  local port=$1 state=$2
+  for _ in $(seq 1 45); do
+    if podman exec rw-edge-nginx grep -Fq "server 127.0.0.1:$port$state;" /tmp/apim-edge/observed 2>/dev/null; then return 0; fi
+    sleep 1
+  done
+  echo "!! edge did not confirm membership for $port" >&2
+  return 1
+}
+
 gateways() {
   local only=${1:-}
   pull "$GW_IMAGE"
@@ -153,19 +167,48 @@ gateways() {
     local extra=()
     if [[ $tls == 1 ]]; then
       extra=(-v "$RW/pki:/pki:ro" -e DP_TLS_CERT_FILE=/pki/gateway.pem -e DP_TLS_KEY_FILE=/pki/gateway.key -e DP_BIND_IP=0.0.0.0)
+      # The image probe speaks HTTP. The edge listens for TLS and the lab certificate covers localhost.
+      extra+=(--health-cmd "curl -fsS --cacert /pki/ca.pem -o /dev/null https://localhost:$port/readyz"
+        --health-interval 15s --health-timeout 3s --health-start-period 15s)
       # optional: the handshake asks for a certificate and lets a caller without one through, so
       # one listener serves both the mTLS route and the key-only ones (data-plane-rust direct TLS).
       [[ -n ${EDGE_CLIENT_CA:-} ]] && extra+=(-e DP_TLS_CLIENT_CA_FILE=/pki/ca.pem -e DP_TLS_CLIENT_CERT="${EDGE_CLIENT_CERT:-optional}")
     else
       extra=(-e DP_BIND_IP=127.0.0.1 -e TRUSTED_PROXY_CIDRS=127.0.0.1/32)
     fi
-    run "rw-gw-$name" --ulimit nofile=65536:65536 \
+    local marker="$RW/state/drain/$port" owned=0
+    if podman container exists "rw-gw-$name"; then
+      if [[ $tls == 0 ]]; then
+        mkdir -p "$RW/state/drain"
+        if (set -o noclobber; echo "$" > "$marker") 2>/dev/null; then owned=1; fi
+        wait_membership "$port" " down" || return 1
+        # Removing the upstream stops new admissions. SIGTERM also closes established
+        # streams and stops the poller, so wait for work and reports before sending it.
+        local running
+        running=$(podman inspect --format '{{.State.Running}}' "rw-gw-$name") || return 1
+        if [[ $running == true ]]; then
+          harness realworld/wait-drained.ts "$environment" "$name" "$port" || return 1
+        fi
+      fi
+      podman stop -t 255 "rw-gw-$name" >/dev/null
+      podman rm "rw-gw-$name" >/dev/null
+    fi
+    podman run -d --name "rw-gw-$name" --network host --restart unless-stopped --ulimit nofile=65536:65536 \
       -v "$RW/secrets/$name:/run/secrets/gateway-token:ro" -v "rw-gw-$name:/var/lib/apim" \
-      -e GATEWAY_CP_URL=http://127.0.0.1:18080 -e GATEWAY_TOKEN_FILE=/run/secrets/gateway-token \
+      -e GATEWAY_MAX_UNCONFIRMED_SEC=120 -e GATEWAY_CP_URL=http://127.0.0.1:18080 -e GATEWAY_TOKEN_FILE=/run/secrets/gateway-token \
       -e GATEWAY_CONFIG_CACHE=/var/lib/apim/gateway-config.json -e GATEWAY_ARTIFACT_CACHE=/var/lib/apim/artifacts \
       -e DP_NAME="$name" -e DP_PORT="$port" -e TOKIO_WORKER_THREADS=1 -e APIM_RUST_REQUIRE_FULL_COVERAGE=1 \
       -e DP_ACCESS_LOG_PATH=/var/lib/apim/access.log \
-      "${extra[@]}" "$GW_IMAGE"
+      "${extra[@]}" "$GW_IMAGE" >/dev/null
+    if [[ $tls == 1 ]]; then
+      wait_ok "https://127.0.0.1:$port/readyz" "$name"
+    else
+      wait_ok "http://127.0.0.1:$port/readyz" "$name"
+      if [[ $owned == 1 && -f $marker && $(cat "$marker") == "$" ]]; then
+        rm -f "$marker"
+        wait_membership "$port" "" || return 1
+      fi
+    fi
   done
 }
 

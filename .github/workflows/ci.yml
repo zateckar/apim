@@ -20,16 +20,15 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # One version, pinned exactly, in three places: here, `images.yml`, and the control-plane Dockerfile.
-  # README.md, "Container images", names all three.
-  BUN_VERSION: "1.4.5"
+  # One version, pinned exactly. `test/pins.test.ts` fails when another place names a different one.
+  BUN_VERSION: "1.5.0"
 
 jobs:
   formal:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check Lean models with the repository toolchain
         working-directory: formal
         run: |
@@ -43,24 +42,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: bash scripts/lifecycle.sh
 
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
       - name: Validate capabilities and changes
-        run: npx --yes @fission-ai/openspec@2.1.0 validate --all --strict
+        run: npx --yes @fission-ai/openspec@2.4.2 validate --all --strict
         env:
           OPENSPEC_TELEMETRY: "0"
 
@@ -97,7 +96,7 @@ jobs:
       run:
         working-directory: data-plane-rust
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install the pinned toolchain
         run: rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt
       - name: Check formatting

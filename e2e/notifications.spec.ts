@@ -60,9 +60,12 @@ test("the bell opens with focus inside it, and its count is the server's", async
 test("the mailbox lists every message, and says delivery is simulated", async ({ page }) => {
   const errors = watchErrors(page);
   const application = await openPortal(page, "/");
-  const loaded = page.waitForResponse(response => response.url().includes("/api/notifications?") && response.ok());
   await page.goto(`/${application}/mail`);
-  const feed = await (await loaded).json();
+  // Asked for here, with the screen's own limit. Listening for the screen's request instead could
+  // catch the bell's on the page before, whose body is gone once the browser has moved on.
+  const feed = await (
+    await page.request.get(`/api/notifications?applicationId=${application}&limit=200`)
+  ).json();
 
   await expect(screenTitle(page)).toHaveText("Mail");
   test.skip(feed.items.length === 0, "no mail for this application yet");

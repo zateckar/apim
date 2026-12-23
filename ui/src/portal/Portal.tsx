@@ -1,8 +1,11 @@
 import { readLocal, savePreference } from "../lib/storage";
 import { Fragment, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { Session } from "../App";
 import { api, signOut } from "../api";
 import {
+  type EnvironmentSlot,
+  EnvironmentSlotProvider,
   LeaveDialog,
   Link,
   Notice,
@@ -138,7 +141,33 @@ export function Portal({ session: s, path }: { session: Session; path: string })
     [reachScope, tick],
     reachScope,
   );
-  const reachable = reach.data?.environments ?? null;
+  // A published proxy mounts a host beside Refresh. Keep one selector and one change path
+  // even when the editor unloads or the selected stage has no publication.
+  const [environmentSlot, setEnvironmentSlot] = useState<EnvironmentSlot | null>(null);
+  // Not an earlier answer after a failed read: the hint under the title says every stage is offered then.
+  const reachable = (reach.error ? null : reach.data?.environments) ?? environmentSlot?.stages ?? null;
+  // A topic's proxy hosts the selector and is an API, but it is only ever in the Kafka stages.
+  const chain = kafkaScreen || environmentSlot ? s.meta.kafkaChain : s.meta.chain;
+  const selector = route.environmentScoped && (
+    <Segmented
+      label="Environment"
+      value={effective.environment}
+      chevrons={!!environmentSlot}
+      onChange={(next) => {
+        if (next !== effective.environment) whenLeaving(() => effective.setEnvironment(next));
+      }}
+      options={chain.map((environment) => {
+        // The current stage stays operable. While availability is unknown, offer the chain.
+        const absent = reachable !== null && environment !== effective.environment && !reachable.includes(environment);
+        return {
+          value: environment,
+          label: envLabel(environment),
+          disabled: absent,
+          reason: absent ? stageAbsentReason(route.id, environment) : undefined,
+        };
+      })}
+    />
+  );
   // Where a detail screen's own controls go (see `PageActions`).
   const [actionsSlot, setActionsSlot] = useState<HTMLElement | null>(null);
   const [theme, setTheme] = useState(() => readLocal("portal-theme") ?? "light");
@@ -160,6 +189,16 @@ export function Portal({ session: s, path }: { session: Session; path: string })
     document.title = `${title} · Integration Portal`;
   }, [title]);
   useEffect(() => setNavOpen(false), [path]);
+  // The menu scrolls inside the sidebar, so on an ordinary laptop the entry for the page on screen
+  // could be half under its lower edge, or below it (review 2026-12-23, Low). Only the menu moves.
+  useEffect(() => {
+    const here = sidebar.current?.querySelector<HTMLElement>('nav [aria-current="page"]');
+    const menu = here?.closest("nav");
+    if (!here || !menu) return;
+    const entry = here.getBoundingClientRect(), box = menu.getBoundingClientRect(), room = 48;
+    if (entry.bottom > box.bottom - room) menu.scrollTop += entry.bottom - box.bottom + room;
+    else if (entry.top < box.top) menu.scrollTop -= box.top - entry.top + room;
+  }, [path]);
   useEffect(() => {
     if (!navOpen) return;
     // Rotating a phone can turn the drawer into a permanent sidebar without navigating.
@@ -216,6 +255,10 @@ export function Portal({ session: s, path }: { session: Session; path: string })
     );
   }
 
+  const screen = screenFor({
+    match, session: effective, operations: items, operationsLoading: operations.loading && !operations.data,
+    reloadOperations: operations.reload, tick,
+  });
   return (
     <div className={`native-portal ${navOpen ? "nav-open" : ""}`}>
       <a className="skip-link" href="#main-content">Skip to content</a>
@@ -356,34 +399,7 @@ export function Portal({ session: s, path }: { session: Session; path: string })
                   the wrong kind on most of them (ui-review D1). */}
             </div>
             <div className="native-actions">
-              {route.environmentScoped && (
-                <Segmented
-                  label="Environment"
-                  value={effective.environment}
-                  onChange={(next) => whenLeaving(() => effective.setEnvironment(next))}
-                  // A topic's stages are Kafka's — TEST and PROD — so its page and the proxy screen
-                  // offer those and not a DEV that could never hold anything (kafka-workspace,
-                  // "Kafka has its own stages"; kafka-rest-proxy, "Kafka's stages bound the proxy").
-                  options={(kafkaScreen ? s.meta.kafkaChain : s.meta.chain).map((environment) => {
-                    // Disabled with the reason, never hidden: a chain drawn short would misstate
-                    // how many stages the estate has. Unknown — no resource on screen, or the read
-                    // has not landed — offers everything, because a switcher that greys out while
-                    // a request is in flight is worse than one that occasionally offers a stage
-                    // the screen then explains it is not in. The selected stage always stays
-                    // operable, so arriving at one the API is not in is never a dead control.
-                    const absent =
-                      reachable !== null &&
-                      environment !== effective.environment &&
-                      !reachable.includes(environment);
-                    return {
-                      value: environment,
-                      label: envLabel(environment),
-                      disabled: absent,
-                      reason: absent ? stageAbsentReason(route.id, environment) : undefined,
-                    };
-                  })}
-                />
-              )}
+              {environmentSlot ? createPortal(selector, environmentSlot.element) : selector}
               <span className="page-actions-slot" ref={setActionsSlot} />{/* PageActions portal here */}
               {/* Not on the wizard itself: `/apis/new` is under the APIs section, and the button
                   linked to the page it was drawn on. Not on the dashboard either, whose quick
@@ -408,7 +424,7 @@ export function Portal({ session: s, path }: { session: Session; path: string })
           </div>
           {/* Where the read of which stages this API is in failed. It degrades to the safe answer —
               every stage offered — so this is a line, not a banner. */}
-          {reach.error && (
+          {reach.error && !environmentSlot?.stages && (
             <p className="hint">Every stage is offered: which ones this is in could not be read — {reach.error}</p>
           )}
           {operations.error && (
@@ -419,23 +435,19 @@ export function Portal({ session: s, path }: { session: Session; path: string })
           )}
           {/* Screens written before this shell bring no table styling of their own; `.native-legacy`
               lends them the estate's. Which ones need it is declared in the route table. */}
-          <PageTitleProvider value={setObjectTitle}>
-            <PageActionsProvider value={actionsSlot}>
-            <ApplicationNameProvider value={s.applicationName}>
-            <RosterAccessProvider value={(id) => canOpenApplication(s, id)}>
-            <Fragment key={`${screenKey}:${applicationId}:${route.environmentScoped ? effective.environment : ""}`}>
-            {route.plainChrome ? (
-              <div className="native-legacy">
-                {screenFor({ match, session: effective, operations: items, operationsLoading: operations.loading && !operations.data, tick })}
-              </div>
-            ) : (
-              screenFor({ match, session: effective, operations: items, operationsLoading: operations.loading && !operations.data, tick })
-            )}
-            </Fragment>
-            </RosterAccessProvider>
-            </ApplicationNameProvider>
-            </PageActionsProvider>
-          </PageTitleProvider>
+          <EnvironmentSlotProvider value={setEnvironmentSlot}>
+            <PageTitleProvider value={setObjectTitle}>
+              <PageActionsProvider value={actionsSlot}>
+                <ApplicationNameProvider value={s.applicationName}>
+                  <RosterAccessProvider value={(id) => canOpenApplication(s, id)}>
+                    <Fragment key={`${screenKey}:${applicationId}:${route.environmentScoped ? effective.environment : ""}`}>
+                      {route.plainChrome ? <div className="native-legacy">{screen}</div> : screen}
+                    </Fragment>
+                  </RosterAccessProvider>
+                </ApplicationNameProvider>
+              </PageActionsProvider>
+            </PageTitleProvider>
+          </EnvironmentSlotProvider>
         </main>
       </div>
     </div>

@@ -1,4 +1,4 @@
-import {metricsPartial} from "./metrics-store.ts";
+import {queryTraffic} from "./metrics-store.ts";
 import { percentile } from "../../shared/telemetry.ts";
 import { START_HERE_CODES, type AttentionRow } from "../../shared/attention.ts";
 import {
@@ -15,15 +15,10 @@ import {
   type Scope,
 } from "./attention.ts";
 import { healthFor } from "./api/fleet.ts";
-import { VALIDATION_DOWNGRADED } from "./globals.ts";
+import { policyFacts } from "./globals.ts";
 import {
-  emptyTotals,
-  fold,
-  groupBy,
-  MAX_SCANNED_ROWS,
-  rowsFor,
+  allowedResources,
   summarise,
-  type Row,
   type Totals,
 } from "./api/telemetry.ts";
 import { requireUser, type Ctx } from "./router.ts";
@@ -68,7 +63,7 @@ function bounded(rows: AttentionRow[]): { attention: AttentionRow[]; attentionTr
   };
 }
 
-export function buildDashboard(ctx: Ctx, query: DashboardQuery) {
+export async function buildDashboard(ctx: Ctx, query: DashboardQuery) {
   const user = requireUser(ctx);
   const app = ctx.app;
   const now = Date.now();
@@ -80,7 +75,7 @@ export function buildDashboard(ctx: Ctx, query: DashboardQuery) {
   // memo from it is what stops `config-error` rebuilding the same document a second time.
   const platform = platformBlock(ctx, scope);
 
-  const traffic = trafficFor(ctx, scope, query.sinceMin, now);
+  const traffic = await trafficFor(ctx, scope, query.sinceMin, now);
   const owner = {
     apis: apiCounts(ctx, scope),
     traffic: traffic.summary,
@@ -102,9 +97,9 @@ export function buildDashboard(ctx: Ctx, query: DashboardQuery) {
         // "No quota" is a different statement from "0 of 0" (plan §6.2), so the limit stays null
         // and the UI says so in words.
         quota: quota.limit === null ? null : quota,
-        keyAgeDays: Math.floor(
-          (now - Date.parse(subscription.key_rotated_at ?? subscription.created_at)) / 86_400_000,
-        ),
+        // The older of the keys that still work, each by its own date: `key_rotated_at` is written by
+        // a rotation of either, so it made the untouched one look new (`attention.ts` has the same rule).
+        keyAgeDays: Math.floor((now - Math.min(...liveKeyDates(subscription))) / 86_400_000),
         keyRotatedAt: subscription.key_rotated_at,
       };
     }),
@@ -130,6 +125,14 @@ export function buildDashboard(ctx: Ctx, query: DashboardQuery) {
     platform,
     startHere: startHere(app, user, scope),
   };
+}
+
+/** When each key a caller can still use was minted; the subscription's own date when none is left. */
+function liveKeyDates(s: ReturnType<typeof consumerSubscriptions>[number]): number[] {
+  const dates: number[] = [];
+  if (s.primary_key_expired_at === null) dates.push(Date.parse(s.primary_key_at ?? s.created_at));
+  if (s.has_secondary !== 0 && s.secondary_key_expired_at === null) dates.push(Date.parse(s.secondary_key_at ?? s.created_at));
+  return dates.length > 0 ? dates : [Date.parse(s.key_rotated_at ?? s.created_at)];
 }
 
 // --------------------------------------------------------------------------- owner
@@ -172,43 +175,30 @@ function apiCounts(ctx: Ctx, scope: Scope) {
 }
 
 /**
- * Traffic, the series, and the same window one step back. Read through `rowsFor`, the function
+ * Traffic, the series, and the same window one step back. Read through `queryTraffic`, the function
  * `/api/telemetry/*` already uses, so the dashboard and the traffic screen cannot disagree.
  */
-function trafficFor(ctx: Ctx, scope: Scope, sinceMin: number, now: number) {
+async function trafficFor(ctx: Ctx, scope: Scope, sinceMin: number, now: number) {
   const sinceIso = new Date(now - sinceMin * 60_000).toISOString();
   const previousSinceIso = new Date(now - 2 * sinceMin * 60_000).toISOString();
   const retentionMin = ctx.app.config.telemetryRetentionHours * 60;
   const trendAvailable = 2 * sinceMin <= retentionMin;
 
-  const rows: Row[] = [];
-  const previousRows: Row[] = [];
-  let truncated = metricsPartial(ctx.app.db);
-  for (const environment of scope.environments) {
-    const current = rowsFor(ctx, environment, sinceIso, undefined, scope.applications);
-    truncated ||= current.length >= MAX_SCANNED_ROWS;
-    for (const row of current) rows.push(row);
-    if (trendAvailable) {
-      const previous = rowsFor(ctx, environment, previousSinceIso, sinceIso, scope.applications);
-      truncated ||= previous.length >= MAX_SCANNED_ROWS;
-      for (const row of previous) previousRows.push(row);
-    }
-  }
-
-  const totals = rows.reduce(fold, emptyTotals());
-  const perMinute = groupBy(rows, (row) => row.window_start);
-  const byResource = groupBy(rows, (row) => row.resource_id);
+  const {totals,previous,minutes:perMinute,groups:byResource,truncated}=await queryTraffic(ctx.app.db,{
+    environments:scope.environments,mode:"dashboard",top:MAX_TOP_APIS,since:sinceIso,until:new Date(now+1).toISOString(),
+    previous:trendAvailable?previousSinceIso:undefined,allowed:allowedResources(ctx,scope.applications)
+  });
   const names = new Map(
     ctx.app.db
-      .query<{ id: string; name: string; api_version: string; kind: string }, never[]>(
-        "SELECT id, name, api_version, kind FROM resource",
+      .query<{ id: string; name: string; api_version: string; kind: string }, [string]>(
+        "SELECT id, name, api_version, kind FROM resource WHERE id IN (SELECT value FROM json_each(?))",
       )
-      .all()
+      .all(JSON.stringify([...byResource.keys()]))
       .map((row) => [row.id, row]),
   );
 
   return {
-    trendAvailable,
+    trendAvailable:trendAvailable&&!truncated,
     summary: {
       ...summarise(totals),
       truncated,
@@ -223,7 +213,7 @@ function trafficFor(ctx: Ctx, scope: Scope, sinceMin: number, now: number) {
           p95Ms: percentile(group.buckets, 0.95),
         })),
       // Null rather than a number computed over a window retention cannot cover.
-      previous: trendAvailable && !truncated ? summarise(previousRows.reduce(fold, emptyTotals())) : null,
+      previous: trendAvailable && !truncated ? summarise(previous) : null,
     },
     topApis: [...byResource.entries()]
       .map(([resourceId, group]) => {
@@ -232,7 +222,7 @@ function trafficFor(ctx: Ctx, scope: Scope, sinceMin: number, now: number) {
           resourceId,
           // So the row's drill-down opens it under its own listing (ui-review, "hand-built addresses").
           kind: resource?.kind ?? null,
-          // The `''` bucket is the estate's 404 traffic; `rowsFor` only shows it to an admin.
+          // The `''` bucket is the estate's 404 traffic; `queryTraffic` only shows it to an admin.
           name: resource
             ? `${resource.name} ${resource.api_version}`
             : resourceId === ""
@@ -246,7 +236,7 @@ function trafficFor(ctx: Ctx, scope: Scope, sinceMin: number, now: number) {
           p95Ms: percentile(group.buckets, 0.95),
         };
       })
-      .sort((a, b) => b.requests - a.requests)
+      .sort((a, b) => b.requests - a.requests || a.resourceId.localeCompare(b.resourceId))
       .slice(0, MAX_TOP_APIS),
   };
 }
@@ -287,6 +277,7 @@ export const HEALTH_SPARK_POINTS = 24;
 export const HEALTH_DEFAULT_SINCE_MIN = 24 * 60;
 
 export interface ResourceHealthQuery {
+  resourceIds?: string[];
   applicationId: string;
   environment: string;
   sinceMin: number;
@@ -297,7 +288,7 @@ export interface ResourceHealthQuery {
  * catalog, "Show each API's health beside its name").
  *
  * One request rather than one per row, because a list of forty APIs asking forty questions is the
- * slow screen the dashboard's single endpoint was written to avoid. It is `rowsFor` underneath, as
+ * slow screen the dashboard's single endpoint was written to avoid. It is `queryTraffic` underneath, as
  * the dashboard's `topApis` is, so a row and the dashboard cannot disagree about one API's traffic.
  *
  * Every API the application publishes is in `items`, including the ones with no traffic, so the
@@ -306,43 +297,35 @@ export interface ResourceHealthQuery {
  * different news, and a combined "errors" share hides which one the owner has to act on.
  *
  * `visible` is false when the caller may not read this application's traffic. The telemetry scope
- * (`rowsFor`) then returns nothing for it, so every figure is zero — and `visible` says that is the
+ * (`queryTraffic`) then returns nothing for it, so every figure is zero — and `visible` says that is the
  * scope speaking, not the API being quiet.
  */
-export function buildResourceHealth(ctx: Ctx, query: ResourceHealthQuery) {
+export async function buildResourceHealth(ctx: Ctx, query: ResourceHealthQuery) {
   const user = requireUser(ctx);
   const now = Date.now();
   const sinceMs = now - query.sinceMin * 60_000;
   const sliceMs = (query.sinceMin * 60_000) / HEALTH_SPARK_POINTS;
 
   const apis = ctx.app.db
-    .query<{ id: string; name: string; api_version: string; kind: string }, [string]>(
-      "SELECT id, name, api_version, kind FROM resource WHERE application_id = ? ORDER BY name, api_version",
+    .query<{ id: string; name: string; api_version: string; kind: string }, string[]>(
+      `SELECT id, name, api_version, kind FROM resource WHERE application_id = ?
+       ${query.resourceIds ? "AND id IN (SELECT value FROM json_each(?))" : ""}
+       ORDER BY name, api_version`,
     )
-    .all(query.applicationId);
+    .all(query.applicationId, ...(query.resourceIds ? [JSON.stringify(query.resourceIds)] : []));
 
-  const rows = rowsFor(ctx, query.environment, new Date(sinceMs).toISOString(), undefined, [query.applicationId]);
-  const totals = groupBy(rows, (row) => row.resource_id);
-
-  // The request series per API, one slot per slice. A rollup that starts before the window is
-  // dropped by `rowsFor`'s lower bound, so every slot index is in range; the guard is for a window
-  // that closes exactly at `now`.
-  const series = new Map<string, number[]>();
-  for (const row of rows) {
-    const slice = Math.floor((Date.parse(row.window_start) - sinceMs) / sliceMs);
-    if (slice < 0 || slice >= HEALTH_SPARK_POINTS) continue;
-    const points = series.get(row.resource_id) ?? zeroSeries();
-    points[slice]! += row.count;
-    series.set(row.resource_id, points);
-  }
-
+  const {groups:totals,series,truncated}=await queryTraffic(ctx.app.db,{
+    mode:"health",environments:[query.environment],since:new Date(sinceMs).toISOString(),until:new Date(now+1).toISOString(),
+    allowed:allowedResources(ctx,[query.applicationId],query.resourceIds),
+    spark:{sinceMs,sliceMs,size:HEALTH_SPARK_POINTS},
+  });
   return {
     applicationId: query.applicationId,
     environment: query.environment,
     sinceMin: query.sinceMin,
     sparkPoints: HEALTH_SPARK_POINTS,
     visible: user.isAdmin || user.applications.includes(query.applicationId),
-    truncated: metricsPartial(ctx.app.db) || rows.length >= MAX_SCANNED_ROWS,
+    truncated,
     items: apis.map((api) => {
       const group = totals.get(api.id);
       const requests = group?.requests ?? 0;
@@ -404,6 +387,8 @@ function platformBlock(ctx: Ctx, scope: Scope) {
       instances: health?.instances.length ?? 0,
       live: health?.liveInstances ?? 0,
       inSync: health?.inSync ?? false,
+      projectionPending: health?.projectionPending ?? false,
+      generatedAt: health?.generatedAt ?? null,
       configDigest: health?.configDigest ?? null,
       activeTlsExceptions,
       trustAnchors: anchors.live,
@@ -426,6 +411,9 @@ function adminCounts(ctx: Ctx) {
   return {
     failedJobs: one("SELECT COUNT(*) AS n FROM job WHERE state = 'failed'"),
     staleReleases: one("SELECT COUNT(*) AS n FROM release WHERE state IN ('failed', 'stale')"),
-    downgrades: one(`SELECT COUNT(*) AS n FROM policy_entry p WHERE ${VALIDATION_DOWNGRADED}`),
+    downgrades: ctx.app.config.promotionChain.reduce(
+      (sum, environment) => sum + [...policyFacts(ctx.app.db, environment).values()].filter((facts) => facts.downgraded).length,
+      0,
+    ),
   };
 }

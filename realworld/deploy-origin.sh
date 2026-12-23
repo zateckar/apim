@@ -9,10 +9,10 @@ podman rm -f rw-origin rw-origin-tls >/dev/null 2>&1 || true
 podman run -d --name rw-origin --network host --restart unless-stopped \
   -v /opt/rw:/rw:ro -w /rw \
   -e RW_HTTP_PORT=19083 -e RW_BIND=127.0.0.1 -e RW_TRUST_FRONT=1 -e RW_ORIGIN_NAME="$name" \
-  docker.io/oven/bun:1.4.5 bun origin.ts >/dev/null
+  docker.io/oven/bun:1.5.0 bun origin.ts >/dev/null
 podman run -d --name rw-origin-tls --network host --restart unless-stopped \
   -v /opt/rw/origin-nginx.conf:/etc/nginx/nginx.conf:ro -v /opt/rw/pki:/pki:ro \
-  docker.io/library/nginx:stable >/dev/null
+  docker.io/library/nginx:1.30.9 >/dev/null
 for _ in $(seq 1 30); do
   curl -fs -o /dev/null http://127.0.0.1:19083/healthz && break
   sleep 1

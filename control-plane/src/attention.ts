@@ -10,7 +10,7 @@ import type { User } from "./auth.ts";
 import { buildRoutes, limitsFor } from "./config-build.ts";
 import { denyRulesFor } from "./deny-rules.ts";
 import type { DB } from "./db.ts";
-import { VALIDATION_DOWNGRADED } from "./globals.ts";
+import { policyFacts } from "./globals.ts";
 import { MAX_ATTEMPTS } from "./jobs.ts";
 import { openWindowsOf } from "./quota.ts";
 import type { App } from "./router.ts";
@@ -304,105 +304,50 @@ export function ownerAttention(app: App, scope: Scope): AttentionRow[] {
 
   // --- an API that serves traffic without a control somebody would expect ---------------------
 
-  // Both of these are anti-joins over the two policy tiers: a unit attached to the environment's
-  // global tier counts, because the effective document is what the gateway runs `[R2-17]`.
-  //
-  // A unit the resource has switched off does not count either. It is attached and it is stored,
-  // and it is not running — which is exactly the state this rule exists to notice, so reading
-  // "attached" from the row alone would let somebody disable the only authentication on a route
-  // and have the estate go quiet about it.
-  const notDisabled = `AND NOT EXISTS (
-                SELECT 1 FROM policy_entry d, json_each(d.value_json) je
-                 WHERE d.resource_id = r.id AND d.environment = rel.environment
-                   AND d.unit_key = 'disabled' AND je.value = %UNIT%
-              )`;
-  const openRoutes = db
+  // All of these ask about the policy that runs, not the rows an API stores: a unit may be switched
+  // off, outranked by a global rule, or there only because of one (`policyFacts`).
+  const live = db
     .query<EnvResourceRow, string[]>(
       `SELECT r.id, r.name, r.api_version, r.application_id, rel.environment
          FROM release rel
          JOIN resource r ON r.id = rel.resource_id
-        WHERE rel.state = 'converged' AND rel.environment IN (${placeholders(envs)})
-          AND NOT EXISTS (
-                SELECT 1 FROM policy_entry p
-                 WHERE p.resource_id = r.id AND p.environment = rel.environment
-                   AND p.unit_key IN (${placeholders(AUTH_UNITS)})
-                   ${notDisabled.replace("%UNIT%", "p.unit_key")}
-              )
-          AND NOT EXISTS (
-                SELECT 1 FROM global_policy_entry g
-                 WHERE g.environment = rel.environment
-                   AND g.unit_key IN (${placeholders(AUTH_UNITS)})
-                   ${notDisabled.replace("%UNIT%", "g.unit_key")}
-              )${owner.sql}
-        ORDER BY r.name LIMIT ${RULE_LIMIT}`,
-    )
-    .all(...envs, ...AUTH_UNITS, ...AUTH_UNITS, ...owner.args);
-  for (const r of openRoutes) {
-    rows.push(
-      row(
-        "no-auth-policy",
-        { kind: "resource", id: r.id, name: apiName(r.name, r.api_version) },
-        `Anyone who can reach the gateway can call this API in ${r.environment.toUpperCase()}: no authentication is attached, so its traffic is not attributable to anyone.`,
-        `/apis/${r.id}/policy?environment=${r.environment}`,
-        r.environment,
-      ),
-    );
-  }
-
-  const noCeiling = db
-    .query<EnvResourceRow, string[]>(
-      `SELECT r.id, r.name, r.api_version, r.application_id, rel.environment
-         FROM release rel
-         JOIN resource r ON r.id = rel.resource_id
-        WHERE rel.state = 'converged' AND rel.environment IN (${placeholders(envs)})
-          AND NOT EXISTS (
-                SELECT 1 FROM policy_entry p
-                 WHERE p.resource_id = r.id AND p.environment = rel.environment AND p.unit_key = 'concurrency'
-                   ${notDisabled.replace("%UNIT%", "p.unit_key")}
-              )
-          AND NOT EXISTS (
-                SELECT 1 FROM global_policy_entry g
-                 WHERE g.environment = rel.environment AND g.unit_key = 'concurrency'
-                   ${notDisabled.replace("%UNIT%", "g.unit_key")}
-              )${owner.sql}
-        ORDER BY r.name LIMIT ${RULE_LIMIT}`,
+        WHERE rel.state = 'converged' AND rel.environment IN (${placeholders(envs)})${owner.sql}
+        ORDER BY r.name`,
     )
     .all(...envs, ...owner.args);
-  for (const r of noCeiling) {
-    rows.push(
-      row(
-        "no-concurrency-ceiling",
-        { kind: "resource", id: r.id, name: apiName(r.name, r.api_version) },
-        `No concurrency limit in ${r.environment.toUpperCase()}: if this backend stops answering, requests pile up on every gateway instead of being shed.`,
-        `/apis/${r.id}/policy?environment=${r.environment}`,
-        r.environment,
-      ),
-    );
-  }
-
-  // The same rule `GET /api/validation/downgrades` applies.
-  const downgraded = db
-    .query<EnvResourceRow & { request: string }, string[]>(
-      `SELECT r.id, r.name, r.api_version, r.application_id, p.environment,
-              json_extract(p.value_json, '$.request') AS request
-         FROM policy_entry p
-         JOIN resource r ON r.id = p.resource_id
-        WHERE p.environment IN (${placeholders(envs)}) AND ${VALIDATION_DOWNGRADED}${owner.sql}
-        ORDER BY r.name LIMIT ${RULE_LIMIT}`,
-    )
-    .all(...envs, ...owner.args);
-  for (const r of downgraded) {
-    rows.push(
-      row(
-        "validation-downgraded",
-        { kind: "resource", id: r.id, name: apiName(r.name, r.api_version) },
-        `Request validation is "${r.request}" in ${r.environment.toUpperCase()}, which observes and never rejects — so an invalid request reaches the backend.`,
-        `/apis/${r.id}/policy?environment=${r.environment}`,
-        r.environment,
-      ),
-    );
-  }
-
+  const factsOf = (r: EnvResourceRow) => policyFacts(db, r.environment).get(r.id);
+  const report = (rule: Parameters<typeof row>[0], affected: EnvResourceRow[], text: (r: EnvResourceRow) => string) => {
+    for (const r of affected.slice(0, RULE_LIMIT)) {
+      rows.push(
+        row(
+          rule,
+          { kind: "resource", id: r.id, name: apiName(r.name, r.api_version) },
+          text(r),
+          `/apis/${r.id}/policy?environment=${r.environment}`,
+          r.environment,
+        ),
+      );
+    }
+  };
+  report(
+    "no-auth-policy",
+    live.filter((r) => factsOf(r)?.open),
+    (r) =>
+      `Anyone who can reach the gateway can call this API in ${r.environment.toUpperCase()}: no authentication is attached, so its traffic is not attributable to anyone.`,
+  );
+  report(
+    "no-concurrency-ceiling",
+    live.filter((r) => factsOf(r)?.uncapped),
+    (r) =>
+      `No concurrency limit in ${r.environment.toUpperCase()}: if this backend stops answering, requests pile up on every gateway instead of being shed.`,
+  );
+  // The same fact `GET /api/validation/downgrades` lists.
+  report(
+    "validation-downgraded",
+    live.filter((r) => factsOf(r)?.downgraded),
+    (r) =>
+      `Request validation is "${factsOf(r)!.downgraded!.request}" in ${r.environment.toUpperCase()}, which observes and never rejects — so an invalid request reaches the backend.`,
+  );
   // The *newest* revision is not the one live anywhere in scope: an edit somebody has not
   // published. Anchored on `MAX(rev)` in a subquery rather than grouped, because grouping over the
   // unreleased revisions would report the newest *old* one and call a current API out of date.
@@ -533,6 +478,7 @@ export function configErrorsFor(app: App, environment: string, scope?: Scope): C
     environment,
     limitsFor(app.config.integrations),
     denyRulesFor(app.db, app.config.publicUrl),
+    undefined, undefined, scope?.resourceId,
   );
   const list = errors ?? [];
   scope?.configErrors?.set(environment, list);

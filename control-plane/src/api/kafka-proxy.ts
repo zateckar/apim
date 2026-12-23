@@ -17,12 +17,10 @@ import type { KafkaProduceUnit } from "../../../shared/policy.ts";
 import {
   configureResource,
   currentSnapshot,
-  DEFAULT_POLICY,
   promoteResource,
   publishResource,
 } from "../operations.ts";
 import {
-  managedUnitsFor,
   parseSchema,
   platformKafkaKey,
   sharedProxy,
@@ -207,7 +205,7 @@ export function registerKafkaProxyRoutes(router: Router) {
           spec: sharedProxyDefinition(),
           backendUrl,
           ...(certificateId ? { clientCertRef: certificateId } : {}),
-          policy: { ...DEFAULT_POLICY, ...produce },
+          policy: produce,
           ...SHARED_DOMAIN,
         },
         { columns: { platform_role: KAFKA_PROXY_ROLE, visibility: "unlisted" }, environment },
@@ -238,7 +236,7 @@ export function registerKafkaProxyRoutes(router: Router) {
       environment,
       backendUrl,
       ...identity,
-      policy: { ...(previous?.policy ?? DEFAULT_POLICY), ...produce },
+      policy: { ...previous?.policy, ...produce },
     });
   });
 
@@ -309,7 +307,7 @@ export function registerKafkaProxyRoutes(router: Router) {
         domain: topic.domain ?? undefined,
         subdomain: topic.subdomain,
       },
-      { managed: managedUnitsFor(row), columns: { kafka_topic: topic.name }, environment: topic.environment },
+      { columns: { kafka_topic: topic.name }, environment: topic.environment },
     );
     },
   );

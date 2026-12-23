@@ -1,7 +1,6 @@
 import { api } from "../api";
 import { useEffect, useRef, useState } from "react";
-import { Refresh } from "../portal/icons";
-import { Panel, Link, Notice, Skeleton, EmptyState, StatusChip, TextField, describe } from "../components";
+import { RefreshButton, Panel, Link, Notice, Skeleton, EmptyState, StatusChip, TextField, describe } from "../components";
 import { formatDateTime } from "../lib/datetime";
 import { auditActionLabel } from "../lib/audit-actions";
 import { auditOutcomeChip } from "../lib/status";
@@ -212,7 +211,7 @@ export function AuditView() {
         {filtered && (
           <button type="button" className="btn" onClick={() => setFilters(NO_FILTERS)}>Clear filters</button>
         )}
-        <button type="button" className="btn" onClick={() => setRefreshes((n) => n + 1)}><Refresh /> Refresh events</button>
+        <RefreshButton label="Refresh events" onClick={() => setRefreshes((n) => n + 1)} />
       </div>
       <div className="native-actions">
         <span className="muted small">
@@ -239,7 +238,7 @@ export function AuditView() {
                 action={<button type="button" className="btn" onClick={() => setFilters(NO_FILTERS)}>Clear filters</button>}
               />
             ) : (
-              <EmptyState title="No audit events yet" detail="Sign-ins and changes to the platform appear here." action={<button type="button" className="btn sm" onClick={() => setRefreshes((n) => n + 1)}>Refresh events</button>} />
+              <EmptyState title="No audit events yet" detail="Sign-ins and changes to the platform appear here." action={<RefreshButton label="Refresh events" onClick={() => setRefreshes((n) => n + 1)} />} />
             )
           ) : (
             <>

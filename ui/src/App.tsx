@@ -1,7 +1,7 @@
 import { readLocal } from "./lib/storage";
 import { useEffect, useState } from "react";
 import { api, onSessionLost, signOut, type AuthProviders, type Me, type Meta, type User } from "./api";
-import { Notice, useAsync, usePath } from "./components";
+import { useAction, Notice, useAsync, usePath } from "./components";
 import { Portal } from "./portal/Portal";
 import { ForcedPasswordChange, LoginView } from "./views/LoginView";
 
@@ -80,10 +80,11 @@ export function App() {
   const mustChangePassword = Boolean(me.data?.mustChangePassword);
   const ready = signedIn && !mustChangePassword;
 
-  const meta = useAsync(() => (ready ? api.get<Meta>("/api/meta") : Promise.resolve(null)), [ready]);
+  const meta = useAsync(() => (ready ? api.get<Meta>("/api/meta") : Promise.resolve(null)), [ready], ready);
   const applications = useAsync(
     () => (ready ? api.get<{ items: Application[] }>("/api/applications") : Promise.resolve(null)),
     [ready, me.data?.user?.id],
+    `${ready}:${me.data?.user?.id}`,
   );
   const [environment, setEnvironment] = useState<string | null>(null);
   const [application, setApplication] = useState<string | null>(() => readLocal("portal-application"));
@@ -112,23 +113,17 @@ export function App() {
       />
     );
   }
-  if (me.error) return <Unreachable error={me.error} />;
+  if (me.error) return <Unreachable error={me.error} retry={me.reload} />;
   if (!signedIn) return <LoginView onSignedIn={me.reload} />;
   if (mustChangePassword) return <PasswordGate onChanged={me.reload} />;
 
   if (meta.loading) return <div className="main">Loading…</div>;
   // Without `/api/meta` there is no environment chain and no kind list, so every screen below would
   // render half-built. Better to say which call failed than to look merely empty.
-  if (meta.error || !meta.data) return <Unreachable error={meta.error} />;
+  if (meta.error || !meta.data) return <Unreachable error={meta.error} retry={meta.reload} onSignedOut={me.reload} />;
 
   if (applications.loading) return <div className="main">Loading applications…</div>;
-  if (applications.error) {
-    return (
-      <div className="main">
-        <Notice kind="error">{applications.error}</Notice>
-      </div>
-    );
-  }
+  if (applications.error) return <Unreachable error={applications.error} retry={applications.reload} onSignedOut={me.reload} />;
 
   const user = me.data!.user!;
   const chain = meta.data.chain;
@@ -155,14 +150,28 @@ export function App() {
   return <Portal session={session} path={path} />;
 }
 
-/** The portal could not reach its own API. Says which call failed, rather than looking empty. */
-function Unreachable({ error }: { error: string | null }) {
+/**
+ * The portal could not start. Says which call failed, rather than looking empty, and offers the two
+ * things a reader can do about it: ask again, and, once signed in, sign out, since the account
+ * itself may be why the call is refused.
+ */
+function Unreachable({ error, retry, onSignedOut }: { error: string | null; retry: () => void; onSignedOut?: () => void }) {
+  const out = useAction();
   return (
     <div className="main">
       <Notice kind="error">{error}</Notice>
-      <p className="muted">
-        The portal could not reach its own API. Reload once the control plane is answering.
-      </p>
+      <Notice kind="error">{out.error}</Notice>
+      <p className="muted">The portal could not load what it needs from its own API.</p>
+      <div className="native-actions">
+        <button className="btn primary" onClick={retry}>Try again</button>
+        {onSignedOut && (
+          <button className="btn" disabled={out.busy} onClick={() => void out.run(async () => {
+            const result = await signOut();
+            if (result.endSessionUrl) location.href = result.endSessionUrl;
+            else onSignedOut();
+          })}>Sign out</button>
+        )}
+      </div>
     </div>
   );
 }

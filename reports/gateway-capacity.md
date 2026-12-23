@@ -6,7 +6,47 @@ settings that produced these numbers, and the ones to deploy, are in
 harness and the raw runs that produced this were removed when testing moved to the API lifecycle
 (see commit history for `tools/production-validation/`).
 
-## How it was measured
+## 2026-12-23: NGINX and the gateway together on four vCPUs
+
+**1,100/s, 660,000 of 660,000 exchanges verified in ten minutes, no loss.** NGINX `http` and the gateway
+shared CPUs 0-3 (two cores with their hyperthreads); the driver, the origin and the control plane ran on
+others. Both directions were validated in blocking mode on every JSON and SOAP route. The mix is the one
+below, plus 5 % exchanges that have to fail or recover in the right way.
+
+| Share at 1,100/s | Exchange | p99 |
+|---|---|---|
+| 775/s | JSON, 500 KB each way | 527 ms |
+| 239/s | SOAP, 500 KB each way | 526 ms |
+| 2/s | SOAP upload, 40 MiB | 774 ms |
+| 5/s | gzip SOAP response, 20 MiB decoded | 709 ms |
+| 24/s | streamed upload, streamed download, SSE | 745 ms |
+| 55/s | a backend that is down, refuses, times out or answers 503; failover; an invalid request (400) and an invalid response (502) | 1,019 ms |
+
+One JSON or SOAP exchange in five waits 500 ms for its backend, which is what the 527 ms are. The failing
+exchanges count as verified only with the exact status and text expected of them. CPU: gateway 1.77, NGINX
+1.24, all four CPUs 2.95. Gateway RSS peaked at 846 MiB.
+
+| Change | Effect |
+|---|---|
+| `listen … reuseport` | Without it a ten-minute run at 1,100/s lost 4,837 of 660,000: one NGINX worker held most connections after they were recycled. About 120 of those were `REFUSED_STREAM`, which that driver did not send again |
+| `--cpu-shares 4096` for NGINX | 48,000 of 48,000 at 1,200/s, against 21 lost without it (40 s each) |
+| LTO and one codegen unit in the image | 5 % less gateway CPU (1.57 to 1.49 vCPU at 1,000/s, three pairs) |
+| Unix socket, larger HTTP/2 chunks, AES-128, two workers, glibc malloc tunables | None that could be told from noise |
+
+1,200/s is the edge: 3.8 of 4 vCPU, verified for 40 seconds only. With four physical cores and neither
+`reuseport` nor the weight, 1,400/s overloaded.
+
+**On an Azure vCPU a request costs 1.3 to 1.7 times as much.** The test VM has two vCPUs (one core of an EPYC
+7763), which also had to run the driver and the origin, so it cannot show 1,000/s. At 120-130/s it verified
+everything at 3.6-4.7 ms of CPU for each request, NGINX and gateway together, against 2.7 ms here at
+1,100/s. Taken straight up, that is 3.6 to 4.7 vCPU at 1,000/s: a four-vCPU VM of that kind would be at its
+limit or past it. That is an estimate and not a measurement.
+
+Two things for whoever repeats this. The operator's limits (`validationCeilings.maxBodyBytes` and
+`xml.maxBytes` in `INTEGRATIONS_FILE`) have to be raised for the 40 MiB messages. The driver has to
+reconnect after a GOAWAY and send a `REFUSED_STREAM` again, as RFC 9113 asks of clients.
+
+## How the 2026-12-06 limits were measured
 
 Measured 2026-12-06 in a WSL lab (Docker, 20 CPUs, 15 GB). The gateway was pinned to four cores
 with four Tokio workers and their hyperthread siblings idle. The front proxy had two physical cores
@@ -28,7 +68,7 @@ exchange in five went to a backend that waited 500 ms before reading the body. T
 every exchange end to end: status, body digest, and that the origin committed it exactly once.
 A **zero-loss limit** is the highest rate whose 10-minute soak verified every exchange.
 
-## Zero-loss limits
+## Zero-loss limits, 2026-12-06
 
 | Topology | Budget | Limit | Exchanges | Failures | Gateway CPU | Proxy CPU | RSS |
 |---|---|---|---|---|---|---|---|
@@ -48,8 +88,8 @@ The two-minute windows around each limit:
 
 - **NGINX `http` is bound by NGINX.** Above 950/s the gateway still had 2 vCPU spare. The losses
   were streamed downloads and SSE that NGINX delivered in bunches, gzip responses past the
-  deadline, and 40 MiB uploads that arrived slowly. Give NGINX cores of its own; on the gateway's
-  cores it stalls whole HTTP/2 connections whenever it is descheduled.
+  deadline, and 40 MiB uploads that arrived slowly. The run of 2026-12-23 explains them: uneven
+  NGINX workers, and NGINX waiting for a CPU.
 - **Gateway TLS is CPU-bound.** At 1,200/s the gateway used 3.6–3.75 of 4 vCPU and over ten
   minutes refused a few 40 MiB uploads that waited longer than 2 s for the large-body share. A
   larger budget did not help at that rate.

@@ -1,12 +1,13 @@
 use crate::{BoxError, key_exchange::Policy, proxy_protocol};
 use rustls::{
     RootCertStore, ServerConfig, ServerConnection,
+    crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivateKeyDer},
     server::WebPkiClientVerifier,
 };
-use sha2::{Digest, Sha256};
 use std::{env, ffi::OsStr, fs::File, io::BufReader, net::IpAddr, sync::Arc};
-use tokio_rustls::TlsAcceptor;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_rustls::{LazyConfigAcceptor, server::TlsStream};
 use x509_parser::{
     certificate::X509Certificate,
     extensions::GeneralName,
@@ -32,7 +33,16 @@ pub enum ClientCertMode {
 /// `tlsKeyExchange` changes which one the next handshake uses and nothing else: there is no
 /// configuration to build at activation, so the setting can never be why a document is refused.
 #[derive(Clone)]
-pub struct Acceptors([TlsAcceptor; 3]);
+pub struct Acceptors([Listener; 3]);
+
+/// One policy's configurations. Which one a handshake gets depends on what the client offers
+/// (`Policy::listener_provider`).
+#[derive(Clone)]
+struct Listener {
+    preferred: Arc<ServerConfig>,
+    /// With secp384r1, for a client that offers none of the groups before it.
+    every_group: Arc<ServerConfig>,
+}
 
 impl Acceptors {
     pub fn new(
@@ -40,21 +50,37 @@ impl Acceptors {
         key: PrivateKeyDer<'static>,
         client: Option<(RootCertStore, ClientCertMode)>,
     ) -> Result<Self, BoxError> {
-        let build = |policy: Policy| -> Result<TlsAcceptor, BoxError> {
-            Ok(TlsAcceptor::from(Arc::new(server_config(
-                policy,
-                chain.clone(),
-                key.clone_key(),
-                client.clone(),
-            )?)))
+        let build = |policy: Policy| -> Result<Listener, BoxError> {
+            let config =
+                |provider| server_config(provider, chain.clone(), key.clone_key(), client.clone());
+            Ok(Listener {
+                preferred: Arc::new(config(policy.listener_provider())?),
+                every_group: Arc::new(config(policy.provider())?),
+            })
         };
         let [first, second, third] = Policy::ALL;
         Ok(Self([build(first)?, build(second)?, build(third)?]))
     }
 
-    /// The acceptor for a handshake starting now under `policy`.
-    pub fn get(&self, policy: Policy) -> &TlsAcceptor {
-        &self.0[policy.index()]
+    /// The whole handshake of a connection starting now under `policy`. The caller bounds its time.
+    pub async fn accept<IO>(&self, policy: Policy, io: IO) -> std::io::Result<TlsStream<IO>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
+        let start = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io).await?;
+        let listener = &self.0[policy.index()];
+        let own = &listener.preferred.crypto_provider().kx_groups;
+        let preferred = start.client_hello().named_groups().is_some_and(|offered| {
+            offered
+                .iter()
+                .any(|group| own.iter().any(|accepted| accepted.name() == *group))
+        });
+        let config = if preferred {
+            &listener.preferred
+        } else {
+            &listener.every_group
+        };
+        start.into_stream(config.clone()).await
     }
 }
 
@@ -103,15 +129,14 @@ fn client_cert_mode(value: Option<&OsStr>, client_ca: bool) -> Result<ClientCert
     Ok(mode)
 }
 
-/// The ingress configuration: TLS 1.3 only, the policy's key-exchange groups, and an optional
+/// The ingress configuration: TLS 1.3 only, the provider's key-exchange groups, and an optional
 /// client-certificate verifier that uses the same provider.
-pub fn server_config(
-    policy: Policy,
+fn server_config(
+    provider: Arc<CryptoProvider>,
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
     client: Option<(RootCertStore, ClientCertMode)>,
 ) -> Result<ServerConfig, BoxError> {
-    let provider = policy.provider();
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?;
     let builder = if let Some((roots, mode)) = client {
@@ -168,7 +193,7 @@ fn certificate_fields(der: &[u8]) -> Option<[Option<String>; 4]> {
         return None;
     }
     let issuer = distinguished_name(certificate.issuer());
-    let fingerprint = format!("{:X}", Sha256::digest(der));
+    let fingerprint = format!("{:X}", crate::digest::sha256(der));
     Some([
         Some(subject),
         (!issuer.is_empty()).then_some(issuer),
@@ -306,7 +331,7 @@ mod tests {
         net::{TcpListener, TcpStream},
         sync::watch,
     };
-    use tokio_rustls::TlsConnector;
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
 
     /// A self-signed certificate for `localhost`, and a root store that trusts it.
     fn identity() -> (
@@ -314,9 +339,9 @@ mod tests {
         PrivateKeyDer<'static>,
         RootCertStore,
     ) {
-        let rcgen::CertifiedKey { cert, key_pair } =
+        let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+        let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
         let mut roots = RootCertStore::empty();
         roots.add(cert.der().clone()).unwrap();
         (vec![cert.der().clone()], key, roots)
@@ -403,7 +428,10 @@ mod tests {
             params.distinguished_name.push(kind.clone(), *value);
         }
         let cert = params
-            .signed_by(&key, &authority.cert, &authority.key)
+            .signed_by(
+                &key,
+                &rcgen::Issuer::from_ca_cert_der(authority.cert.der(), &authority.key).unwrap(),
+            )
             .unwrap();
         (
             vec![cert.der().clone()],
@@ -412,7 +440,7 @@ mod tests {
     }
 
     fn sha256_upper(der: &[u8]) -> String {
-        format!("{:X}", Sha256::digest(der))
+        format!("{:X}", crate::digest::sha256(der))
     }
 
     /// A listener that asks for client certificates from `authority`, and the roots a client
@@ -423,7 +451,7 @@ mod tests {
     ) -> (ServerConfig, RootCertStore) {
         let (chain, key, roots) = identity();
         let server = server_config(
-            Policy::HybridPreferred,
+            Policy::HybridPreferred.listener_provider(),
             chain,
             key,
             Some((authority.roots.clone(), mode)),
@@ -474,7 +502,13 @@ mod tests {
     #[tokio::test]
     async fn default_policy_negotiates_the_hybrid_group() {
         let (chain, key, roots) = identity();
-        let server = server_config(Policy::HybridPreferred, chain, key, None).unwrap();
+        let server = server_config(
+            Policy::HybridPreferred.listener_provider(),
+            chain,
+            key,
+            None,
+        )
+        .unwrap();
         let client = client_config(Policy::HybridPreferred, roots);
         assert_eq!(
             handshake(server, client).await,
@@ -485,7 +519,8 @@ mod tests {
     #[tokio::test]
     async fn classical_server_negotiates_x25519_with_a_hybrid_capable_client() {
         let (chain, key, roots) = identity();
-        let server = server_config(Policy::Classical, chain, key, None).unwrap();
+        let server =
+            server_config(Policy::Classical.listener_provider(), chain, key, None).unwrap();
         let client = client_config(Policy::HybridPreferred, roots);
         assert_eq!(
             handshake(server, client).await,
@@ -496,7 +531,8 @@ mod tests {
     #[tokio::test]
     async fn hybrid_only_server_refuses_a_classical_client() {
         let (chain, key, roots) = identity();
-        let server = server_config(Policy::HybridOnly, chain, key, None).unwrap();
+        let server =
+            server_config(Policy::HybridOnly.listener_provider(), chain, key, None).unwrap();
         let client = client_config(Policy::Classical, roots);
         assert!(handshake(server, client).await.is_err());
     }
@@ -504,7 +540,8 @@ mod tests {
     #[tokio::test]
     async fn hybrid_only_server_accepts_a_hybrid_client() {
         let (chain, key, roots) = identity();
-        let server = server_config(Policy::HybridOnly, chain, key, None).unwrap();
+        let server =
+            server_config(Policy::HybridOnly.listener_provider(), chain, key, None).unwrap();
         let client = client_config(Policy::HybridOnly, roots);
         assert_eq!(
             handshake(server, client).await,
@@ -512,16 +549,18 @@ mod tests {
         );
     }
 
-    /// One handshake against a prebuilt acceptor, as the listener runs it; the client's group or error.
+    /// One handshake as the listener runs it; the client's group or error.
     async fn handshake_with(
-        acceptor: TlsAcceptor,
+        acceptors: &Acceptors,
+        policy: Policy,
         client: rustls::ClientConfig,
     ) -> Result<Option<NamedGroup>, String> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let acceptors = acceptors.clone();
         let server_task = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            let _ = acceptor.accept(socket).await;
+            let _ = acceptors.accept(policy, socket).await;
         });
         let socket = TcpStream::connect(address).await.unwrap();
         let result = TlsConnector::from(Arc::new(client))
@@ -549,26 +588,69 @@ mod tests {
         let classical = || client_config(Policy::Classical, roots.clone());
         let hybrid = || client_config(Policy::HybridPreferred, roots.clone());
         assert_eq!(
-            handshake_with(acceptors.get(Policy::HybridPreferred).clone(), hybrid()).await,
+            handshake_with(&acceptors, Policy::HybridPreferred, hybrid()).await,
             Ok(Some(NamedGroup::X25519MLKEM768))
         );
         assert_eq!(
-            handshake_with(acceptors.get(Policy::HybridPreferred).clone(), classical()).await,
+            handshake_with(&acceptors, Policy::HybridPreferred, classical()).await,
             Ok(Some(NamedGroup::X25519))
         );
         assert!(
-            handshake_with(acceptors.get(Policy::HybridOnly).clone(), classical())
+            handshake_with(&acceptors, Policy::HybridOnly, classical())
                 .await
                 .is_err()
         );
         assert_eq!(
-            handshake_with(acceptors.get(Policy::HybridOnly).clone(), hybrid()).await,
+            handshake_with(&acceptors, Policy::HybridOnly, hybrid()).await,
             Ok(Some(NamedGroup::X25519MLKEM768))
         );
         assert_eq!(
-            handshake_with(acceptors.get(Policy::Classical).clone(), hybrid()).await,
+            handshake_with(&acceptors, Policy::Classical, hybrid()).await,
             Ok(Some(NamedGroup::X25519))
         );
+    }
+
+    #[tokio::test]
+    async fn secp384r1_is_taken_only_when_the_client_offers_nothing_before_it() {
+        let (chain, key, roots) = identity();
+        let acceptors = Acceptors::new(chain, key, None).unwrap();
+        let offering = |groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>| {
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            provider.kx_groups = groups;
+            rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth()
+        };
+        use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
+        for (policy, groups, expected) in [
+            // What OpenSSL 3.0 and Java offer. rustls alone would answer secp384r1 after a retry.
+            (
+                Policy::HybridPreferred,
+                vec![X25519, SECP256R1, SECP384R1],
+                NamedGroup::X25519,
+            ),
+            (
+                Policy::Classical,
+                vec![SECP256R1, SECP384R1],
+                NamedGroup::secp256r1,
+            ),
+            (Policy::Classical, vec![SECP384R1], NamedGroup::secp384r1),
+            (
+                Policy::Classical,
+                vec![X25519MLKEM768, SECP384R1],
+                NamedGroup::secp384r1,
+            ),
+        ] {
+            assert_eq!(
+                handshake_with(&acceptors, policy, offering(groups)).await,
+                Ok(Some(expected)),
+                "{policy:?}"
+            );
+        }
+        let refused = handshake_with(&acceptors, Policy::HybridOnly, offering(vec![SECP384R1]));
+        assert!(refused.await.is_err());
     }
 
     #[tokio::test]
@@ -576,7 +658,7 @@ mod tests {
         // One certificate for both origins, so the client's trust store is the same in each case.
         let (chain, key, roots) = identity();
         let origin = server_config(
-            Policy::HybridPreferred,
+            Policy::HybridPreferred.listener_provider(),
             chain.clone(),
             key.clone_key(),
             None,
@@ -590,7 +672,8 @@ mod tests {
             .await,
             Ok(Some(NamedGroup::X25519MLKEM768))
         );
-        let classical_origin = server_config(Policy::Classical, chain, key, None).unwrap();
+        let classical_origin =
+            server_config(Policy::Classical.listener_provider(), chain, key, None).unwrap();
         assert!(
             handshake(classical_origin, client_config(Policy::HybridOnly, roots))
                 .await

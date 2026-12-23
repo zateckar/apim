@@ -29,7 +29,7 @@ export const GLOSSARY: Record<string, GlossaryEntry> = {
   version: {
     term: "version",
     definition:
-      "A separate API that shares a name with its siblings — v1 and v2 have their own routes, policies and subscribers, and a consumer moves between them deliberately.",
+      "A separate API that shares a name with its siblings — v1 and v2 have their own routes and policies, and a consumer moves between them deliberately. Versions in one product share its subscriptions.",
     see: ["api", "lifecycle"],
     group: "publishing",
   },
@@ -161,14 +161,14 @@ export const GLOSSARY: Record<string, GlossaryEntry> = {
   "effective policy": {
     term: "effective policy",
     definition:
-      "What the gateway actually runs for this API here: the environment's global units, with the API's own units on top where both set the same one.",
+      "What the gateway actually runs for this API here: the environment's global rules, and the API's own policies wherever those rules leave room.",
     see: ["policy unit", "global policy"],
     group: "policy",
   },
   "global policy": {
     term: "global policy",
     definition:
-      "A policy unit attached to a whole environment, so it applies to every API in it unless that API sets the same unit itself.",
+      "A rule an administrator sets for a whole environment. It applies to every API there and comes before the API's own policies; the rule says whether an owner may make it stricter or replace it.",
     see: ["effective policy"],
     group: "policy",
   },
@@ -203,7 +203,7 @@ export const GLOSSARY: Record<string, GlossaryEntry> = {
   simulated: {
     term: "simulated",
     definition:
-      "Kafka, SkoNET, email, the directory, FixMe and LeanIX are simulated in this deployment: what they return is recorded, and nothing outside the portal is changed.",
+      "An external system the portal stands in for: what it returns is made up and recorded, and nothing outside the portal is changed. External systems lists which ones are simulated here and which are connected.",
     group: "operating",
   },  "config document": {
     term: "config document",

@@ -1,4 +1,4 @@
-use crate::{Body, Bytes, full, response, rpc::Errors};
+use crate::{Body, Bytes, full, pattern::Pattern, response, rpc::Errors};
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
@@ -10,7 +10,6 @@ use hyper::{
 use ipnet::IpNet;
 use serde::Deserialize;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     net::IpAddr,
@@ -148,7 +147,7 @@ impl Basic {
 }
 
 fn hash_matches(presented: &[u8], expected: &str) -> bool {
-    let hash = format!("{:x}", Sha256::digest(presented));
+    let hash = format!("{:x}", crate::digest::sha256(presented));
     bool::from(hash.as_bytes().ct_eq(expected.as_bytes()))
 }
 
@@ -363,7 +362,7 @@ enum ValueCheck {
     Present,
     Equals(String),
     Secret(Option<String>),
-    Pattern(regress::Regex),
+    Pattern(Pattern),
 }
 
 impl ValueCheck {
@@ -382,9 +381,7 @@ impl ValueCheck {
                 if pattern.encode_utf16().count() > 200 {
                     return Err("precondition pattern exceeds the configured length limit");
                 }
-                Self::Pattern(
-                    regress::Regex::new(&pattern).map_err(|_| "invalid precondition pattern")?,
-                )
+                Self::Pattern(Pattern::compile_check(&pattern)?)
             }
             _ => return Err("invalid precondition check"),
         };
@@ -398,7 +395,7 @@ impl ValueCheck {
             Self::Secret(expected) => expected
                 .as_ref()
                 .is_some_and(|expected| hash_matches(raw.as_bytes(), expected)),
-            Self::Pattern(pattern) => raw.len() <= 1024 && pattern.find(raw).is_some(),
+            Self::Pattern(pattern) => raw.len() <= 1024 && pattern.matches(raw),
         }
     }
 }
@@ -491,10 +488,13 @@ impl Precondition {
         let matched = match &self.check {
             Check::Header(name, check) => crate::parameters::header_value(request.headers(), name)
                 .is_some_and(|raw| check.matches(&raw)),
+            // Every occurrence: all of them are forwarded, and which one an origin reads is its own
+            // choice, so a check of the first alone is passed by adding a second.
             Check::Query(name, check) => request.uri().query().is_some_and(|query| {
-                url::form_urlencoded::parse(query.as_bytes())
-                    .find(|(key, _)| key == name.as_str())
-                    .is_some_and(|(_, value)| check.matches(&value))
+                let mut values = url::form_urlencoded::parse(query.as_bytes())
+                    .filter(|(key, _)| key == name.as_str())
+                    .peekable();
+                values.peek().is_some() && values.all(|(_, value)| check.matches(&value))
             }),
             Check::Certificate(check) => certificate.is_some_and(|certificate| {
                 certificate.matches_verified(

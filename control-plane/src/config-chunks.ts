@@ -18,6 +18,10 @@ function split(config: GatewayConfig) {
     const batch = Buffer.from(text);
     generation.update(batch);
     bytes += batch.length;
+    if (bytes > MAX_DOCUMENT_BYTES) {
+      parts.length = buffered.length = size = 0;
+      return;
+    }
     for (let offset = 0; offset < batch.length;) {
       const length = Math.min(PART_BYTES - size, batch.length - offset);
       buffered.push(batch.subarray(offset, offset + length));
@@ -33,6 +37,20 @@ function split(config: GatewayConfig) {
   if (size) parts.push(Buffer.concat(buffered, size));
   return { parts, manifest: { generation: generation.digest("hex"), bytes, hashes: parts.map(hash) } };
 }
+const sizes = new WeakMap<GatewayConfig, number>();
+export function documentBytes(config: GatewayConfig) {
+  let size = sizes.get(config);
+  if (size === undefined) {
+    let count = 0;
+    writeCanonicalDocument(config, (text) => {
+      count += Buffer.byteLength(text);
+    });
+    sizes.set(config, count);
+    size = count;
+  }
+  return size;
+}
+
 const documents = new WeakMap<GatewayConfig, ReturnType<typeof split>>();
 export function chunks(config: GatewayConfig) {
   let result = documents.get(config);

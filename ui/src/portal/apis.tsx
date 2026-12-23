@@ -1,5 +1,6 @@
 import { nameError, versionError, httpUrlError, NAME_PATTERN, NAME_HINT, VERSION_HINT } from "../lib/form-validation";
 import { EMPTY_CATALOGUE, PolicyForm, type CredentialCatalogue } from "./PolicyForm";
+import { AppliedRules, overruledByUnit, RuleChangeDialog, unitTitleOf, type RuleAnswer, type RuleChange } from "./global-rules";
 import { PlaygroundPanel } from "../views/PlaygroundPanel";
 import { LogsPanel } from "../views/LogsPanel";
 import { RevisionsPanel } from "../views/RevisionsPanel";
@@ -8,9 +9,11 @@ import { EditorView } from "@codemirror/view";
 import type { Session } from "../App";
 import { api, type Locality } from "../api";
 import {
+  ReadNotice,
   WorkspaceTabs,
+  WorkspaceEnvironmentSlot,
   Action,
-  CopyButton,
+  RefreshButton,
   EmptyState,
   ChoiceField,
   TextField,
@@ -37,16 +40,15 @@ import { ALLOWED, type Permission } from "../lib/capabilities";
 import { aResourceNoun, canOpenApplication, publishAddress, resourceAddress, resourceNoun, workspaceAddress } from "../lib/routes";
 import { lifecycleChip } from "../lib/status";
 import { KindBadge } from "./components/KindBadge";
-import { VersionEnvPicker } from "./components/VersionEnvPicker";
-import * as I from "./icons";
 import { parse } from "yaml";
-import CodeMirror from "@uiw/react-codemirror";
 import { yaml } from "@codemirror/lang-yaml";
-import { command, listAll } from "./client";
+import { command } from "./client";
+import { useInventoryPage } from "./InventoryPages";
 import { Subscriptions } from "./processes";
 import { parseWsdl } from "./lib/wsdl";
 import { OperationsCard, SkillsCard, SoapOperationsCard, ToolsCard } from "./components/OperationsCard";
 import { DefinitionDiagnostics } from "./components/DefinitionDiagnostics";
+import { CodeEditor } from "./components/CodeEditor";
 import { MarkdownEditor } from "./components/MarkdownEditor";
 import { MAX_POOL_SIZE, MAX_WEIGHT } from "../../../shared/backend";
 import { DOMAINS, findDomain, publishedPath } from "../../../shared/domains";
@@ -232,7 +234,6 @@ export function Publish({ session: s }: { session: Session }) {
   const requestedKind = new URLSearchParams(location.search).get("kind");
   const fixedKind = requestedKind === "mcp" || requestedKind === "a2a" ? requestedKind : null;
   const noun = fixedKind === "mcp" ? "MCP server" : fixedKind === "a2a" ? "A2A agent" : "API";
-  const resources = useAsync(() => listAll<{ id: string; name: string; applicationId: string }>("/api/resources"), [s.application]);
   const [step, setStep] = useState(0);
   const w = useAction();
   const [kind, setKind] = useState(
@@ -278,6 +279,13 @@ export function Publish({ session: s }: { session: Session }) {
   // The route's title is "Publish an API"; the wizard also publishes the other two kinds.
   usePageTitle(fixedKind ? `Publish ${aResourceNoun(fixedKind)}` : null);
 
+  const candidate = new URLSearchParams({ application: s.application, candidate: name.trim(), limit: "1" }).toString();
+  const resources = useAsync(
+    () => nameError(name) ? Promise.resolve({ items: [] }) :
+      api.get<{ items: { id: string; name: string; kind: string; kafkaTopic?: string; applicationId: string }[] }>("/api/resources?" + candidate),
+    [name, candidate],
+    candidate,
+  );
   const duplicate = resources.data?.items.find(resource => resource.applicationId === s.application && resource.name.toLowerCase() === name.trim().toLowerCase());
   const nameProblem = nameError(name) ?? (duplicate ? `This application already has ${name}. Open its workspace to edit it or create a new version.` : null);
   const versionProblem = versionError(apiVersion);
@@ -285,8 +293,9 @@ export function Publish({ session: s }: { session: Session }) {
   /** What is still missing from a step, in one sentence, or `null` when it is answered. */
   function missing(at: number): string | null {
     if (at === 0) {
-      if (nameProblem) return nameProblem;
-      if (versionProblem) return versionProblem;
+      // The hint alone did not say which field it was about: "Still needed: 2–61 lowercase letters…".
+      if (nameProblem) return nameError(name) ? `Name: ${nameProblem}` : nameProblem;
+      if (versionProblem) return `Version: ${versionProblem}`;
       if (resources.loading) return "Checking existing names…";
       if (resources.error) return "Reload the existing names before continuing.";
       if (!domain) return "A domain. It is the first segment of the address and how the catalog is browsed.";
@@ -391,7 +400,7 @@ export function Publish({ session: s }: { session: Session }) {
               </div>
             </div>
             {duplicate && <p><Link to={resourceAddress(duplicate, s.application)}>Open {duplicate.name} workspace →</Link></p>}
-            {resources.error && <><Notice kind="error">{resources.error}</Notice><button type="button" className="btn" onClick={resources.reload}>Retry name check</button></>}
+            {resources.error && <><ReadNotice read={resources} /><button type="button" className="btn" onClick={resources.reload}>Retry name check</button></>}
             <DomainPicker domain={domain} subdomain={subdomain} onChange={(next) => { setDomain(next.domain); setSubdomain(next.subdomain); }} />
             {!nameProblem && !versionProblem && domain && (
               <Field label="Public path">
@@ -434,7 +443,7 @@ export function Publish({ session: s }: { session: Session }) {
                     }}
                   />
                 </Field>
-                <CodeMirror
+                <CodeEditor
                   aria-label={`${kindNoun} definition`}
                   value={spec}
                   extensions={[yaml()]}
@@ -540,6 +549,7 @@ export function Editor({
   session: s,
   operations,
   operationsLoading,
+  reloadOperations,
   tick,
   unprefixed,
 }: {
@@ -549,6 +559,7 @@ export function Editor({
   session: Session;
   operations: any[] | null;
   operationsLoading: boolean;
+  reloadOperations: () => void;
   tick: number;
   /** The address named no application — `/apis/:id`, as Trust, Telemetry and Global policy write. */
   unprefixed?: boolean;
@@ -557,6 +568,7 @@ export function Editor({
     () =>
       api.get<any>(`/api/resources/${id}/editor?environment=${s.environment}`),
     [id, s.environment],
+    `${id}:${s.environment}`,
   );
   // An unprefixed link resolves under whichever application happened to be selected, so an
   // administrator following one from Trust or Telemetry got the API under the wrong application —
@@ -588,7 +600,7 @@ export function Editor({
   }, [kind, owner]);
   return (
     <>
-      <Notice kind="error">{data.error}</Notice>
+      <ReadNotice read={data} />
       {data.data ? (
         <EditorForm
           key={`${id}:${s.environment}:${data.data.resource.etag}`}
@@ -598,13 +610,10 @@ export function Editor({
           refresh={data.reload}
           operations={operations?.filter((o) => o.resourceId === id) ?? null}
           operationsLoading={operationsLoading}
+          reloadOperations={reloadOperations}
           tick={tick}
         />
-      ) : data.error ? (
-        // A failed read used to leave the skeleton shimmering under the banner forever, with no
-        // way out but reloading the page.
-        <button className="btn sm" onClick={data.reload}>Try again</button>
-      ) : (
+      ) : data.error ? null : (
         // Not an empty state — nothing is empty, the request has not answered yet. A skeleton the
         // size of what is coming keeps the page from jumping when it does.
         <Skeleton rows={6} />
@@ -667,17 +676,17 @@ const PROXY_TABS = ["definition", "properties", "logs", "policies", "subscriptio
  * The policy units a proxy's Add picker offers: the predecessor's curated proxy set, in our
  * vocabulary — certificate validation, JWT validation, rate limit, IP filter, request headers and
  * CORS. Its seventh, the backend client certificate, is the topic's here and is changed on the
- * topic. Units already in the document, or set for the whole environment, are kept on the page as
- * cards whatever they are, so nothing a proxy carries is ever shown as unrecognised.
+ * topic. Units already in the document are kept on the page as cards whatever they are, so nothing a
+ * proxy carries is ever shown as unrecognised.
  */
 export const KAFKA_PROXY_UNITS = ["auth.mtls", "auth.jwt", "rateLimit", "ipAllow", "headers.request", "cors"];
 
-export function proxyUnitOffer<T extends { key: string }>(units: readonly T[], policy: string, globalUnits: readonly string[]): T[] {
+export function proxyUnitOffer<T extends { key: string }>(units: readonly T[], policy: string): T[] {
   let present: string[] = [];
   try {
     present = Object.keys(JSON.parse(policy) as Record<string, unknown>);
   } catch {}
-  const keep = new Set([...KAFKA_PROXY_UNITS, ...present, ...globalUnits]);
+  const keep = new Set([...KAFKA_PROXY_UNITS, ...present]);
   return units.filter((unit) => keep.has(unit.key));
 }
 
@@ -933,6 +942,7 @@ function EditorForm({
   refresh,
   operations,
   operationsLoading,
+  reloadOperations,
   tick,
 }: {
   data: any;
@@ -941,6 +951,7 @@ function EditorForm({
   refresh: () => void;
   operations: any[] | null;
   operationsLoading: boolean;
+  reloadOperations: () => void;
   tick: number;
 }) {
   const tabId = useId();
@@ -966,6 +977,8 @@ function EditorForm({
   // What this resource is called in a sentence: the workspace said "this API" to MCP servers, A2A
   // agents and proxies alike (ui-review, "wrong noun"; hygiene.test.ts holds it).
   const thing = resourceNoun(d.resource.kind, proxy);
+  /** The server withheld the backends and the policy (api-edit-properties, "hidden from a non-owner"). */
+  const hidden = Boolean(d.published && d.settings?.redacted);
   const certificateLock = proxy && d.published && d.kafka && !d.kafka.certificateValid;
   const tabs = certificateLock ? ["properties"] : proxy ? PROXY_TABS : EDITOR_TABS;
   const tabLabel = (t: string) => workspaceTabLabel(t, proxy);
@@ -988,6 +1001,7 @@ function EditorForm({
     [policy, setPolicy] = useState(stored.policy),
     [promote, setPromote] = useState(false),
     [version, setVersion] = useState(false),
+    [ruleChange, setRuleChange] = useState<RuleChange | null>(null),
     [certificate, setCertificate] = useState(stored.certificate),
     [gateways, setGateways] = useState<string[]>(() => [...stored.gateways]);
   // While the certificate lock holds, Overview is the only panel, whatever was asked for.
@@ -1003,6 +1017,7 @@ function EditorForm({
           )
         : Promise.resolve({ items: [] }),
     [s.environment, d.resource.canEdit],
+    `${s.environment}:${d.resource.canEdit}`,
   );
   /**
    * What the policy form's reference pickers are drawn from. Fetched here rather than inside the
@@ -1017,6 +1032,7 @@ function EditorForm({
           )
         : Promise.resolve({ items: [], registered: EMPTY_CATALOGUE.registered }),
     [s.environment, d.resource.canEdit],
+    `${s.environment}:${d.resource.canEdit}`,
   );
   const catalogue: CredentialCatalogue = {
     applicationId: d.resource.applicationId,
@@ -1064,19 +1080,6 @@ function EditorForm({
     dirty.length > 0,
     `the ${dirtyNames} of ${d.resource.name} ${d.resource.apiVersion} in ${ENV}`,
   );
-  /**
-   * The first address a consumer would call — for a proxy's head, whose `POST …/topics/<topic>` line
-   * is the predecessor's. An API's head had the same box ("Answers at"), a third copy of an address
-   * Properties lists per gateway and the Playground calls; it was removed (ui-review D3).
-   */
-  const storedPath = d.settings?.basePath ?? "";
-  const publicUrl = d.published && storedPath
-    ? (() => {
-        const on = localities.filter((l) => (stored.gateways).includes(l.name));
-        const address = on.flatMap((l) => l.addresses)[0];
-        return address ? `${address.url}${storedPath}` : null;
-      })()
-    : null;
   // Membership in both applications does not make the picker name both of them.
   const ownerShown = s.application !== d.resource.applicationId && !d.resource.editReason;
   const promotePermission: Permission = !d.published
@@ -1141,7 +1144,7 @@ function EditorForm({
           Change the schema on <Link to={kafkaTopics}>Kafka Topics</Link> and this definition follows.
         </Notice>
       )}
-      <CodeMirror
+      <CodeEditor
         value={spec}
         extensions={[yaml(), EditorView.lineWrapping]}
         minHeight="340px"
@@ -1185,31 +1188,13 @@ function EditorForm({
               {ownerShown && <>{s.applicationName(d.resource.applicationId)} · </>}<KindBadge kind="kproxy" /> ·{" "}
               {d.published ? <StatusChip chip={{ label: "Published", tone: "live", title: `published in ${ENV}` }} /> : `Not in ${ENV}`}
             </p>
-            {storedPath && (
-              <div className="copy-row workspace-url">
-                <code>POST {publicUrl ?? storedPath}/topics/{d.resource.kafkaTopic}</code>
-                <CopyButton value={`${publicUrl ?? storedPath}/topics/${d.resource.kafkaTopic}`} what="the address" />
-              </div>
-            )}
           </div>
           {/* Where a normal API's version and Promote sit: the Kafka stages, each one the proxy is
               in, and Refresh. A proxy is unversioned and is made per stage from that stage's topic,
               so there is nothing to promote from here (kafka-rest-proxy, "The proxy's own page"). */}
           <div className="native-actions">
-            <VersionEnvPicker
-              selectedVersion={d.resource.apiVersion}
-              versions={[d.resource.apiVersion]}
-              chain={s.meta.kafkaChain}
-              availableEnvironments={new Set<string>(d.stages ?? [])}
-              hideVersion
-              onSelectVersion={() => {}}
-              onSelectEnvironment={(stage) => {
-                if (stage !== s.environment) whenLeaving(() => s.setEnvironment(stage));
-              }}
-            />
-            <button type="button" className="btn" onClick={refresh}>
-              <I.Refresh /> Refresh
-            </button>
+            {d.published && <WorkspaceEnvironmentSlot stages={d.stages} />}
+            <RefreshButton onClick={refresh} />
           </div>
         </div>
       ) : (
@@ -1217,7 +1202,7 @@ function EditorForm({
         <div className="workspace-identity">
           <p className="workspace-summary">
             {ownerShown && <>{s.applicationName(d.resource.applicationId)} ·{" "}</>}
-            <KindBadge kind={d.resource.kind} /> · {d.resource.apiVersion} ·{" "}
+            <KindBadge kind={d.resource.kind} /> ·{" "}
             {d.resource.domain
               ? `${d.resource.domain}${d.resource.subdomain ? ` / ${d.resource.subdomain}` : ""}`
               : "No domain yet"}{" "}
@@ -1286,6 +1271,8 @@ function EditorForm({
         </div>
       </div>
       )}
+      {d.resource.suspended && <Notice kind="warn">Suspended for inactivity. {d.resource.canEdit &&
+        <Link to={"/usage?id="+encodeURIComponent(d.resource.id)}>Review usage and reactivate</Link>}</Notice>}
       {d.resource.editReason && <Notice kind="warn">{d.resource.editReason}</Notice>}
       {certificateLock && (
         <Notice kind="error">
@@ -1316,7 +1303,7 @@ function EditorForm({
                   ? `A topic's HTTP proxy is created on the topic, one stage at a time.`
                   : previousEnvironment
                     ? `It reaches ${ENV} by being promoted from ${envLabel(previousEnvironment)}.`
-                    : `Nothing has been published to ${ENV} yet.`
+                    : undefined
               }
               // The action is the environment it would come *from*, because "promote it" with no
               // way to reach the screen that promotes is the dead end this rule exists to stop. A
@@ -1345,11 +1332,9 @@ function EditorForm({
         )}
         {/* Not an empty state: the API is published and answering, and what is hidden is hidden on
             purpose. Saying "nothing here" about somebody else's configuration would be a lie. */}
-        {d.published && d.settings?.redacted && (
+        {hidden && (
           <Notice kind="info">
-            It answers on <span className="mono">{d.settings.basePath}</span> in {ENV}. Its
-            backends and its policy belong to {d.resource.applicationName} and are not shown
-            outside it.
+            Only members of {d.resource.applicationName} can see the backends and policy in {ENV}.
           </Notice>
         )}
         {tab === "definition" &&
@@ -1406,6 +1391,7 @@ function EditorForm({
                     localities={localities}
                     selected={gateways}
                     path={basePath}
+                    kafkaTopic={generatedFrom}
                     environment={s.environment}
                     disabled={!d.resource.canEdit}
                     onChange={setGateways}
@@ -1443,7 +1429,7 @@ function EditorForm({
                 </Field>
               </div>
             </Panel>
-            <Panel title={`Backends · ${ENV}`}>
+            {!hidden && <Panel title={`Backends · ${ENV}`}>
               {generatedFrom && (
                 <Notice kind="info">
                   Calls go to the shared Kafka proxy in {ENV}, presenting the topic's client
@@ -1555,7 +1541,7 @@ function EditorForm({
                 ) : null}
               </div>
               </fieldset>
-            </Panel>
+            </Panel>}
             <Panel title={`Published address · ${ENV}`}>
               {/* Domain, sub-domain and path are one thought — the first two *are* the third — so
                   one group holds all three, and the derived path sits with the two boxes that
@@ -1601,8 +1587,25 @@ function EditorForm({
             </Panel>
           </div>
         )}
-        {tab === "policies" && (
-          <Panel title={`Policies · ${ENV}`}>
+        {/* Not drawn over a document the reader was not given: the editor called an API with six units
+            "No policy is attached · 0 attached" to everybody outside its application (review
+            2026-12-23 §M20). The notice above says who can see it. */}
+        {tab === "policies" && !hidden && d.policy && (
+          <AppliedRules
+            policy={d.policy}
+            units={s.meta.policyUnits as any}
+            environment={s.environment}
+            resourceId={d.resource.id}
+            resourceName={`${d.resource.name} ${d.resource.apiVersion}`}
+            isAdmin={s.user.isAdmin}
+            instances={environmentMeta?.liveInstances ?? 1}
+            catalogue={catalogue}
+            kind={d.resource.kind}
+            changed={refresh}
+          />
+        )}
+        {tab === "policies" && !hidden && (
+          <Panel title={`This ${thing}'s own policies · ${ENV}`}>
             {generatedFrom && (
               <Notice kind="info">
                 Backend authentication is the portal's: it presents the portal's key to the shared Kafka
@@ -1614,9 +1617,8 @@ function EditorForm({
               value={policy}
               onChange={setPolicy}
               disabled={!d.resource.canEdit || !d.published}
-              units={(proxy ? proxyUnitOffer(s.meta.policyUnits as any[], policy, d.globalUnits ?? []) : s.meta.policyUnits) as any}
+              units={(proxy ? proxyUnitOffer(s.meta.policyUnits as any[], policy) : s.meta.policyUnits) as any}
               kind={d.resource.kind}
-              isAdmin={s.user.isAdmin}
               instances={environmentMeta?.liveInstances ?? 1}
               poolSize={members}
               certificates={(certificates.data?.items ?? []).filter(
@@ -1625,29 +1627,38 @@ function EditorForm({
               certificate={certificate}
               onCertificate={setCertificate}
               catalogue={catalogue}
-              globalUnits={d.globalUnits ?? []}
+              overruled={overruledByUnit(d.policy?.overruled ?? [], s.meta.policyUnits)}
+              onMakeGlobal={
+                s.user.isAdmin
+                  ? (unit, value) =>
+                      setRuleChange({
+                        title: `Make ${unitTitleOf(s.meta.policyUnits, unit)} a global rule of ${ENV}?`,
+                        apply: "Add the rule",
+                        intro: <p>Every resource in {ENV} gets it, with the value on this page. This {thing} keeps its own copy.</p>,
+                        send: (flags) =>
+                          api.post<RuleAnswer>(`/api/policy/global/rules?environment=${s.environment}`, { unit, value, ...flags }),
+                        done: "",
+                      })
+                  : undefined
+              }
             />
-            <Notice kind="error">{certificates.error}</Notice>
-            <Notice kind="error">{credentials.error}</Notice>
+            {ruleChange && (
+              <RuleChangeDialog
+                change={ruleChange}
+                environment={s.environment}
+                units={s.meta.policyUnits}
+                close={() => setRuleChange(null)}
+                applied={() => {
+                  setRuleChange(null);
+                  refresh();
+                }}
+              />
+            )}
+            <ReadNotice read={certificates} />
+            <ReadNotice read={credentials} />
             <details className="workspace-advanced">
               <summary>Advanced settings</summary>
-              {/*
-                The cards above lock an inherited unit for a non-admin, and this editor is the same
-                document with the locks off. It is not the enforcement point — the server refuses
-                the save — but a reader who edits here and is refused on Save has been let walk
-                into it, so the rule is stated before they type rather than after.
-              */}
-              {!s.user.isAdmin && (d.globalUnits ?? []).length > 0 && (
-                <Notice kind="info">
-                  <span className="mono">{(d.globalUnits ?? []).join(", ")}</span>{" "}
-                  {(d.globalUnits ?? []).length === 1 ? "is" : "are"} set for every API in {ENV}.
-                  Changing {(d.globalUnits ?? []).length === 1 ? "it" : "them"} here, or naming{" "}
-                  {(d.globalUnits ?? []).length === 1 ? "it" : "them"} in{" "}
-                  <span className="mono">disabled</span>, is refused on Save: only a platform
-                  administrator can override the environment for one {thing}.
-                </Notice>
-              )}
-              <CodeMirror
+              <CodeEditor
                 value={policy}
                 editable={d.resource.canEdit && !!d.published}
                 minHeight="280px"
@@ -1699,7 +1710,7 @@ function EditorForm({
           <Panel title="History" hint={`Every change to this ${thing}, and how far each has reached the gateways.`}>
             {/* Unlinked: every row names the resource on screen, and linked it to this page. */}
             {operationsLoading ? <Skeleton rows={3} /> : operations ? (
-              <OperationList items={operations} linked={false} />
+              <OperationList items={operations} linked={false} onChanged={reloadOperations} />
             ) : <p className="muted">Activity unavailable.</p>}
           </Panel>
         )}
@@ -1741,7 +1752,7 @@ function EditorForm({
               {/* The reason a disabled Save is disabled, or what pressing it will do. */}
               <span className="muted">
                 {!d.published ? (
-                  `Nothing to save: this ${thing} is not in ${ENV}.`
+                  `Cannot save: this ${thing} is not in ${ENV}. Publish it there first; these edits are not kept.`
                 ) : blockers.length > 0 ? (
                   "Fix the problems above first."
                 ) : (
@@ -1802,9 +1813,16 @@ function NewVersion({
 }) {
   const w = useAction(),
     first = s.meta.chain[0]!;
+  const [search, setSearch] = useState("");
+  const page = useInventoryPage(JSON.stringify([d.resource.id, search]));
+  const query = new URLSearchParams({
+    application: d.resource.applicationId, lifecycle: "active", q: search, ...page.query,
+  }).toString();
+  type Choice = { id: string; name: string };
   const products = useAsync(
-    () => api.get<{ items: any[] }>("/api/products"),
-    [d.resource.id],
+    () => api.get<{ items: Choice[]; total: number }>("/api/products?" + query),
+    [query],
+    query,
   );
   const existing: string[] = (d.versions ?? []).map((v: any) => v.apiVersion);
   // Both versions answer at once, so the new one needs its own path. With a domain that is the
@@ -1825,11 +1843,13 @@ function NewVersion({
   // prefix was one keystroke away, which is the address contradicting the catalog that the
   // workspace's Public path is read-only to prevent.
   const path = pathFor(identifier);
-  const [productId, setProduct] = useState<string>(d.products?.[0]?.id ?? "");
-  const owned =
-    products.data?.items.filter(
-      (p) => p.applicationId === d.resource.applicationId && p.lifecycle === "active",
-    ) ?? [];
+  const [selectedProduct, setProduct] = useState<Choice | null>(
+    () => d.products?.find((p: { lifecycle: string }) => p.lifecycle === "active") ?? null,
+  );
+  const productId = selectedProduct?.id ?? "";
+  const owned = products.data?.items ?? [];
+  const choices = selectedProduct && !owned.some(p => p.id === productId)
+    ? [selectedProduct, ...owned] : owned;
   /** The name of the product both versions would share, or `null` when they would not. */
   const sameProduct: string | null =
     (d.products ?? []).find((p: any) => p.id === productId)?.name ?? null;
@@ -1896,7 +1916,8 @@ function NewVersion({
             existing key for {d.resource.apiVersion} will not open it.
           </p>
         )}
-        <Notice kind="error">{products.error ?? w.error}</Notice>
+        <Notice kind="error">{products.error}</Notice>
+        <Notice kind="error">{w.error}</Notice>
         <Field label="Version identifier">
           <input
             required
@@ -1916,20 +1937,23 @@ function NewVersion({
         <Field label="Public path" hint="Built from the catalog location and the identifier above.">
           <input readOnly value={path} aria-label="Public path" />
         </Field>
+        <TextField inputId="version-product-search" label="Find a product" value={search} onChange={setSearch} />
+        {search && products.data?.total === 0 && <p>No matching products. Clear the search to see all products.</p>}
         <Field label="Product">
           <select
             required
             value={productId}
-            onChange={(e) => setProduct(e.target.value)}
+            onChange={(e) => setProduct(choices.find(p => p.id === e.target.value) ?? null)}
           >
-            {!owned.length && <option value="">No product to publish into</option>}
-            {owned.map((p) => (
+            {!productId && <option value="">Choose a product</option>}
+            {choices.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name}
               </option>
             ))}
           </select>
         </Field>
+        {products.data && page.controls(products.data.total)}
         <Field label="Import definition" hint="Leave empty to copy the saved definition.">
           <input
             type="file"
@@ -1950,7 +1974,7 @@ function NewVersion({
           <button type="button" className="btn" onClick={close}>
             Cancel
           </button>
-          {!productId && !products.loading && (
+          {!productId && !search && products.data?.total === 0 && (
             <span className="muted">
               {d.resource.applicationName ?? "The application"} has no active product to put it
               in. Create one on Products first.

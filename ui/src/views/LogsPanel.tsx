@@ -7,6 +7,7 @@ import {
   type LogPage,
 } from "../api";
 import {
+  ReadNotice,
   EmptyState,
   Field,
   Modal,
@@ -309,14 +310,14 @@ export function LogsPanel({
         }}
       />
 
-      <Notice kind="error">{list.error}</Notice>
+      <ReadNotice read={list} />
       {/* Once, above the lines, like their error: a half-answered index must not pass for a quiet
           API (request-logs § Query the real index safely). */}
       <Notice kind="warn">{page?.partial ?? chart.data?.partial ?? null}</Notice>
 
       {list.loading && !page ? (
         <Skeleton rows={6} />
-      ) : list.error ? null : items.length === 0 ? (
+      ) : !page ? null : items.length === 0 ? (
         <EmptyState
           title="No requests in this window"
           detail={onTry ? "Widen the range, clear a filter, or make a call from the Playground." : "Widen the range or clear a filter."}
@@ -431,6 +432,7 @@ function BodyCapture({ resourceId, environment }: { resourceId: string; environm
           `&resourceId=${encodeURIComponent(resourceId)}`,
       ),
     [resourceId, environment, reload],
+    `${resourceId}:${environment}`,
   );
 
   const page = windows.data;
@@ -447,7 +449,7 @@ function BodyCapture({ resourceId, environment }: { resourceId: string; environm
 
   return (
     <>
-      <Notice kind="error">{windows.error}</Notice>
+      <ReadNotice read={windows} />
       <Notice kind="error">{stop.error}</Notice>
 
       {live ? (
@@ -662,12 +664,14 @@ function RangeInput({
         value={text}
         onChange={(event) => setDraft(event.target.value)}
         onBlur={() => {
-          if (parsed !== undefined) onCommit(parsed);
+          // What cannot be read stays, marked, until it is corrected.
+          if (parsed === undefined) return;
+          onCommit(parsed);
           setDraft(null);
         }}
         onKeyDown={(event) => {
-          if (event.key !== "Enter") return;
-          if (parsed !== undefined) onCommit(parsed);
+          if (event.key !== "Enter" || parsed === undefined) return;
+          onCommit(parsed);
           setDraft(null);
         }}
       />

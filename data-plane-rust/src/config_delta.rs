@@ -16,7 +16,6 @@ use serde::{
     de::{MapAccess, Visitor},
 };
 use serde_json::value::RawValue;
-use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -79,7 +78,7 @@ fn object(members: &[(String, Cow<'_, str>)]) -> Result<String, String> {
 }
 
 fn digest_of(body: &str) -> String {
-    format!("sha256:{:x}", Sha256::digest(body.as_bytes()))
+    format!("sha256:{:x}", crate::digest::sha256(body.as_bytes()))
 }
 
 fn duplicate_free(members: &[(String, Cow<'_, str>)]) -> Result<(), String> {

@@ -1,8 +1,11 @@
+import {useInventoryPage} from "./InventoryPages";
 import { useState } from "react";
 import * as I from "./icons";
 import type { Session } from "../App";
 import { api } from "../api";
 import {
+  ReadNotice,
+  Unread,
   DangerZone,
   TextField,
   EmptyState,
@@ -20,6 +23,7 @@ import {
   go,
   useAction,
   useAsync,
+  RefreshButton,
 } from "../components";
 import { ALLOWED } from "../lib/capabilities";
 import { formatDateTime } from "../lib/datetime";
@@ -41,7 +45,7 @@ import { NewHttpProxyDialog } from "./kafka";
 import { PLATFORM_APPLICATION_ID } from "../../../shared/kafka-proxy";
 import type { OperationState } from "../../../shared/types";
 
-export function Activity({ items, loading = false }: { items: any[] | null; loading?: boolean }) {
+export function Activity({ items, loading = false, onChanged }: { items: any[] | null; loading?: boolean; onChanged?: () => void }) {
   const [scope, setScope] = useState<"all" | "active">("all");
   // The shell owns the error and retry. Filter counts need a successful inventory too.
   if (!items) return loading ? <Skeleton rows={4} /> : null;
@@ -62,7 +66,7 @@ export function Activity({ items, loading = false }: { items: any[] | null; load
   }>
     {scope === "active" && active.length === 0
       ? <EmptyState title="No changes in progress" detail="Every change has reached the gateways." action={<button className="btn sm" onClick={() => setScope("all")}>Show all changes</button>} />
-      : <OperationList items={scope === "active" ? active : items} />}
+      : <OperationList items={scope === "active" ? active : items} onChanged={onChanged} />}
   </Panel>;
 }
 
@@ -78,14 +82,6 @@ function mine(s: Session, row: { applicationId: string }): boolean {
   return s.user.isAdmin || s.user.applications.includes(row.applicationId);
 }
 
-/** The product's name if the products call has landed, and its id — never nothing — if it has not. */
-function productName(
-  products: { data?: { items: any[] } | null },
-  row: { productId: string },
-): string {
-  return products.data?.items.find((p) => p.id === row.productId)?.name ?? row.productId;
-}
-
 export function Subscriptions({
   session: s,
   tick,
@@ -95,50 +91,47 @@ export function Subscriptions({
   tick: number;
   resourceId?: string;
 }) {
-  const data = useAsync(
-      () =>
-        api.get<{ items: any[] }>(
-          `/api/subscriptions?environment=${encodeURIComponent(s.environment)}`,
-        ),
-      [s.application, s.environment, tick],
-    ),
-    products = useAsync(
-      () => api.get<{ items: any[] }>("/api/products"),
-      [resourceId, tick],
-    ),
-    w = useAction();
+  const w = useAction();
   const [keyId, setKeyId] = useState<string | null>(null),
     [withdraw, setWithdraw] = useState<any>(null),
     // The predecessor's search ("API or subscription id…") and state filter. The environment is the
     // shell's own switcher here, so it is not asked a second time.
     [search, setSearch] = useState(""),
     [stateFilter, setStateFilter] = useState("");
-  const all = (data.data?.items ?? []).filter(
-    (r) =>
-      r.environment === s.environment &&
-      (resourceId
-        ? products.data?.items.some(
-            (p) =>
-              p.id === r.productId &&
-              p.members.some((m: any) => m.id === resourceId),
-          )
-        : r.applicationId === s.application),
+  const scope = {
+    environment: s.environment,
+    ...(resourceId ? { resource: resourceId } : { application: s.application }),
+    q: search.trim(),
+    state: stateFilter,
+    counts: "1",
+  };
+  const page = useInventoryPage(JSON.stringify(scope));
+  const query = new URLSearchParams({ ...scope, ...page.query }).toString();
+  const data = useAsync(
+    async () => ({
+      query,
+      ...(await api.get<{
+        items: any[];
+        total: number;
+        matched: number;
+        nextCursor: string | null;
+        states: Parameters<typeof subscriptionChip>[0][];
+      }>("/api/subscriptions?" + query)),
+    }),
+    [tick, query],
+    JSON.stringify([s.application, s.environment, resourceId]),
   );
-  const term = search.trim().toLowerCase();
-  const rows = all.filter(
-    (r) =>
-      (!stateFilter || r.state === stateFilter) &&
-      (!term || [productName(products, r), r.id, r.purpose ?? ""].join(" ").toLowerCase().includes(term)),
-  );
-  const states = [...new Set(all.map((r) => r.state as Parameters<typeof subscriptionChip>[0]))].sort();
-  function subscribeAgain(r: { productId: string; environment: string }) {
-    const product = products.data?.items.find((item) => item.id === r.productId);
-    const member = resourceId ?? product?.members[0]?.id;
+  const rows = data.data?.items ?? [];
+  const { total = 0, matched = 0, states = [] } = data.data ?? {};
+  function subscribeAgain(r: { productId: string; environment: string;firstMemberId?:string }) {
+    const member = resourceId ?? r.firstMemberId;
     return member ? subscribeHref(member, { product: r.productId, environment: r.environment }) : "/catalog";
   }
   const keyRow = rows.find((r) => r.id === keyId);
-  if (data.error || products.error) return <Notice kind="error">{data.error ?? products.error}</Notice>;
-  if (!data.data || !products.data) return <Skeleton rows={4} />;
+  if (!data.data) return <Unread read={data} rows={4} />;
+  // The scope keeps the last list while the next one loads, so the search box is not taken away under
+  // the reader's hands. When the next one fails, those rows answer an earlier filter and are not shown.
+  const unanswered = Boolean(data.error) && data.data.query !== query;
   return (
     // The heading says how many and where, not "Subscriptions" again under an `<h1>Subscriptions`.
     // Where matters more here than anywhere else in the portal: a subscription is to a product in
@@ -147,15 +140,15 @@ export function Subscriptions({
     <Panel
       className="subscription-list"
       title={
-        rows.length === all.length
-          ? `${rows.length} in ${envLabel(s.environment)}`
-          : `${rows.length} of ${all.length} in ${envLabel(s.environment)}`
+        unanswered || matched === total
+          ? `${total} in ${envLabel(s.environment)}`
+          : `${matched} of ${total} in ${envLabel(s.environment)}`
       }
       // Only when there is a list to head. An empty list is an `EmptyState`, and an empty state
       // carries the action by the house rule — so offering it here as well put two controls doing
       // one thing on the same screen, one of them three centimetres above the other.
       actions={
-        all.length === 0 ? undefined : resourceId ? (
+        total === 0 ? undefined : resourceId ? (
           // On an API's own workspace the question is never "which API" — it is already open — so
           // the answer to "how do I get a key for this" should not be a trip to the catalogue and
           // a search for the thing you are looking at. Owning an API is not the same as being one
@@ -172,7 +165,8 @@ export function Subscriptions({
         )
       }
     >
-      {!resourceId && all.length > 0 && (
+      <ReadNotice read={unanswered ? { ...data, data: null } : data} />
+      {!resourceId && total > 0 && (
         <>
           {/* The predecessor's "How to use your subscription key", for the consumer this screen is
               for. The header is the API's own subscription-key unit, `X-Api-Key` unless its owner
@@ -207,7 +201,7 @@ export function Subscriptions({
           </div>
         </>
       )}
-      {rows.length === 0 && all.length > 0 ? (
+      {unanswered ? null : rows.length === 0 && total > 0 ? (
         <EmptyState
           title="No subscription matches"
           detail="Nothing in this list matches the search and state chosen."
@@ -231,9 +225,9 @@ export function Subscriptions({
                     was reachable from the publisher's Products screen and from nowhere on the
                     consumer's own list. */}
                 <Link to={`/subscriptions/${r.id}`}>
-                  <strong>{productName(products, r)}</strong>
+                  <strong>{r.productName ?? r.productId}</strong>
                 </Link>
-                <StatusChip chip={subscriptionChip(r.state)} />
+                <StatusChip chip={subscriptionChip(r.state, r.suspended)} />
                 {/* Whose, only where it can be somebody else's. The Subscriptions screen lists the
                     selected application's own, so the name there was the picker's, repeated. */}
                 {resourceId && <span className="muted small">{s.applicationName(r.applicationId)}</span>}
@@ -315,7 +309,7 @@ export function Subscriptions({
           <DangerZone
             open
             what={withdraw.state === "pending" ? "Cancel this request" : "Revoke subscription"}
-            name={productName(products, withdraw)}
+            name={withdraw.productName ?? withdraw.productId}
             consequence={
               withdraw.state === "pending"
                 ? `${s.applicationName(withdraw.applicationId)}'s request is withdrawn before the publisher decides. Asking again means a new request.`
@@ -340,6 +334,7 @@ export function Subscriptions({
           />
         </Modal>
       )}
+      {!unanswered && page.controls(matched, data.data.nextCursor)}
     </Panel>
   );
 }
@@ -382,9 +377,10 @@ export function Approvals({
   const data = useAsync(
       () =>
         api.get<{ items: any[] }>(
-          `/api/integration-events?applicationId=${encodeURIComponent(s.application)}`,
+          `/api/integration-events?integration=skonet&applicationId=${encodeURIComponent(s.application)}`,
         ),
       [s.application, tick],
+      s.application,
     ),
     w = useAction();
   const [environment, setEnvironment] = useState("all");
@@ -395,8 +391,7 @@ export function Approvals({
   const shown = environment === "all" ? all : all.filter((e) => e.approval.environment === environment);
   const awaiting = shown.filter(awaitingDecision);
   const decided = shown.filter((e) => !awaitingDecision(e));
-  if (data.error) return <Notice kind="error">{data.error}</Notice>;
-  if (!data.data) return <Skeleton rows={4} />;
+  if (!data.data) return <Unread read={data} rows={4} />;
   const row = (e: any) => {
     const open = awaitingDecision(e);
     return (
@@ -451,6 +446,7 @@ export function Approvals({
         )
       }
     >
+      <ReadNotice read={data} />
       {all.length === 0 ? (
         <EmptyState
           title="No access requests"
@@ -461,7 +457,7 @@ export function Approvals({
         <>
           {/* Waiting first and apart. The list was one run in outbox order, so the requests that
               needed somebody were interleaved with every decision ever made. */}
-          <h4>Awaiting a decision · {awaiting.length}</h4>
+          <h3>Awaiting a decision · {awaiting.length}</h3>
           {awaiting.map(row)}
           {shown.length === 0 && (
             <p className="muted">No requests in {envLabel(environment)}.{" "}
@@ -470,7 +466,7 @@ export function Approvals({
           )}
           {decided.length > 0 && (
             <>
-              <h4>Decided</h4>
+              <h3>Decided</h3>
               {decided.map(row)}
             </>
           )}
@@ -780,7 +776,7 @@ function DeleteProxyDialog({ row, chain, close, onDeleted }: { row: ProxyRow; ch
         open
         what={`Delete in ${where}`}
         name={row.topic}
-        consequence={`Producers calling it in ${where} are refused from the next gateway poll, and its subscriptions go with it. The topic and its messages stay.`}
+        consequence={`Producers calling it in ${where} are refused from the next gateway poll. Subscriptions to the products that sell it stay, and stop reaching it. The topic and its messages stay.`}
         permission={target.blocked ? { enabled: false, reason: target.blocked } : ALLOWED}
         busy={w.busy}
         error={w.error ?? target.blocked}
@@ -826,9 +822,9 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
           )
         : Promise.resolve({ items: [] }),
     [s.environment, tick],
+    s.environment,
   );
-  if (status.error) return <Notice kind="error">{status.error}</Notice>;
-  if (!status.data) return <Skeleton rows={4} />;
+  if (!status.data) return <Unread read={status} rows={4} />;
   const data = status.data;
   // The shared proxy and every topic's API exist only where a Kafka cluster does.
   if (!s.meta.kafkaChain.includes(s.environment))
@@ -975,13 +971,12 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
   return (
     <>
       <PageActions>
-        <button type="button" className="btn" onClick={() => status.reload()} disabled={status.loading}>
-          <I.Refresh /> Refresh
-        </button>
+        <RefreshButton onClick={() => status.reload()} disabled={status.loading} />
         <button type="button" className="btn primary" disabled={!here?.published} onClick={() => setCreating(true)} aria-describedby={!here?.published ? "shared-proxy-required" : undefined}>
           <I.Plus /> New HTTP Proxy
         </button>
       </PageActions>
+      <ReadNotice read={status} />
       {!here?.published && <p id="shared-proxy-required" className="hint">Publish the shared Kafka proxy in {envLabel(s.environment)} before creating a topic proxy.</p>}
       {!here?.published && (
         <Panel
@@ -1004,13 +999,7 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
           <EmptyState
             title={`${s.applicationName(s.application)} has no HTTP proxies yet`}
             detail="A proxy is made from a JSON topic: consumers POST JSON to it instead of speaking the Kafka protocol."
-            action={
-              here?.published && candidates.length > 0 ? (
-                <button type="button" className="btn sm" onClick={() => setCreating(true)}>New HTTP Proxy</button>
-              ) : (
-                <Link className="btn sm" to={kafka}>Open Kafka Topics</Link>
-              )
-            }
+            action={<Link className="btn sm" to={kafka}>Open Kafka Topics</Link>}
           />
         ) : (
           <table className="tbl kafka-topic-table proxy-table">

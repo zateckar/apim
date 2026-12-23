@@ -1,9 +1,12 @@
 import { nameError, NAME_HINT, NAME_PATTERN } from "../lib/form-validation";
+import { useInventoryPage } from "../portal/InventoryPages";
 import { listAll } from "../portal/client";
 import { useState } from "react";
 import type { Session } from "../App";
 import { api, type Product, type Resource, type Subscription } from "../api";
 import {
+  ReadNotice,
+  Unread,
   Action,
   DangerZone,
   Panel,
@@ -43,19 +46,27 @@ import { publisherSubscriptionAddress, resourceAddress } from "../lib/routes";
 function MemberPicker({
   id,
   label,
-  resources,
+  applicationId,
   selected,
   disabled,
   onChange,
 }: {
   id: string;
   label: string;
-  resources: Resource[];
+  applicationId: string;
   selected: string[];
   disabled?: boolean;
   onChange: (next: string[]) => void;
 }) {
-  if (resources.length === 0) {
+  const [search, setSearch] = useState("");
+  const page = useInventoryPage(JSON.stringify([applicationId, search]));
+  const query = new URLSearchParams({ application: applicationId, counts: "1", q: search, ...page.query }).toString();
+  const resources = useAsync(
+    () => api.get<{ items: Resource[]; total: number }>("/api/resources?" + query),
+    [query],
+    query,
+  );
+  if (!search && resources.data?.total === 0) {
     // An empty state with the one thing that fills it, rather than a sentence that sends the reader
     // off to find the publish button themselves.
     return (
@@ -73,11 +84,15 @@ function MemberPicker({
           <Term name="api">{label}</Term>
         </strong>
         <span className="muted small">
-          {selected.length} of {resources.length} selected
+          {selected.length} selected
         </span>
       </div>
+      <TextField inputId={id + "-search"} label="Search by name" value={search} onChange={setSearch} />
+      {resources.error ? <ReadNotice read={resources} /> : !resources.data ? (
+        <Skeleton rows={3} />
+      ) : resources.data.total === 0 ? <p>No matching APIs.</p> : null}
       <div className="pick-list-scroll">
-        {resources.map((resource) => {
+        {resources.data?.items.map((resource) => {
           const on = selected.includes(resource.id);
           return (
             <label key={resource.id} className="pick-option">
@@ -99,27 +114,43 @@ function MemberPicker({
           );
         })}
       </div>
+      {resources.data && page.controls(resources.data.total)}
     </div>
   );
 }
 export function ProductsView({ session }: { session: Session }) {
   const [creating, setCreating] = useState(false);
-  const products = useAsync(() => listAll<Product>("/api/products"), []);
-  const resources = useAsync(() => listAll<Resource>("/api/resources?application=mine"), []);
-  const subscriptions = useAsync(() => api.get<{ items: Subscription[] }>("/api/subscriptions"), []);
-
-  // `resources` feeds the members picker and `subscriptions` the counts; either failing leaves a
-  // screen that looks like an owner with no APIs and no subscribers, which is a different story.
-  if (products.error || resources.error) {
-    return <Notice kind="error">{products.error ?? resources.error}</Notice>;
+  const page = useInventoryPage(session.application);
+  const query = new URLSearchParams({ application: session.application, details: "1", ...page.query }).toString();
+  const products = useAsync(
+    () => api.get<{ items: Product[]; total: number }>("/api/products?" + query),
+    [query],
+    query,
+  );
+  const ids = new URLSearchParams();
+  for (const product of products.data?.items ?? []) ids.append("products", product.id);
+  const selection = ids.toString();
+  const subscriptions = useAsync(
+    () =>
+      selection ? listAll<Subscription>("/api/subscriptions?" + selection) : Promise.resolve({ items: [] }),
+    [selection],
+    selection,
+  );
+  const byProduct = new Map<string, Subscription[]>();
+  for (const row of subscriptions.data?.items ?? []) {
+    const list = byProduct.get(row.productId) ?? [];
+    list.push(row);
+    byProduct.set(row.productId, list);
   }
-  if (!products.data || !resources.data) return <Skeleton rows={5} />;
+
+  if (!products.data) return <Unread read={products} rows={5} />;
   const shown = products.data.items.filter(product => product.applicationId === session.application);
 
   return (
     <>
+      <ReadNotice read={products} />
       <div className="page-toolbar">
-        <span className="muted">{shown.length} {shown.length === 1 ? "product" : "products"}</span>
+        <span className="muted">{products.data.total} {products.data.total === 1 ? "product" : "products"}</span>
         {/* Not while the list is empty: the empty state's "Create the first one" is the same act
             (ui-review D6). */}
         {(shown.length > 0 || creating) && (
@@ -130,7 +161,6 @@ export function ProductsView({ session }: { session: Session }) {
         <NewProduct
           taken={products.data.items.map(product => product.name)}
           applicationId={session.application}
-          resources={resources.data.items.filter(r => r.applicationId === session.application)}
           onCreated={() => { setCreating(false); products.reload(); }}
         />
       </div>}
@@ -159,10 +189,7 @@ export function ProductsView({ session }: { session: Session }) {
           <ProductCard
             key={product.id}
             product={product}
-            resources={resources.data!.items.filter(r => r.applicationId === session.application)}
-            subscriptions={(subscriptions.data?.items ?? []).filter(
-              (row) => row.productId === product.id,
-            )}
+            subscriptions={byProduct.get(product.id)??[]}
             subscriptionsKnown={subscriptions.data !== null && !subscriptions.error}
             onChanged={() => {
               products.reload();
@@ -171,8 +198,7 @@ export function ProductsView({ session }: { session: Session }) {
           />
         ))
       )}
-
-
+      {page.controls(products.data.total)}
     </>
   );
 }
@@ -180,19 +206,31 @@ export function ProductsView({ session }: { session: Session }) {
 /** Exported for `ui/test/render.test.tsx`, which renders it without a control plane. */
 export function ProductCard({
   product,
-  resources,
+  resources = [],
   subscriptions,
   subscriptionsKnown,
   onChanged,
 }: {
   product: Product;
-  resources: Resource[];
+  resources?: Resource[];
   subscriptions: Subscription[];
   subscriptionsKnown: boolean;
   onChanged: () => void;
 }) {
   const canEdit = permit("members", product.capabilities, { application: product.applicationId });
-  const [members, setMembers] = useState(product.members.map((member) => member.id));
+  const [editing,setEditing]=useState(false);
+  const stored = product.members.map((member) => member.id);
+  const [members, setMembers] = useState(stored);
+  // Follows the product, with what was added and removed here applied to it: seeded once, saving wrote an
+  // old list over a change made in another window.
+  const [seeded, setSeeded] = useState(stored);
+  if (stored.join() !== seeded.join()) {
+    setMembers([
+      ...stored.filter((id) => !seeded.includes(id) || members.includes(id)),
+      ...members.filter((id) => !seeded.includes(id) && !stored.includes(id)),
+    ]);
+    setSeeded(stored);
+  }
   const action = useAction();
   const removal = useAction();
   const dirty =
@@ -222,22 +260,22 @@ export function ProductCard({
 
       <p className="product-members">
         {product.members.length === 0 ? "Nothing in this product yet." : product.members.map((member) => {
-          const resource = resources.find((row) => row.id === member.id);
+          const resource = resources.find((row) => row.id === member.id) ?? member;
           // Under the listing of its kind: a product bundles A2A agents and MCP servers too, and a
           // bare `/apis/` link opened an agent under APIs.
           return <Link key={member.id} to={resourceAddress(resource ?? { id: member.id }, product.applicationId)}>{resource?.name ?? member.id}{resource?.apiVersion ? ` · ${resource.apiVersion}` : ""}</Link>;
         })}
       </p>
-      <details className="product-editor">
+      <details className="product-editor" onToggle={event=>setEditing(event.currentTarget.open)}>
         <summary>Edit what is in this product{dirty ? " · Unsaved changes" : ""}</summary>
-        <MemberPicker
+        {editing && <MemberPicker
           id={`members-${product.id}`}
           label="In this product"
-          resources={resources}
+          applicationId={product.applicationId}
           selected={members}
           disabled={!canEdit.enabled}
           onChange={setMembers}
-        />
+        />}
         <p className="muted small">
           Removing one stops every subscriber from calling it at the next gateway poll.
         </p>
@@ -246,11 +284,12 @@ export function ProductCard({
           className="primary"
           busy={action.busy || !dirty}
           onClick={async () => {
-            const ok = await action.run(
-              () => api.put(`/api/products/${product.id}/members`, { resourceIds: members }),
+            await action.run(
+              () => api.put(`/api/products/${product.id}/members`, { resourceIds: members, was: stored }),
               "Saved. Subscribers see the change at the next gateway poll.",
             );
-            if (ok) onChanged();
+            // Refused as well: the reason is most often a list changed elsewhere, which this reads.
+            onChanged();
           }}
         >
           Save the contents
@@ -259,7 +298,7 @@ export function ProductCard({
 
       {subscriptionsKnown && subscriptions.length > 0 && (
         <>
-          <h4 className="section-sub">Who has subscribed</h4>
+          <h3 className="section-sub">Who has subscribed</h3>
           <table>
             <thead>
               <tr>
@@ -277,7 +316,7 @@ export function ProductCard({
                     <span className="chip">{envLabel(subscription.environment)}</span>
                   </td>
                   <td>
-                    <StatusChip chip={subscriptionChip(subscription.state)} />
+                    <StatusChip chip={subscriptionChip(subscription.state, subscription.suspended)} />
                   </td>
                   <td className="right">
                     {/* It said "Withdraw it →" and did not withdraw anything: it opens the
@@ -313,12 +352,10 @@ export function ProductCard({
 function NewProduct({
   taken,
   applicationId,
-  resources,
   onCreated,
 }: {
   applicationId: string;
   taken: string[];
-  resources: Resource[];
   onCreated: () => void;
 }) {
   const [name, setName] = useState("");
@@ -343,7 +380,7 @@ function NewProduct({
       <MemberPicker
         id="new-product-members"
         label="What to include"
-        resources={resources}
+        applicationId={applicationId}
         selected={selected}
         onChange={setSelected}
       />

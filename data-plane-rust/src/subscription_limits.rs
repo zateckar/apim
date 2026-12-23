@@ -48,7 +48,7 @@ pub struct Limit {
 }
 
 impl Limit {
-    pub fn compile(value: &Value, quota: bool) -> Result<Self, &'static str> {
+    fn compile(value: &Value, quota: bool) -> Result<Self, &'static str> {
         let rule: Self =
             serde_json::from_value(value.clone()).map_err(|_| "invalid subscriber limit")?;
         let (per, min, max) = if quota {
@@ -68,10 +68,40 @@ impl Limit {
     }
 }
 
+/// Usually one of each. A route has several where a global rule and the API limit different periods or
+/// scopes: each holds on its own (api-policy-controls, "Enforce every limit that applies").
 #[derive(Default)]
 pub struct Limits {
-    pub rate: Option<Limit>,
-    pub quota: Option<Limit>,
+    pub rate: Vec<Limit>,
+    pub quota: Vec<Limit>,
+}
+
+impl Limits {
+    /// One limit or a list of them, the shortest period first: a call the minute refuses is then not
+    /// counted against the hour. Two of one scope and period would count every call twice.
+    pub fn compile(value: &Value, quota: bool) -> Result<Vec<Limit>, &'static str> {
+        let mut limits = match value {
+            Value::Array(list) => list
+                .iter()
+                .map(|limit| Limit::compile(limit, quota))
+                .collect::<Result<Vec<_>, _>>()?,
+            one => vec![Limit::compile(one, quota)?],
+        };
+        limits.sort_by_key(|limit| limit.period_sec);
+        let twice = limits.iter().enumerate().any(|(at, limit)| {
+            limits[..at]
+                .iter()
+                .any(|other| (other.scope, other.period_sec) == (limit.scope, limit.period_sec))
+        });
+        if limits.is_empty() || twice {
+            return Err("unsupported subscriber limits");
+        }
+        Ok(limits)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rate.is_empty() && self.quota.is_empty()
+    }
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -80,6 +110,10 @@ struct Key {
     scope: Scope,
     id: String,
 }
+
+/// The period is part of what is counted: two limits of one scope are two counts, and so are those of
+/// two APIs of one product.
+type RateKey = (Key, i64);
 
 struct RateWindow {
     start: i64,
@@ -114,7 +148,10 @@ pub struct WireQuota {
 #[derive(Default)]
 pub struct Counters {
     pub incomplete: std::sync::atomic::AtomicBool,
-    rate: Mutex<HashMap<Key, RateWindow>>,
+    rate: Mutex<HashMap<RateKey, RateWindow>>,
+    /// The window each period length has reached, by its start. Per period and not per key, so a key first
+    /// seen while the clock is set back is counted in the same window as the rest. Locked inside `rate`.
+    reached: Mutex<HashMap<i64, i64>>,
     quota: Mutex<HashMap<QuotaKey, QuotaWindow>>,
 }
 
@@ -132,7 +169,7 @@ impl Counters {
         operation: Option<&str>,
         headers: &mut HeaderMap,
     ) -> Result<(), Refusal> {
-        if limits.rate.is_none() && limits.quota.is_none() {
+        if limits.is_empty() {
             return Ok(());
         }
         if subscription.id.is_empty() || route.is_empty() {
@@ -156,12 +193,26 @@ impl Counters {
                 id,
             }
         };
-        if let Some(rate) = &limits.rate {
+        // The answer's headers describe the limit that is closest to refusing.
+        let mut closest = u64::MAX;
+        for rate in &limits.rate {
             let period = rate.period_sec as i64;
-            let start = now.div_euclid(period) * period;
+            let mut start = now.div_euclid(period) * period;
             let used = {
                 let mut rates = self.rate.lock().unwrap();
-                let counter = rates.entry(key(rate)).or_insert(RateWindow {
+                // A clock set back across a boundary stays in the window it had reached, or each such step
+                // would hand out a fresh allowance. A larger step is the clock being corrected, and holding
+                // on would refuse the subscription until the old time came round again.
+                {
+                    let mut reached = self.reached.lock().unwrap();
+                    let reached = reached.entry(period).or_insert(start);
+                    if *reached - period == start {
+                        start = *reached;
+                    } else {
+                        *reached = start;
+                    }
+                }
+                let counter = rates.entry((key(rate), period)).or_insert(RateWindow {
                     start,
                     period,
                     used: 0,
@@ -176,12 +227,12 @@ impl Counters {
                 counter.used = counter.used.saturating_add(1);
                 counter.used
             };
-            if rate.emit_headers && operation.is_none() {
+            let left = rate.calls.saturating_sub(used);
+            let shown = left < closest || used > rate.calls;
+            if rate.emit_headers && operation.is_none() && shown {
+                closest = left;
                 headers.insert("x-ratelimit-limit", HeaderValue::from(rate.calls));
-                headers.insert(
-                    "x-ratelimit-remaining",
-                    HeaderValue::from(rate.calls.saturating_sub(used)),
-                );
+                headers.insert("x-ratelimit-remaining", HeaderValue::from(left));
                 headers.insert("x-ratelimit-reset", HeaderValue::from(start + period));
             }
             if used > rate.calls {
@@ -209,43 +260,68 @@ impl Counters {
                 return Err(refusal);
             }
         }
-        if let Some(quota) = &limits.quota {
+        if !limits.quota.is_empty() {
             if self.incomplete.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(Refusal::plain(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "Fleet quota information is incomplete",
                 ));
             }
-            let period = quota.period_sec as i64;
-            let start = now.div_euclid(period) * period;
-            let mut windows = self.quota.lock().unwrap();
-            let Some(counter) = quota_window(
-                &mut windows,
+            let window = |quota: &Limit| {
+                let period = quota.period_sec as i64;
                 QuotaKey {
                     key: key(quota),
-                    start,
+                    start: now.div_euclid(period) * period,
                     period,
-                },
-                now,
-            ) else {
-                return Err(Refusal::plain(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Subscriber quota state is at capacity",
-                ));
+                }
             };
-            let allowed = counter.fleet.saturating_add(counter.local) < quota.calls;
-            counter.local += u64::from(allowed);
-            let remaining = quota
-                .calls
-                .saturating_sub(counter.fleet.saturating_add(counter.local));
-            drop(windows);
-            if quota.emit_headers && operation.is_none() {
-                headers.insert("x-quota-limit", HeaderValue::from(quota.calls));
-                headers.insert("x-quota-remaining", HeaderValue::from(remaining));
-                headers.insert("x-quota-reset", HeaderValue::from(start + period - now));
+            // All of them are asked before any is spent, under one lock: a call the month refuses has
+            // not used up the day.
+            let mut refused = None;
+            let mut remaining = Vec::with_capacity(limits.quota.len());
+            {
+                let mut windows = self.quota.lock().unwrap();
+                for quota in &limits.quota {
+                    let Some(counter) = quota_window(&mut windows, window(quota), now) else {
+                        return Err(Refusal::plain(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "Subscriber quota state is at capacity",
+                        ));
+                    };
+                    let used = counter.fleet.saturating_add(counter.local);
+                    if used >= quota.calls && refused.is_none() {
+                        refused = Some(quota);
+                    }
+                    remaining.push(quota.calls.saturating_sub(used));
+                }
+                if refused.is_none() {
+                    for (quota, left) in limits.quota.iter().zip(&mut remaining) {
+                        if let Some(counter) = quota_window(&mut windows, window(quota), now) {
+                            counter.local += 1;
+                            *left -= 1;
+                        }
+                    }
+                }
             }
-            if !allowed {
-                let reset = start + period - now;
+            let reset = |quota: &Limit| {
+                let period = quota.period_sec as i64;
+                now.div_euclid(period) * period + period - now
+            };
+            let shown = limits
+                .quota
+                .iter()
+                .zip(&remaining)
+                .filter(|(quota, _)| {
+                    quota.emit_headers && refused.is_none_or(|by| std::ptr::eq(by, *quota))
+                })
+                .min_by_key(|(_, left)| **left);
+            if let Some((quota, left)) = shown.filter(|_| operation.is_none()) {
+                headers.insert("x-quota-limit", HeaderValue::from(quota.calls));
+                headers.insert("x-quota-remaining", HeaderValue::from(*left));
+                headers.insert("x-quota-reset", HeaderValue::from(reset(quota)));
+            }
+            if let Some(quota) = refused {
+                let reset = reset(quota);
                 let refusal = if operation.is_some() {
                     Refusal {
                         status: StatusCode::FORBIDDEN,
@@ -370,12 +446,30 @@ impl Counters {
 /// in the next report, under the next sequence, so a retransmission never grows.
 #[derive(Default)]
 pub struct QuotaReports {
+    collected: Option<std::time::Instant>,
     backlog: std::collections::VecDeque<WireQuota>,
     sequence: u64,
     unacknowledged: Option<(u64, Vec<WireQuota>)>,
 }
 
 impl QuotaReports {
+    pub fn queued(&self) -> usize {
+        self.backlog.len()
+            + self
+                .unacknowledged
+                .as_ref()
+                .map_or(0, |(_, batch)| batch.len())
+    }
+
+    pub fn age_ms(&self) -> u64 {
+        self.collected
+            .map_or(0, |at| at.elapsed().as_millis() as u64)
+    }
+
+    pub fn ready_for_next_batch(&self) -> bool {
+        self.unacknowledged.is_none() && !self.backlog.is_empty()
+    }
+
     /// The report this poll carries: the outstanding one, unchanged, or a new one that takes what the
     /// counters hold. `None` when there is nothing to report.
     pub fn outgoing(&mut self, counters: &Counters) -> Option<(u64, &[WireQuota])> {
@@ -384,6 +478,7 @@ impl QuotaReports {
             // would starve less busy subscriptions behind the first batch.
             if self.backlog.is_empty() {
                 self.backlog = counters.take_deltas().into();
+                self.collected = (!self.backlog.is_empty()).then(std::time::Instant::now);
             }
             let mut deltas = Vec::new();
             let mut bytes = 0;
@@ -413,6 +508,9 @@ impl QuotaReports {
     pub fn acknowledge(&mut self, sent: u64, ack: Option<u64>) {
         if ack.is_none_or(|applied| applied >= sent) {
             self.unacknowledged = None;
+            if self.backlog.is_empty() {
+                self.collected = None;
+            }
         }
     }
 }
@@ -445,17 +543,15 @@ mod tests {
     #[test]
     fn quota_reports_once_and_retains_concurrent_admissions() {
         let rule = Limits {
-            quota: Some(
-                Limit::compile(
-                    &serde_json::json!({
-                        "calls": 3, "periodSec": 31_622_400, "per": "fleet",
-                        "by": "subscription", "scope": "route", "emitHeaders": true
-                    }),
-                    true,
-                )
-                .unwrap(),
-            ),
-            rate: None,
+            quota: Limits::compile(
+                &serde_json::json!({
+                    "calls": 3, "periodSec": 31_622_400, "per": "fleet",
+                    "by": "subscription", "scope": "route", "emitHeaders": true
+                }),
+                true,
+            )
+            .unwrap(),
+            rate: Vec::new(),
         };
         let subscriber = ActiveSubscription {
             application_id: None,
@@ -492,17 +588,15 @@ mod tests {
 
     fn sample_rule() -> Limits {
         Limits {
-            quota: Some(
-                Limit::compile(
-                    &serde_json::json!({
-                        "calls": 3, "periodSec": 31_622_400, "per": "fleet",
-                        "by": "subscription", "scope": "route"
-                    }),
-                    true,
-                )
-                .unwrap(),
-            ),
-            rate: None,
+            quota: Limits::compile(
+                &serde_json::json!({
+                    "calls": 3, "periodSec": 31_622_400, "per": "fleet",
+                    "by": "subscription", "scope": "route"
+                }),
+                true,
+            )
+            .unwrap(),
+            rate: Vec::new(),
         }
     }
 
@@ -515,6 +609,150 @@ mod tests {
             application_name: None,
             product_name: None,
         }
+    }
+
+    fn limit(calls: u64, period: u64, scope: &str, quota: bool) -> Value {
+        json!({
+            "calls": calls, "periodSec": period, "per": if quota { "fleet" } else { "instance" },
+            "by": "subscription", "scope": scope, "emitHeaders": true
+        })
+    }
+
+    #[test]
+    fn every_rate_limit_holds_on_its_own_and_the_headers_name_the_closest() {
+        let rate = json!([
+            limit(5, 86_400, "route", false),
+            limit(3, 3_600, "route", false)
+        ]);
+        let limits = Limits {
+            rate: Limits::compile(&rate, false).unwrap(),
+            quota: Vec::new(),
+        };
+        let (counters, subscriber) = (Counters::default(), sample_subscriber());
+        let call = || {
+            let mut headers = HeaderMap::new();
+            let outcome = counters.check(&limits, &subscriber, "route", None, &mut headers);
+            (outcome.err().map(|refusal| refusal.extra), headers)
+        };
+        for left in ["2", "1", "0"] {
+            let (refused, headers) = call();
+            assert!(refused.is_none());
+            assert_eq!(headers["x-ratelimit-limit"], "3");
+            assert_eq!(headers["x-ratelimit-remaining"], left);
+        }
+        // Refused by the hour, so the day is not charged for it.
+        for _ in 0..4 {
+            assert_eq!(call().0.unwrap()["periodSec"], 3_600);
+        }
+        let next_hour = || {
+            for ((_, period), window) in counters.rate.lock().unwrap().iter_mut() {
+                if *period == 3_600 {
+                    window.used = 0;
+                }
+            }
+        };
+        next_hour();
+        assert!(call().0.is_none());
+        let (refused, headers) = call();
+        assert!(refused.is_none());
+        assert_eq!(headers["x-ratelimit-limit"], "5");
+        let (refused, headers) = call();
+        assert_eq!(refused.unwrap()["periodSec"], 86_400);
+        assert_eq!(headers["x-ratelimit-remaining"], "0");
+    }
+
+    #[test]
+    fn a_call_one_quota_refuses_is_not_spent_from_another() {
+        let quota = json!([
+            limit(2, 86_400, "product", true),
+            limit(10, 3_600, "route", true)
+        ]);
+        let limits = Limits {
+            rate: Vec::new(),
+            quota: Limits::compile(&quota, true).unwrap(),
+        };
+        let (counters, subscriber) = (Counters::default(), sample_subscriber());
+        let call = || {
+            let mut headers = HeaderMap::new();
+            let outcome = counters.check(&limits, &subscriber, "route", None, &mut headers);
+            (outcome.err().map(|refusal| refusal.extra), headers)
+        };
+        assert_eq!(call().1["x-quota-remaining"], "1");
+        assert!(call().0.is_none());
+        for _ in 0..3 {
+            let (refused, headers) = call();
+            assert_eq!(refused.unwrap()["periodSec"], 86_400);
+            assert_eq!(headers["x-quota-limit"], "2");
+        }
+        let mut spent: Vec<_> = counters
+            .take_deltas()
+            .into_iter()
+            .map(|delta| (delta.period_sec, delta.count))
+            .collect();
+        spent.sort();
+        assert_eq!(spent, [(3_600, 2), (86_400, 2)]);
+    }
+
+    #[test]
+    fn a_list_of_limits_is_refused_when_it_is_empty_or_says_one_thing_twice() {
+        let twice = json!([limit(1, 60, "route", false), limit(2, 60, "route", false)]);
+        assert!(Limits::compile(&twice, false).is_err());
+        assert!(Limits::compile(&json!([]), false).is_err());
+        let scopes = json!([limit(1, 60, "route", false), limit(2, 60, "product", false)]);
+        assert_eq!(Limits::compile(&scopes, false).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_clock_set_back_across_a_boundary_gives_no_fresh_rate_window() {
+        let limits = Limits {
+            rate: Limits::compile(
+                &json!({
+                    "calls": 1, "periodSec": 3600, "per": "instance",
+                    "by": "subscription", "scope": "product"
+                }),
+                false,
+            )
+            .unwrap(),
+            quota: Vec::new(),
+        };
+        let (counters, subscriber) = (Counters::default(), sample_subscriber());
+        let call = || {
+            let mut headers = HeaderMap::new();
+            let outcome = counters.check(&limits, &subscriber, "route", None, &mut headers);
+            (outcome.is_ok(), headers)
+        };
+        assert!(call().0);
+        // The window it counted in is the next one, as it is after the clock goes back over the boundary.
+        let shift = |windows: i64| {
+            for window in counters.rate.lock().unwrap().values_mut() {
+                window.start += windows * window.period;
+            }
+            for (period, start) in counters.reached.lock().unwrap().iter_mut() {
+                *start += windows * period;
+            }
+        };
+        shift(1);
+        let (allowed, headers) = call();
+        assert!(!allowed);
+        assert!(headers.contains_key("retry-after"));
+        // Nor to a subscription that calls for the first time while the clock is back.
+        let mut other = sample_subscriber();
+        other.id = "other".into();
+        let first = || {
+            counters
+                .check(&limits, &other, "route", None, &mut HeaderMap::new())
+                .is_ok()
+        };
+        assert!(first());
+        {
+            let rates = counters.rate.lock().unwrap();
+            let starts: Vec<_> = rates.values().map(|window| window.start).collect();
+            assert_eq!(starts[0], starts[1]);
+        }
+        assert!(!first());
+        // A clock corrected by more than a window starts again rather than refusing until then.
+        shift(4);
+        assert!(call().0);
     }
 
     #[test]
@@ -541,7 +779,11 @@ mod tests {
                 copy,
                 serde_json::to_vec(reports.outgoing(&counters).unwrap().1).unwrap()
             );
+            reports.acknowledge(seq, Some(seq - 1));
+            assert!(!reports.ready_for_next_batch());
             reports.acknowledge(seq, Some(seq));
+            assert_eq!(reports.queued(), 2500 - seen.len());
+            assert_eq!(reports.ready_for_next_batch(), seen.len() < 2500);
         }
         assert_eq!(seen.len(), 2500);
         counters

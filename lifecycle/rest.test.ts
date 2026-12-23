@@ -137,7 +137,8 @@ describe("REST lifecycle", () => {
       return result.pending ? undefined : result;
     });
     expect(answer.decision).toBe("subscription");
-    expect(answer.sources?.["auth.subscriptionKey"]).toBe("local");
+    // The API's own copy said what the global key rule says, so it was never stored.
+    expect(answer.sources?.["auth.subscriptionKey"]).toBe("inherited");
     expect(origin.requests).toHaveLength(before);
   });
 

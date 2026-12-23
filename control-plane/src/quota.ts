@@ -6,7 +6,7 @@ import {
   type QuotaDelta,
   type QuotaScope,
 } from "../../shared/quota.ts";
-import { activeDocument, operationUnitKey, type QuotaUnit } from "../../shared/policy.ts";
+import { operationUnitKey, type QuotaUnit } from "../../shared/policy.ts";
 import type { DB } from "./db.ts";
 import { effectiveDocument } from "./globals.ts";
 
@@ -549,14 +549,15 @@ function limitsForSubscription(db: DB, productId: string, environment: string) {
       .map((r) => r.resource_id),
   );
   const documents = new Map<string, Record<string, unknown>>();
-  function unit(id: string, key: string) {
-    if (!members.has(id)) return undefined;
+  // A route may hold several quotas: a global rule's and the API's own, each with its own window.
+  function quotas(id: string, key: string): QuotaUnit[] {
+    if (!members.has(id)) return [];
     let document = documents.get(id);
     if (!document) {
-      document = activeDocument(effectiveDocument(db, id, environment) as Record<string, unknown>);
+      document = effectiveDocument(db, id, environment) as Record<string, unknown>;
       documents.set(id, document);
     }
-    return document[key] as QuotaUnit | undefined;
+    return [document[key] ?? []].flat() as QuotaUnit[];
   }
   const products = new Map<number, number | null>();
   return (kind: string, id: string, period: number): number | null => {
@@ -565,8 +566,9 @@ function limitsForSubscription(db: DB, productId: string, environment: string) {
       if (!products.has(period)) {
         const limits = new Set<number>();
         for (const member of members) {
-          const quota = unit(member, "quota");
-          if (quota?.scope === "product" && quota.periodSec === period) limits.add(quota.calls);
+          for (const quota of quotas(member, "quota")) {
+            if (quota.scope === "product" && quota.periodSec === period) limits.add(quota.calls);
+          }
         }
         products.set(period, limits.size === 1 ? [...limits][0]! : null);
       }
@@ -576,12 +578,10 @@ function limitsForSubscription(db: DB, productId: string, environment: string) {
       // Only the first colon separates the resource. Operation ids can contain colons.
       const at = id.indexOf(":");
       if (at <= 0) return null;
-      const quota = unit(id.slice(0, at), operationUnitKey(id.slice(at + 1), "quota"));
-      return quota?.periodSec === period ? quota.calls : null;
+      return quotas(id.slice(0, at), operationUnitKey(id.slice(at + 1), "quota")).find((quota) => quota.periodSec === period)?.calls ?? null;
     }
     if (kind !== "route") return null;
-    const quota = unit(id, "quota");
-    return quota?.scope === "route" && quota.periodSec === period ? quota.calls : null;
+    return quotas(id, "quota").find((quota) => quota.scope === "route" && quota.periodSec === period)?.calls ?? null;
   };
 }
 

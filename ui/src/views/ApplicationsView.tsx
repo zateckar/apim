@@ -5,6 +5,8 @@ import { plural } from "../lib/status";
 import { useState } from "react";
 import { api, type ApplicationDetail, type ApplicationRow, type DirectoryUser, type User } from "../api";
 import {
+  ReadNotice,
+  Unread,
   Action,
   Panel,
   DangerZone,
@@ -48,7 +50,7 @@ export function ApplicationsView({ user, unmappedGroups }: { user: User; unmappe
         hint="Applications own resources and grant their members permission to manage them."
         actions={user.isAdmin && creating === null && <button className="btn primary" onClick={() => setCreating("")}><I.Plus /> Create an application</button>}
       >
-        <Notice kind="error">{list.error}</Notice>
+        <ReadNotice read={list} />
         <div className="directory-toolbar"><TextField label="Find an application" value={query} onChange={setQuery} placeholder="Name, ID or directory group" /><span className="muted small">{list.data && plural(rows.length, "application")}</span></div>
         {user.isAdmin && creating !== null && (
           <CreateApplication
@@ -65,7 +67,7 @@ export function ApplicationsView({ user, unmappedGroups }: { user: User; unmappe
             table used to render under the skeleton, and under the error. */}
         {list.loading ? (
           <Skeleton rows={3} />
-        ) : list.error ? null : rows.length === 0 ? (
+        ) : !list.data ? null : rows.length === 0 ? (
           <EmptyState
             title={query ? "No matching applications" : "No applications yet"}
             detail={query ? "Try another name, ID or directory group." : "Nothing can be published until there is an application to own it."}
@@ -197,7 +199,7 @@ const OWNED_LABEL: Record<string, string> = {
 };
 
 export function ApplicationView({ applicationId, user }: { applicationId: string; user: User }) {
-  const detail = useAsync(() => api.get<ApplicationDetail>(`/api/applications/${applicationId}`), [applicationId]);
+  const detail = useAsync(() => api.get<ApplicationDetail>(`/api/applications/${applicationId}`), [applicationId], applicationId);
   const action = useAction();
   const [removing, setRemoving] = useState<ApplicationDetail["members"][number] | null>(null);
   const [removalNote, setRemovalNote] = useState<string | null>(null);
@@ -206,7 +208,7 @@ export function ApplicationView({ applicationId, user }: { applicationId: string
   usePageTitle(detail.data?.name);
 
   if (detail.loading) return <Skeleton rows={5} />;
-  if (detail.error || !detail.data) return <Notice kind="error">{detail.error}</Notice>;
+  if (!detail.data) return <Unread read={detail} />;
 
   const application = detail.data;
   const total = Object.values(application.owns).reduce((sum, n) => sum + n, 0);
@@ -217,6 +219,7 @@ export function ApplicationView({ applicationId, user }: { applicationId: string
     <>
       {/* No "← Applications" link and no name in this panel's title: the shell draws the trail and
           the page title. */}
+      <ReadNotice read={detail} />
       <Panel title="What it owns">
         {/* One label per kind, in the screen's case. The keys were printed as they came — "products",
             "certificates" in lowercase beside "APIs" — and "Process records" named nothing a reader
@@ -382,15 +385,18 @@ function AddMember({
   const found = useAsync(
     () =>
       searching
-        ? api.get<{ items: DirectoryUser[] }>(`/api/users?limit=10&q=${encodeURIComponent(term)}`)
+        ? api.get<{ items: DirectoryUser[]; nextCursor: string | null }>(`/api/users?limit=100&q=${encodeURIComponent(term)}`)
         : Promise.resolve(null),
     [term, searching],
     `${term}:${searching}`,
   );
   const action = useAction();
-  const candidates = (found.data?.items ?? []).filter(
+  const matching = (found.data?.items ?? []).filter(
     (person) => !members.includes(person.id) && !person.disabled,
   );
+  const candidates = matching.slice(0, 10);
+  // Members are taken out of the answer after it was cut, so "nobody else" needs the whole of it.
+  const more = matching.length > candidates.length || Boolean(found.data?.nextCursor);
 
   if (!permission.enabled) {
     return (
@@ -411,14 +417,18 @@ function AddMember({
         placeholder="Name, username or email"
         hint="Type at least two characters."
       />
-      <Notice kind="error">{found.error ?? action.error}</Notice>
+      <Notice kind="error">{found.error}</Notice>
+      <Notice kind="error">{action.error}</Notice>
       {searching &&
         (found.loading ? (
           <Skeleton rows={2} />
         ) : candidates.length === 0 ? (
-          <p className="muted small">Nobody else matches “{term}”.</p>
+          <p className="muted small">
+            {more ? "Too many people match. Type more of the name." : `Nobody else matches “${term}”.`}
+          </p>
         ) : (
           <div className="native-list">
+            {more && <p className="muted small">More people match. Type more of the name to see them.</p>}
             {candidates.map((person) => (
               <div className="native-row" key={person.id}>
                 <div>

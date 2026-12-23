@@ -13,6 +13,15 @@ use std::{
 pub const SOAP11: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 pub const SOAP12: &str = "http://www.w3.org/2003/05/soap-envelope";
 const MAX_JSON_OBJECT_KEYS: usize = 5_000;
+/// How many rules one compiled fast path may hold. Both fast paths write a definition out at every place
+/// that names it, so levels that each name the next one twice double at every level: 18 of them in 1.9 KB
+/// took 243 MB (review 2026-12-23 §H3). Above this the contract is checked by the evaluator that keeps each
+/// definition once.
+const MAX_INLINED_RULES: usize = 16_384;
+/// Bytes the alternatives of a schema may read again, beyond this many readings of the whole body. Where the
+/// last of two equal names wins, every member is read once more at each level above it, so the levels are added.
+const REREAD_FACTOR: usize = 64;
+const REREAD_FLOOR: usize = 1 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SoapVersion {
@@ -48,13 +57,18 @@ type Result<T> = std::result::Result<T, Invalid>;
 /// The element and nesting ceilings belong to the scan: a start tag that is the `max_elements`-th is refused, and an
 /// element nested deeper than `max_depth` (the root is depth 0) is refused. Siblings of `Body` are not
 /// refused: the scan ignores them.
+///
+/// The reader refuses bytes that are not UTF-8. A prefix may end inside a character, and a message in
+/// another encoding is still routed when nothing validates it, so what does not decode is replaced: only
+/// the names decide here, and those are compared with an operation's.
 pub fn soap_element(
     bytes: &[u8],
     version: SoapVersion,
     max_depth: usize,
     max_elements: usize,
 ) -> std::result::Result<Option<String>, String> {
-    let mut reader = NsReader::from_reader(bytes);
+    let text = String::from_utf8_lossy(bytes);
+    let mut reader = NsReader::from_reader(text.as_bytes());
     reader.config_mut().expand_empty_elements = true;
     let mut depth = 0;
     let mut elements = 0;
@@ -72,14 +86,12 @@ pub fn soap_element(
                     return Err(format!("document has more than {max_elements} elements"));
                 }
                 let namespace = match namespace {
-                    ResolveResult::Bound(ref uri) => str::from_utf8(uri.as_ref())
-                        .map_err(|_| "invalid SOAP namespace".to_owned())?,
+                    ResolveResult::Bound(ref uri) => uri.as_ref(),
                     ResolveResult::Unbound => "",
                     ResolveResult::Unknown(_) => return Err("unbound SOAP prefix".to_owned()),
                 };
                 let local = start.local_name();
-                let local =
-                    str::from_utf8(local.as_ref()).map_err(|_| "invalid SOAP name".to_owned())?;
+                let local = local.as_ref();
                 if depth > max_depth {
                     return Err(format!("document nested deeper than {max_depth} elements"));
                 }
@@ -125,7 +137,8 @@ pub fn soap_element(
 /// scanned prefix` when the prefix ends before the root (shared/xml.ts), which is not the same refusal as a
 /// prefix that has an envelope but no body child (`no operation element was found`).
 pub fn envelope_started(bytes: &[u8]) -> bool {
-    let mut reader = NsReader::from_reader(bytes);
+    let text = String::from_utf8_lossy(bytes);
+    let mut reader = NsReader::from_reader(text.as_bytes());
     loop {
         match reader.read_resolved_event() {
             Ok((_, Event::Start(_) | Event::Empty(_))) => return true,
@@ -161,6 +174,16 @@ pub(crate) struct Issue {
     pub path: String,
     pub rule: &'static str,
     pub message: String,
+    /// How much of `message` quotes the document. The caller is told what they sent; the log is not,
+    /// because the value may be a password or a person's address (review 2026-12-23, round 6).
+    #[serde(skip)]
+    pub quoted: usize,
+}
+
+impl Issue {
+    fn logged(&self) -> &str {
+        &self.message[self.quoted..]
+    }
 }
 
 #[derive(Default, Debug)]
@@ -201,8 +224,34 @@ impl Issues {
                 },
                 rule,
                 message: message.into(),
+                quoted: 0,
             });
         }
+    }
+
+    /// `push` with a message that begins with a value of the document, in quotes.
+    pub fn push_quoting(
+        &mut self,
+        path: &str,
+        rule: &'static str,
+        value: &str,
+        message: &str,
+        limit: usize,
+    ) {
+        let before = self.items.len();
+        self.push(path, rule, format!("\"{value}\" {message}"), limit);
+        if let Some(issue) = self.items.get_mut(before) {
+            issue.quoted = value.len() + 3;
+        }
+    }
+
+    /// The findings as the access log keeps them: where, which rule and what it asks.
+    pub fn logged(&self, limit: usize) -> Vec<serde_json::Value> {
+        self.items
+            .iter()
+            .take(limit)
+            .map(|item| serde_json::json!({"path": item.path, "rule": item.rule, "message": item.logged()}))
+            .collect()
     }
 
     pub fn append(&mut self, other: Self) {
@@ -211,10 +260,19 @@ impl Issues {
     }
 
     pub fn detail(&self) -> String {
+        self.summary(|issue| &issue.message)
+    }
+
+    /// `detail` without what it quotes of the document.
+    pub fn logged_detail(&self) -> String {
+        self.summary(Issue::logged)
+    }
+
+    fn summary(&self, message: impl Fn(&Issue) -> &str) -> String {
         let Some(first) = self.items.first() else {
             return "the request does not match this API's contract".into();
         };
-        let mut detail = format!("{}: {}", first.path, first.message);
+        let mut detail = format!("{}: {}", first.path, message(first));
         if self.items.len() > 1 {
             detail.push_str(&format!(" (and {} more)", self.items.len() - 1));
         }
@@ -227,7 +285,7 @@ impl Issues {
 
 impl Validation {
     pub fn json(defs: &Arc<Value>, id: &str, depth: usize, array: usize) -> Result<Self> {
-        let rule = match Json::compile(defs, &defs[id], 0) {
+        let rule = match Json::compile(defs, &defs[id], 0, &mut { MAX_INLINED_RULES }) {
             Ok(rule) => rule,
             Err(_) => Json::General(Box::new(crate::json_schema::Schema::compile(defs, id)?)),
         };
@@ -283,21 +341,23 @@ impl Validation {
             declaration.clone(),
             version,
         )?);
-        let rule = Xml::compile(xsd, declaration, 0).ok().map(|payload| Xml {
-            namespace: version.namespace().into(),
-            local: "Envelope".into(),
-            text: false,
-            min: 1,
-            max: 1,
-            children: vec![Xml {
+        let rule = Xml::compile(xsd, declaration, 0, &mut { MAX_INLINED_RULES })
+            .ok()
+            .map(|payload| Xml {
                 namespace: version.namespace().into(),
-                local: "Body".into(),
+                local: "Envelope".into(),
                 text: false,
                 min: 1,
                 max: 1,
-                children: vec![payload],
-            }],
-        });
+                children: vec![Xml {
+                    namespace: version.namespace().into(),
+                    local: "Body".into(),
+                    text: false,
+                    min: 1,
+                    max: 1,
+                    children: vec![payload],
+                }],
+            });
         Ok(Self::Soap {
             rule,
             full,
@@ -319,8 +379,18 @@ impl Validation {
                     remaining: bytes,
                     optimized,
                     last_wins: *last_wins,
+                    reread: bytes
+                        .len()
+                        .saturating_mul(REREAD_FACTOR + if *last_wins { *depth } else { 0 })
+                        .saturating_add(REREAD_FLOOR),
                 };
-                input.value(rule, *depth, *array)?;
+                let checked = input.value(rule, *depth, *array);
+                // Read before the verdict: a branch that ran out reads as one that did not match, which
+                // under `not` or `if` would turn a missing answer into a pass.
+                if input.reread == 0 {
+                    return Err("JSON schema evaluation budget exceeded");
+                }
+                checked?;
                 if !input.tail().is_empty() {
                     return Err("trailing JSON data");
                 }
@@ -376,6 +446,7 @@ impl Validation {
             remaining: bytes,
             optimized: true,
             last_wins: *last_wins,
+            reread: usize::MAX,
         };
         if scan.value(&Json::Structure, *depth, *array).is_err() {
             let mut scan = JsonInput {
@@ -477,11 +548,9 @@ impl NumericBounds {
             && self.maximum.is_none_or(|bound| value <= bound)
             && self.exclusive_minimum.is_none_or(|bound| value > bound)
             && self.exclusive_maximum.is_none_or(|bound| value < bound)
-            && self.multiple_of.is_none_or(|divisor| {
-                let quotient = value / divisor;
-                // An overflowing quotient is accepted as a multiple; its rounding error is undefined.
-                !quotient.is_finite() || (quotient - quotient.round()).abs() <= 1e-9
-            })
+            && self
+                .multiple_of
+                .is_none_or(|divisor| is_multiple(value, divisor))
     }
 
     pub(crate) fn issues(&self, value: f64) -> impl Iterator<Item = (&'static str, String)> {
@@ -503,10 +572,8 @@ impl NumericBounds {
                 "not less than",
             ),
             (
-                self.multiple_of.filter(|divisor| {
-                    let quotient = value / divisor;
-                    (quotient - quotient.round()).abs() > 1e-9
-                }),
+                self.multiple_of
+                    .filter(|divisor| !is_multiple(value, *divisor)),
                 "multipleOf",
                 "not a multiple of",
             ),
@@ -514,6 +581,20 @@ impl NumericBounds {
         .into_iter()
         .filter_map(|(bound, rule, text)| bound.map(|bound| (rule, format!("{text} {bound}"))))
     }
+}
+
+/// Of a whole number exactly. A decimal such as 0.1 has no exact double, so its quotient is allowed the error
+/// two roundings leave, which grows with it: 1000000.7 was refused as a multiple of 0.1.
+fn is_multiple(value: f64, divisor: f64) -> bool {
+    if value % divisor == 0.0 {
+        return true;
+    }
+    let quotient = value / divisor;
+    // An overflowing quotient is accepted as a multiple; its rounding error is undefined.
+    !quotient.is_finite()
+        || divisor.fract() != 0.0
+            && (quotient - quotient.round()).abs()
+                <= (quotient.abs() * 2.0 * f64::EPSILON).clamp(1e-9, 1e-2)
 }
 
 fn numeric_type_matches(value: f64, integer: bool) -> bool {
@@ -571,8 +652,18 @@ impl Default for Schema {
 }
 
 impl Json {
-    fn compile(defs: &Value, value: &Value, depth: usize) -> Result<Self> {
+    fn compile(defs: &Value, value: &Value, depth: usize, budget: &mut usize) -> Result<Self> {
         let schema = value.as_object().ok_or("missing JSON schema")?;
+        // Every reference to a list of choices copies the list, so it costs what it holds: 8,000 references
+        // to one of a thousand values were 438 MiB (review 2026-12-23, round 2).
+        let choices: usize = ["const", "enum"]
+            .iter()
+            .filter_map(|keyword| schema.get(*keyword))
+            .map(weight)
+            .sum();
+        *budget = budget
+            .checked_sub(1 + choices)
+            .ok_or("JSON schema expands past the inlined rule limit")?;
         if depth > 48 {
             return Err("recursive or excessively nested JSON schema");
         }
@@ -581,13 +672,14 @@ impl Json {
                 defs,
                 &defs[reference.as_str().ok_or("invalid schema reference")?],
                 depth + 1,
+                budget,
             )?;
             if schema.len() == 1 {
                 return Ok(target);
             }
             let mut remainder = schema.clone();
             remainder.remove("$ref");
-            let sibling = Self::compile(defs, &Value::Object(remainder), depth + 1)?;
+            let sibling = Self::compile(defs, &Value::Object(remainder), depth + 1, budget)?;
             return Ok(Self::Intersection(vec![target, sibling]));
         }
         if schema.is_empty() {
@@ -597,7 +689,7 @@ impl Json {
             let nullable = nullable.as_bool().ok_or("invalid nullable JSON schema")?;
             let mut remainder = schema.clone();
             remainder.remove("nullableAny");
-            let rule = Self::compile(defs, &Value::Object(remainder), depth + 1)?;
+            let rule = Self::compile(defs, &Value::Object(remainder), depth + 1, budget)?;
             return Ok(if nullable {
                 Self::Nullable(Box::new(rule))
             } else {
@@ -617,16 +709,16 @@ impl Json {
         if let Some(test) = schema.get("if") {
             let rest = remainder.get_or_insert_with(|| schema.clone());
             rest.remove("if");
-            let mut branch = |keyword| {
+            let mut branch = |keyword, budget: &mut usize| {
                 rest.remove(keyword)
-                    .map(|value| Self::compile(defs, &value, depth + 1))
+                    .map(|value| Self::compile(defs, &value, depth + 1, budget))
                     .transpose()
                     .map(|rule| Box::new(rule.unwrap_or(Self::Structure)))
             };
             compound.push(Self::Conditional {
-                test: Box::new(Self::compile(defs, test, depth + 1)?),
-                when_true: branch("then")?,
-                when_false: branch("else")?,
+                test: Box::new(Self::compile(defs, test, depth + 1, budget)?),
+                when_true: branch("then", budget)?,
+                when_false: branch("else", budget)?,
             });
         }
         for keyword in ["const", "enum", "allOf", "anyOf", "oneOf", "not"] {
@@ -637,7 +729,9 @@ impl Json {
                 let rule = match keyword {
                     "const" => Self::choices(std::slice::from_ref(assertion)),
                     "enum" => Self::choices(assertion.as_array().ok_or("invalid JSON enum")?),
-                    "not" => Self::Negated(Box::new(Self::compile(defs, assertion, depth + 1)?)),
+                    "not" => {
+                        Self::Negated(Box::new(Self::compile(defs, assertion, depth + 1, budget)?))
+                    }
                     _ => {
                         let alternatives = assertion
                             .as_array()
@@ -645,7 +739,7 @@ impl Json {
                             .ok_or("invalid JSON schema alternatives")?;
                         let rules = alternatives
                             .iter()
-                            .map(|value| Self::compile(defs, value, depth + 1))
+                            .map(|value| Self::compile(defs, value, depth + 1, budget))
                             .collect::<Result<Vec<_>>>()?;
                         match keyword {
                             "allOf" => Self::Intersection(rules),
@@ -659,7 +753,12 @@ impl Json {
         }
         if let Some(remainder) = remainder {
             if !remainder.is_empty() {
-                compound.push(Self::compile(defs, &Value::Object(remainder), depth + 1)?);
+                compound.push(Self::compile(
+                    defs,
+                    &Value::Object(remainder),
+                    depth + 1,
+                    budget,
+                )?);
             }
             return Ok(Self::Intersection(compound));
         }
@@ -672,7 +771,9 @@ impl Json {
             types if schema.len() == 1 && (2..=7).contains(&types.len()) => {
                 let members = types
                     .iter()
-                    .map(|kind| Self::compile(defs, &serde_json::json!({"type":[kind]}), depth + 1))
+                    .map(|kind| {
+                        Self::compile(defs, &serde_json::json!({"type":[kind]}), depth + 1, budget)
+                    })
                     .collect::<Result<_>>()?;
                 return Ok(Self::Union(members));
             }
@@ -706,11 +807,14 @@ impl Json {
                 let additional = match schema.get("additionalProperties") {
                     None => Some(Box::new(Self::Structure)),
                     Some(value) if *value == serde_json::json!({"not":{}}) => None,
-                    Some(value) => Some(Box::new(Self::compile(defs, value, depth + 1)?)),
+                    Some(value) => Some(Box::new(Self::compile(defs, value, depth + 1, budget)?)),
                 };
                 let mut fields = HashMap::with_capacity(parsed.properties.len());
                 for (i, (name, child)) in parsed.properties.into_iter().enumerate() {
-                    fields.insert(name, (1 << i, Self::compile(defs, &child, depth + 1)?));
+                    fields.insert(
+                        name,
+                        (1 << i, Self::compile(defs, &child, depth + 1, budget)?),
+                    );
                 }
                 let mut required = 0;
                 for key in parsed.required {
@@ -752,7 +856,7 @@ impl Json {
                     return Err("invalid JSON array bounds");
                 }
                 let items = match schema.get("items") {
-                    Some(items) => Self::compile(defs, items, depth + 1)?,
+                    Some(items) => Self::compile(defs, items, depth + 1, budget)?,
                     None => Self::Structure,
                 };
                 Self::Array {
@@ -808,6 +912,21 @@ impl Json {
     }
 }
 
+/// What a copy of a value takes, in units of about 64 bytes.
+fn weight(value: &Value) -> usize {
+    match value {
+        Value::String(text) => 1 + text.len() / 64,
+        Value::Array(values) => 1 + values.iter().map(weight).sum::<usize>(),
+        Value::Object(members) => {
+            1 + members
+                .iter()
+                .map(|(name, value)| 1 + name.len() / 64 + weight(value))
+                .sum::<usize>()
+        }
+        _ => 1,
+    }
+}
+
 pub(crate) fn same_json(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
@@ -827,6 +946,8 @@ struct JsonInput<'a> {
     remaining: &'a [u8],
     optimized: bool,
     last_wins: bool,
+    /// What is left of the bytes alternatives may read again. Zero ends the evaluation.
+    reread: usize,
 }
 
 fn whitespace(b: u8) -> bool {
@@ -904,9 +1025,20 @@ impl<'a> JsonInput<'a> {
         Err("unterminated JSON string")
     }
 
+    /// Goes back to `start` for another rule over the same bytes, and pays for the bytes read since.
+    /// Nested alternatives multiply their readings, so the total is bounded apart from the depth.
+    fn rewind(&mut self, start: &'a [u8]) {
+        let read = start.len().saturating_sub(self.remaining.len());
+        self.reread = self.reread.saturating_sub(read + 1);
+        self.remaining = start;
+    }
+
     fn value(&mut self, schema: &Json, depth: usize, array: usize) -> Result<()> {
         if depth == 0 {
             return Err("JSON depth exceeded");
+        }
+        if self.reread == 0 {
+            return Err("JSON schema evaluation budget exceeded");
         }
         match schema {
             Json::Structure => self.structure(depth, array)?,
@@ -1000,7 +1132,7 @@ impl<'a> JsonInput<'a> {
             Json::Union(rules) => {
                 let start = self.remaining;
                 if !rules.iter().any(|rule| {
-                    self.remaining = start;
+                    self.rewind(start);
                     self.value(rule, depth, array).is_ok()
                 }) {
                     return Err("JSON value failed schema type union");
@@ -1009,7 +1141,7 @@ impl<'a> JsonInput<'a> {
             Json::Intersection(rules) => {
                 let start = self.remaining;
                 for rule in rules {
-                    self.remaining = start;
+                    self.rewind(start);
                     self.value(rule, depth, array)?;
                 }
             }
@@ -1017,7 +1149,7 @@ impl<'a> JsonInput<'a> {
                 let start = self.remaining;
                 let mut end = None;
                 for rule in rules {
-                    self.remaining = start;
+                    self.rewind(start);
                     if self.value(rule, depth, array).is_ok()
                         && end.replace(self.remaining).is_some()
                     {
@@ -1031,7 +1163,7 @@ impl<'a> JsonInput<'a> {
                 if self.value(rule, depth, array).is_ok() {
                     return Err("JSON value matched a prohibited schema");
                 }
-                self.remaining = start;
+                self.rewind(start);
                 self.structure(depth, array)?;
             }
             Json::Conditional {
@@ -1045,7 +1177,7 @@ impl<'a> JsonInput<'a> {
                 } else {
                     when_false
                 };
-                self.remaining = start;
+                self.rewind(start);
                 self.value(rule, depth, array)?;
             }
             Json::StringChoices(choices) => {
@@ -1116,7 +1248,9 @@ impl<'a> JsonInput<'a> {
                 remaining: span,
                 ..*self
             };
-            member.value(rule, depth - 1, array)?;
+            let checked = member.value(rule, depth - 1, array);
+            self.reread = member.reread.saturating_sub(span.len() + 1);
+            checked?;
             if !member.tail().is_empty() {
                 return Err("trailing JSON data");
             }
@@ -1231,6 +1365,7 @@ impl<'a> JsonInput<'a> {
             },
             rule: "json",
             message,
+            quoted: 0,
         };
         if depth == 0 {
             return Err(issue(format!("nested deeper than {max_depth} levels")));
@@ -1320,6 +1455,7 @@ impl<'a> JsonInput<'a> {
                         path: "/".into(),
                         rule: "json",
                         message: format!("unexpected character \"{}\"", char::from(other)),
+                        quoted: 0,
                     })
                 }
             }
@@ -1443,7 +1579,7 @@ struct Element<'a> {
 }
 
 impl<'a> Element<'a> {
-    fn child(&mut self, uri: &[u8], local: &[u8]) -> Result<&'a Xml> {
+    fn child(&mut self, uri: &str, local: &str) -> Result<&'a Xml> {
         while let Some(child) = self.rule.children.get(self.next) {
             if self.occurrences < child.max && child.matches(uri, local) {
                 self.occurrences += 1;
@@ -1471,7 +1607,10 @@ impl<'a> Element<'a> {
 }
 
 impl Xml {
-    fn compile(xsd: &Xsd, decl: &Declaration, depth: usize) -> Result<Self> {
+    fn compile(xsd: &Xsd, decl: &Declaration, depth: usize, budget: &mut usize) -> Result<Self> {
+        *budget = budget
+            .checked_sub(1)
+            .ok_or("XSD declaration expands past the inlined rule limit")?;
         if decl.qname.is_empty() || decl.nillable || decl.fixed.is_some() || depth > 32 {
             return Err("unsupported XSD declaration");
         }
@@ -1522,6 +1661,7 @@ impl Xml {
                     xsd,
                     entry.decl.as_ref().ok_or("missing XSD declaration")?,
                     depth + 1,
+                    budget,
                 )?;
                 child.min = min;
                 child.max = max;
@@ -1538,8 +1678,8 @@ impl Xml {
         })
     }
 
-    fn matches(&self, uri: &[u8], local: &[u8]) -> bool {
-        self.local.as_bytes() == local && self.namespace.as_bytes() == uri
+    fn matches(&self, uri: &str, local: &str) -> bool {
+        &*self.local == local && &*self.namespace == uri
     }
 
     fn document(&self, bytes: &[u8], depth: usize, max: usize, optimized: bool) -> Result<()> {
@@ -1559,11 +1699,11 @@ impl Xml {
                     }
                     let uri = match namespace {
                         ResolveResult::Bound(ref uri) => uri.as_ref(),
-                        ResolveResult::Unbound => &[],
+                        ResolveResult::Unbound => "",
                         ResolveResult::Unknown(_) => return Err("unbound XML prefix"),
                     };
                     let qualified = start.name();
-                    if qualified.as_ref().iter().filter(|&&b| b == b':').count() > 1 {
+                    if qualified.as_ref().matches(':').count() > 1 {
                         return Err("unexpected XML qualified name");
                     }
                     let local = start.local_name();
@@ -1576,14 +1716,12 @@ impl Xml {
                     for attribute in start.attributes() {
                         let attr = attribute.map_err(|_| "invalid XML attribute")?;
                         let key = attr.key.as_ref();
-                        if key != b"xmlns" && !key.strip_prefix(b"xmlns:").is_some_and(valid_prefix)
-                        {
+                        if key != "xmlns" && !key.strip_prefix("xmlns:").is_some_and(valid_prefix) {
                             return Err("XSD disallows this attribute");
                         }
                         let value = attr.value.as_ref();
-                        if !valid_xml_characters(value, optimized)
-                            || value.contains(&b'<')
-                            || value.contains(&b'&')
+                        if !valid_xml_characters(value.as_bytes(), optimized)
+                            || value.contains(['<', '&'])
                         {
                             return Err("unsupported XML namespace declaration");
                         }
@@ -1602,21 +1740,20 @@ impl Xml {
                 }
                 Event::Text(text) => {
                     if stack.last().is_some_and(|element| element.rule.text) {
-                        if !valid_xml_characters(&text, optimized)
-                            || memmem::find(&text, b"]]>").is_some()
+                        if !valid_xml_characters(text.as_bytes(), optimized) || text.contains("]]>")
                         {
                             return Err("invalid XML text");
                         }
-                    } else if !text.iter().copied().all(whitespace) {
+                    } else if !text.bytes().all(whitespace) {
                         return Err("unexpected XML text");
                     }
                 }
                 Event::CData(text) if !stack.is_empty() => {
                     if stack.last().is_some_and(|element| element.rule.text) {
-                        if !valid_xml_characters(&text, optimized) {
+                        if !valid_xml_characters(text.as_bytes(), optimized) {
                             return Err("invalid XML CDATA");
                         }
-                    } else if !text.iter().copied().all(whitespace) {
+                    } else if !text.bytes().all(whitespace) {
                         return Err("unexpected XML CDATA");
                     }
                 }
@@ -1630,7 +1767,7 @@ impl Xml {
                     }
                 }
                 Event::Comment(comment) => {
-                    if !valid_xml_characters(&comment, optimized) {
+                    if !valid_xml_characters(comment.as_bytes(), optimized) {
                         return Err("invalid XML comment");
                     }
                 }
@@ -1639,26 +1776,23 @@ impl Xml {
                         .version()
                         .map_err(|_| "invalid XML declaration")?
                         .as_ref()
-                        != b"1.0"
+                        != "1.0"
                         || decl.encoding().is_some_and(|encoding| {
-                            !encoding.is_ok_and(|value| value.eq_ignore_ascii_case(b"utf-8"))
+                            !encoding.is_ok_and(|value| value.eq_ignore_ascii_case("utf-8"))
                         })
-                        || !valid_xml_characters(&decl, optimized)
+                        || !valid_xml_characters(decl.as_bytes(), optimized)
                     {
                         return Err("unsupported XML declaration");
                     }
                     // The reader exposes the declaration fields but does not check their order or duplicates.
-                    let start = quick_xml::events::BytesStart::from_content(
-                        str::from_utf8(&decl).map_err(|_| "invalid XML declaration")?,
-                        3,
-                    );
+                    let start = quick_xml::events::BytesStart::from_content(&*decl, 3);
                     let mut previous = 0;
                     for attribute in start.attributes() {
                         let attribute = attribute.map_err(|_| "invalid XML declaration")?;
                         let order = match (attribute.key.as_ref(), attribute.value.as_ref()) {
-                            (b"version", b"1.0") => 1,
-                            (b"encoding", _) => 2,
-                            (b"standalone", b"yes" | b"no") => 3,
+                            ("version", "1.0") => 1,
+                            ("encoding", _) => 2,
+                            ("standalone", "yes" | "no") => 3,
                             _ => return Err("invalid XML declaration attribute"),
                         };
                         if order <= previous {
@@ -1674,9 +1808,9 @@ impl Xml {
     }
 }
 
-fn valid_prefix(name: &[u8]) -> bool {
+fn valid_prefix(name: &str) -> bool {
     // The qualification subset accepts ASCII namespace prefixes only.
-    let Some((&first, rest)) = name.split_first() else {
+    let Some((&first, rest)) = name.as_bytes().split_first() else {
         return false;
     };
     (first.is_ascii_alphabetic() || first == b'_')
@@ -1685,24 +1819,24 @@ fn valid_prefix(name: &[u8]) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-pub(crate) fn xml_reference(token: &[u8]) -> Option<char> {
+pub(crate) fn xml_reference(token: &str) -> Option<char> {
     match token {
-        b"amp" => Some('&'),
-        b"lt" => Some('<'),
-        b"gt" => Some('>'),
-        b"quot" => Some('"'),
-        b"apos" => Some('\''),
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
         _ => numeric_reference(token),
     }
 }
 
-fn numeric_reference(token: &[u8]) -> Option<char> {
-    let token = token.strip_prefix(b"#")?;
+fn numeric_reference(token: &str) -> Option<char> {
+    let token = token.strip_prefix('#')?;
     let (radix, digits) = token
-        .strip_prefix(b"x")
+        .strip_prefix('x')
         .map_or((10, token), |digits| (16, digits));
     if digits.is_empty()
-        || !digits.iter().all(|b| {
+        || !digits.bytes().all(|b| {
             if radix == 16 {
                 b.is_ascii_hexdigit()
             } else {
@@ -1712,7 +1846,7 @@ fn numeric_reference(token: &[u8]) -> Option<char> {
     {
         return None;
     }
-    let n = u32::from_str_radix(str::from_utf8(digits).ok()?, radix).ok()?;
+    let n = u32::from_str_radix(digits, radix).ok()?;
     char::from_u32(n).filter(|&c| valid_xml_character(c))
 }
 
@@ -1743,6 +1877,97 @@ mod tests {
 
     fn checked_json(definition: Value) -> Validation {
         Validation::json(&Arc::new(json!({"root": definition})), "root", 16, 3000).unwrap()
+    }
+
+    /// `levels` definitions, each of which names the next one twice through `link`.
+    fn doubling(levels: usize, link: impl Fn(String) -> Value) -> Value {
+        let mut defs = serde_json::Map::new();
+        for level in 0..levels {
+            defs.insert(format!("d{level}"), link(format!("d{}", level + 1)));
+        }
+        defs.insert(format!("d{levels}"), json!({"type": ["integer"]}));
+        Value::Object(defs)
+    }
+
+    #[test]
+    fn a_soap_prefix_is_routed_whatever_its_text_decodes_to() {
+        let open =
+            r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Header><note>"#;
+        let scan = |bytes: &[u8]| soap_element(bytes, SoapVersion::V11, 12, 12);
+        // The prefix the gateway reads can end inside a character: more of the body decides.
+        let cut = [open.as_bytes(), b"caf\xc3"].concat();
+        assert_eq!(scan(&cut), Ok(None));
+        assert!(envelope_started(&cut));
+        // ISO-8859-1 text ahead of the operation, on a route that validates nothing.
+        let latin = [
+            open.as_bytes(),
+            b"caf\xe9</note></s:Header><s:Body><Ping xmlns=\"urn:p\"/></s:Body></s:Envelope>",
+        ]
+        .concat();
+        assert_eq!(scan(&latin), Ok(Some("{urn:p}Ping".to_owned())));
+    }
+
+    #[test]
+    fn a_reference_graph_that_doubles_is_not_written_out() {
+        // 2^40 rules if each reference became a copy (review 2026-12-23 §H3).
+        let defs = doubling(
+            40,
+            |next| json!({"type": ["object"], "properties": {"a": {"$ref": next}, "b": {"$ref": next}}}),
+        );
+        let started = std::time::Instant::now();
+        let rule = Validation::json(&Arc::new(defs), "d0", 64, 16).unwrap();
+        assert!(matches!(
+            rule,
+            Validation::Json {
+                rule: Json::General(_),
+                ..
+            }
+        ));
+        assert!(rule.check(br#"{"a":{"b":{"a":{}}}}"#, true).is_ok());
+        assert!(rule.check(br#"{"a":{"b":{"a":3}}}"#, true).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+        // A graph of the same shape that fits keeps the fast path.
+        let small = doubling(
+            6,
+            |next| json!({"type": ["object"], "properties": {"a": {"$ref": next}, "b": {"$ref": next}}}),
+        );
+        let rule = Validation::json(&Arc::new(small), "d0", 64, 16).unwrap();
+        assert!(matches!(
+            rule,
+            Validation::Json {
+                rule: Json::Object { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn running_out_of_evaluations_refuses_the_value_whatever_encloses_the_rule() {
+        // Every branch reads the whole array again before it fails, and each level doubles the readings.
+        let defs = doubling(
+            10,
+            |next| json!({"anyOf": [{"$ref": next}, {"$ref": next}]}),
+        );
+        let body = format!("[{}1]", "1,".repeat(20_000)).into_bytes();
+        for wrapped in [json!({"$ref": "d0"}), json!({"not": {"$ref": "d0"}})] {
+            let mut defs = defs.clone();
+            defs["d10"] =
+                json!({"type": ["array"], "items": {"type": ["integer"]}, "maxItems": 20_000});
+            defs["root"] = wrapped;
+            let rule = Validation::json(&Arc::new(defs), "root", 16, 30_000).unwrap();
+            assert!(!matches!(
+                rule,
+                Validation::Json {
+                    rule: Json::General(_),
+                    ..
+                }
+            ));
+            assert_eq!(
+                rule.check(&body, true),
+                Err("JSON schema evaluation budget exceeded")
+            );
+        }
     }
 
     #[test]

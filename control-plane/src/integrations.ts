@@ -11,7 +11,7 @@ import {
   type SessionCtx,
 } from "./router.ts";
 import { assertCan, assertEnvironment } from "./api/common.ts";
-import { newId, nowIso, retryAt } from "./db.ts";
+import { type DB, newId, nowIso, retryAt } from "./db.ts";
 import { writeAudit } from "./audit.ts";
 import { brokerTarget, kafkaAnySimulated, kafkaEventEnvironment } from "./kafka-broker.ts";
 import { leanixReal } from "./leanix.ts";
@@ -78,7 +78,7 @@ export function emitIntegration(
 export function runIntegrationEvents(app: App): void {
   const events = app.db
     .query<IntegrationEvent, [string]>(
-      "SELECT * FROM integration_event WHERE state IN ('queued','retrying') AND (next_attempt_at IS NULL OR next_attempt_at<=?) ORDER BY created_at,id LIMIT 50",
+      "SELECT * FROM integration_event WHERE kind NOT LIKE 'inactivity.%' AND state IN ('queued','retrying') AND (next_attempt_at IS NULL OR next_attempt_at<=?) ORDER BY created_at,id LIMIT 50",
     )
     .all(nowIso());
   for (const event of events) {
@@ -226,6 +226,19 @@ export function ensureApplicationMetadata(app: App): void {
   for (const row of rows) emitIntegration(app, row.id, "leanix", "metadata", row.id, {});
 }
 
+/**
+ * A request its consumer took back leaves nothing to decide. Its approval is closed with it: left
+ * "awaiting decision", it stayed on the publisher's list for ever, and deciding it answered a conflict
+ * (review 2026-12-23, approvals). In the transaction that cancels the request.
+ */
+export function withdrawApproval(db: DB, subject: string): void {
+  db.run(
+    `UPDATE integration_event SET state='cancelled', next_attempt_at=NULL, updated_at=?
+      WHERE integration='skonet' AND subject=? AND state IN ('queued','retrying','awaiting-decision')`,
+    [nowIso(), subject],
+  );
+}
+
 export function requestApproval(
   app: App,
   consumer: string,
@@ -274,8 +287,21 @@ function kafkaApprovalContext(ctx: Ctx, requestId: string) {
 }
 
 export function registerIntegrationRoutes(router: Router): void {
-  router.add("GET", "/api/integrations", READ, (ctx) =>
-    json({
+  router.add("GET", "/api/integrations", READ, (ctx) => {
+    // The newest exchange with each system the reader may see. Of its own, because the exchange list is
+    // the newest 500 of all systems and a quiet one is not among them.
+    const seen = ctx.user.isAdmin ? "" : ` WHERE application_id IN (${ctx.user.applications.map(() => "?").join(",") || "NULL"})`;
+    const last = new Map(
+      ctx.app.db
+        .query<{ integration: string; state: string; updatedAt: string; retrying: number }, string[]>(
+          `SELECT integration, state, updated_at AS updatedAt, max(created_at) AS newest,
+                  sum(state='retrying') AS retrying
+             FROM integration_event${seen} GROUP BY integration`,
+        )
+        .all(...(ctx.user.isAdmin ? [] : ctx.user.applications))
+        .map((row) => [row.integration, { state: row.state, updatedAt: row.updatedAt, retrying: row.retrying }]),
+    );
+    return json({
       // `mock` describes the six business integrations below. Log search is listed with them
       // because it is an external system this portal reads, but it carries its own mode: an estate
       // can point at a real ELK cluster while the six are still simulated, and the screen has to
@@ -296,6 +322,9 @@ export function registerIntegrationRoutes(router: Router): void {
                 detail: `real broker in ${real.map((e) => e.toUpperCase()).join(" and ")} through its Kafka REST Proxy`,
               };
           }
+          if (name === "email" && ctx.app.config.inactivityMail)
+            return { name, mode: "mock" as const, simulated: true, direction: "outbound" as const,
+              detail: "Inactivity notices use the HTTPS mail relay. Other messages are simulated." };
           if (name === "leanix" && leanixReal(ctx.app))
             return {
               name,
@@ -316,9 +345,9 @@ export function registerIntegrationRoutes(router: Router): void {
               ? `index ${ctx.app.config.logs.index}`
               : "simulated log index — no cluster is contacted",
         },
-      ],
-    }),
-  );
+      ].map((item) => ({ ...item, last: last.get(item.name) ?? null })),
+    });
+  });
   // The optional `?applicationId` narrows to one application's history and is checked in the
   // handler, not declared: every other caller (no `applicationId`) gets their own scope instead,
   // which `owner`/`ownerInBody` have no way to express for a filter that is sometimes absent.
@@ -336,15 +365,19 @@ export function registerIntegrationRoutes(router: Router): void {
       : user.isAdmin
         ? null
         : user.applications;
-    const where =
-      scope === null
-        ? ""
-        : ` WHERE application_id IN (${scope.map(() => "?").join(",") || "NULL"})`;
+    // Chosen here and not by the reader, who has only the newest 500 to choose from: a stream of mail
+    // pushed an approval still to be decided off the publisher's list.
+    const integration = ctx.url.searchParams.get("integration");
+    const conditions = [
+      ...(scope === null ? [] : [`application_id IN (${scope.map(() => "?").join(",") || "NULL"})`]),
+      ...(integration ? ["integration = ?"] : []),
+    ];
+    const where = conditions.length ? ` WHERE ${conditions.join(" AND ")}` : "";
     const events = ctx.app.db
       .query<IntegrationEvent, string[]>(
         `SELECT * FROM integration_event${where} ORDER BY created_at DESC LIMIT 500`,
       )
-      .all(...(scope ?? []));
+      .all(...(scope ?? []), ...(integration ? [integration] : []));
     return json({
       mode: "mock",
       items: events.map((e) => {

@@ -54,6 +54,7 @@ export function normalizeA2a(raw: string): NormalizeResult {
   } catch (err) {
     throw badRequest(`the agent card is not valid JSON: ${(err as Error).message}`);
   }
+  if (!isPlainObject(doc)) throw badRequest("the agent card is not a JSON object");
   const binding = readCard(doc);
   const model: ApiModel = {
     title: binding.name,
@@ -161,7 +162,22 @@ export async function discoverA2a(
       continue;
     }
     const raw = await readBounded(response, options.maxBytes, candidate);
-    return { raw, card: readCard(JSON.parse(raw.trim()) as Record<string, unknown>) };
+    let doc: unknown;
+    try {
+      doc = JSON.parse(raw.trim());
+    } catch {
+      // Handled with the next line: a site that answers every path with its own page is common.
+    }
+    if (!isPlainObject(doc)) {
+      tried.push(`${candidate} → not a JSON agent card`);
+      continue;
+    }
+    // An agent's own JSON error with status 200 is not its card either, and the next location may be.
+    if (typeof doc.name !== "string" || doc.name.length === 0) {
+      tried.push(`${candidate} → JSON without a name, so not an agent card`);
+      continue;
+    }
+    return { raw, card: readCard(doc) };
   }
 
   if (tried.length === 0) {
@@ -182,8 +198,14 @@ export function cardUrlsFor(discoverUrl: string): string[] {
     throw badRequest("discoverUrl: not a valid absolute URL");
   }
   if (url.pathname.endsWith(".json")) return [url.toString()];
-  const base = url.toString().replace(/\/+$/, "");
-  return [`${base}${AGENT_CARD_PATH}`, `${base}${LEGACY_AGENT_CARD_PATH}`];
+  const base = url.pathname.replace(/\/+$/, "");
+  // Into the path, in front of a query: added to the end of the address it became part of the query.
+  return [AGENT_CARD_PATH, LEGACY_AGENT_CARD_PATH].map((path) => {
+    const card = new URL(url);
+    card.pathname = base + path;
+    card.hash = "";
+    return card.toString();
+  });
 }
 
 class CandidateUnreachable extends Error {}

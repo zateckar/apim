@@ -184,8 +184,8 @@ try {
 async function checkPortalLayout(page: Page, resourceId: string) {
   await page.goto("/application_platform/dashboard");
   await page.getByRole("button", { name: /Needs attention/ }).press("Enter");
-  await expect(page.locator(".dashboard-attention h3")).toBeFocused();
-  await expect(page.locator(".dashboard-attention h3")).toBeInViewport();
+  await expect(page.locator(".dashboard-attention h2")).toBeFocused();
+  await expect(page.locator(".dashboard-attention h2")).toBeInViewport();
 
   const account = page.getByRole("link", { name: /Your account/ });
   await expect(account).toBeVisible();
@@ -279,7 +279,7 @@ async function checkReadFailures(page: Page) {
   await expect(page.getByText("Read failed")).toBeVisible();
   await expect(page.getByText("By replica", { exact: true })).toBeVisible();
   await page.unroute(consumers);
-  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await page.getByRole("button", { name: "Refresh telemetry" }).click();
   await expect(page.getByText("By consumer", { exact: true })).toHaveCount(0);
   await expect(page.getByText("By resource", { exact: true })).toHaveCount(0);
 }

@@ -41,11 +41,13 @@ The platform SHALL open one workspace with eight panels, in reading order.
 - WHEN its workspace opens
 - THEN the page heading SHALL be the resource's name and version, so two workspaces open side by
   side can be told apart
-- AND the head SHALL carry the kind, the version, the domain, the products and, when it is not
+- AND the summary beside the kind badge SHALL omit the version already in the heading (D12)
+- AND the head SHALL carry the kind, the domain, the products and, when it is not
   active, the lifecycle chip; the workspace SHALL identify the owning application when it differs from the picker,
   including for a member of both applications. A read-only notice naming it suffices
-- AND the head SHALL NOT carry an *Answers at* address box: the Route tab lists every final address
-  per gateway, and the box repeated its first line on every tab (ui-review D3)
+- AND for REST, SOAP, MCP and A2A the head and access notice SHALL omit the publication address.
+  Properties SHALL list it by gateway and network in Published address. Playground retains the
+  target of the specific request being composed (D3, D17)
 - AND the head SHALL NOT be a card, and no panel of any tab SHALL be drawn inside another panel:
   each tab's panels are top-level sections of the page
 - AND **New version**, **Promote** and the save bar SHALL be absent for a reader who cannot change
@@ -108,6 +110,15 @@ The platform SHALL open one workspace with eight panels, in reading order.
   because a switcher that greys out mid-request is worse than one that offers a stage the screen
   then explains it is not in
 
+#### Scenario: An ordinary resource has no publication in the selected stage
+
+- GIVEN a REST or SOAP API, MCP server or A2A agent without a publication in the selected stage
+- WHEN its workspace opens
+- THEN the empty state SHALL name the missing stage once in its heading (D13)
+- AND in the first stage it SHALL offer the kind-specific publication action without a sentence repeating the heading
+- AND in a later stage it SHALL identify the previous stage and offer to open it for promotion
+- AND disabled actions SHALL keep their reasons
+
 ### Requirement: Load the workspace from one endpoint
 
 The platform SHALL load the workspace from one endpoint.
@@ -138,6 +149,8 @@ The platform SHALL gate every write to the owning application, visibly.
 - WHEN they open a panel carrying the backend pool or the policy
 - THEN they SHALL be told those belong to the owning application and are not shown outside it
 - AND the reason SHALL be stated rather than the panel left empty
+- AND neither the policy editor nor the backend pool SHALL be drawn, because an empty one claims that
+  the API has no policy
 
 #### Scenario: A non-owner reads the backend or the policy some other way
 
@@ -317,8 +330,7 @@ The platform SHALL lay the properties tab out as three panels, none inside anoth
 - GIVEN a base path derived from the domain, the sub-domain and the API's name
 - WHEN Properties renders
 - THEN the path SHALL NOT be drawn as a read-only field beside the controls that decide it, because
-  it read as a third input that refused typing; the Route tab's gateway list shows the final
-  addresses it ends up in (ui-review D3)
+  the gateway list in Properties already shows the final addresses (ui-review D3, D17)
 
 #### Scenario: The gateways are chosen
 
@@ -451,3 +463,12 @@ The platform SHALL show the history of a resource, and roll back from it.
 - THEN it SHALL be released again as a new release rather than the history rewritten
 - AND the revision list SHALL mark which revisions are rollback targets — live, was live, or never
   released here
+
+### Requirement: Expose inactivity suspension in the workspace
+
+The editor SHALL make suspended serving visible independently of the selected release.
+
+#### Scenario: An API owner opens the editor
+
+- WHEN a version is suspended for inactivity
+- THEN the workspace SHALL explain its suspension and link an authorized owner to Usage for reactivation

@@ -196,6 +196,13 @@ theorem acked_le_applied {s : Sys} (h : Reachable s) : s.acked ≤ s.applied := 
   have hx := (reachable_inv h).counted
   omega
 
+/-- A faster tick changes no counters. The next batch is eligible only after acknowledgement. -/
+def drainSoon (s : Sys) (queued : Nat) : Bool := s.pending.isNone && decide (0 < queued)
+
+theorem no_acceleration_on_retry (s : Sys) (seq count queued : Nat)
+    (sent : s.pending = some (seq,count)) : drainSoon s queued = false := by
+  simp [drainSoon, sent]
+
 end Report
 
 /- A control-plane window's applied count is split across SQLite and pending deltas.

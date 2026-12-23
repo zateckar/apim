@@ -211,13 +211,12 @@ export interface Page {
 }
 
 /** Design section 14: `?limit=&cursor=` is a contract, not a per-route decision. */
-export function pageOf(ctx: Ctx): Page {
+export function pageOf(ctx: Ctx, cursor=ctx.url.searchParams.get("cursor")): Page {
   const limitRaw = ctx.url.searchParams.get("limit");
   const limit = limitRaw ? Number(limitRaw) : 50;
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
     throw badRequest("limit: expected an integer between 1 and 200");
   }
-  const cursor = ctx.url.searchParams.get("cursor");
   let offset = 0;
   if (cursor) {
     offset = Number(Buffer.from(cursor, "base64url").toString("utf8"));

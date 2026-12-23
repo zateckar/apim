@@ -372,12 +372,11 @@ fn buffer_charge_lives_until_the_last_forwarded_clone_is_released() {
 #[tokio::test]
 async fn control_requires_verified_artifacts_and_reuses_them_after_activation() {
     use hyper::header::AUTHORIZATION;
-    use sha2::{Digest, Sha256};
     use std::{convert::Infallible, sync::atomic::AtomicU8};
 
     let artifact = json!({"kind":"json-schema","defs":{"schema":{"type":["string"]}},
         "operations":{"write":{"state":"ok","request":{"required":true,"content":{"application/json":"schema"}}}}}).to_string();
-    let hash = format!("sha256:{:x}", Sha256::digest(artifact.as_bytes()));
+    let hash = format!("sha256:{:x}", crate::digest::sha256(artifact.as_bytes()));
     let config = sealed(json!({"configVersion":8,
         "settings":{"maxBodyBytes":1024,"blockingBufferBudgetBytes":2048,"maxConcurrentRequests":16},
         "limits":{"xml":{"maxBytes":1024,"maxElements":16,"maxDepth":8},"validation":{"maxBodyBytes":1024}},
@@ -1118,6 +1117,26 @@ async fn jwt_algorithms_and_jwks_cache_are_bound_to_the_registered_issuer() {
     }
     assert_eq!(calls.load(Relaxed), 1);
     server.abort();
+
+    // A key set that cannot be read says nothing about the token, also for the ones that come within the
+    // cooldown and do not ask again (review 2026-12-23, round 6).
+    let gone = serde_json::from_value(json!({"demo":{
+        "issuer":"urn:test","jwksUrl":"http://127.0.0.1:1/keys","algorithms":["ES256"],
+        "audienceDefault":["test-api"]
+    }}))
+    .unwrap();
+    let mut empty = JwksCache::default();
+    let unreachable = Jwt::compile(&json!({"issuerRef":"demo"}), &gone, 60, &mut empty).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            unreachable
+                .authorize(&valid, &transport, &http)
+                .await
+                .unwrap_err()
+                .0,
+            Status::SERVICE_UNAVAILABLE
+        );
+    }
 }
 
 #[tokio::test]
@@ -1209,7 +1228,6 @@ async fn backend_oauth_shares_cold_fetches_and_old_rejections_keep_new_grants() 
 
 #[tokio::test]
 async fn rest_policies_and_coverage_follow_live_snapshots() {
-    use sha2::{Digest, Sha256};
     use tokio::sync::Notify;
 
     let entered = Arc::new(Notify::new());
@@ -1260,8 +1278,8 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
                 "reason":"application/json: \"$ref\" is not supported — \"#/components/schemas/Error1\" does not resolve inside the document"}
         }
     }).to_string();
-    let hash = format!("sha256:{:x}", Sha256::digest(artifact.as_bytes()));
-    let json_key = |key: &str| format!("sha256:{:x}", Sha256::digest(key.as_bytes()));
+    let hash = format!("sha256:{:x}", crate::digest::sha256(artifact.as_bytes()));
+    let json_key = |key: &str| format!("sha256:{:x}", crate::digest::sha256(key.as_bytes()));
     let document = json!({"configVersion":8,
         "settings":{"maxBodyBytes":1024,"blockingBufferBudgetBytes":4096,"maxConcurrentRequests":16},
         "limits":{"xml":{"maxBytes":1024,"maxElements":16,"maxDepth":8},"validation":{"maxBodyBytes":1024}},
@@ -1638,8 +1656,6 @@ fn retry_route(origin: SocketAddr, mut policy: Value, operations: Value) -> Valu
 
 /// A gateway serving `route` from a sealed document, once it has activated that document.
 async fn gateway_serving(settings: Value, mut route: Value) -> SocketAddr {
-    use sha2::{Digest, Sha256};
-
     // Every operation is served without a schema (`no-schema`), which is what a route of plain
     // operations has; the artifact that says so is fetched by digest like any other.
     let states: serde_json::Map<String, Value> = route["operations"]
@@ -1654,7 +1670,7 @@ async fn gateway_serving(settings: Value, mut route: Value) -> SocketAddr {
         })
         .collect();
     let artifact = json!({"kind":"json-schema","defs":{},"operations":states}).to_string();
-    let hash = format!("sha256:{:x}", Sha256::digest(artifact.as_bytes()));
+    let hash = format!("sha256:{:x}", crate::digest::sha256(artifact.as_bytes()));
     route["artifacts"] = json!([{"kind":"json-schema","digest":hash}]);
     let document = sealed(json!({"configVersion":8,"settings":settings,
         "limits":{"xml":{"maxBytes":1024,"maxElements":16,"maxDepth":8},"validation":{"maxBodyBytes":1024}},
@@ -1995,6 +2011,100 @@ async fn a_streamed_body_is_sent_once_even_for_an_idempotent_method() {
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
+/// Review 2026-12-23 §M19: an origin may answer before it has read the request. The upload went on with no
+/// response to bound it, for as long as the caller liked and outside every ceiling.
+#[tokio::test]
+async fn an_upload_that_outlives_its_response_keeps_its_slot_and_is_cut() {
+    early_answer(true).await;
+}
+
+/// The same when the origin also stops reading, so the gateway cannot write and never asks for more.
+#[tokio::test]
+async fn an_upload_whose_origin_stops_reading_releases_its_slot() {
+    early_answer(false).await;
+}
+
+async fn early_answer(origin_reads_on: bool) {
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpStream,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 1024];
+                let _ = socket.read(&mut buffer).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 2\r\n\r\nok",
+                    )
+                    .await;
+                if origin_reads_on {
+                    while socket.read(&mut buffer).await.is_ok_and(|read| read > 0) {}
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            });
+        }
+    });
+    let chunk = if origin_reads_on {
+        b"1\r\na\r\n".to_vec()
+    } else {
+        let mut chunk = b"10000\r\n".to_vec();
+        chunk.resize(chunk.len() + (64 << 10), b'a');
+        chunk.extend(b"\r\n");
+        chunk
+    };
+    let mut route = retry_route(
+        origin,
+        json!({"timeoutMs":1000,"concurrency":{"maxInFlight":1,"per":"instance"}}),
+        json!([{"id":"put","method":"PUT","template":"/item"},
+            {"id":"get","method":"GET","template":"/item"}]),
+    );
+    let cap = if origin_reads_on { 1024 } else { 64 << 20 };
+    route["policy"]["validate"]["always"]["maxBodyBytes"] = json!(cap);
+    let address = gateway_serving(json_settings(cap), route).await;
+
+    let (mut read, mut write) = TcpStream::connect(address).await.unwrap().into_split();
+    write
+        .write_all(
+            b"PUT /rest/item HTTP/1.1\r\nhost: gateway\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\n\r\n1\r\na\r\n",
+        )
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    while !answer.ends_with(b"ok") {
+        assert_ne!(read.read_buf(&mut answer).await.unwrap(), 0);
+    }
+    let answered = Instant::now();
+    // The caller has its whole answer and keeps sending.
+    let sender = tokio::spawn(async move {
+        while write.write_all(&chunk).await.is_ok() {
+            if origin_reads_on {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    });
+    let get = async || {
+        exchange("GET", format!("http://{address}/rest/item"), &[], "")
+            .await
+            .0
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(get().await, Status::SERVICE_UNAVAILABLE);
+    while get().await != Status::OK {
+        assert!(
+            answered.elapsed() < Duration::from_secs(20),
+            "the upload was never cut"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(answered.elapsed() >= Duration::from_millis(800));
+    sender.abort();
+}
+
 #[tokio::test]
 async fn a_body_too_large_to_buffer_is_refused_before_any_attempt() {
     let (origin, seen) = flaky_origin(usize::MAX).await;
@@ -2079,10 +2189,11 @@ async fn a_timed_out_attempt_counts_against_the_breaker_and_opens_it() {
         ),
     )
     .await;
-    // The timed-out attempt is one failure, which opens the breaker. The next attempt is then
-    // refused at admission, so the caller gets the pool's 503 rather than a second 504.
+    // The timed-out attempt is one failure, which opens the breaker. Its own caller is told of the
+    // time that ran out, as the specification has it, and the next one of the open breaker (review
+    // 2026-12-23, round 7).
     let first = send(&client(), address, "GET", "/rest/slow", None, "").await;
-    assert_eq!(first.status(), Status::SERVICE_UNAVAILABLE);
+    assert_eq!(first.status(), Status::GATEWAY_TIMEOUT);
     let second = send(&client(), address, "GET", "/rest/slow", None, "").await;
     assert_eq!(second.status(), Status::SERVICE_UNAVAILABLE);
     assert_eq!(

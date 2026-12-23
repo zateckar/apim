@@ -6,6 +6,7 @@ import {
   badRequest,
   notFound,
   conflict,
+  admin,
   owner,
   ownerInBody,
   READ,
@@ -15,7 +16,7 @@ import {
 } from "./router.ts";
 import { can } from "./auth.ts";
 import { newId, nowIso, type DB } from "./db.ts";
-import { emitIntegration, requestApproval } from "./integrations.ts";
+import { emitIntegration, requestApproval, withdrawApproval } from "./integrations.ts";
 import { writeAudit } from "./audit.ts";
 import { domainError } from "../../shared/domains.ts";
 import { TOPIC_SCHEMA_TYPES, topicApiBlockers, topicApiDefinition } from "../../shared/kafka-proxy.ts";
@@ -48,6 +49,8 @@ import { certificateUsable, parseSchema, topicApiOf, type TopicRow } from "./kaf
 import { configureResource, currentSnapshot } from "./operations.ts";
 import { getResource } from "./api/common.ts";
 import {
+  CLAIM,
+  KafkaRestBroker,
   brokerTarget,
   kafkaAnySimulated,
   kafkaSimulated,
@@ -214,6 +217,24 @@ function applicationNames(ctx: Ctx): Map<string, string> {
   );
 }
 
+/**
+ * The deleted topics their broker has not confirmed gone: read as `deleting`, not `deleted`, so a
+ * list never says a topic is gone while the cluster still holds it (kafka-workspace, "A topic is
+ * deleted"). A simulated stage holds nothing.
+ */
+function beingDeleted(ctx: Ctx): Set<string> {
+  return new Set(
+    ctx.app.db
+      .query<{ id: string; environment: string }, []>(
+        `SELECT t.id, t.environment FROM kafka_topic t JOIN integration_event e ON e.subject = t.id
+          WHERE t.state = 'deleted' AND e.integration = 'kafka' AND e.kind = 'topic.delete' AND e.state IN ('queued','retrying')`,
+      )
+      .all()
+      .filter((row) => !kafkaSimulated(ctx.app, row.environment))
+      .map((row) => row.id),
+  );
+}
+
 /** Consumers per topic row: the applications holding a live READ, which is what "consumer" means on a broker. */
 function consumerCounts(ctx: Ctx): Map<string, number> {
   return new Map(
@@ -245,15 +266,17 @@ function topicViews(ctx: Ctx, rows: readonly Topic[], names: Map<string, string>
     const key = `${api.application_id}\u0000${api.name}`;
     if (!apis.has(key)) apis.set(key, api.id);
   }
+  const deleting = beingDeleted(ctx);
   return rows.map((t) => {
     const apiId = apis.get(`${t.application_id}\u0000${t.name}`) ?? null;
     const parsed = jsonOf(t.schema_json);
     const schema = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
     return {
       ...t,
+      state: deleting.has(t.id) ? "deleting" : t.state,
       applicationId: t.application_id,
       applicationName: names.get(t.application_id) ?? t.application_id,
-      canEdit: can(ctx.user, t.application_id),
+      canEdit: t.state !== "deleted" && can(ctx.user, t.application_id),
       displayName: t.display_name || t.name,
       version: topicVersion(t.name),
       family: topicFamily(t.name),
@@ -377,6 +400,7 @@ export function registerKafkaRoutes(router: Router) {
           `SELECT id, name, environment, state, application_id, display_name FROM kafka_topic ${where} ORDER BY ${name ? "created_at" : "name, created_at"}`,
         )
         .all(...params);
+      const deleting = beingDeleted(ctx);
       return json({
         simulated: kafkaAnySimulated(ctx.app),
         chain,
@@ -386,7 +410,7 @@ export function registerKafkaRoutes(router: Router) {
             id: t.id,
             name: t.name,
             environment: t.environment,
-            state: t.state,
+            state: deleting.has(t.id) ? "deleting" : t.state,
             applicationId: t.application_id,
             applicationName: names.get(t.application_id) ?? t.application_id,
             displayName: t.display_name || t.name,
@@ -403,6 +427,49 @@ export function registerKafkaRoutes(router: Router) {
       simulated: kafkaAnySimulated(ctx.app),
       chain,
       items: topicViews(ctx, rows, names, consumerCounts(ctx)),
+    });
+  });
+
+  /**
+   * The topics a real broker holds that no topic of the portal's stands for (kafka-workspace, "An
+   * administrator sees the broker's other topics"). No application owns them, so only an administrator
+   * is shown them, and nothing here can change one. A stage whose broker does not answer says so: an
+   * empty list would read as "there are none".
+   */
+  router.add("GET", "/api/kafka/unowned", admin("list the broker's unowned topics: administrators only"), async (ctx) => {
+    const stages = ctx.app.config.kafka.environments.flatMap((environment) => {
+      const target = brokerTarget(ctx.app, environment);
+      return target ? [{ environment, target }] : [];
+    });
+    const answers = await Promise.all(
+      stages.map(async ({ environment, target }) => {
+        try {
+          return { environment, topics: await KafkaRestBroker.for(ctx.app, target).topics(), error: null };
+        } catch (error) {
+          return { environment, topics: [], error: (error as Error).message };
+        }
+      }),
+    );
+    // Read after the brokers answered, so a topic created meanwhile is known. A refused row's name is
+    // somebody else's topic on the broker; a deleted one is still the portal's until it is gone.
+    const deleting = beingDeleted(ctx);
+    const known = new Set(
+      ctx.app.db
+        .query<{ id: string; environment: string; name: string; state: string }, [number]>(
+          "SELECT id, environment, name, state FROM kafka_topic WHERE broker_claim <> ?",
+        )
+        .all(CLAIM.refused)
+        .filter((t) => t.state !== "deleted" || deleting.has(t.id))
+        .map((t) => `${t.environment}\u0000${t.name}`),
+    );
+    return json({
+      stages: answers.map(({ environment, error }) => ({ environment, error })),
+      items: answers.flatMap(({ environment, topics }) =>
+        topics
+          .filter((t) => !known.has(`${environment}\u0000${t.name}`))
+          .map((t) => ({ environment, ...t }))
+          .sort((a, b) => a.name.localeCompare(b.name)),
+      ),
     });
   });
 
@@ -935,6 +1002,10 @@ export function registerKafkaRoutes(router: Router) {
 
   router.add("DELETE", "/api/kafka/topics/:id", owner("delete topic", topicOwner), (ctx) => {
     const t = topic(ctx);
+    // Nothing more to ask of the broker. A second event would delete by name again, and the name may
+    // be somebody else's topic by now (`formal/Formal/KafkaClaim.lean`, `del`).
+    if (t.state === "deleted")
+      return json({ id: t.id, state: "deleted", simulated: kafkaSimulated(ctx.app, t.environment) });
     if (ctx.app.db.query(`SELECT id FROM kafka_access WHERE topic_id=? AND state IN ${LIVE}`).get(t.id))
       throw conflict("revoke or cancel topic subscriptions first");
     // Its API would go on answering, bound to a topic that no longer exists and a certificate the
@@ -1153,6 +1224,7 @@ export function registerKafkaRoutes(router: Router) {
         ctx.app.db.run("UPDATE kafka_access SET state=? WHERE id=?", [state, id]);
         if (state === "revoking") emitIntegration(ctx.app, row.application_id, "kafka", "access.revoke", id, {});
       }
+      if (state === "cancelled") withdrawApproval(ctx.app.db, row.request_id ?? row.id);
     })();
     writeAudit(ctx.app.db, {
       actor: ctx.user.id,

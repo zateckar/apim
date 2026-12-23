@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, setDefaultTimeout } from "bun:test";
 import { makeCp, poll, publishApi, setFleetSettings, type TestCp } from "./helpers.ts";
 import { FIXTURE_DEAD, FIXTURE_DIR, FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
 
@@ -30,6 +30,9 @@ beforeEach(() => {
 afterEach(() => {
   cp.close();
 });
+
+// Each fixture test publishes a dozen APIs, which passes five seconds when the suites run side by side.
+setDefaultTimeout(30_000);
 
 describe("authentication and authorization", () => {
   // The gateway's answers (401 for no key, an unknown key and a revoked key; 404 for an unknown path; 403

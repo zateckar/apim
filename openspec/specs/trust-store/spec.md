@@ -133,6 +133,14 @@ The platform SHALL apply trust anchors in all verifying modes.
 - AND `pin` and `skip-hostname` SHALL stay one click, because each keeps a check in place while
   `insecure` hands the traffic to anybody on the path
 
+#### Scenario: Public and private authorities are trusted together
+
+- GIVEN `TRUST_SYSTEM_ROOTS` unset or `1`
+- WHEN a gateway, or the control plane on an environment's behalf, verifies a server's certificate
+- THEN it SHALL trust the operating system's public authorities plus the environment's live anchors
+- AND the control-plane image SHALL set `NODE_USE_SYSTEM_CA=1`, without which Bun reads only the list
+  compiled into it and not the operating system's
+
 #### Scenario: The system roots are excluded
 
 - GIVEN `TRUST_SYSTEM_ROOTS=0` on a gateway
@@ -151,6 +159,15 @@ The platform SHALL record each TLS exception separately with its date and admini
 - WHEN an exception is created
 - THEN it SHALL live in its own table, carry a mode, a reason, who created it and an expiry
 - AND it SHALL NOT live inside the binding
+
+#### Scenario: An exception names one backend of a pool
+
+- GIVEN a route whose pool has several backends and an exception naming one of them
+- WHEN a gateway connects to each
+- THEN the exception SHALL apply to the named backend only, and the others SHALL be verified, or relaxed
+  only by an exception of their own or one naming no backend
+- AND where both apply to a backend the one naming it SHALL win, then the one ending soonest
+- AND an exception naming a backend no longer in the pool SHALL relax nothing
 
 #### Scenario: The reasons it is not in the binding are questioned
 

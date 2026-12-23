@@ -163,12 +163,14 @@ pub struct Errors<'a> {
 
 impl Errors<'_> {
     pub fn validation(&self, status: Status, issues: Issues) -> Response<Body> {
-        let detail = issues.detail();
-        let detail = if status == Status::BAD_GATEWAY {
-            format!("the backend's response does not match this API's contract: {detail}")
-        } else {
-            detail
+        let worded = |detail: String| {
+            if status == Status::BAD_GATEWAY {
+                format!("the backend's response does not match this API's contract: {detail}")
+            } else {
+                detail
+            }
         };
+        let detail = worded(issues.detail());
         // The findings for the access line's `validation.failed` record (exchange.rs). A 502 is the
         // backend's response being checked; anything else is the caller's request.
         let finding = ValidationDetail {
@@ -177,12 +179,7 @@ impl Errors<'_> {
             } else {
                 "request"
             },
-            issues: issues
-                .items
-                .iter()
-                .take(5)
-                .filter_map(|item| serde_json::to_value(item).ok())
-                .collect(),
+            issues: issues.logged(5),
             truncated: issues.truncated,
         };
         let extra = json!({"errors": issues.items});
@@ -191,7 +188,7 @@ impl Errors<'_> {
             ErrorFormat::Soap(soap) => soap_fault(status, soap, &detail, self.request_id),
             ErrorFormat::Problem => problem_with(status, &detail, self.request_id, extra),
         };
-        let mut reply = mark_gateway_error(reply, status, &detail);
+        let mut reply = mark_gateway_error(reply, status, &worded(issues.logged_detail()));
         reply.extensions_mut().insert(finding);
         reply
     }

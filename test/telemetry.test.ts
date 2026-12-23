@@ -154,16 +154,22 @@ describe("the report and the flush", () => {
     cp.app.db.exec("DROP TRIGGER fail_rollup");
     expect(cp.app.telemetry.flushNow()).toBe(1);
     expect((await summary()).totals.requests).toBe(5);
+    await poll(cp, { runId: "later", telemetry: report(2) });
+    cp.app.telemetry.flushNow();
     const retry = await poll(cp, { runId: "later", telemetry: report(2) });
     expect(retry.payload!.acceptedWindows).toEqual([CLOSED_WINDOW]);
-    cp.app.telemetry.flushNow();
     expect((await summary()).totals.requests).toBe(7);
   });
 
-  test("a closed window is accepted, flushed, and shows up in the summary", async () => {
+  test("a closed window is acknowledged once it is stored, and shows up in the summary", async () => {
+    // Acknowledged on arrival, a control plane that died before its flush lost the minute: the
+    // gateway had already let go of it (review 2026-12-23 §M8).
     const first = await poll(cp, { telemetry: report(5) });
-    expect(first.payload!.acceptedWindows).toEqual([CLOSED_WINDOW]);
+    expect(first.payload!.acceptedWindows).toEqual([]);
 
+    cp.app.telemetry.flushNow();
+    const second = await poll(cp, { telemetry: report(5) });
+    expect(second.payload!.acceptedWindows).toEqual([CLOSED_WINDOW]);
     cp.app.telemetry.flushNow();
     const body = await summary();
     expect(body.totals.requests).toBe(5);
@@ -231,6 +237,16 @@ describe("the report and the flush", () => {
         .all() as Array<{ run_id: string }>;
       expect(rows.map((r) => r.run_id)).toEqual(["overflow", "run_0", "run_1"]);
       expect(small.app.telemetry.foldedRuns).toBe(4);
+
+      const total = () =>
+        small.app.db.query<{ n: number }, []>("SELECT SUM(count) AS n FROM telemetry_rollup").get()!.n;
+      expect(total()).toBe(6);
+      // Re-sent, a folded run is not added again; and one that arrives after a flush is added to the
+      // folded row, not written over it (review 2026-12-23 §M6).
+      await poll(small, { runId: "run_3", telemetry: report(1) });
+      await poll(small, { runId: "run_6", telemetry: report(1) });
+      small.app.telemetry.flushNow();
+      expect(total()).toBe(7);
     } finally {
       small.close();
     }
@@ -519,8 +535,10 @@ async function replayed(name: string) {
   const recorded = await Bun.file(new URL(`${name}.json`, FIXTURE_DIR)).text();
   const { response, payload } = await poll(cp, { rawBody: recorded });
   expect(response.status).toBe(200);
-  // Every window the gateway sent was closed, so each one is acknowledged.
-  expect(payload!.acceptedWindows).toEqual([DAY_ZERO]);
+  // Every window the gateway sent was closed, so each one is acknowledged once it is stored.
+  expect(payload!.acceptedWindows).toEqual([]);
+  cp.app.telemetry.flushNow();
+  expect((await poll(cp, { rawBody: recorded })).payload!.acceptedWindows).toEqual([DAY_ZERO]);
   cp.app.telemetry.flushNow();
   return cp.app.db
     .query<{ outcome: string; count: number; bytes_out: number; backend_count: number; status: number }, []>(

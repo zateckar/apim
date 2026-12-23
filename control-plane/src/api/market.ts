@@ -10,6 +10,7 @@ import { assertEnvironment, environmentOf, pageOf, nextCursor, type ResourceRow 
 import { DOMAINS, findDomain } from "../../../shared/domains.ts";
 import { publishedUrlsFor } from "./fleet.ts";
 import { openWindowsOf } from "../quota.ts";
+import { effectiveDocument } from "../globals.ts";
 
 /**
  * The Catalog (goal G6, plan section 11.2) — a marketplace over APIs, MCP servers and A2A agents.
@@ -84,6 +85,7 @@ export function registerMarketRoutes(router: Router): void {
     for (const row of ctx.app.db.query<{ environment: string; n: number }, [string]>(
       `SELECT environment, count(*) n FROM release
        WHERE state='converged' AND resource_id IN (SELECT value FROM json_each(?))
+          AND NOT EXISTS (SELECT 1 FROM usage_activity u WHERE u.kind='api' AND u.id=release.resource_id AND u.suspended IS NOT NULL)
        GROUP BY environment`,
     ).iterate(JSON.stringify(ids))) environments[row.environment] = row.n;
     for (const row of visible) {
@@ -324,7 +326,7 @@ function readFilters(ctx: Ctx): Filters {
  * Scope before limiting. Hidden rows must neither consume a place nor signal truncation.
  * Popularity and relevance use counts from both the core and the optional rollup database.
  */
-const PUBLIC_LISTING = `(r.visibility <> 'unlisted' AND EXISTS (
+const PUBLIC_LISTING = `(r.visibility <> 'unlisted' AND NOT EXISTS (SELECT 1 FROM usage_activity u WHERE u.kind='api' AND u.id=r.id AND u.suspended IS NOT NULL) AND EXISTS (
   SELECT 1 FROM release l WHERE l.resource_id=r.id AND l.state='converged'))`;
 
 function eligible(ctx: Ctx, proxies: boolean, match?: string | null, filters?: Filters) {
@@ -343,7 +345,7 @@ function eligible(ctx: Ctx, proxies: boolean, match?: string | null, filters?: F
   if (filters?.kind) { conditions.push("r.kind=?"); args.push(filters.kind); }
   if (filters?.application) { conditions.push("r.application_id=?"); args.push(filters.application); }
   if (filters?.environment) {
-    conditions.push("EXISTS (SELECT 1 FROM release l WHERE l.resource_id=r.id AND l.environment=? AND l.state='converged')");
+    conditions.push("EXISTS (SELECT 1 FROM release l WHERE l.resource_id=r.id AND l.environment=? AND l.state='converged') AND NOT EXISTS (SELECT 1 FROM usage_activity u WHERE u.kind='api' AND u.id=r.id AND u.suspended IS NOT NULL)");
     args.push(filters.environment);
   }
   if (filters?.domain === UNCLASSIFIED) conditions.push("coalesce(r.domain,'')=''");
@@ -419,7 +421,7 @@ function buildMatch(filters: Filters): string | null | "impossible" {
   if (filters.tag) {
     const tag = filters.tag.trim().toLowerCase().replace(/"/g, '""');
     if (!tag) return "impossible";
-    parts.push(`tags : "${tag}"`);
+    parts.push(`indexed_tags : "${tag}"`);
   }
   return parts.length > 0 ? parts.join(" AND ") : null;
 }
@@ -451,7 +453,7 @@ function popularityMap(ctx: Ctx): Map<string, { subscribers: number; requests: n
 
   const requests = metricsDb(ctx.app.db)
     .query<{ resource_id: string; n: number }, []>(
-      "SELECT resource_id, SUM(count) AS n FROM telemetry_rollup GROUP BY resource_id",
+      "SELECT resource_id,n FROM resource_requests",
     )
     .all();
   for (const entry of requests) {
@@ -489,7 +491,7 @@ function visibleResources(ctx: Ctx): { rows: RankingRow[]; ceilingHit: boolean }
 function liveEnvironments(ctx: Ctx, resourceId: string): string[] {
   const live = ctx.app.db
     .query<{ environment: string }, [string]>(
-      "SELECT DISTINCT environment FROM release WHERE resource_id = ? AND state = 'converged'",
+      "SELECT DISTINCT environment FROM release WHERE resource_id = ? AND state = 'converged' AND NOT EXISTS (SELECT 1 FROM usage_activity u WHERE u.kind='api' AND u.id=release.resource_id AND u.suspended IS NOT NULL)",
     )
     .all(resourceId)
     .map((entry) => entry.environment);
@@ -525,7 +527,7 @@ function tagsByResource(ctx: Ctx, ids: string[]) {
     `SELECT k.resource_id, f.tags FROM resource_search_key k CROSS JOIN resource_fts f
        ON f.rowid=k.docid WHERE k.resource_id IN (SELECT value FROM json_each(?))`,
   ).iterate(JSON.stringify(ids))) {
-    tags.set(row.resource_id, [...new Set((row.tags ?? "").split(/\s+/).filter(Boolean))]);
+    tags.set(row.resource_id, [...new Set((row.tags ?? "").split(row.tags?.includes("\n") ? "\n" : /\s+/).filter(Boolean))]);
   }
   return tags;
 }
@@ -645,16 +647,10 @@ function exampleFor(
   const host = route.host === "*" ? "<gateway-host>" : route.host;
   const base = `https://${host}${route.base_path === "/" ? "" : route.base_path}`;
 
-  const keyUnit = ctx.app.db
-    .query<{ value_json: string }, [string, string]>(
-      `SELECT value_json FROM policy_entry
-        WHERE resource_id = ? AND environment = ? AND unit_key = 'auth.subscriptionKey'`,
-    )
-    .get(row.id, route.environment);
-  const key = keyUnit ? (JSON.parse(keyUnit.value_json) as { in: string; name: string }) : null;
+  const key = effectiveDocument(ctx.app.db, row.id, route.environment)["auth.subscriptionKey"] ?? null;
   const auth = key
     ? key.in === "header"
-      ? `-H '${key.name}: $SUBSCRIPTION_KEY'`
+      ? `-H '${key.name}: ${key.scheme ? `${key.scheme} ` : ""}$SUBSCRIPTION_KEY'`
       : ""
     : "";
   const query = key && key.in === "query" ? `?${key.name}=$SUBSCRIPTION_KEY` : "";

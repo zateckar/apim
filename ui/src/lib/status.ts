@@ -90,7 +90,11 @@ export function releasedInChip(state: "live" | "previously" | "never"): Chip {
  * Deliberately not "Publishing": an operation is a publish, a configure, a promote **or** a
  * subscribe, and three quarters of those are not publishing anything.
  */
-export function operationChip(state: OperationState): Chip {
+export function operationChip(state: OperationState, error?: string | null): Chip {
+  // One stored state, two things that happened: nothing replaced a change somebody gave up on.
+  if (state === "superseded" && error?.startsWith("Cancelled")) {
+    return { label: "Cancelled", tone: "past", title: "superseded — it was cancelled before it was applied" };
+  }
   switch (state) {
     case "queued":
       return { label: "Queued", tone: "wait", title: "queued — accepted, waiting its turn behind this API's earlier changes" };
@@ -99,7 +103,7 @@ export function operationChip(state: OperationState): Chip {
     case "retrying":
       return { label: "Retrying", tone: "wait", title: "retrying — an attempt failed and it is being tried again, further apart each time" };
     case "blocked":
-      return { label: "Blocked", tone: "stop", title: "blocked — five attempts failed, so it stopped trying; the error is on the row" };
+      return { label: "Blocked", tone: "stop", title: "blocked — five attempts failed; it is still tried now and then, and later changes to this API wait behind it until it goes through or is cancelled" };
     case "waiting-for-gateways":
       return { label: "Rolling out", tone: "wait", title: "waiting-for-gateways — applied here, waiting for every gateway in the environment to pick it up" };
     case "complete":
@@ -109,6 +113,10 @@ export function operationChip(state: OperationState): Chip {
   }
 }
 
+/** Whether a change can still be given up: it can until the control plane has written it. */
+export const canCancelOperation = (state: OperationState): boolean =>
+  state === "queued" || state === "retrying" || state === "blocked";
+
 /**
  * A consumer's access to a product.
  *
@@ -117,7 +125,10 @@ export function operationChip(state: OperationState): Chip {
  * that was not `active` as revoked, so a request nobody had decided yet looked like one that had
  * been taken away.
  */
-export function subscriptionChip(state: SubscriptionState): Chip {
+export const suspendedChip: Chip = {label:"Suspended",tone:"stop",title:"Suspended for inactivity. The owning application can restore access in Usage."};
+
+export function subscriptionChip(state: SubscriptionState, suspended = false): Chip {
+  if (suspended) return suspendedChip;
   switch (state) {
     case "pending":
       return { label: "Awaiting approval", tone: "wait", title: "pending — the publisher has not decided yet, and the keys do not work until they do" };
@@ -179,8 +190,10 @@ export function subscriptionKeyChip(key: {
 }
 
 /** A simulated Kafka topic. `ready` is the broker having confirmed it, not the row existing. */
-export function kafkaTopicChip(state: KafkaTopicState): Chip {
+export function kafkaTopicChip(state: KafkaTopicState | "deleting"): Chip {
   switch (state) {
+    case "deleting":
+      return { label: "Deleting", tone: "wait", title: "deleting — deleted here, and the broker has not confirmed that the topic is gone" };
     case "provisioning":
       return { label: "Creating", tone: "wait", title: "provisioning — the simulated broker has not confirmed the topic yet" };
     case "ready":
@@ -221,6 +234,8 @@ export function kafkaGrantChip(state: KafkaGrantState): Chip {
  */
 export function integrationEventChip(state: IntegrationEventState): Chip {
   switch (state) {
+    case "cancelled":
+      return { label: "Withdrawn", tone: "past", title: "cancelled — the consumer withdrew the request before the publisher decided" };
     case "queued":
       return { label: "Queued", tone: "wait", title: "queued — waiting for the simulated external system to be called" };
     case "retrying":
@@ -244,7 +259,8 @@ export function integrationEventChip(state: IntegrationEventState): Chip {
  * which had not been delivered at all (ui-review, External systems).
  */
 export function attemptsNote(state: IntegrationEventState, attempts: number): string | null {
-  if (attempts <= 1) return null;
+  // A withdrawn request may never have been delivered, and the row does not say.
+  if (attempts <= 1 || state === "cancelled") return null;
   if (state === "queued" || state === "retrying") return `Tried ${attempts} times so far; it is tried again, further apart each time.`;
   return `Delivered on attempt ${attempts}.`;
 }
@@ -656,11 +672,27 @@ export function schemaStateChip(state: string): Chip {
   }
 }
 
-/** One global policy unit in one environment. */
-export function globalUnitChip(attached: boolean): Chip {
-  return attached
-    ? { label: "Attached", tone: "live", title: "applied under every API in this environment that does not set it itself" }
-    : { label: "Not attached", tone: "neutral", title: "not set for this environment; each API decides for itself" };
+/** One global rule in one environment. */
+export function globalRuleChip(enabled: boolean): Chip {
+  return enabled
+    ? { label: "On", tone: "live", title: "applies to every resource in this environment, before its own policies" }
+    : { label: "Off", tone: "neutral", title: "kept as it is and given to no gateway" };
+}
+
+/** What became of one global rule on one API. */
+export function appliedRuleChip(state: "applies" | "off" | "skipped" | "covered", exception: boolean): Chip {
+  switch (state) {
+    case "off":
+      return { label: "Exception: off", tone: "warn", title: "an administrator switched this rule off here" };
+    case "skipped":
+      return { label: "Cannot run here", tone: "warn", title: "this rule does not fit this resource, so it is left out" };
+    case "covered":
+      return { label: "Decided elsewhere", tone: "neutral", title: "a later rule, or the owner's own value where that is allowed, decides everything this rule sets" };
+    default:
+      return exception
+        ? { label: "Exception: own value", tone: "warn", title: "an administrator gave this resource another value" }
+        : { label: "Applies", tone: "live", title: "this resource runs this rule" };
+  }
 }
 
 /** How an audited action ended — the three outcomes `writeAudit` records. */

@@ -1,3 +1,5 @@
+import { expireSamples } from "./metric-retention.ts";
+import { compactMetrics, writeSamples, prioritizeSamples } from "./metric-samples.ts";
 import { compactRevisions } from "./revision-source.ts";
 import {metricsDb, separateMetrics} from "./metrics-store.ts";
 import { addBuckets, emptyBuckets, windowStartOf, type TelemetryReport } from "../../shared/telemetry.ts";
@@ -41,12 +43,35 @@ export interface BufferedSeries {
   backendCount: number;
 }
 
+/** Replaced, not changed, when more series arrive, so a flush under way marks only what it holds. */
+interface ClosedWindow {
+  storedAt: number | null;
+  series: Set<string>;
+}
+
+const seriesKey = (s: { resourceId?: string | null; subscriptionId?: string | null; outcome: string; status: number }) =>
+  `${s.resourceId ?? ""}|${s.subscriptionId ?? ""}|${s.outcome}|${s.status}`;
+
 const OVERFLOW_RUN = "overflow";
+/** Far beyond a full batch and a retention pass on a slow disk. */
+const WORKER_DEADLINE_MS = 60_000;
 
 export class TelemetryAggregator {
   private buffer = new Map<string, BufferedSeries>();
   /** `${instanceId}|${windowStart}` → run ids seen, so a crash loop cannot multiply rows. */
   private runsSeen = new Map<string, Set<string>>();
+  /**
+   * Closed windows by `${instanceId}|${runId}|${windowStart}`. Only once stored are they acknowledged
+   * (review 2026-12-23 §M8), and only when every series sent is among those stored: a gateway that had to
+   * cut its report down sends the rest of a minute later.
+   */
+  private closed = new Map<string, ClosedWindow>();
+  /**
+   * The folded row of each window, kept until the window is too old to be reported into. It outlives
+   * the flush, because the flush replaces: started again from zero, the next folded run would erase
+   * the ones before it (review 2026-12-23 §M6).
+   */
+  private folded = new Map<string, BufferedSeries>();
   private timer: ReturnType<typeof setInterval> | null = null;
   // Hold a rolled-back batch intact. The instance can safely retry its sealed windows
   // while SQLite recovers, without growing this buffer on every poll.
@@ -59,9 +84,11 @@ export class TelemetryAggregator {
   ) {}
 
   /**
-   * Takes responsibility for the report's **closed** windows and returns exactly those, so the
-   * instance knows what it may clear. The current partial minute is deliberately not accepted:
-   * it will be re-sent, and replaced, until it closes.
+   * Buffers the report and returns the **closed** windows that are already stored, which are the ones
+   * the instance may clear. A window received for the first time is acknowledged on the poll after
+   * its flush: acknowledged on arrival, a control plane that died before the flush lost it for good.
+   * Re-sending is safe, because a report is absolute and replaces. The current partial minute is
+   * never acknowledged: it will be re-sent, and replaced, until it closes.
    */
   accept(
     environment: string,
@@ -77,7 +104,26 @@ export class TelemetryAggregator {
 
     for (const window of report.windows ?? []) {
       const effectiveRun = this.runFor(instanceId, window.windowStart, runId);
-      for (const series of window.series ?? []) {
+      const mark = `${instanceId}|${runId}|${window.windowStart}`;
+      const isClosed = window.windowStart < currentWindow;
+      const known = this.closed.get(mark);
+      const fresh = isClosed ? (window.series ?? []).filter((s) => !known?.series.has(seriesKey(s))) : [];
+      if (isClosed) {
+        // Nothing in it to store, so nothing to wait for, unless an earlier report of it still waits.
+        if (!window.series?.length) {
+          if (!known || known.storedAt) accepted.push(window.windowStart);
+        } else if (fresh.length > 0) {
+          this.closed.set(mark, { storedAt: null, series: new Set([...(known?.series ?? []), ...fresh.map(seriesKey)]) });
+        } else if (known?.storedAt) {
+          accepted.push(window.windowStart);
+          // Whatever is sent of this minute from here on is stored before it is acknowledged too. A folded
+          // run stays known, because adding a re-send of it a second time would be wrong.
+          if (effectiveRun !== OVERFLOW_RUN) this.closed.delete(mark);
+        }
+      }
+      // Folded runs share one row, so their counts add — which is right once per run and wrong for
+      // every re-send. So a folded run is counted when its window closes, and only the first time.
+      for (const series of (effectiveRun === OVERFLOW_RUN ? fresh : window.series) ?? []) {
         const key = [
           environment,
           instanceId,
@@ -89,11 +135,12 @@ export class TelemetryAggregator {
           series.status,
         ].join("|");
 
-        const previous = this.buffer.get(key);
+        const previous = this.folded.get(key);
         if (previous && effectiveRun === OVERFLOW_RUN) {
           // A worker may still be flushing the previous absolute sample.
           const existing = { ...previous, buckets:[...previous.buckets], gatewayBuckets:[...previous.gatewayBuckets] };
           this.buffer.set(key,existing);
+          this.folded.set(key,existing);
           // Folded runs are several processes sharing one key, so their counts add rather than
           // replace — otherwise the last one to report would erase the others.
           existing.count += series.count;
@@ -107,7 +154,7 @@ export class TelemetryAggregator {
           addBuckets(existing.gatewayBuckets, series.gatewayBuckets ?? []);
           continue;
         }
-        this.buffer.set(key, {
+        const row: BufferedSeries = {
           environment,
           instanceId,
           runId: effectiveRun,
@@ -125,9 +172,10 @@ export class TelemetryAggregator {
           gatewayBuckets: addBuckets(emptyBuckets(), series.gatewayBuckets ?? []),
           backendMsSum: series.backendMsSum ?? 0,
           backendCount: series.backendCount ?? 0,
-        });
+        };
+        this.buffer.set(key, row);
+        if (effectiveRun === OVERFLOW_RUN) this.folded.set(key, row);
       }
-      if (window.windowStart < currentWindow) accepted.push(window.windowStart);
     }
     return accepted;
   }
@@ -155,51 +203,83 @@ export class TelemetryAggregator {
       return 0;
     }
     const pending = [...this.buffer.values()];
+    const received = this.received();
     this.retryingFlush = true;
 
     writeSeries(metricsDb(this.db),pending);
     this.buffer.clear();
+    for (const window of received) window.storedAt = Date.now();
     this.retryingFlush = false;
     this.forgetOldRunWindows();
     return pending.length;
   }
 
-  /** The run-tracking map is only needed while a window can still be reported into. */
+  /** The closed windows whose series are all in the buffer now, so are stored when it is. */
+  private received(): ClosedWindow[] {
+    return [...this.closed.values()].filter((window) => window.storedAt === null);
+  }
+
+  /** What is remembered about a window is only needed while it can still be reported into. */
   private forgetOldRunWindows(nowMs = Date.now()): void {
     const cutoff = windowStartOf(nowMs - 60 * 60_000);
     for (const key of this.runsSeen.keys()) {
       const windowStart = key.slice(key.indexOf("|") + 1);
       if (windowStart < cutoff) this.runsSeen.delete(key);
     }
+    // By when it was stored, not by its own minute: a gateway that was cut off for hours reports old
+    // windows, and forgetting those at the flush would leave them unacknowledged and re-sent for ever.
+    for (const [mark, { storedAt }] of this.closed) {
+      if (storedAt !== null && storedAt < nowMs - 60 * 60_000) this.closed.delete(mark);
+    }
+    for (const [key, row] of this.folded) if (row.windowStart < cutoff) this.folded.delete(key);
   }
 
   private storage?: ReturnType<typeof separateMetrics>;
   private worker?: Worker;
   private active?: Promise<void>;
 
-  separate(path:string, protectedPaths:string[]) {
-    this.storage = separateMetrics(this.db,path,protectedPaths);
+  private budgetMiB = 0;
+  separate(path: string, protectedPaths: string[], budgetMiB = 0) {
+    this.budgetMiB = budgetMiB;
+    this.storage = separateMetrics(this.db, path, protectedPaths, budgetMiB);
   }
 
   private cutoff?: string;
+  private archiveCutoff?: string;
   private pruning?: Timer;
-  prune(cutoff:string) {
+  prune(cutoff: string, archiveCutoff?: string) {
     if (this.storage) {
       this.cutoff = cutoff;
+      this.archiveCutoff = archiveCutoff;
       this.send();
       return {changes:0};
     }
     return pruneMetrics(this.db,cutoff);
   }
 
-  private send() {
+  private send(prime=false) {
     const store = this.storage?.store;
-    if (!store?.path || this.active || (!this.buffer.size && !this.cutoff)) return;
+    if (!store?.path || this.active || (!prime && !this.buffer.size && !this.cutoff)) return;
     const batch = [...this.buffer.entries()];
-    const cutoff=this.cutoff;
+    const received = this.received();
+    const cutoff = store.moving ? undefined : this.cutoff;
+    if (!prime && !batch.length && !cutoff) return;
     const worker = this.worker ??= new Worker(new URL("./metrics-worker.ts",import.meta.url).href);
     this.active = new Promise<void>(resolve => {
+      // A worker that neither answers nor fails would hold `active` for the life of the process, and
+      // telemetry would stop with nothing said (review 2026-12-23 §M7). Stopped, the batch is still
+      // here and the next flush starts a new worker.
+      const deadline = setTimeout(() => abandon("did not answer"), WORKER_DEADLINE_MS);
+      const abandon = (why:string) => {
+        console.error(`[cp] the metrics writer ${why}; starting another`);
+        worker.onmessage = worker.onerror = null;
+        worker.terminate();
+        this.worker = undefined;
+        finish(false);
+      };
       const finish = (ok:boolean,more=false) => {
+        clearTimeout(deadline);
+        if (ok) for (const window of received) window.storedAt = Date.now();
         if (ok && !more && this.cutoff === cutoff) this.cutoff=undefined;
         if (ok) {
           for (const [key,row] of batch) if (this.buffer.get(key) === row) this.buffer.delete(key);
@@ -211,8 +291,11 @@ export class TelemetryAggregator {
         resolve();
       };
       worker.onmessage = event => finish(event.data.ok === true, event.data.more);
-      worker.onerror = () => { worker.terminate(); this.worker=undefined; finish(false); };
-      worker.postMessage({path:store.path,cutoff,rows:batch.map(([,row])=>row)});
+      worker.onerror = () => abandon("failed");
+      worker.postMessage({
+        path: store.path, cutoff, archiveCutoff: this.archiveCutoff, budgetMiB: this.budgetMiB,
+        rows: batch.map(([, row]) => row),
+      });
     }).finally(()=>{this.active=undefined;});
   }
 
@@ -238,10 +321,11 @@ export class TelemetryAggregator {
     } catch (error) {
       if (!this.storage) throw error;
       console.error("[cp] Unable to drain metrics before shutdown");
-    } finally { this.storage?.close(); }
+    } finally { await this.storage?.close(); }
   }
 
   start(intervalMs: number): void {
+    if(this.storage)this.send(true);
     this.timer = setInterval(() => {
       try {
         if (this.storage) this.send();
@@ -267,7 +351,8 @@ export class TelemetryAggregator {
  * Three subjects, one job (review V1-22). `audit` is never pruned: dropping its triggers is a
  * separate, logged act the design puts out of scope here.
  */
-export function pruneMetrics(db:DB,cutoff:string) {
+export function pruneMetrics(db: DB, cutoff: string, archiveCutoff?: string) {
+  if (compactMetrics(db)) return prioritizeSamples(db,()=>expireSamples(db, cutoff, archiveCutoff));
   return db.run("DELETE FROM telemetry_rollup WHERE rowid IN (SELECT rowid FROM telemetry_rollup WHERE window_start < ? ORDER BY window_start LIMIT 10000)",[cutoff]);
 }
 
@@ -280,7 +365,10 @@ export function pruneOldRows(app: App): string {
 
   let telemetry = {changes:0};
   try {
-    telemetry = app.telemetry.prune(telemetryCutoff);
+    const archiveCutoff = config.telemetryHourlyRetentionHours > config.telemetryRetentionHours
+      ? new Date(Date.now() - config.telemetryHourlyRetentionHours * 3_600_000).toISOString()
+      : undefined;
+    telemetry = app.telemetry.prune(telemetryCutoff, archiveCutoff);
   } catch { console.error("[cp] Metrics retention unavailable"); }
   const removed = db.transaction(() => {
 
@@ -380,6 +468,7 @@ function pruneAuthRows(app: App): { flows: number; sessions: number } {
 }
 
 export function writeSeries(db: DB, pending: BufferedSeries[]) {
+  if (compactMetrics(db)) return prioritizeSamples(db,()=>db.transaction(() => writeSamples(db, pending)).immediate());
   /*
    * Ids are stored as reported, including ones whose resource has since been deleted. There is
    * deliberately no foreign key here (`''` has no referent), so a dangling id cannot fail a

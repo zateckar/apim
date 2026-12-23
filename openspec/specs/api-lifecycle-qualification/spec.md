@@ -123,7 +123,8 @@ The suite SHALL cover, at minimum:
   deletion.
 - SOAP: a WSDL published with XSD validation both ways; routing on SOAPAction and Body; mismatched
   action and invalid body answered as faults.
-- Streaming: SSE events delivered as produced; an LLM-style SSE completion and an NDJSON token
+- Streaming: refuse publication of a 600-second SSE idle policy behind the supplied 250-second
+  NGINX HTTP front. Check SSE events delivered as produced, an LLM-style SSE completion and an NDJSON token
   stream, each longer than the route's `timeoutMs`, delivered token by token through NGINX.
 - MCP passthrough: discovery into one operation per tool; initialize and session; the
   `notifications/initialized` notification; tools/list; tools/call with argument validation and

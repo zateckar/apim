@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api } from "../api";
-import { DangerZone, Field, Notice, Panel, TextField, envLabel, useAction, useAsync } from "../components";
+import { RefreshButton, DangerZone, Field, Notice, Panel, TextField, envLabel, useAction, useAsync } from "../components";
 import { validExpectations, type SavedCheck } from "../../../shared/checks";
 
 export function ChecksPanel({ resourceId, environment, operationId, subscriptionId, pathParams, eligible }: {
@@ -54,7 +54,7 @@ function Collection({ resourceId, environment, operationId, subscriptionId, path
       </details>
       <button className="btn" disabled={action.busy}>Save {operationId} in {envLabel(environment)}</button>
     </form> : <p>To save a replayable check, choose a REST GET or HEAD without custom headers, query values or body.</p>}
-    <button className="btn sm" onClick={list.reload} disabled={list.loading}>Refresh results</button>
+    <RefreshButton label="Refresh results" onClick={list.reload} disabled={list.loading} />
     {list.data?.items.map(c => <div key={c.id} className="integration-resource">
       <strong>{c.collection} / {c.name} · {envLabel(c.environment)}</strong>
       <p>{c.operationId} · {c.schedule} · {c.last ?

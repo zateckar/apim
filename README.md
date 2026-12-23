@@ -11,7 +11,7 @@ The control plane is TypeScript on [Bun](https://bun.sh) with **no runtime depen
 | | |
 |---|---|
 | **Publish** | REST and SOAP from an OpenAPI or WSDL, plus MCP servers and A2A agents published by asking the endpoint what it offers. Every upload is a numbered revision that freezes on first release, and any two are compared structurally — operations, parameters, schemas, tools, skills — with each breaking change naming the rule that fired |
-| **Policy** | 23 units in a closed, declarative vocabulary: five ways to authenticate a caller, IP rules, preconditions, CORS, validation, rewriting, header and body transforms, caching, rate limits, quotas, timeouts, retries, circuit breakers, concurrency ceilings, backend credentials and streaming. Per API, per environment, with an estate-wide tier underneath and per-operation overrides on top |
+| **Policy** | 24 units in a closed, declarative vocabulary: five ways to authenticate a caller, IP rules, preconditions, CORS, validation, rewriting, header and body transforms, caching, rate limits, quotas, timeouts, retries, circuit breakers, concurrency ceilings, backend credentials and streaming. Per API, per environment, within global rules an administrator sets, each of which says whether an owner may leave it, tighten it or replace it |
 | **Validation** | Requests *and* responses, headers *and* bodies, REST *and* SOAP, compiled once in the control plane and shipped to gateways as content-addressed artifacts. Blocking by default. A validator a gateway cannot fetch is never activated, so a validation gap cannot open silently |
 | **Environments** | DEV → TEST → PROD with a promotion gate. The contract travels; routes, backends, policy and keys belong to each environment and are edited in place. The plan is shown in words before anything happens, and what is applied is what was shown |
 | **Consume** | A catalog with full-text search and facets, products, applications, subscriptions, two keys per subscription for gapless rotation, fleet-wide quotas, and a playground that calls through the gateway without the browser ever seeing a key |
@@ -39,9 +39,9 @@ Everything about *what it does* is in the specs, and if the two ever disagree th
 
 ## What it needs
 
-- [Bun](https://bun.sh) 1.4 to run from source, or Docker to run the images.
-- [PowerShell 7](https://github.com/PowerShell/PowerShell) (`pwsh`) for the local stack scripts. It
-  is cross-platform; nothing else needs it.
+- [Bun](https://bun.sh) 1.5 to run from source, or Docker with Compose to run the images.
+- On Windows, WSL 2 with an Ubuntu or Debian VM for the local stack, and
+  [PowerShell 7](https://github.com/PowerShell/PowerShell) (`pwsh`) for its scripts and the walkthrough.
 - Nothing else. No database server, no cache, no message broker, no runtime packages.
 
 ---
@@ -53,18 +53,30 @@ bun install
 ```
 
 ```bash
-pwsh -File scripts/stack.ps1 -Up -Rebuild
+pwsh -File scripts/stack.ps1 -Setup
 ```
 
-That seeds the database, mints a token per gateway, and starts nine processes: four upstreams that
-know nothing about this platform, the control plane on `:8080`, and four gateways on `:8081`–`:8084`
-across three environments. The portal is at <http://localhost:8080>.
+```bash
+pwsh -File scripts/stack.ps1 -Up
+```
 
-The gateways are the Rust gateway in `data-plane-rust/`. `-Up` builds it with `cargo build --release` when no
-binary is there yet, and `-Rebuild` builds it again, so a first run needs a Rust toolchain. They run from
-the binary rather than the image because the stack's upstreams listen on 127.0.0.1, which a container cannot reach.
+`-Setup` is needed once, and installs Bun and Rust. `-Up` seeds the database, mints a token per gateway,
+and starts ten processes: five upstreams that know nothing about this platform, the control plane on
+`:8080`, and four gateways on `:8081`–`:8084` across three environments. The portal is at
+<http://localhost:8080>.
 
-`-Up` **does not return** — background it and confirm with `-Status`. Configuration changes need a
+The gateway compiles on Linux only, so the whole stack runs there: `scripts/stack.sh` is the stack, and on
+Windows `scripts/stack.ps1` runs it in a WSL VM. The VM is `APIM-Gateway-Lab`, or the one `APIM_WSL_DISTRO`
+names. WSL forwards localhost, so every address is the same from Windows. On Linux, call the script itself:
+`bash scripts/stack.sh setup`, then `run`, `status` and `down`.
+
+The database, the settings and the logs are in `~/apim-stack` in the VM (`APIM_STACK_DIR`), not in the
+checkout. The first start copies the database an earlier version left in `.data/` and leaves the original
+where it is; the two are separate from then on. To begin again, stop the stack and delete `~/apim-stack`
+(and `.data/apim.sqlite`, or it is copied again).
+
+`-Up` returns once every piece has answered, and always runs the current gateway source, because it asks
+Cargo to build first. `-Rebuild` seeds again, which mints new gateway tokens. Configuration changes need a
 `-Down` / `-Up` cycle; a change to the web interface alone needs only `bun run build:ui`.
 
 ```bash
@@ -99,17 +111,9 @@ The images share no runtime state, are versioned independently, and run as a non
 every setting from the environment and from mounted files, carry a `HEALTHCHECK`, and start with
 **no repository checkout**.
 
-The control plane pins `oven/bun:1.4.5-alpine`. The same version is
-pinned in **three** places and they must move together:
-
-```
-docker/control-plane.Dockerfile      two FROM lines
-.github/workflows/ci.yml             BUN_VERSION
-.github/workflows/images.yml         BUN_VERSION
-```
-
-A Dockerfile that floated to a minor would make a reproducible build stop being one without anybody
-changing a line.
+NGINX, Bun and Rust are each pinned to one exact version everywhere they are named: Dockerfiles, workflows,
+scripts and the ingress. [`test/pins.test.ts`](test/pins.test.ts) fails when one place is left behind, so an
+upgrade changes them all.
 
 **What the control-plane image deliberately does not set:** `AUTH_PROVIDERS`. It is required, has
 no default, and an image that guessed would make that guess for every deployment at once.
@@ -123,9 +127,9 @@ cache sizes, the JWKS floor, the telemetry bounds and the access-log switches. T
 settings, held by the control plane and delivered in the configuration document, and a container
 that still sets one of their old variables refuses to start naming it.
 
-**The image ships no configuration as a default.** The repository's own `config/` is copied to
-`/app/config.sample/` instead, because it permits egress to loopback so the local stack works —
-which is not a default anybody should inherit. Copy them out, edit them, mount them.
+**The image ships no configuration as a default.** The repository's `config/` is copied to
+`/app/config.sample/`. Deploy a copy of its `production/` directory: the files beside it are the local
+stack's and permit egress to loopback.
 
 ### Compose, on a clean machine
 
@@ -135,15 +139,15 @@ Run the control plane and the selected gateway as separate services.
 |---|---|
 | [`docker-compose.control-plane.yml`](docker-compose.control-plane.yml) | The portal. Holds state, one writer, one volume worth backing up, does not scale |
 | [`docker-compose.data-plane.yml`](docker-compose.data-plane.yml) | The gateway (Rust) |
+| [`docker-compose.ingress.yml`](docker-compose.ingress.yml) | NGINX with your certificate, the one public way in to either |
 
 A single file would imply the two move and scale together, and they do not. In any real deployment
 they are on different hosts — the portal beside its backup schedule, the gateways beside the
 traffic. Both declare the project name `apim` and a network called `apim`, so passing both to one
 `docker compose` merges them into one project on one network.
 
-Each file pulls a published image. Pin `APIM_VERSION` to a matching published tag for production.
-The gateway Compose file defaults to `main`. The control-plane file defaults to `1.2`.
-Use `APIM_VERSION=main` for both services when deploying the current development images.
+Each file pulls a published image. `APIM_VERSION` names the tag, the same one for both planes. It defaults to
+`main`, which moves with every push; for production set a release such as `1.5.0`, or `sha-<commit>`.
 To test the Rust image from this checkout, build it with
 `docker build -f docker/data-plane-rust.Dockerfile -t ghcr.io/zateckar/apim/data-plane-rust:main .`.
 
@@ -190,6 +194,28 @@ Then <http://localhost:8080>, sign in as the bootstrap administrator, and choose
 from `.env` is in a file, in a shell history and in `docker inspect`, so the portal will not let it
 be kept.
 
+**With TLS, which every real deployment needs:** put the certificate chain and its key, valid for both names,
+in `.secrets/ingress/tls.crt` and `tls.key`, and set in `.env`:
+
+```
+PUBLIC_URL=https://portal.example.com
+INGRESS_PORTAL_HOST=portal.example.com
+INGRESS_GATEWAY_HOST=api.example.com
+TRUSTED_PROXY_CIDRS=172.30.250.2/32
+```
+
+```bash
+docker compose -f docker-compose.control-plane.yml -f docker-compose.data-plane.yml -f docker-compose.ingress.yml up -d
+```
+
+The ingress gives the shared network a fixed subnet, `172.30.250.0/24`, so the gateway can trust the
+forwarded headers of that one container. When you add it to a deployment that already runs, `down` the project
+once first (volumes stay). NGINX answers nothing under any other name, and `/healthz` and `/readyz` of the
+gateway answer 404 through it. After renewing the certificate, run `nginx -s reload` in the container.
+
+`bash scripts/smoke-compose.sh` starts exactly this from the published images with a throwaway certificate,
+publishes an API, calls it through the ingress and removes everything. CI runs it on every image pair.
+
 **On separate hosts:** run the control-plane file on the portal's host, exactly as above through the
 mint step. Copy the minted token to the gateway's host, then there:
 
@@ -200,6 +226,23 @@ GATEWAY_CP_URL=https://portal.example.com DP_NAME=prod-1 docker compose -f docke
 `GATEWAY_CP_URL` has **no default** in the gateway file. A gateway that silently polled a service
 name that does not resolve on this host would look like a network fault rather than a missing
 setting.
+
+### Before production
+
+- [ ] `APIM_VERSION` names a release or `sha-<commit>`, not `main`.
+- [ ] `APIM_CONFIG_DIR` names your copy of `config/production`, with your host names in `targets.json` and your
+      issuers and denied ranges in `integrations.json`.
+- [ ] `AUTH_PROVIDERS` is `oidc,local`, and a real token has been checked against the two claims below.
+- [ ] `PUBLIC_URL` is the HTTPS name users open.
+- [ ] Only the ingress is reachable from outside, and `TRUSTED_PROXY_CIDRS` names it and nothing else.
+- [ ] Private certificate authorities are uploaded on **Trust**, and callers' authorities with their CRLs are on
+      the ingress if you use client certificates.
+- [ ] `BACKUP_DIR` is on another volume, a restore has been rehearsed, and `kek.key` is stored elsewhere.
+- [ ] At least two gateways per environment that must not go down, each with its own token.
+- [ ] The global rules on **Global policy** are the ones you want before owners publish.
+- [ ] `LOGS_PROVIDER`, `LEANIX_PROVIDER` and the Kafka variables are set, or you accept that those screens show
+      simulated data, which they say.
+- [ ] Alerts watch `/readyz` of both planes, disk space, and backup age.
 
 ### Three things that are easy to get wrong
 
@@ -219,9 +262,12 @@ To exercise the whole product against something, run the local stack from source
 
 Both compose files publish their ports on the loopback interface only (review 2026-12-11 §R2): the
 portal on `127.0.0.1:8080` and a gateway on `127.0.0.1:8081`. Nothing here is meant to be reached from
-the internet directly. The intended public path is the TLS ingress (NGINX, in front of the gateways;
-see [`data-plane-rust/README.md`](data-plane-rust/README.md)), and it reaches the published port over
-loopback on the same host.
+the internet directly. The public path is the TLS ingress: `docker-compose.ingress.yml`, or your own NGINX
+with the settings in [`data-plane-rust/README.md`](data-plane-rust/README.md).
+
+Callers with client certificates are verified at that ingress too, against every private authority you
+list, with revocation. `scripts/client-crl.sh` keeps the CRLs current from a timer; the configuration is
+in the same file, under *Client certificates from several authorities*.
 
 When the ingress is on another host, set `BIND_ADDRESS` in `.env` to the private interface address
 that host can reach. `BIND_ADDRESS=0.0.0.0` publishes on every interface, and is only right when
@@ -379,14 +425,51 @@ The measured behaviour behind all six is in `reports/gateway-capacity.md`.
 Both are read at startup, and both are mounted rather than baked in, because they are the parts that
 differ per deployment. Their shapes are in `openspec/project.md` § *Configuration Files*.
 
-**`TARGETS_FILE`** — one target per environment and adapter: the addresses the portal believes that
+**`TARGETS_FILE`** — one target per environment and gateway name: the addresses the portal believes that
 environment's gateways answer on. It is what the playground composes a URL from, and what the
 Gateways screen groups instances under.
+
+For each gateway, declare the NGINX HTTP limits in its target's `config` alongside `gatewayUrls`.
+The following values match `config/ingress/nginx.conf.template` and `realworld/edge-nginx.conf`, and apply when the declaration is omitted,
+including on gateways added through the portal.
+
+```json
+{
+  "nginx": {
+    "clientMaxBodyBytes": 50331648,
+    "clientBodyTimeoutSec": 180,
+    "proxyReadTimeoutSec": 250,
+    "proxySendTimeoutSec": 250
+  }
+}
+```
+
+Set only the fields that differ. Use `"nginx": false` for direct connections as in the workstation
+file. For several HTTP proxies use the smallest limit in the path. Match `client_max_body_size`
+in bytes and `client_body_timeout`, `proxy_read_timeout` and `proxy_send_timeout` in seconds.
+Keep `proxy_request_buffering off` and allow `X-Accel-Buffering` on streaming paths.
+Leave time for network overhead between the API timeout and the proxy read timeout.
+
+Restart the control plane after editing the file. Check the declarations on the gateway detail
+page or in the gateway picker.
+The control plane neither discovers nor rewrites the running proxy configuration. Review existing
+routes before lowering limits, since declarations are checked on writes and activation and do not
+retroactively withdraw a release. See [policy checks](openspec/specs/api-policy-controls/spec.md).
 
 **`INTEGRATIONS_FILE`** — what a policy may refer to *by name* and an application may not register
 for itself, plus the networks nothing may reach: the denied CIDR ranges, registered JWT issuers and
 their key sets, registered token providers for backend authentication, registered shared secrets and
 HMAC schemes, the ceilings on XML and validation work, and the maximum length of a TLS exception.
+
+**Messages over 8 MiB need every limit raised, not one.** The smallest applies: the route's own
+`validate.always.maxBodyBytes` (1 MiB when unset), the gateway setting `maxBodyBytes`, and in this file
+`validationCeilings.maxBodyBytes` and, for SOAP, `xml.maxBytes`. The last three are 8 MiB by default. Over
+it a request gets 413, and a response that is validated in blocking mode 502. For 40 MiB SOAP messages:
+
+```json
+"xml": { "maxBytes": 50331648, "maxElements": 1000000 },
+"validationCeilings": { "maxBodyBytes": 50331648 }
+```
 
 This is the file that makes the policy vocabulary safe: an owner can say "require a JWT from the
 corporate issuer", and cannot say "fetch this URL" or "trust this key I am pasting in".
@@ -411,8 +494,9 @@ Blocking a specific **host** is not done here. That is an administrator action i
 only on the next one written. Rules there are the estate's stated position and are audited; this
 file is the part no portal action can widen.
 
-The repository's copies under `config/` permit egress to loopback so the local stack works. **Do not
-deploy those.** The image has them at `/app/config.sample/` to copy out and edit.
+Start from [`config/production/`](config/production/), which the compose file mounts until `APIM_CONFIG_DIR` names
+your copy. The two files directly under `config/` permit egress to loopback so the local stack works. **Do not
+deploy those.**
 
 ---
 
@@ -520,7 +604,7 @@ bash scripts/kafka-lab.sh up                    # certificates and CA under .dat
 bash scripts/kafka-lab.sh client "CN=ABC123X,O=SKODA AUTO a.s."   # a client certificate for a principal
 bash scripts/kafka-lab.sh oauth-client my-app   # an OAuth client; its secret is printed once
 KAFKA_REST_URL_TEST=https://127.0.0.1:8443 KAFKA_BOOTSTRAP_TEST=127.0.0.1 \
-  KAFKA_OAUTH_TOKEN_URL_TEST=http://127.0.0.1:9810/oauth2/token pwsh -File scripts/stack.ps1 -Up
+  KAFKA_OAUTH_TOKEN_URL_TEST=http://127.0.0.1:9810/oauth2/token bash scripts/stack.sh run
 KAFKA_LAB_REST_URL=https://127.0.0.1:8443 bun test test/kafka-lab.test.ts   # the journey, against it
 ```
 
@@ -673,6 +757,26 @@ none of them is refused.
    Measure lost changes from the last independent verified snapshot and measure time to service
    through this last check.
 
+### Usage policy rollout
+
+Keep enforcement off during the upgrade. Install the control plane and upgrade every gateway.
+Preserve the writable directory containing each replica's unique GATEWAY_CONFIG_CACHE across
+restarts. The adjacent .usage and .usage.sending journals hold unacknowledged API and grant IDs.
+Check **Global → Usage** for stale or outdated replicas. Drain traffic before retiring a replica.
+Investigate journal errors or capacity loss before acknowledging an incident. Review restarts the
+affected observation periods. Schema 42 retains recorded calls and suspensions and starts fresh
+dedicated observation independently of chart telemetry. Verify that enabled members of each owner application have
+directory email addresses. Set `INACTIVITY_MAIL_URL` to an HTTPS relay and supply
+`INACTIVITY_MAIL_TOKEN` through your secret manager. The relay must accept POST JSON
+`{to: string[], subject: string, body: string}` with Bearer authentication, deduplicate
+retries by `Idempotency-Key`, and return 2xx only after durable acceptance for all recipients.
+Set `PUBLIC_URL` to the portal URL. Check Mail for retries and verify receipt in a test
+environment. The other email integrations remain simulated.
+For deployments using Compose, set `INACTIVITY_ENFORCE=1` in the control plane environment
+and recreate that service only when ready to enable the workflow. The four day settings
+and their defaults are listed in [the environment map](openspec/project.md#environment-variables).
+Return the flag to `0` to stop enforcement. Review existing suspensions in Usage.
+
 ### Telemetry and audit
 
 The authoritative database includes decisions, ciphertexts, outbox, quota state and the audit
@@ -683,6 +787,37 @@ The rollup file is optional for recovery and excluded from scheduled snapshots. 
 independently only when its history belongs to this installation. Legacy rows move in restartable
 batches, so a backup taken during migration can contain some remaining rows. Deleted pages can be
 reused by SQLite. Logical deletion does not immediately shrink a live file.
+
+The [compact telemetry qualification](openspec/changes/archive/2026-12-23-compact-telemetry/measurements.md)
+measured 69.70 MiB plus 11.57 MiB of WAL after one hour at 420 requests per second.
+The accelerated 48-hour replay used 3.25 GiB of minute detail in one active environment.
+Size from the expected number of active series as well as request rate.
+
+The [full-window qualification](openspec/changes/archive/2026-12-23-full-window-traffic/measurements.md)
+measured a further 170.23 MiB for rebuildable summaries over 48 hours of replayed traffic.
+On upgrade the metrics writer builds summaries for closed ten-minute intervals in the background.
+Reads can take longer while it catches up or after late reports. Under a configured page
+budget the writer pauses summary creation at 90% usage and can reclaim summaries to fit detail.
+Leave space for WAL growth during long reads and backfill.
+
+On first open, the compact metrics format migrates the existing file in batches of 1,000.
+Keep free space for both layouts during conversion. Evidence is marked partial until the
+transfer finishes. To roll back the server version, use a matching pre-upgrade metrics
+snapshot or start with a fresh metrics file. Stop the writer before replacing any database.
+An old server cannot write the new format.
+
+`TELEMETRY_RETENTION_HOURS` keeps minute detail for 48 hours by default. It includes
+subscription and replica diagnostics. To keep older API totals for seven days in all,
+set `TELEMETRY_HOURLY_RETENTION_HOURS=168`. The default of zero disables this archive.
+Only hours fully past detail retention are returned by
+`GET /api/telemetry/hourly?environment=dev&resourceId=…` for administrators. The archive
+cannot reconstruct already pruned traffic. Reducing retention permanently discards detail.
+
+`TELEMETRY_BUDGET_MIB` caps growth of the main metrics file in MiB. Zero leaves it uncapped.
+An existing larger file keeps its size. Allow extra space for WAL, checkpoints and temporary
+files. At the limit the writer retains a failed batch, reports partial coverage and withholds
+further acknowledgements. Free space by allowing expired pages to be reused, or raise the
+budget and restart. A separate filesystem still protects the control plane from disk exhaustion.
 
 The writer retries failed batches with bounded buffering. If the file cannot be opened at startup,
 the server reports partial telemetry and stops accepting samples. Repair the volume and restart
@@ -697,7 +832,7 @@ No local audit events are deleted. Budget for retained audit and historical oper
 
 ### Upgrade and scale checks
 
-Before upgrading to schema 37, verify a backup and its matching key. Rehearse on an isolated
+Before upgrading through schemas 38 and 39, verify a backup and its matching key. Rehearse on an isolated
 copy and allow room for the WAL, temporary table copies, secondary indexes and a restore drill.
 Schema 36 checks historical rows before copying them. Schema 37 indexes existing catalog search
 entries by stable document ID and releases redundant index pages for reuse. If it reports invalid rows, repair the
@@ -705,11 +840,22 @@ named relationships on a copy and rehearse again. Keep the original snapshot int
 to an older build requires a matching pre-upgrade snapshot and software on a fenced host.
 Older builds cannot decode compact models and operation indexes.
 
+Use the pinned Bun runtime for migration 38. Its SQLite must support FTS5 with
+`contentless_delete` and `contentless_unindexed`. Budget for the old and new index during
+migration. Startup also builds retained request totals in the core and separate metrics files.
+Check both volumes and allow the first start to finish before admitting traffic.
+
+Plan control-plane memory for up to three concurrent projection workers and a separate
+writer-side validation cache. In the [large-estate lab](openspec/changes/archive/2026-12-23-qualify-large-estates/qualification.md)
+the HTTP process and workers together peaked at 5.27 GiB during concurrent updates with long summaries.
+Size for the largest documents, distinct validators, telemetry and production workload.
+Watch the worker process RSS, WAL growth and live replica confirmation times.
+
 New writes compress profitable revision fields immediately. Each scheduled retention pass
 converts up to 128 legacy revisions and stops after crossing 4 MiB of decoded content. Check
 progress with `SELECT count(*) FROM revision WHERE original_bytes IS NULL AND pruned_at IS NULL`.
 Free pages can be reused by SQLite. Compact backups may shrink before the live file does.
-See the [qualification measurements](openspec/changes/harden-control-storage/qualification.md).
+See the [qualification measurements](openspec/changes/archive/2026-12-23-harden-control-storage/qualification.md).
 
 Use `GET /api/gateways/:environment/:name/capacity` as an administrator to inspect encoded
 document and unique artifact sizes and unknown or legacy replicas. Keep full poll envelopes
@@ -723,17 +869,35 @@ Use the lower configured `quotaEntryLimit` where applicable. Watch `quotaKeys` a
 `quotaIncomplete` on private health. A reporting backlog increases cross-replica lag. Size quotas
 for concurrently active scopes, including operation-level overrides.
 
+Inspect `quotaReportQueued` and `quotaReportAgeMs` in the replica process gauges to see
+the size and age of the collection awaiting acknowledgement. Include the time to collect
+new local deltas when estimating lag. Size `telemetryMaxSeries` for the distinct combinations
+of resource, subscription, outcome and status across **all** unacknowledged minutes per
+replica. For example, 15,000 routes with three active subscriptions each and one outcome per
+minute can produce 45,000 series per minute. Allow for overlapping windows and test the
+resulting memory, report bandwidth and metrics retention. Compare `telemetrySeriesHeld`
+with `telemetrySeriesLimit` and alert on rising `droppedSeries`.
+
 After both sides upgrade, an active replica can receive absolute quota changes from a verified
 receipt. The control plane retains up to 32 transitions and 4 MiB of decoded history per cached
 environment. A restart, expired window, gap in history or batch above 2,000 distinct changed
 keys requires a new baseline. Allow for full snapshot costs during rollouts and window rollover.
 No database migration or feature flag is needed for patches.
 
-The real-world estate polls private readiness every two seconds plus probe time. Create
-`$RW/state/drain/<port>` before a replica rollout. Wait for the nginx reload and existing
-streams to finish before stopping it. Remove the marker after the replica is ready. This
-watcher is specific to the estate's fixed loopback ports. Other ingress controllers need their
-own readiness and draining configuration. Run `bash scripts/test-edge.sh` to exercise it.
+The estate launcher sets a 120-second confirmation limit and replaces replicas sequentially.
+The estate edge runs the pinned NGINX. `keepalive_min_timeout` needs 1.27.4 or newer, so verify custom `NGINX_IMAGE` overrides before
+replacement. The public TLS server uses `keepalive_min_timeout 1s` during graceful reloads.
+Do not automatically retry a POST on socket closure. Its delivery can be ambiguous.
+Reserve loopback port 18199 for the NGINX membership check. The watcher polls private
+readiness every two seconds plus probe time. The launcher waits for the running NGINX
+configuration to exclude each HTTP replica. It checks private health for in-flight calls
+and streams and waits for a new poll reporting no held telemetry or queued quota before
+stopping the process. Older replicas without gauges get a 65-second idle wait and a warning.
+A five-minute drain timeout leaves the replica excluded for investigation. The launcher
+checks readiness and re-entry after replacement. Keep another ready replica for uninterrupted service. Test and prod have one
+each by default. Direct TLS on 8443 needs external draining. If replacement fails, inspect
+`$RW/state/drain/<port>` and verify the replacement before clearing any marker. An existing
+operator drain remains in force. Run `bash scripts/test-edge.sh` to exercise reload retry.
 
 Run `bash scripts/lifecycle.sh` to build the Linux harness. Then run the following from the
 repository root with enough space for disposable snapshots and the gateway cache.
@@ -743,11 +907,15 @@ for ops in 10 60; do
   docker run --rm -v "$PWD":/repo:ro -w /repo apim-lifecycle bun scripts/qualify-scale.ts 5000 "$ops"
 done
 docker run --rm -v "$PWD":/repo:ro -w /repo apim-lifecycle bun scripts/qualify-scale.ts 5000 60 distinct
+docker run --rm --network none -v "$PWD":/repo:ro -w /repo apim-lifecycle bun scripts/qualify-scale.ts 5000 60 distinct long
+docker run --rm --network none -v "$PWD":/repo:ro -w /repo apim-lifecycle bun scripts/qualify-scale.ts 5000 60 distinct long mixed seconds=60
 ```
+
+For the hour-long workload, follow the [distributed qualification instructions](openspec/changes/archive/2026-12-23-qualify-large-estates/soak.md).
 
 Run `bun scripts/measure-quota-traffic.ts --wal` and repeat with `full --wal` to compare
 patches and full responses against a disposable database. See the [measurements and sizing
-limits](openspec/changes/optimize-quota-and-config/qualification.md) for both workloads.
+limits](openspec/changes/archive/2026-12-23-optimize-quota-and-config/qualification.md) for both workloads.
 
 **Gateways need no backup at all.** Their caches are derived; a gateway with an empty cache and a
 reachable portal is fully converged within one poll.
@@ -768,6 +936,21 @@ can check a candidate poll version, pause new offers of envelope 9, revert every
 replica to 8, or resume automatic negotiation after convergence. These controls act on subsequent
 polls and leave configuration delivery enabled. Rolling back the poll envelope suspends anonymous
 simulations. Binary replacement follows the deployment procedure below.
+
+Before upgrading to 1.5.0, check two things callers may rely on. A signed token without `exp` is now
+refused, and every value of a repeated query parameter has to pass its check, not only the first.
+
+Upgrading to 1.5.0 also brings **global rules**, and converts each global policy unit into one. No API changes
+what it runs: a copy equal in effect is dropped, and a value that differs becomes an exception on that
+API. An environment without a subscription-key rule gets one, and an API that was open there keeps an
+exception. The control plane logs a line starting with `Global rules:` for each conversion; read them
+once and check the exceptions on **Global policy**. Three things follow from the change:
+
+- Global rules now come before an API's own policies, where they used to give way to them.
+- Upgrade every gateway before you set a second rate limit or quota beside an existing one. The two are
+  sent as a list, and an older gateway refuses that document and keeps the one it has.
+- A promotion scheduled before the upgrade may be refused, because its plan was reviewed against the old
+  policy. Review it again and schedule it anew.
 
 This build suspends readiness and new traffic on a known wire mismatch, including direct requests.
 It retains its snapshot and retries. Only a compatible activation or live confirmation allows
@@ -855,7 +1038,7 @@ were refused yesterday are accepted today unless you say otherwise. In this orde
    for that name too. The migration ships one for the compose service name, which is the only one
    the platform can guess.
 
-**Removed in the release after 1.4.1: two gateway settings and three `validate` keys.** Nothing
+**Removed in 1.5.0: two gateway settings and three `validate` keys.** Nothing
 reads `VALIDATE_QUEUE_DEPTH` or `ARTIFACT_CACHE_MAX_BYTES` any longer, so they have no replacement.
 A gateway whose environment still sets either refuses to start and names it: remove it from the
 compose file and roll the gateway. A stored override for either is deleted by the migration.
@@ -867,7 +1050,7 @@ the migration strips them from stored policies and no route changes behaviour. A
 No gateway change and no document version bump: a blocked route is one the control plane leaves out
 of the configuration, so the fleet needs nothing new to enforce it.
 
-**Unreleased: the TLS key exchange is a gateway setting, and `APIM_RUST_TLS_KEY_EXCHANGE` is a
+**Upgrading to 1.5: the TLS key exchange is a gateway setting, and `APIM_RUST_TLS_KEY_EXCHANGE` is a
 startup failure.** The groups the direct TLS listener and the origin connections offer are the
 **TLS key exchange** setting on **Administration → Gateway settings**, so one choice covers a
 fleet, an environment or one gateway, changes without a restart, and shows on Health Status per
@@ -950,11 +1133,11 @@ database, and the two mounted configuration files belong in a `ConfigMap` — ex
 bun test
 ```
 
-About 980 tests across 60 files: the shared vocabulary, the JSON Schema and XSD validators, the control
+About 1,450 tests: the shared vocabulary, the JSON Schema and XSD validators, the control
 plane, promotion, versioning, telemetry, the fleet, gateway settings and the
 three layers they resolve from, SOAP, artifacts,
 validation in all three states, backend pools and the breaker, trust anchors, quota, streaming, the
-global tier, MCP, A2A, the catalog, the playground, the dashboard, revisions and the structural
+global rules, MCP, A2A, the catalog, the playground, the dashboard, revisions and the structural
 diff, the concurrency bulkheads, local and OIDC authentication against a real in-process identity
 provider, users, applications and sessions, and a migration test that upgrades a real v1 database.
 The gateway's tests are its own `cargo test` suite in `data-plane-rust/`, which CI runs with the pinned
@@ -964,7 +1147,7 @@ toolchain.
 bun run test:ui
 ```
 
-About 290 tests across 23 files, over the parts of the interface that are decisions rather than markup:
+About 530 tests, over the parts of the interface that are decisions rather than markup:
 the attention vocabulary and its ordering, capabilities for owner / other application /
 administrator, glossary coverage, status totality, that every route has a title and a purpose, that
 the route table and the screen registry cover each other exactly, that a fresh account's primary
@@ -1000,6 +1183,14 @@ revise and roll back, promote, version, deprecate, retire, revoke, delete — fo
 LLM-style token streams and MCP passthrough, plus backend pools, each policy unit's effect, and
 every pair of units the control plane accepts. About a minute; extra arguments go to `bun test`.
 `openspec/specs/api-lifecycle-qualification/spec.md` says what it covers.
+
+```bash
+APIM_VERSION=main bash scripts/smoke-compose.sh
+```
+
+The deployment itself, from published images: the three compose files, the production configuration
+samples, a minted gateway, and one API published and called through the TLS ingress. It needs Docker with
+Compose and removes what it started.
 
 ```bash
 cd formal && lake build
@@ -1055,7 +1246,7 @@ Measure again after changing any of the six values above, or the number of route
 | `.github/workflows/resilience.yml` | Runs nightly recovery and failure checks and a 30-minute disposable workload with replica replacement |
 
 The images workflow pushes candidates with provenance and a software bill of materials. It pulls
-both by digest, smoke-tests each container and runs the lifecycle suite with the candidate control
+both by digest, smoke-tests each container, starts the compose deployment with both behind the TLS ingress, and runs the lifecycle suite with the candidate control
 plane sources and gateway binary behind NGINX. The harness uses Debian Bun with the same version
 as the Alpine control plane. Only a passing pair and passing CI checks allow release tags to move.
 The summary records both digests. Deploy the pair by digest. Registry tag updates are separate
@@ -1089,10 +1280,12 @@ ui/             React + Vite SPA, served by the control plane
                 ui/src/screens.tsx  which component answers which route id
                 ui/src/portal/      the branded shell and the screens built for it
                 ui/src/views/       the plainer screens the shell embeds
-docker/         one Dockerfile per plane; one docker-compose.<plane>.yml each, at the root
+docker/         one Dockerfile per plane; docker-compose.<plane>.yml and docker-compose.ingress.yml are at the root
+config/         the local stack's two mounted files; `production/` to copy for a deployment; `ingress/` for NGINX
 tools/          the local upstreams (REST/SOAP/SSE/WebSocket, MCP, A2A, Kafka REST), and the
                 Kafka lab's OAuth token server (`tools/kafka-oauth`)
-scripts/        seed · stack · demo · mint-instance · backup · kafka-lab (a real broker, `docker/kafka/`)
+scripts/        seed · stack · demo · mint-instance · backup · smoke-compose · client-crl · kafka-lab (a real
+                broker, `docker/kafka/`)
 test/           bun test — control plane and shared
 ui/test/        bun test — the parts of the interface that are decisions rather than markup
 lifecycle/       bun test in a container — every lifecycle step through the management API, on the

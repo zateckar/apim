@@ -259,9 +259,9 @@ describe("the portal shell", () => {
 
   test("a proxy's Add picker offers the curated set, and keeps whatever the proxy already carries", () => {
     const units = ["auth.mtls", "auth.jwt", "rateLimit", "ipAllow", "headers.request", "cors", "cache", "transform", "backendAuth", "quota"].map((key) => ({ key }));
-    const offered = proxyUnitOffer(units, JSON.stringify({ backendAuth: {} }), ["quota"]).map((u) => u.key);
-    expect(offered).toEqual(["auth.mtls", "auth.jwt", "rateLimit", "ipAllow", "headers.request", "cors", "backendAuth", "quota"]);
-    expect(offered.filter((key) => !KAFKA_PROXY_UNITS.includes(key))).toEqual(["backendAuth", "quota"]);
+    const offered = proxyUnitOffer(units, JSON.stringify({ backendAuth: {} })).map((u) => u.key);
+    expect(offered).toEqual(["auth.mtls", "auth.jwt", "rateLimit", "ipAllow", "headers.request", "cors", "backendAuth"]);
+    expect(offered.filter((key) => !KAFKA_PROXY_UNITS.includes(key))).toEqual(["backendAuth"]);
   });
 
   test("the top bar names the build, and the name comes from the change log", () => {
@@ -317,4 +317,12 @@ describe("the definition a publisher reads", () => {
     expect(definitionChanged("<a/>", " <a/> ", "soap")).toBe(false);
     expect(definitionChanged("<a/>", "<b/>", "soap")).toBe(true);
   });
+});
+
+test("every environment-scoped route starts with exactly one screen selector", () => {
+  for (const route of ROUTES.filter((entry) => entry.environmentScoped)) {
+    const path = route.patterns[0]!.replace(/:\w+/g, "example");
+    const { html } = shellFor(admin, path);
+    expect(html.match(/role="group" aria-label="Environment"/g) ?? [], route.id).toHaveLength(1);
+  }
 });

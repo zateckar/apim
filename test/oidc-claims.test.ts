@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { sessionIdFor } from "../control-plane/src/auth.ts";
 import { resetOidcCaches, verifyIdToken } from "../control-plane/src/auth-oidc.ts";
 import { makeCp, ORIGIN, type TestCp } from "./helpers.ts";
 import { startStubIdp, type StubIdp } from "./idp-stub.ts";
@@ -29,7 +30,7 @@ function adminFlag(): number {
 }
 
 function sessionIdOf(cookie: string): string {
-  return cookie.split("=")[1]!;
+  return sessionIdFor(cookie.split("=")[1]!)!;
 }
 
 function sessionTimes(sessionId: string): { refreshed: number; verified: number; revoked: string | null } {

@@ -3,7 +3,7 @@ import { useRef, useState } from "react";
 import type { Session } from "../App";
 import { KafkaReadChecks } from "./kafka-read-checks";
 import { ApiError, api } from "../api";
-import { EmptyState, Field, Link, Notice, Panel, Segmented, StatusChip, envLabel, useAction, useAsync } from "../components";
+import { ReadNotice, EmptyState, Field, Link, Notice, Panel, Segmented, StatusChip, envLabel, useAction, useAsync } from "../components";
 import { formatDateTime } from "../lib/datetime";
 import {
   historyWriter,
@@ -70,6 +70,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
         ? api.get<{ items: Certificate[] }>(`/api/certificates?environment=${encodeURIComponent(topic.environment)}`)
         : Promise.resolve({ items: [] as Certificate[] }),
     [topic.environment, mine.some(g => g.authType === "mtls")],
+    `${topic.environment}:${mine.some(g => g.authType === "mtls")}`,
   );
   const matching = grant?.authType === "mtls" && grant.principal ? certificatesFor(certificates.data?.items ?? [], s.application, grant.principal) : [];
   const [certificateId, setCertificateId] = useState("");
@@ -83,6 +84,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
         ? api.get<{ oauthTesting?: boolean }>(`/api/kafka/connection?environment=${encodeURIComponent(topic.environment)}`)
         : Promise.resolve({ oauthTesting: true }),
     [topic.environment, real, mine.some(g => g.authType === "oauth")],
+    `${topic.environment}:${real}:${mine.some(g => g.authType === "oauth")}`,
   );
   const oauthOff = real && connection.data?.oauthTesting === false;
   const [clientSecret, setClientSecret] = useState("");
@@ -290,7 +292,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
               <p className="muted">None of your grants here is active yet.</p>
             ) : grant.authType === "mtls" ? (
               <>
-                <Notice kind="error">{certificates.error}</Notice>
+                <ReadNotice read={certificates} />
                 {certificates.data && matching.length === 0 ? (
                   <Notice kind="warn">
                     No uploaded certificate matches <span className="mono">{grant.principal}</span> in {envLabel(topic.environment)}.{" "}
@@ -315,7 +317,7 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
               <Notice kind="info">OAuth testing isn't enabled for this environment yet.</Notice>
             ) : grant.authType === "oauth" ? (
               <>
-                <Notice kind="error">{connection.error}</Notice>
+                <ReadNotice read={connection} />
                 <Field label="Client id" hint="The grant's principal: the broker checks the token's subject against it.">
                   <input className="mono" value={grant.principal ?? ""} readOnly />
                 </Field>
@@ -447,7 +449,11 @@ export function KafkaPlayground({ topic, grants, session: s }: { topic: TopicRow
             {!view ? (
               <p className="muted">Send a read or write to see the result here.</p>
             ) : (
-              <PlaygroundResult entry={view} />
+              <>
+                {/* The form may be on another grant by the time the answer is read. */}
+                {view.principal && <p className="muted small">Sent as <span className="mono">{view.principal}</span></p>}
+                <PlaygroundResult entry={view} />
+              </>
             )}
           </Panel>
         </div>

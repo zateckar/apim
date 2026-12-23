@@ -58,7 +58,7 @@ export interface RouteDef {
    * `global` screens are the same whoever is reading. Both shapes also resolve without the prefix.
    */
   scope: "application" | "global";
-  /** Only screens that consume the shell's selected environment offer its switcher. */
+  /** Exactly one environment selector per scoped screen, hosted in the shell or workspace. */
   environmentScoped?: boolean;
   /** The sidebar entry. Absent for a screen you arrive at rather than navigate to. */
   nav?: { group: NavGroup; label: string; icon: keyof typeof import("../portal/icons") };
@@ -343,6 +343,15 @@ export const ROUTES: RouteDef[] = [
     plainChrome: true,
   },
   {
+    id: "usage",
+    patterns: ["/usage"],
+    title: "Usage",
+    purpose: "See when APIs and subscriptions were last used and restore suspended access.",
+    scope: "global",
+    nav: { group: "Global", label: "Usage", icon: "Usage" },
+    plainChrome: true,
+  },
+  {
     id: "how",
     patterns: ["/how"],
     title: "How this works",
@@ -469,7 +478,7 @@ export const ROUTES: RouteDef[] = [
     environmentScoped: true,
     patterns: ["/policy"],
     title: "Global policy",
-    purpose: "Policy units attached to a whole environment, and the APIs that override them.",
+    purpose: "Rules that apply to every resource in an environment, in order, and the ones excused from them.",
     scope: "global",
     nav: { group: "Administration", label: "Global policy", icon: "Shield" },
     adminOnly: true,

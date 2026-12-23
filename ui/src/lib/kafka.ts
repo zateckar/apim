@@ -55,6 +55,12 @@ export interface TopicRow {
   apiBlockers: string[];
 }
 
+/** The topics on the real brokers that no application owns, and which stages were asked. */
+export interface UnownedTopicList {
+  stages: Array<{ environment: string; error: string | null }>;
+  items: Array<{ environment: string; name: string; partitions: number; replication: number; internal: boolean }>;
+}
+
 export interface GrantRow {
   id: string;
   topicId: string;
@@ -83,7 +89,7 @@ export const LIVE_GRANT = ["pending", "activating", "active", "revoking"];
 export interface TopicVersion {
   version: string;
   name: string;
-  /** Stage → that stage's row, for the stages it exists in (deleted rows left out). */
+  /** Stage → that stage's row, for the stages it exists in (deleted rows left out, ones the broker still holds kept). */
   rows: Map<string, TopicRow>;
 }
 

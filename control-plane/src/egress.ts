@@ -231,7 +231,8 @@ export function validateIntegrations(integrations: Integrations, path: string): 
 }
 
 function hostMatches(host: string, pattern: string): boolean {
-  const h = host.toLowerCase();
+  // `host.` is the same host written in full, and reached the backend the rule names.
+  const h = host.toLowerCase().replace(/\.$/, "");
   const p = pattern.toLowerCase();
   if (p.startsWith("*.")) return h.endsWith(p.slice(1)) && h.length > p.length - 1;
   return h === p;
@@ -319,6 +320,8 @@ export async function checkEgress(
 export interface EgressCheck {
   errors: string[];
   address: string | null;
+  /** The one error is that the name has no address now, which says nothing about the denied ranges. */
+  unresolved?: true;
 }
 
 export async function checkEgressAt(
@@ -360,10 +363,13 @@ export async function checkEgressAt(
 
   const resolved = await resolveChecked(url.hostname, scope.integrations.denyCidrs);
   if (resolved.unresolved) {
-    return refuse(
-      `${where}: ${url.hostname} does not resolve, so its address cannot be checked against the ` +
-        "denied ranges",
-    );
+    return {
+      ...refuse(
+        `${where}: ${url.hostname} does not resolve, so its address cannot be checked against the ` +
+          "denied ranges",
+      ),
+      unresolved: true,
+    };
   }
   if (resolved.denied) {
     return refuse(

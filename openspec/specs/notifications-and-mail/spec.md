@@ -278,14 +278,32 @@ The platform SHALL scope the feed to what the caller may read.
 - THEN they SHALL see items for their own applications, or all of them if they are an administrator
 - AND naming an application they may not read SHALL be refused
 
-### Requirement: Say the transport is simulated, and that the events are not
+### Requirement: Identify the delivery transport
 
-The platform SHALL say the transport is simulated, and that the events are not.
+The platform SHALL identify simulated mail and distinguish real inactivity mail.
 
 #### Scenario: An item renders
 
 - GIVEN any notification
 - WHEN it renders
-- THEN it SHALL be marked simulated, because the message was composed and never handed to a mail
-  server
+- THEN only simulated transport SHALL be marked simulated
 - AND the **events** SHALL be understood as real: emitted by real decisions, and surviving a restart
+
+### Requirement: Link inactivity notices to the current recovery action
+
+The platform SHALL address inactivity notices through the ordinary email outbox, using the publisher for an API and the consumer for a subscription.
+
+#### Scenario: A warning, suspension or final notice is in Mail
+
+- WHEN a reader opens the bell or Mail
+- THEN the original subject and message SHALL identify the item and affected scope, with warning tone, the minimum notice period and the applicable date once assigned
+- AND only the current notice SHALL link to the filtered Usage screen
+- AND per-reader markers and the actual transport disclosure SHALL apply
+
+#### Scenario: External inactivity notice
+
+- WHEN enforcement is enabled
+- THEN the outbox SHALL send current notices to enabled members of the owning application via a configured HTTPS mail relay with bearer authentication and the event ID as idempotency key
+- AND failed attempts and missing recipients SHALL retry without advancing warning deadlines
+- AND the mock transport SHALL never acknowledge these events
+- AND disabling enforcement SHALL stop new sends and obsolete events SHALL be skipped

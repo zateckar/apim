@@ -59,7 +59,7 @@ structure Sys where
   /-- The instance is not revoked; the principal still has the authority dispatch saw (an
   administrator, a member of the owning application); the topic is `ready`. -/
   live : Bool
-  /-- Admitted at dispatch and awaiting its body. -/
+  /-- Admitted at dispatch and awaiting the body or a projection worker result. -/
   handler : Nat → Bool
   /-- Live rows `act` created: `kafka_access` on the topic. -/
   children : Nat
@@ -162,5 +162,12 @@ theorem revocation_is_final {gk : Bool} {s : Sys} (h : Reachable gk true s) : s.
 theorem deleted_topic_has_no_access {s : Sys} (h : Reachable true true s) (hl : s.live = false) :
     s.children = 0 :=
   (reachable_inv h).orphans rfl hl
+
+/-- A poll suspended in projection has the same final authority check as a body read.
+    No live handler can deliver a result once its authority has been revoked. -/
+theorem projection_after_revoke (s : Sys) (i : Nat) (h : s.live = false)
+    (waiting : s.handler i = true) :
+    step false true s (.act i) = some {s with handler := upd s.handler i false} := by
+  simp [step, h, waiting]
 
 end Revocation

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
+import * as components from "../src/components";
 import * as routes from "../src/lib/routes";
 import { sessionsHint } from "../src/views/AccountView";
 import { sharedProxyAction } from "../src/portal/processes";
@@ -13,6 +14,7 @@ import { CredentialsView } from "../src/views/CredentialsView";
 import { Mailbox } from "../src/portal/notifications";
 import { KindBadge } from "../src/portal/components/KindBadge";
 import { SCREENS } from "../src/screens";
+import { GatewayPicker } from "../src/portal/gateway-picker";
 import type { User } from "../src/api";
 import type { Session } from "../src/App";
 
@@ -59,7 +61,7 @@ test("explicit stages are validated against the destination chain", () => {
 });
 test("credential counts require both responses", () => {
   expect(renderToStaticMarkup(<CredentialsView session={session} />)).not.toContain("0 in DEV");
-  expect(source("views/CredentialsView")).toContain("held.loading || held.error ?");
+  expect(source("views/CredentialsView")).toContain("!held.read ?");
 });
 test("the application directory has no invented zero while loading", () => {
   expect(renderToStaticMarkup(<ApplicationsView user={user} unmappedGroups={[]} />)).not.toContain("0 applications");
@@ -74,7 +76,7 @@ test("Mail waits for the actual transport", () => {
   expect(renderToStaticMarkup(<Mailbox session={session} tick={0} />)).not.toContain("Sent means");
 });
 test("a foreign application bookmark gives a member an explanation before reading a restricted roster", () => {
-  const html = renderToStaticMarkup(<>{SCREENS.application!({session, match:matchRoute("/applications/other"), operations:null,operationsLoading:false,tick:0})}</>);
+  const html = renderToStaticMarkup(<>{SCREENS.application!({session, match:matchRoute("/applications/other"), operations:null,operationsLoading:false,reloadOperations:()=>{},tick:0})}</>);
   expect(html).toContain("members");
   expect(html).toContain('href="/applications"');
 });
@@ -138,4 +140,69 @@ test("administrator access cannot turn a system publisher into an application", 
   expect(routes.canOpenApplication(admin, "orders")).toBe(true);
   expect(routes.canOpenApplication({...admin,user}, "orders")).toBe(true);
   expect(routes.canOpenApplication({...admin,user:{...user,applications:[]}}, "orders")).toBe(false);
+});
+
+test("keyboard focus on a disabled stage takes priority over a parked pointer", () => {
+  const options = [
+    { value: "dev" },
+    { value: "test", disabled: true, reason: "Missing TEST" },
+    { value: "prod", disabled: true, reason: "Missing PROD" },
+  ];
+  expect(components.disabledOptionReason(options, "prod", "dev")).toBe("Missing PROD");
+  expect(components.disabledOptionReason(options, "prod", "test")).toBe("Missing PROD");
+  expect(components.disabledOptionReason(options, "dev", "test")).toBe("Missing TEST");
+  expect(components.disabledOptionReason(options, null, null)).toBeUndefined();
+});
+
+test("the gateway picker distinguishes HTTP proxy limits from direct gateways", () => {
+  const direct = { name: "local", label: null, paused: false, addresses: [], nginx: null };
+  const edge = { ...direct, name: "managed", nginx: {
+    clientMaxBodyBytes: 50331648, clientBodyTimeoutSec: 180, proxyReadTimeoutSec: 250, proxySendTimeoutSec: 90,
+  } };
+  for (const localities of [[edge], [edge, direct]]) {
+    const html = renderToStaticMarkup(
+      <GatewayPicker localities={localities} selected={["managed"]} path="/orders"
+        environment="test" onChange={() => {}} />,
+    );
+    for (const text of ["48 MiB", "Response idle 250 s", "Upload idle 180 s", "Proxy send idle 90 s"])
+      expect(html).toContain(text);
+    expect(html.includes("No NGINX HTTP proxy")).toBe(localities.length === 2);
+  }
+});
+
+test("gateway rows include the Kafka operation once per network and keep ordinary base URLs", () => {
+  const localities = [{
+    name: "local", label: null, paused: false,
+    addresses: [
+      { network: "intranet" as const, url: "https://inside.example" },
+      { network: "internet" as const, url: "https://outside.example" },
+    ],
+  }];
+  const render = (kafkaTopic?: string, path = "/orders/v1") => renderToStaticMarkup(
+    <GatewayPicker localities={localities} selected={["local"]} path={path}
+      kafkaTopic={kafkaTopic} environment="test" onChange={() => {}} />,
+  );
+  const proxy = render("orders.created");
+  const api = render();
+  for (const { url, network } of localities[0]!.addresses) {
+    expect(proxy.split(url + "/orders/v1/topics/orders.created")).toHaveLength(2);
+    expect(api).toContain(url + "/orders/v1</code>");
+    expect(proxy).toContain('aria-label="Copy the ' + network + ' address on local"');
+  }
+  expect(proxy.match(/POST/g)).toHaveLength(2);
+  expect(render("orders.created", "")).not.toMatch(/POST|Copy|topics\//);
+  expect(api).not.toMatch(/POST|topics\//);
+});
+
+test("standard clipboard and refresh controls have named icons without a visible label", () => {
+  for (const [label, element] of [
+    ["Copy the token", <components.CopyButton value="secret" what="the token" />],
+    ["Refresh timeline", <components.RefreshButton label="Refresh timeline" onClick={() => {}} />],
+  ] as const) {
+    const html = renderToStaticMarkup(element);
+    expect(html).toContain('aria-label="' + label + '"');
+    expect(html).toContain('title="' + label + '"');
+    expect(html).toContain("<svg");
+    expect(html.replace(/<[^>]*>/g, "")).toBe("");
+  }
 });

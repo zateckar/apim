@@ -3,6 +3,7 @@ import { useRef, useState, type ReactNode } from "react";
 import type { Session } from "../App";
 import { api, type AttentionRow, type Dashboard } from "../api";
 import {
+  ReadNotice,
   AttentionList,
   EmptyState,
   Link,
@@ -14,6 +15,7 @@ import {
   envLabel,
   go,
   useAsync,
+  RefreshButton,
 } from "../components";
 import * as I from "./icons";
 import { IntegrationMap } from "./integrations";
@@ -71,6 +73,7 @@ export function Dashboard({
   session: s,
   operations,
   operationsLoading,
+  reloadOperations,
   tick,
 }: {
   session: Session;
@@ -78,6 +81,7 @@ export function Dashboard({
   /** True until the shell's first read of the operations has answered: "0 in progress" before
    *  then would be a claim nobody has checked. */
   operationsLoading: boolean;
+  reloadOperations: () => void;
   tick: number;
 }) {
   const [chosen, choose] = useWindowChoice();
@@ -125,11 +129,9 @@ export function Dashboard({
         <p>
           <strong>{greetingFor(new Date(), s.user)}</strong>
         </p>
-        <button className="btn sm" onClick={data.reload} disabled={data.loading}>
-          <I.Refresh /> Refresh
-        </button>
+        <RefreshButton onClick={data.reload} disabled={data.loading} />
       </div>
-      <Notice kind="error">{data.error}</Notice>
+      <ReadNotice read={data} />
 
       {/* The same rows the attention list below draws, so the same component: this was a second
           rendering with its own chip, its own button and the raw severity word as its label. */}
@@ -165,14 +167,14 @@ export function Dashboard({
           value={shown(traffic ? traffic.gatewayRejections.toLocaleString() : null)}
           tone={traffic && traffic.gatewayRejections > 0 ? "warn" : undefined}
           delta={delta(traffic?.gatewayRejections, previous?.gatewayRejections, "fewer")}
-          hint="rate limits, quotas, missing or invalid keys"
+          hint="limits, quotas, keys, or a backend that did not answer"
         />
         <Kpi
           label="Failed upstream"
           value={shown(traffic ? traffic.upstreamErrors.toLocaleString() : null)}
           tone={traffic && traffic.upstreamErrors > 0 ? "err" : undefined}
           delta={delta(traffic?.upstreamErrors, previous?.upstreamErrors, "fewer")}
-          hint="your backend answered 5xx, or did not answer"
+          hint="your backend answered 4xx or 5xx"
         />
         <Kpi
           label="p95 latency"
@@ -194,7 +196,7 @@ export function Dashboard({
 
       <div className="kpi-row">
         <Kpi
-          label="Published resources"
+          label="Resources"
           value={shown(d ? String(d.owner.apis.total) : null)}
           onOpen={() => go(`/applications/${encodeURIComponent(s.application)}`)}
           hint={d ? `${d.owner.apis.liveByEnvironment[s.environment] ?? 0} live in ${env}` : undefined}
@@ -295,8 +297,7 @@ export function Dashboard({
         )}
         {d?.owner.traffic.truncated && (
           <p className="muted small">
-            These figures are a floor: more telemetry matched than this screen scans. Narrow the
-            window for exact numbers.
+            Telemetry is incomplete. Counts and percentiles reflect only the available reports.
           </p>
         )}
       </Panel>
@@ -321,7 +322,7 @@ export function Dashboard({
         ) : operations.length === 0 ? (
           <p className="muted">No changes yet. Publishing, configuring or promoting records one here.</p>
         ) : (
-          <OperationList items={operations.slice(0, 8)} />
+          <OperationList items={operations.slice(0, 8)} onChanged={reloadOperations} />
         )}
       </Panel>
     </>
@@ -467,6 +468,21 @@ function Kpi({
 }
 
 /**
+ * How a figure moved since the window before, or `null` when it did not or cannot be told.
+ *
+ * A percentage needs something to be a percentage *of*. Against three requests an ordinary morning
+ * was "▲ 48,233%", which reads as an incident; so below ten, or past tenfold, it gives the figure
+ * it started from instead (dashboard-health, "A trend is shown").
+ */
+export function trendOf(current: number | undefined, previous: number | undefined): { up: boolean; text: string } | null {
+  if (current === undefined || previous === undefined || current === previous) return null;
+  const up = current > previous;
+  if (previous === 0) return { up, text: "new" };
+  const percent = Math.round((Math.abs(current - previous) / previous) * 100);
+  return { up, text: previous < 10 || percent >= 1000 ? `from ${previous.toLocaleString()}` : `${percent}%` };
+}
+
+/**
  * The change against the same window one step back.
  *
  * `undefined` when the previous window is not available — telemetry retention decides that, not
@@ -479,12 +495,10 @@ function delta(
   previous: number | undefined,
   better: "more" | "fewer",
 ): ReactNode {
-  if (current === undefined || previous === undefined) return null;
-  if (previous === 0 && current === 0) return null;
-  const change = previous === 0 ? 1 : (current - previous) / previous;
-  const up = current >= previous;
+  const change = trendOf(current, previous);
+  if (!change) return null;
+  const { up, text: percent } = change;
   const good = better === "more" ? up : !up;
-  const percent = previous === 0 ? "new" : `${Math.abs(Math.round(change * 100))}%`;
   return (
     <span className={`kpi-delta tone-${good ? "ok" : "err"}`}>
       <span className="kpi-delta-arrow">{up ? "▲" : "▼"}</span> {percent}

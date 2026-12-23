@@ -7,7 +7,7 @@ import { newId } from "./db.ts";
 import { emitIntegration } from "./integrations.ts";
 import { promoteResource, type PublishInput } from "./operations.ts";
 import { assertNotAwaitingPasswordChange, userFor } from "./principals.ts";
-import { badRequest, conflict, json, notFound, owner, readJson, reauthorize, type App, type Ctx, type Router } from "./router.ts";
+import { badRequest, conflict, HttpError, json, notFound, owner, readJson, reauthorize, type App, type Ctx, type Router } from "./router.ts";
 
 interface Schedule {
   id: string;
@@ -152,8 +152,17 @@ export async function duePromotions(app: App, now = Date.now()) {
         if (!operation || !finish(app,job,"queued",job.actor,operation.id)) throw conflict("Schedule already closed");
         return response;
       } });
-    } catch {
-      app.db.transaction(() => finish(app,job,"refused",job.actor))();
+    } catch (error) {
+      // Refused for good only when the answer would be the same on the next pass. A backend's name that
+      // did not resolve, or a definition's host that timed out, is asked again until the grace period
+      // ends — which is itself a conflict, above — rather than cancelling a planned release over one
+      // lost packet (review 2026-12-23, calendar). `retryable` marks a conflict with another operation
+      // still on its way, which ends when that one does.
+      if (error instanceof HttpError && error.status < 500 && error.status !== 429 && !error.extra.retryable) {
+        app.db.transaction(() => finish(app,job,"refused",job.actor))();
+      } else {
+        console.warn(`[cp] scheduled promotion ${job.id} will be tried again: ${String(error)}`);
+      }
     }
   }
 }

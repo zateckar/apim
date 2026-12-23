@@ -363,6 +363,14 @@ async fn a_preflight_is_an_empty_204_without_a_content_length() {
     )
     .await;
     assert_eq!(preflight.status, StatusCode::NO_CONTENT);
+    plane.gateway.telemetry.usage.acknowledge(Some(1), None);
+    assert_eq!(
+        plane.gateway.telemetry.usage.report()["calls"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
     assert_eq!(preflight.header("content-length"), None);
     assert!(
         backend.requests().is_empty(),

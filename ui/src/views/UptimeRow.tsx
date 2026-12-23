@@ -1,6 +1,7 @@
 import type { SyntheticsBucket, SyntheticsMonitor } from "../api";
 import { Notice } from "../components";
 import { formatDateTimeShort } from "../lib/datetime";
+import { plural } from "../lib/status";
 import { SyntheticsChart } from "./SyntheticsChart";
 
 /**
@@ -11,6 +12,7 @@ import { SyntheticsChart } from "./SyntheticsChart";
 export function UptimeRow({ monitor, admin }: { monitor: SyntheticsMonitor; admin: boolean }) {
   // Three readings of the series, not four: the availability, the strip and the response-time
   // chart. An "avg N ms · peak N ms" line restated the chart beneath it (ui-review D5).
+  const down = monitor.buckets.filter((bucket) => bucket.status === "down");
   return (
     <div className="uptime-row">
       <div className="uptime-row-head">
@@ -22,7 +24,10 @@ export function UptimeRow({ monitor, admin }: { monitor: SyntheticsMonitor; admi
         )}
       </div>
       <div className="uptime-surface">
-        <div className="uptime-strip">
+        {/* Ninety-six coloured marks whose only words were tooltips. The strip is one image with a
+            sentence, and the intervals somebody would hover for are listed for a reader who cannot
+            (review 2026-12-23 §M27). */}
+        <div className="uptime-strip" role="img" aria-label={stripSummary(monitor)}>
           {monitor.buckets.map((bucket) => (
             <span
               key={bucket.at}
@@ -31,10 +36,22 @@ export function UptimeRow({ monitor, admin }: { monitor: SyntheticsMonitor; admi
             />
           ))}
         </div>
+        {down.length > 0 && (
+          <ul className="sr-only" aria-label={`Failed intervals for ${monitor.host ?? monitor.name}`}>
+            {down.map((bucket) => <li key={bucket.at}>{markTitle(monitor, bucket, admin)}</li>)}
+          </ul>
+        )}
         <SyntheticsChart monitorId={monitor.id} buckets={monitor.buckets} />
       </div>
     </div>
   );
+}
+
+/** The strip as a sentence: how many intervals, and how many of each. */
+export function stripSummary(monitor: Pick<SyntheticsMonitor, "name" | "host" | "buckets">): string {
+  const count = (status: SyntheticsBucket["status"]) => monitor.buckets.filter((b) => b.status === status).length;
+  return `Availability of ${monitor.host ?? monitor.name} over ${plural(monitor.buckets.length, "interval")}: ` +
+    `${count("up")} up, ${count("down")} with failed checks, ${count("empty")} with no data.`;
 }
 
 /**
@@ -50,7 +67,9 @@ function markTitle(monitor: SyntheticsMonitor, bucket: SyntheticsBucket, admin: 
       : `${time} — all ${bucket.total} checks up`;
   const extra: string[] = [];
   if (bucket.avgDurationMs !== null) extra.push(`avg response ${bucket.avgDurationMs} ms`);
-  if (admin && bucket.status === "down" && monitor.lastError) extra.push(monitor.lastError);
+  // The newest failure's text, so only on the newest failed interval: the others failed for reasons of their own.
+  const newest = monitor.buckets.filter((b) => b.status === "down").at(-1);
+  if (admin && bucket === newest && monitor.lastError) extra.push(`Latest error: ${monitor.lastError}`);
   return extra.length > 0 ? `${base}\n${extra.join("\n")}` : base;
 }
 

@@ -20,9 +20,7 @@ use crate::{
     rpc::ErrorFormat,
     snapshot_cache::{ARTIFACT_LIMIT, Assets, Saved, SnapshotCache},
     streaming::StreamRule,
-    subscription_limits::{
-        Counters, Limit as SubscriberLimit, Limits as SubscriberLimits, QuotaReports, WireQuota,
-    },
+    subscription_limits::{Counters, Limits as SubscriberLimits, QuotaReports, WireQuota},
     telemetry::Telemetry,
     transform::SoapTransform,
     validation::{SoapVersion, Validation, Xsd},
@@ -87,7 +85,7 @@ fn quota_snapshot(
         (Some(id), None, None) if legacy.is_empty() && held == Some(id) => Ok(Vec::new()),
         (Some(id), Some(data), None) if legacy.is_empty() => {
             let raw = quota_bytes(data, 64 << 20)?;
-            if format!("{:x}", Sha256::digest(&raw)) != id {
+            if format!("{:x}", crate::digest::sha256(&raw)) != id {
                 return Err(ControlError::retry("invalid quota snapshot"));
             }
             serde_json::from_slice(&raw).map_err(ControlError::retry)
@@ -105,13 +103,13 @@ fn quota_snapshot(
                 return Err(ControlError::retry("invalid quota patch base or receipt"));
             }
             let raw = quota_bytes(patch.gzip, 4 << 20)?;
-            let checksum = Sha256::new()
+            let checksum: crate::digest::Digest = Sha256::new()
                 .chain_update(patch.base)
                 .chain_update(b"\n")
                 .chain_update(id)
                 .chain_update(b"\n")
                 .chain_update(&raw)
-                .finalize();
+                .into();
             if format!("{checksum:x}") != patch.checksum {
                 return Err(ControlError::retry("corrupt quota patch"));
             }
@@ -127,7 +125,7 @@ fn quota_receipt_requires_complete_verified_baseline() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use std::io::Read;
     let bytes = b"[]";
-    let id = format!("{:x}", Sha256::digest(bytes));
+    let id = format!("{:x}", crate::digest::sha256(bytes));
     let mut gzip = Vec::new();
     flate2::read::GzEncoder::new(&bytes[..], flate2::Compression::fast())
         .read_to_end(&mut gzip)
@@ -139,7 +137,7 @@ fn quota_receipt_requires_complete_verified_baseline() {
     assert!(quota_snapshot(Some(&id), Some(&id), None, None, vec![]).is_ok());
     assert!(quota_snapshot(Some(&id), Some(&id), Some("!"), None, vec![]).is_err());
     let next = "a".repeat(64);
-    let checksum = Sha256::digest(format!("{id}\n{next}\n[]"));
+    let checksum = crate::digest::sha256(format!("{id}\n{next}\n[]"));
     let patch = serde_json::value::to_raw_value(&json!({
         "base":id, "checksum":format!("{checksum:x}"), "gzip": data
     }))
@@ -166,6 +164,8 @@ struct Manifest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Envelope<'a> {
+    usage_ack: Option<u64>,
+    usage_check: Option<u64>,
     manifest: Option<Manifest>,
     #[serde(default)]
     quota_incomplete: bool,
@@ -489,7 +489,7 @@ impl SubscriptionKey {
                 }
             ),
         })?;
-        let hash = format!("sha256:{:x}", Sha256::digest(key.as_bytes()));
+        let hash = format!("sha256:{:x}", crate::digest::sha256(key.as_bytes()));
         let subscription = config.subscriptions.get(&hash).ok_or_else(|| KeyRefusal {
             status: StatusCode::UNAUTHORIZED,
             outcome: "bad-key",
@@ -561,6 +561,7 @@ struct Backend {
 struct Endpoint {
     url: String,
     weight: Option<usize>,
+    tls: Option<Tls>,
 }
 
 /// `ConfigBackendTls`. The exception fields are read only by `TlsPolicy::from_wire`, which refuses
@@ -571,6 +572,16 @@ struct Tls {
     mode: String,
     pin_thumbprint: Option<String>,
     expires_at: Option<String>,
+}
+
+impl Tls {
+    fn policy(&self) -> Result<TlsPolicy, &'static str> {
+        TlsPolicy::from_wire(
+            &self.mode,
+            self.pin_thumbprint.as_deref(),
+            self.expires_at.as_deref(),
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -1070,10 +1081,6 @@ pub struct RouteRules {
     pub reshape: Option<Arc<Reshape>>,
     pub kafka_cluster: Option<String>,
     pub kafka_writers: Option<Arc<crate::kafka_writers::KafkaWriters>>,
-    pub secure: Option<Arc<SecureBackend>>,
-    /// The route's backend TLS policy, present when an origin is HTTPS. The pool in `secure` is built
-    /// from it.
-    pub backend_tls: Option<TlsPolicy>,
     operations: Vec<Operation>,
     operation_index: OperationIndex,
     /// The forward-everything operation of a REST route that declares none. `None` otherwise.
@@ -1252,7 +1259,6 @@ struct Prerequisites {
     reshape: Option<Arc<Reshape>>,
     kafka_cluster: Option<String>,
     kafka_writers: Option<Arc<crate::kafka_writers::KafkaWriters>>,
-    tls: Option<TlsPolicy>,
 }
 
 #[derive(Deserialize)]
@@ -1511,22 +1517,18 @@ impl WireRoute {
             if origins.iter().any(|entry: &Origin| entry.uri == uri) {
                 return Err("duplicate backend origin");
             }
-            origins.push(Origin { uri, breaker: None });
+            // Backend TLS is read only where a connection is made with TLS. An exception on an origin
+            // without it changes nothing, and it is ignored there as well.
+            let tls = (uri.scheme_str() == Some("https"))
+                .then(|| peer.tls.as_ref().unwrap_or(&backend.tls).policy())
+                .transpose()?;
+            origins.push(Origin {
+                uri,
+                breaker: None,
+                tls,
+                secure: None,
+            });
         }
-        // Backend TLS is read only where a connection is made with TLS. An exception on a route with
-        // no HTTPS origin changes nothing, and it is ignored there as well.
-        let tls = if origins
-            .iter()
-            .any(|origin| origin.uri.scheme_str() == Some("https"))
-        {
-            Some(TlsPolicy::from_wire(
-                &backend.tls.mode,
-                backend.tls.pin_thumbprint.as_deref(),
-                backend.tls.expires_at.as_deref(),
-            )?)
-        } else {
-            None
-        };
         let mut validate = None;
         let mut request = Headers::default();
         let mut response = Headers::default();
@@ -1621,8 +1623,8 @@ impl WireRoute {
                 "passthrough" => streams = Some(StreamRule::compile(raw)?),
                 "retries" => retries = Some(Retry::compile(raw)?),
                 "circuitBreaker" => breaker = Some(BreakerSettings::compile(raw)?),
-                "quota" => subscriber_limits.quota = Some(SubscriberLimit::compile(raw, true)?),
-                "rateLimit" => subscriber_limits.rate = Some(SubscriberLimit::compile(raw, false)?),
+                "quota" => subscriber_limits.quota = SubscriberLimits::compile(raw, true)?,
+                "rateLimit" => subscriber_limits.rate = SubscriberLimits::compile(raw, false)?,
                 "transform" => {
                     (transform, reshape) = transform_unit(raw, &self.kind, &doc.limits.xml)?
                 }
@@ -1683,8 +1685,7 @@ impl WireRoute {
             return Err("unsupported stream policy combination");
         }
         if subscription_key.is_none()
-            && (subscriber_limits.rate.is_some()
-                || subscriber_limits.quota.is_some()
+            && (!subscriber_limits.is_empty()
                 || self.policy.keys().any(|key| {
                     key.starts_with("operations[\"")
                         && (key.ends_with("\"].rateLimit") || key.ends_with("\"].quota"))
@@ -1759,7 +1760,6 @@ impl WireRoute {
             reshape,
             kafka_cluster,
             kafka_writers,
-            tls,
         })
     }
 
@@ -2046,8 +2046,6 @@ impl WireRoute {
             rewrite: pre.rewrite,
             subscription_key: pre.subscription_key,
             reads_headers: pre.reads_headers,
-            secure: None,
-            backend_tls: pre.tls,
             operations,
             operation_index,
         })
@@ -2068,8 +2066,10 @@ impl WireRoute {
         let compile_limit = |unit: &str, quota| {
             self.policy
                 .get(&format!("operations[\"{}\"].{unit}", binding.id))
-                .map(|raw| SubscriberLimit::compile(raw, quota))
-                .transpose()
+                .map_or_else(
+                    || Ok(Vec::new()),
+                    |raw| SubscriberLimits::compile(raw, quota),
+                )
         };
         let subscriber_limits = SubscriberLimits {
             rate: compile_limit("rateLimit", false)?,
@@ -2516,6 +2516,7 @@ pub struct Control {
     telemetry: Option<(Arc<Telemetry>, Arc<Warnings>)>,
     report_bytes: usize,
     report_windows: usize,
+    series_limit: usize,
     /// The canonical text of the active document, verified — what a delta is applied to.
     held: Option<Held>,
     /// The last delta was refused: ask for the whole document until one activates.
@@ -2538,6 +2539,10 @@ pub enum ControlClient {
 }
 
 impl Control {
+    pub fn quota_backlog_ready(&self) -> bool {
+        self.quota_reports.ready_for_next_batch()
+    }
+
     pub fn new(
         url: String,
         token: HeaderValue,
@@ -2566,6 +2571,7 @@ impl Control {
             telemetry: None,
             report_bytes: DEFAULT_REPORT_BYTES,
             report_windows: default_telemetry_windows(),
+            series_limit: default_telemetry_series(),
             held: None,
             want_full: false,
             status: Arc::default(),
@@ -2743,7 +2749,7 @@ impl Control {
             .await
             .map_err(asset_refusal)?
         };
-        if format!("{:x}", Sha256::digest(&bytes)) != hash {
+        if format!("{:x}", crate::digest::sha256(&bytes)) != hash {
             return Err(ControlError::retry("artifact digest mismatch"));
         }
         let artifact: Artifact = serde_json::from_slice(&bytes).map_err(ControlError::retry)?;
@@ -2869,7 +2875,7 @@ impl Control {
                         )
                         .await?;
                     if part.len() != PART.min(bytes - index * PART)
-                        || format!("{:x}", Sha256::digest(&part)) != hash
+                        || format!("{:x}", crate::digest::sha256(&part)) != hash
                     {
                         return Err(ControlError::retry("configuration chunk mismatch"));
                     }
@@ -2880,7 +2886,7 @@ impl Control {
         while let Some(part) = reads.next().await {
             document.extend_from_slice(&part?);
         }
-        if format!("{:x}", Sha256::digest(&document)) != generation {
+        if format!("{:x}", crate::digest::sha256(&document)) != generation {
             return Err(ControlError::retry("configuration generation mismatch"));
         }
         RawValue::from_string(String::from_utf8(document).map_err(ControlError::retry)?)
@@ -2918,9 +2924,16 @@ impl Control {
                 body["quota"] = json!({"deltas": deltas, "seq": seq});
                 seq
             });
+        body["instance"]["process"]["quotaReportQueued"] = json!(self.quota_reports.queued());
+        body["instance"]["process"]["quotaReportAgeMs"] = json!(self.quota_reports.age_ms());
+        body["instance"]["process"]["telemetrySeriesLimit"] = json!(self.series_limit);
         // The validation counters are reported as what was counted since the last accepted poll. They
         // are taken back only when this report is accepted, after the round trip (below), so a count
         // made during the poll is in the next report and none is lost or sent twice.
+        if let Some((telemetry, _)) = &self.telemetry {
+            body["usage"] = telemetry.usage.report();
+            body["instance"]["process"]["usageQueued"] = json!(telemetry.usage.queued());
+        }
         let mut validation_sent = None;
         let mut report = self.telemetry.as_ref().map(|(telemetry, warnings)| {
             let mut report = telemetry.report(
@@ -2939,6 +2952,7 @@ impl Control {
             report
         });
         if let Some(report) = &mut report {
+            body["instance"]["process"]["telemetrySeriesHeld"] = json!(report.held_series);
             body["telemetry"] = std::mem::take(&mut report.value);
         }
         let fetched = self
@@ -2952,6 +2966,9 @@ impl Control {
             .await;
         if matches!(&fetched, Err(ControlError::Retry(reason)) if reason.starts_with("413")) {
             self.report_bytes = halved_report_bytes(self.report_bytes);
+            if let Some((telemetry, _)) = &self.telemetry {
+                telemetry.usage.too_large();
+            }
         }
         // No restore on a failed poll: a refused or unanswered report may already be counted by the
         // control plane, so it is kept and sent again under the same sequence until acknowledged.
@@ -2997,6 +3014,9 @@ impl Control {
         // Accepted: what this report carried is taken back, and no more (
         // `acknowledge(sentValidation)`).
         if let (Some((telemetry, _)), Some(counted)) = (&self.telemetry, validation_sent) {
+            telemetry
+                .usage
+                .acknowledge(envelope.usage_ack, envelope.usage_check);
             telemetry.acknowledge_validation(counted);
         }
         // An accepted report restores the budget a 413 halved (`clearAccepted`).
@@ -3020,6 +3040,9 @@ impl Control {
         if envelope.unchanged && !digest.is_empty() {
             return Ok(None);
         }
+        // A document rebuilt from a delta that fails any check below is refused as the delta is: asking for
+        // the same delta again would answer the same bytes for ever (review 2026-12-23 §M15).
+        let from_delta = envelope.delta.is_some();
         let rebuilt;
         let assembled;
         let config = match envelope.manifest {
@@ -3057,17 +3080,29 @@ impl Control {
         };
         // Whichever way it arrived, the document activates only if it hashes to its own digest.
         let verified = crate::config_delta::verify(raw.get())
-            .map_err(|reason| ControlError::retry(format!("gateway document refused: {reason}")))?;
-        if raw.get().len() > crate::snapshot_cache::CONFIG_LIMIT
-            || envelope
-                .digest
-                .as_ref()
-                .is_some_and(|digest| digest != &verified)
-        {
-            return Err(ControlError::retry(
-                "configuration length or digest mismatch",
-            ));
-        }
+            .map_err(|reason| format!("gateway document refused: {reason}"))
+            .and_then(|verified| {
+                if raw.get().len() > crate::snapshot_cache::CONFIG_LIMIT
+                    || envelope
+                        .digest
+                        .as_ref()
+                        .is_some_and(|digest| digest != &verified)
+                {
+                    Err("configuration length or digest mismatch".to_owned())
+                } else {
+                    Ok(verified)
+                }
+            });
+        let verified = match verified {
+            Ok(verified) => verified,
+            Err(reason) if from_delta => {
+                self.want_full = true;
+                return Err(ControlError::Resync(format!(
+                    "config delta refused: {reason}; asking for the whole document"
+                )));
+            }
+            Err(reason) => return Err(ControlError::retry(reason)),
+        };
         let (snapshot, assets) = self.compile(raw, None).await?;
         if let Some(cache) = &self.cache
             && snapshot.complete()
@@ -3271,58 +3306,50 @@ impl Control {
                     }
                 }
             }
-            if let Ok(rules) = &mut rules
-                && rules
-                    .origins
-                    .iter()
-                    .any(|origin| origin.uri.scheme_str() == Some("https"))
-            {
+            for origin in rules.iter_mut().flat_map(|rules| &mut rules.origins) {
+                let Some(policy) = &origin.tls else { continue };
                 let id = route.client_identity().unwrap_or_default();
-                // A pool is shared only by routes that present the same identity and relax the same
-                // way until the same instant; each exception has its own expiry.
-                let policy = rules
-                    .backend_tls
-                    .clone()
-                    .ok_or_else(|| ControlError::retry("missing backend TLS policy"))?;
+                // A pool is shared only by origins whose routes present the same identity and that relax
+                // the same way until the same instant; each exception has its own expiry.
                 let key = (id, policy.clone());
                 if let Some(pool) = secure_clients.get(&key) {
-                    rules.secure = Some(pool.clone());
-                } else {
-                    if tls_trust.is_none() {
-                        tls_trust = Some(
-                            Trust::new(
-                                &doc.trust_anchors,
-                                system_roots_enabled(),
-                                doc.settings.tls_key_exchange,
-                            )
-                            .map_err(ControlError::retry)?,
-                        );
-                    }
-                    let identity = if id.is_empty() {
-                        None
-                    } else {
-                        let reference = doc
-                            .certificates
-                            .iter()
-                            .find(|identity| identity.id == id)
-                            .ok_or_else(|| {
-                                ControlError::retry("missing configured backend client identity")
-                            })?;
-                        Some((
-                            reference,
-                            self.client_identity(reference, saved, &mut assets).await?,
-                        ))
-                    };
-                    let pool = Arc::new(
-                        tls_trust
-                            .as_ref()
-                            .unwrap()
-                            .backend(&policy, identity)
-                            .map_err(ControlError::retry)?,
-                    );
-                    secure_clients.insert(key, pool.clone());
-                    rules.secure = Some(pool);
+                    origin.secure = Some(pool.clone());
+                    continue;
                 }
+                if tls_trust.is_none() {
+                    tls_trust = Some(
+                        Trust::new(
+                            &doc.trust_anchors,
+                            system_roots_enabled(),
+                            doc.settings.tls_key_exchange,
+                        )
+                        .map_err(ControlError::retry)?,
+                    );
+                }
+                let identity = if id.is_empty() {
+                    None
+                } else {
+                    let reference = doc
+                        .certificates
+                        .iter()
+                        .find(|identity| identity.id == id)
+                        .ok_or_else(|| {
+                            ControlError::retry("missing configured backend client identity")
+                        })?;
+                    Some((
+                        reference,
+                        self.client_identity(reference, saved, &mut assets).await?,
+                    ))
+                };
+                let pool = Arc::new(
+                    tls_trust
+                        .as_ref()
+                        .unwrap()
+                        .backend(policy, identity)
+                        .map_err(ControlError::retry)?,
+                );
+                secure_clients.insert(key, pool.clone());
+                origin.secure = Some(pool);
             }
             match &rules {
                 Ok(rules) => {
@@ -3396,6 +3423,7 @@ impl Control {
         self.route_streams = route_streams;
         self.breakers = breakers;
         self.report_windows = doc.settings.telemetry_max_windows_per_report.max(1);
+        self.series_limit = doc.settings.telemetry_max_series;
         eprintln!(
             "loaded {} routes, {fully_supported} fully supported, {supported} with at least one operation, {unsupported_operations} unsupported operations, unsupported route groups {reasons:?}, partial route operation groups {operation_reasons:?}",
             doc.routes.len()
@@ -3576,6 +3604,44 @@ mod backend_tls_routes {
         assert_eq!(
             compiles(https, json!({"mode":"insecure","expiresAt":until})),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn an_exception_for_one_backend_leaves_the_others_verified() {
+        let until = "2099-01-01T00:00:00Z";
+        let insecure = json!({"mode":"insecure","expiresAt":until});
+        let config = sealed(json!({"configVersion":8,
+            "settings":{"maxBodyBytes":1024,"blockingBufferBudgetBytes":2048,"maxConcurrentRequests":16},
+            "limits":{"xml":{"maxBytes":1024,"maxElements":16,"maxDepth":8},"validation":{"maxBodyBytes":1024}},
+            "routes":[{"kind":"rest","host":"*","basePath":"/test","lifecycle":"active",
+                "policy":{"validate":{"request":"disabled","response":"disabled","body":true,
+                    "always":{"maxBodyBytes":512,"maxDepth":8,"contentType":["application/json"],
+                        "json":{"duplicateKeys":"reject","maxArrayLength":16},"xml":{"maxElements":16}}}},
+                "backend":{"pool":[{"url":"https://127.0.0.1:9443","tls":insecure},
+                    {"url":"https://127.0.0.1:9444"},{"url":"http://127.0.0.1:9080"}],"tls":{"mode":"verify"}},
+                "operations":[],"artifacts":[]}]}));
+        let doc: Document = serde_json::from_value(config).unwrap();
+        let Ok(route) = doc.routes[0].prerequisites(
+            &doc,
+            false,
+            &mut TokenClients::new(),
+            &mut JwksCache::default(),
+        ) else {
+            panic!("the route compiles");
+        };
+        let policies: Vec<_> = route
+            .origins
+            .iter()
+            .map(|origin| origin.tls.clone())
+            .collect();
+        assert_eq!(
+            policies,
+            [
+                Some(TlsPolicy::from_wire("insecure", None, Some(until)).unwrap()),
+                Some(TlsPolicy::from_wire("verify", None, None).unwrap()),
+                None
+            ]
         );
     }
 

@@ -10,6 +10,7 @@
       "publicUrl": "http://127.0.0.1:8081",
       "label": "Workstation",
       "config": {
+        "nginx": false,
         "note": "two replicas, so calls x instances is visible (design section 5.7)",
         "gatewayUrls": [
           { "label": "dev-1", "url": "http://127.0.0.1:8081" },
@@ -26,6 +27,7 @@
       "publicUrl": "http://127.0.0.1:8083",
       "label": "Workstation",
       "config": {
+        "nginx": false,
         "gatewayUrls": [{ "label": "test-1", "url": "http://127.0.0.1:8083" }]
       }
     },
@@ -38,6 +40,7 @@
       "publicUrl": "http://127.0.0.1:8084",
       "label": "Workstation",
       "config": {
+        "nginx": false,
         "gatewayUrls": [{ "label": "prod-1", "url": "http://127.0.0.1:8084" }]
       }
     }

@@ -61,7 +61,8 @@ ui/             React + Vite SPA, served by the control plane
                 ui/src/portal/        the branded shell and the screens built for it
                 ui/src/views/         the plainer screens the shell embeds
                 ui/src/lib/           glossary · status · capabilities · attention · changelog
-docker/         one Dockerfile per plane; one docker-compose.<plane>.yml each, at the root
+docker/         one Dockerfile per plane; docker-compose.<plane>.yml and docker-compose.ingress.yml at the root
+config/         the local stack's mounted files; `production/` for a deployment; `ingress/` for its NGINX
 tools/          the local upstreams (REST/SOAP/SSE/WebSocket, MCP, A2A, Kafka REST)
 scripts/        seed · stack · demo · mint-instance
 test/           bun test — control plane and shared
@@ -103,9 +104,10 @@ bun install
 pwsh -File scripts/stack.ps1 -Up -Rebuild
 ```
 
-Seeds the database and starts the whole estate; the portal is at <http://localhost:8080>.
-`-Status` and `-Down` do the obvious things. **`-Up` does not return** — background it and confirm
-with `-Status`; configuration changes need a `-Down` / `-Up` cycle.
+Seeds the database and starts the whole estate in the WSL VM (`scripts/stack.sh`; `-Setup` once for Bun
+and Rust there); the portal is at <http://localhost:8080>. `-Up` returns once everything has answered.
+`-Status` and `-Down` do the obvious things; configuration changes need a `-Down` / `-Up` cycle. Its
+database and logs are in `~/apim-stack` in the VM, not in the checkout.
 
 ```bash
 bun test          # control plane and shared
@@ -113,7 +115,10 @@ bun run test:ui   # the interface's decision tables and source-level rules
 bun run test      # both, in that order
 bun run typecheck # both projects
 bun run test:e2e  # Playwright smoke tests against a running stack
-cargo test --locked --release --manifest-path data-plane-rust/Cargo.toml  # the gateway (Rust 1.100.1, as CI)
+cargo test --locked --release --manifest-path data-plane-rust/Cargo.toml  # the gateway (Rust 1.100.1, as CI); it compiles on Linux only — on Windows, in the WSL VM with CARGO_TARGET_DIR outside /mnt
+bash scripts/smoke-compose.sh  # the compose deployment from published images (APIM_VERSION); Linux + Docker
+bash scripts/prove.sh  # the Lean proofs, in the WSL VM (needs elan)
+bash scripts/test-client-crl.sh  # client certificate revocation against a real NGINX; Linux + Docker
 bun run test:lifecycle  # the API lifecycle on Rust behind NGINX; Linux + Docker (the WSL lab)
 bun run build:ui  # enough on its own for a change to the interface — no stack cycle needed
 ```

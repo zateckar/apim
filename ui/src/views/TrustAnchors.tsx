@@ -10,6 +10,8 @@ import {
   type TrustAnchorRow,
 } from "../api";
 import {
+  ReadNotice,
+  Unread,
   Panel,
   DangerZone,
   EmptyState,
@@ -83,14 +85,14 @@ export function TrustAnchors({
     );
   }
 
-  if (anchors.error) return <Notice kind="error">{anchors.error}</Notice>;
-  if (!anchors.data) return <Skeleton rows={5} />;
+  if (!anchors.data) return <Unread read={anchors} rows={5} />;
   const items = anchors.data.items;
   const expiring = items.filter((row) => row.live && row.expiresInDays <= 30);
   const env = envLabel(environment);
 
   return (
     <>
+      <ReadNotice read={anchors} />
       {expiring.length > 0 && (
         <Notice kind="warn">
           {expiring.length} authorit{expiring.length === 1 ? "y expires" : "ies expire"} within 30

@@ -1,741 +1,460 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { GLOBAL_UNITS } from "../shared/policy.ts";
+import { buildConfig } from "../control-plane/src/config-build.ts";
+import { storedRules, writeRules } from "../control-plane/src/globals.ts";
 import { runOperations } from "../control-plane/src/operations.ts";
-import { makeCp, poll, publishApi, startBackend, type TestCp } from "./helpers.ts";
+import { UNIT_CATALOGUE, type PolicyUnitKey } from "../shared/policy.ts";
+import { FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
+import { addGlobalRule, globalRules, makeCp, poll, prepareEnvironment, promote, publishApi, startBackend, type TestCp } from "./helpers.ts";
+import { KEY, limit, SAMPLE_INTEGRATIONS, VALUES } from "./policy-samples.ts";
 
 /**
- * Goal 2: a policy attached to an environment applies to every API in it, and an API's own policy
- * wins a conflict.
- *
- * This tier does not exist in the design (deviation D18), so it is built to be the weaker side of
- * every argument it can be in. Each of these tests is one of the reasons estate-wide policy is
- * hated wherever it exists, closed:
- *
- *  - "why is this API rate limited" is answerable **from the API's own page**, because every unit
- *    carries its origin;
- *  - an owner is never locked out: attaching the unit locally always wins;
- *  - a global write that would break an API is refused **naming that API**, not accepted and
- *    discovered at the next poll;
- *  - the tier is never promoted, so dev's globals cannot arrive in prod as a side effect of
- *    shipping a revision.
+ * Global rules through the management API (api-policy-controls). How rules combine is
+ * `policy-resolve.test.ts`'s subject; these are about who may do what, what they are told first, and
+ * what the gateway is then given.
  */
 
 let cp: TestCp;
+let backend: ReturnType<typeof startBackend>;
+let alice: string;
 
-beforeEach(() => {
-  cp = makeCp();
+beforeEach(async () => {
+  cp = makeCp({ integrations: SAMPLE_INTEGRATIONS });
+  backend = startBackend();
+  alice = await cp.login("alice");
 });
 afterEach(() => {
+  backend.stop();
   cp.close();
 });
 
-const KEY_UNIT = { in: "header" as const, name: "X-Api-Key", forwardCredentials: false };
+const api = (name: string, policy: Record<string, unknown> = { "auth.subscriptionKey": KEY }) =>
+  publishApi(cp, { backendUrl: backend.url, name, policy, subscribe: false });
+const served = async (id: string) => (await poll(cp)).config!.routes.find((route) => route.resourceId === id)?.policy as Record<string, unknown>;
+const own = (id: string, unit: string, value: unknown, cookie: string, environment = "dev") =>
+  cp.call("PUT", `/api/resources/${id}/policy/units/${unit}?environment=${environment}`, { cookie, body: { value } });
+const view = async (id: string, cookie: string, environment = "dev") =>
+  (await cp.call("GET", `/api/resources/${id}/policy/effective?environment=${environment}`, { cookie })).json();
+const change = (method: string, path: string, body?: unknown, cookie = alice) => cp.call(method, `/api/policy/global${path}`, { cookie, body });
+const exempt = (rule: string, id: string, body: Record<string, unknown>, cookie = alice) =>
+  change("PUT", `/rules/${rule}/exceptions/${id}`, { reason: "Agreed in INFRA-1", ...body }, cookie);
+const detail = async (response: Response) => (await response.json()).detail as string;
+const stored = (unit: string) =>
+  cp.app.db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM policy_entry WHERE unit_key = ?").get(unit)!.n;
 
-async function setGlobal(cookie: string, unitKey: string, value: unknown, environment = "dev") {
-  return cp.call(`PUT`, `/api/policy/global/units/${encodeURIComponent(unitKey)}?environment=${environment}`, {
-    cookie,
-    body: { value },
+describe("a global rule applies to every API, and an owner works within it", () => {
+  test("it reaches every API without being copied into any, and leaves again", async () => {
+    const [one, two] = [await api("alpha"), await api("beta")];
+    const rule = await addGlobalRule(cp, "headers.response", { set: { "X-Served-By": "portal" } });
+    for (const { resourceId } of [one, two]) expect((await served(resourceId))["headers.response"]).toEqual({ set: { "X-Served-By": "portal" } });
+    expect(stored("headers.response")).toBe(0);
+    expect((await change("DELETE", `/rules/${rule}`)).status).toBe(200);
+    expect((await served(one.resourceId))["headers.response"]).toBeUndefined();
   });
-}
 
-describe("attaching a global unit", () => {
-  test("it reaches every API in the environment, without touching any of them", async () => {
-    const backend = startBackend();
-    try {
-      const alice = await cp.login("alice");
-      const one = await publishApi(cp, { backendUrl: backend.url, name: "alpha" });
-      const two = await publishApi(cp, { backendUrl: backend.url, name: "beta" });
+  test("an owner's rule for another header stands beside it; one for the same header is refused by name", async () => {
+    const { resourceId, pavel } = await api("headers");
+    await addGlobalRule(cp, "headers.request", { set: { "X-User": "portal" } });
+    expect((await own(resourceId, "headers.request", { set: { "X-Users": "mine" } }, pavel)).status).toBe(200);
+    expect((await served(resourceId))["headers.request"]).toEqual({ set: { "X-User": "portal", "X-Users": "mine" } });
 
-      const response = await setGlobal(alice, "headers.response", {
-        set: { "X-Served-By": "integration-portal" },
-      });
-      expect(response.status).toBe(200);
-      expect((await response.json()).affectedResources).toBe(2);
-
-      const { config } = await poll(cp);
-      for (const route of config!.routes) {
-        expect(route.policy["headers.response"]).toEqual({
-          set: { "X-Served-By": "integration-portal" },
-        });
-      }
-      // Neither API has a `headers.response` row: the value is not copied into them, it is merged
-      // under them, so changing the global changes both.
-      const rows = cp.app.db
-        .query<{ n: number }, []>("SELECT COUNT(*) AS n FROM policy_entry WHERE unit_key = 'headers.response'")
-        .get()!;
-      expect(rows.n).toBe(0);
-      expect([one.resourceId, two.resourceId]).toHaveLength(2);
-    } finally {
-      backend.stop();
+    for (const [cookie, status, way] of [[pavel, 403, "Only an administrator"], [alice, 409, "Add an exception"]] as const) {
+      const refused = await own(resourceId, "headers.request", { set: { "x-user": "mine" } }, cookie);
+      expect(refused.status).toBe(status);
+      const text = await detail(refused);
+      expect(text).toContain("header x-user");
+      expect(text).toContain("DEV");
+      expect(text).toContain(way);
     }
+    expect((await served(resourceId))["headers.request"]).toEqual({ set: { "X-User": "portal", "X-Users": "mine" } });
   });
 
-  test("an API's own unit wins, whole, and the other units still merge", async () => {
-    const backend = startBackend();
-    try {
-      const alice = await cp.login("alice");
-      const api = await publishApi(cp, {
-        backendUrl: backend.url,
-        policy: {
-          "auth.subscriptionKey": KEY_UNIT,
-          rateLimit: { calls: 100, periodSec: 60, per: "instance", by: "subscription", scope: "route" },
+  test("a limit may be tightened and not loosened, unless the administrator says otherwise", async () => {
+    const { resourceId, pavel } = await api("limits");
+    const rule = await addGlobalRule(cp, "timeoutMs", 5000);
+    expect((await own(resourceId, "timeoutMs", 3000, pavel)).status).toBe(200);
+    expect((await served(resourceId)).timeoutMs).toBe(3000);
+    const looser = await own(resourceId, "timeoutMs", 9000, pavel);
+    expect(looser.status).toBe(403);
+    expect(await detail(looser)).toContain("stricter");
+
+    expect((await change("PUT", `/rules/${rule}`, { ownerMay: "replace" })).status).toBe(200);
+    expect((await own(resourceId, "timeoutMs", 9000, pavel)).status).toBe(200);
+    expect((await served(resourceId)).timeoutMs).toBe(9000);
+
+    // Fixed again: what the owner wrote stays stored, does not run, and comes back with the rule gone.
+    expect((await change("PUT", `/rules/${rule}`, { ownerMay: "fixed" })).status).toBe(200);
+    expect((await served(resourceId)).timeoutMs).toBe(5000);
+    expect((await view(resourceId, pavel)).overruled).toMatchObject([{ unit: "timeoutMs", value: 9000, rule }]);
+    expect((await globalRules(cp)).find((entry) => entry.id === rule)!.overrules).toBe(1);
+    // It must not stop its owner from saving something else.
+    expect((await own(resourceId, "cors", { origins: ["https://a.example"] }, pavel)).status).toBe(200);
+    expect((await change("DELETE", `/rules/${rule}`)).status).toBe(200);
+    expect((await served(resourceId)).timeoutMs).toBe(9000);
+  });
+
+  test("an operation's own setting is held to it as well", async () => {
+    const { resourceId, pavel } = await api("operations");
+    await addGlobalRule(cp, "timeoutMs", 5000);
+    const unit = encodeURIComponent('operations["getX"].timeoutMs');
+    expect((await own(resourceId, unit, 60_000, pavel)).status).toBe(403);
+    expect((await own(resourceId, unit, 2000, pavel)).status).toBe(200);
+  });
+
+  test("two limits of different periods are both enforced", async () => {
+    const { resourceId, pavel } = await api("both");
+    await addGlobalRule(cp, "rateLimit", limit(100));
+    expect((await own(resourceId, "rateLimit", limit(1000, 3600), pavel)).status).toBe(200);
+    expect((await served(resourceId)).rateLimit).toEqual([limit(100), limit(1000, 3600)]);
+  });
+
+  test("an owner can neither list a rule as disabled nor detach it", async () => {
+    const { resourceId, pavel } = await api("off");
+    await addGlobalRule(cp, "timeoutMs", 5000);
+    const off = await own(resourceId, "disabled", ["timeoutMs"], pavel);
+    expect(off.status).toBe(403);
+    expect(await detail(off)).toContain("exception");
+    const gone = await cp.call("DELETE", `/api/resources/${resourceId}/policy/units/timeoutMs`, { cookie: pavel });
+    expect(gone.status).toBe(409);
+    expect((await served(resourceId)).timeoutMs).toBe(5000);
+    // The API's own policy is its owner's to switch off.
+    expect((await own(resourceId, "cors", { origins: ["https://a.example"] }, pavel)).status).toBe(200);
+    expect((await own(resourceId, "disabled", ["cors"], pavel)).status).toBe(200);
+    expect((await served(resourceId)).cors).toBeUndefined();
+  });
+
+  test("an owner's own policy may not make a rule impossible to run", async () => {
+    const { resourceId, pavel } = await api("impossible");
+    await addGlobalRule(cp, "validate", { response: "blocking" }, { ownerMay: "fixed" });
+    const refused = await own(resourceId, "passthrough", { sse: true }, pavel);
+    expect(refused.status).toBeGreaterThanOrEqual(400);
+    expect((await served(resourceId)).validate).toMatchObject({ response: "blocking" });
+  });
+});
+
+describe("order", () => {
+  test("the later of two rules decides what they share, and moving one changes which that is", async () => {
+    const { resourceId } = await api("ordered");
+    const first = await addGlobalRule(cp, "headers.response", { set: { "X-Env": "first", "X-One": "1" } });
+    const second = await addGlobalRule(cp, "headers.response", { set: { "x-env": "second", "X-Two": "2" } });
+    expect((await served(resourceId))["headers.response"]).toEqual({ set: { "X-One": "1", "x-env": "second", "X-Two": "2" } });
+    const listed = await globalRules(cp);
+    expect(listed.find((entry) => entry.id === first)!.shadowed).toMatchObject([{ label: "header X-Env", by: "headers.response" }]);
+
+    const order = [...listed.map((entry) => entry.id).filter((id) => id !== first), first];
+    expect((await change("POST", "/order?environment=dev", { rules: order })).status).toBe(200);
+    expect(((await served(resourceId))["headers.response"] as { set: Record<string, string> }).set["X-Env"]).toBe("first");
+    expect((await globalRules(cp)).map((entry) => entry.id)).toEqual(order);
+    // A list from before somebody else's change is refused rather than applied to other rules.
+    expect((await change("POST", "/order?environment=dev", { rules: [second] })).status).toBe(409);
+  });
+});
+
+describe("what an administrator is told, and may still do", () => {
+  test("only an administrator, and only valid values with credentials that are not one application's", async () => {
+    const { resourceId, pavel } = await api("guard");
+    const rule = await addGlobalRule(cp, "timeoutMs", 5000);
+    for (const [method, path, body] of [
+      ["POST", "/rules?environment=dev", { unit: "timeoutMs", value: 1 }],
+      ["PUT", `/rules/${rule}`, { value: 1 }],
+      ["DELETE", `/rules/${rule}`, undefined],
+      ["POST", "/order?environment=dev", { rules: [] }],
+      ["PUT", `/rules/${rule}/exceptions/${resourceId}`, { kind: "off", reason: "mine" }],
+      ["POST", "/copy-from?environment=test", { from: "dev" }],
+    ] as const) {
+      expect([method, path, (await change(method, path, body, pavel)).status]).toEqual([method, path, 403]);
+    }
+    const add = async (unit: string, value: unknown, more = {}) => {
+      const response = await change("POST", "/rules?environment=dev", { unit, value, ...more });
+      return [response.status, await detail(response)] as const;
+    };
+    expect((await add("rateLimit", { calls: 0 }))[0]).toBe(400);
+    expect((await add('operations["x"].timeoutMs', 5))[0]).toBe(400);
+    expect((await add("auth.jwt", { issuerRef: "nobody" }))[1]).toContain('no token issuer "nobody"');
+    expect((await add("auth.basic", { credentialRef: "app:application_orders:partner" }))[1]).toContain("belongs to one application");
+    expect((await add("auth.basic", { credentialRef: "platform:kafka-proxy" }))[0]).toBe(400);
+    expect((await add("cors", { origins: ["*"] }, { ownerMay: "stricter" }))[1]).toContain("fixed or may be replaced");
+  });
+
+  test("every type can be made global and taken off again", async () => {
+    const { resourceId } = await api("every");
+    const before = JSON.stringify(await served(resourceId));
+    for (const { key } of UNIT_CATALOGUE) {
+      if (key === "auth.subscriptionKey") continue;
+      const id = await addGlobalRule(cp, key, VALUES[key][0]);
+      expect(await served(resourceId), key).toBeDefined();
+      const removed = await change("DELETE", `/rules/${id}?confirm=1`);
+      expect([key, removed.status]).toEqual([key, 200]);
+    }
+    expect(JSON.stringify(await served(resourceId))).toBe(before);
+  });
+
+  test("a credential for every backend is allowed, with a note", async () => {
+    const dry = await (await change("POST", "/rules?environment=dev", { unit: "backendAuth", value: { type: "basic", credentialRef: "a" }, dryRun: true })).json();
+    expect(dry).toMatchObject({ applied: false, impact: { needsConfirmation: false, notes: [expect.stringContaining("Every backend")] } });
+    expect(await globalRules(cp)).toHaveLength(1);
+    await addGlobalRule(cp, "backendAuth", { type: "basic", credentialRef: "a" });
+  });
+
+  test("a rule that cannot run on an API is skipped there by name, once confirmed", async () => {
+    const { resourceId, pavel } = await api("rest-api");
+    const body = { unit: "errorFormat", value: { shape: "soap-fault" } };
+    const asked = await change("POST", "/rules?environment=dev", body);
+    expect(asked.status).toBe(409);
+    const problem = await asked.json();
+    expect(problem.confirmable).toBe(true);
+    expect(problem.impact.skipped).toMatchObject([{ resourceId, unit: "errorFormat" }]);
+    expect((await change("POST", "/rules?environment=dev", { ...body, confirm: true })).status).toBe(200);
+    expect((await served(resourceId))["auth.subscriptionKey"]).toEqual(KEY);
+    expect((await view(resourceId, pavel)).rules.map((entry: { state: string }) => entry.state)).toEqual(["applies", "skipped"]);
+    expect((await globalRules(cp))[1]!.skipped).toMatchObject([{ resourceId }]);
+    // Something its owner did not cause must not stop them saving.
+    expect((await own(resourceId, "timeoutMs", 4000, pavel)).status).toBe(200);
+  });
+
+  test("a change that would take an API out of service is refused whatever is confirmed", async () => {
+    const { resourceId, pavel } = await api("counted");
+    expect((await own(resourceId, "rateLimit", limit(5), pavel)).status).toBe(200);
+    const [key] = await globalRules(cp);
+    const refused = await change("DELETE", `/rules/${key!.id}?confirm=1`);
+    expect(refused.status).toBe(409);
+    const problem = await refused.json();
+    expect(problem.confirmable).toBeUndefined();
+    expect(problem.detail).toContain("counted v1");
+    expect(await globalRules(cp)).toHaveLength(1);
+  });
+});
+
+describe("the subscription key is a global rule like any other", () => {
+  test("every environment starts with one, removing it names what opens, and it stays removed", async () => {
+    const { resourceId } = await api("keyed");
+    for (const environment of cp.app.config.promotionChain) {
+      expect(await globalRules(cp, environment)).toMatchObject([{ unit: "auth.subscriptionKey", value: KEY, ownerMay: "fixed" }]);
+    }
+    const [key] = await globalRules(cp);
+    const asked = await change("DELETE", `/rules/${key!.id}`);
+    expect(asked.status).toBe(409);
+    expect((await asked.json()).impact.callers).toEqual([{ resourceId, resourceName: "keyed v1", how: "open" }]);
+    expect((await change("DELETE", `/rules/${key!.id}?confirm=1`)).status).toBe(200);
+    expect((await served(resourceId))["auth.subscriptionKey"]).toBeUndefined();
+    cp.restart();
+    expect(await globalRules(cp)).toEqual([]);
+    expect(await globalRules(cp, "test")).toHaveLength(1);
+  });
+
+  test("an owner cannot publish without it, or with another", async () => {
+    const pavel = await cp.login("pavel");
+    const publish = (name: string, policy?: unknown) =>
+      cp.call("POST", "/api/publish", {
+        cookie: pavel,
+        headers: { "idempotency-key": name },
+        body: {
+          applicationId: "application_platform", name, domain: "IT", subdomain: "Solution", backendUrl: backend.url, policy,
+          spec: { openapi: "3.0.0", info: { title: name, version: "1" }, paths: { "/x": { get: { operationId: "x", responses: {} } } } },
         },
       });
-      await setGlobal(alice, "rateLimit", {
-        calls: 5,
-        periodSec: 60,
-        per: "instance",
-        by: "subscription",
-        scope: "route",
-      });
-      await setGlobal(alice, "timeoutMs", 4000);
-
-      const { config } = await poll(cp);
-      const policy = config!.routes[0]!.policy;
-      // Whole units, never field-wise: the API's 100 wins entirely rather than 100 with the
-      // global's period, which is a value nobody wrote.
-      expect(policy.rateLimit!.calls).toBe(100);
-      expect(policy.timeoutMs).toBe(4000);
-      expect(api.resourceId).toBeTruthy();
-    } finally {
-      backend.stop();
-    }
-  });
-
-  test("the API's own page names the origin of every unit", async () => {
-    const backend = startBackend();
-    try {
-      const alice = await cp.login("alice");
-      const api = await publishApi(cp, {
-        backendUrl: backend.url,
-        policy: { "auth.subscriptionKey": KEY_UNIT },
-      });
-      await setGlobal(alice, "timeoutMs", 7000);
-
-      const effective = await (
-        await cp.call("GET", `/api/resources/${api.resourceId}/policy/effective?environment=dev`, {
-          cookie: api.pavel,
-        })
-      ).json();
-
-      const byKey = Object.fromEntries(
-        (effective.units as Array<{ unitKey: string; origin: string }>).map((u) => [u.unitKey, u.origin]),
-      );
-      // This is the whole reason the tier is tolerable.
-      expect(byKey["auth.subscriptionKey"]).toBe("resource");
-      expect(byKey.timeoutMs).toBe("global");
-      expect(effective.globalUnits).toEqual(["timeoutMs"]);
-      expect(effective.document.timeoutMs).toBe(7000);
-    } finally {
-      backend.stop();
-    }
-  });
-
-  test("an administrator can give one API its own value, and it reaches the gateway", async () => {
-    const backend = startBackend();
-    try {
-      const alice = await cp.login("alice");
-      const api = await publishApi(cp, {
-        backendUrl: backend.url,
-        policy: { "auth.subscriptionKey": KEY_UNIT },
-      });
-      await setGlobal(alice, "timeoutMs", 1000);
-
-      const override = await cp.call(
-        "PUT",
-        `/api/resources/${api.resourceId}/policy/units/timeoutMs`,
-        { cookie: alice, body: { value: 25_000 } },
-      );
-      expect(override.status).toBe(200);
-
-      const { config } = await poll(cp);
-      expect(config!.routes[0]!.policy.timeoutMs).toBe(25_000);
-    } finally {
-      backend.stop();
-    }
-  });
-
-  test("the owner cannot, and is told who can", async () => {
-    const backend = startBackend();
-    try {
-      const alice = await cp.login("alice");
-      const api = await publishApi(cp, {
-        backendUrl: backend.url,
-        policy: { "auth.subscriptionKey": KEY_UNIT },
-      });
-      await setGlobal(alice, "timeoutMs", 1000);
-
-      const refused = await cp.call(
-        "PUT",
-        `/api/resources/${api.resourceId}/policy/units/timeoutMs`,
-        { cookie: api.pavel, body: { value: 25_000 } },
-      );
-      expect(refused.status).toBe(403);
-      const detail = (await refused.json()).detail as string;
-      expect(detail).toContain("timeoutMs");
-      expect(detail).toContain("administrator");
-      expect(detail).toContain("Global policy");
-
-      // Refused rather than accepted-and-ignored: the environment's value is what runs.
-      const { config } = await poll(cp);
-      expect(config!.routes[0]!.policy.timeoutMs).toBe(1000);
-    } finally {
-      backend.stop();
-    }
-  });
-
-  /**
-   * The hole this rule was written for. `disabled` is a real key of the document, it was settable
-   * by the owner like any other, and `activeDocument` subtracts it from the **merged** document —
-   * so naming an inherited unit there took an administrator's environment-wide `auth.jwt`,
-   * `ipAllow` or `rateLimit` off one API without touching the global tier at all.
-   */
-  test("the owner cannot switch an inherited unit off either", async () => {
-    const backend = startBackend();
-    try {
-      const alice = await cp.login("alice");
-      const api = await publishApi(cp, {
-        backendUrl: backend.url,
-        policy: { "auth.subscriptionKey": KEY_UNIT },
-      });
-      await setGlobal(alice, "timeoutMs", 1000);
-
-      const refused = await cp.call(
-        "PUT",
-        `/api/resources/${api.resourceId}/policy/units/disabled`,
-        { cookie: api.pavel, body: { value: ["timeoutMs"] } },
-      );
-      expect(refused.status).toBe(403);
-      expect((await refused.json()).detail as string).toContain("timeoutMs");
-
-      const { config } = await poll(cp);
-      expect(config!.routes[0]!.policy.timeoutMs).toBe(1000);
-    } finally {
-      backend.stop();
-    }
-  });
-
-  test("an owner may still switch off a unit that is their own", async () => {
-    const backend = startBackend();
-    try {
-      const alice = await cp.login("alice");
-      const api = await publishApi(cp, {
-        backendUrl: backend.url,
-        policy: { "auth.subscriptionKey": KEY_UNIT, timeoutMs: 9000 },
-      });
-      // A different unit is the environment's, so the rule is engaged and still lets this through.
-      await setGlobal(alice, "headers.response", { set: { "X-A": "1" } });
-
-      const off = await cp.call(
-        "PUT",
-        `/api/resources/${api.resourceId}/policy/units/disabled`,
-        { cookie: api.pavel, body: { value: ["timeoutMs"] } },
-      );
-      expect(off.status).toBe(200);
-
-      const { config } = await poll(cp);
-      expect(config!.routes[0]!.policy.timeoutMs).toBeUndefined();
-    } finally {
-      backend.stop();
-    }
-  });
-
-  test("an exception an administrator granted is the administrator's to take away", async () => {
-    const backend = startBackend();
-    try {
-      const alice = await cp.login("alice");
-      const api = await publishApi(cp, {
-        backendUrl: backend.url,
-        policy: { "auth.subscriptionKey": KEY_UNIT },
-      });
-      await setGlobal(alice, "timeoutMs", 1000);
-      const path = `/api/resources/${api.resourceId}/policy/units/timeoutMs`;
-      expect((await cp.call("PUT", path, { cookie: alice, body: { value: 25_000 } })).status).toBe(200);
-
-      // Not the owner's to detach, and not the owner's to re-price either — an owner who could
-      // revise an exception could first widen it.
-      expect((await cp.call("DELETE", path, { cookie: api.pavel })).status).toBe(403);
-      expect((await cp.call("PUT", path, { cookie: api.pavel, body: { value: 30_000 } })).status).toBe(403);
-      expect((await cp.call("DELETE", path, { cookie: alice })).status).toBe(204);
-
-      const { config } = await poll(cp);
-      expect(config!.routes[0]!.policy.timeoutMs).toBe(1000);
-    } finally {
-      backend.stop();
-    }
+    const plain = await publish("plain");
+    expect(plain.status).toBe(202);
+    runOperations(cp.app);
+    expect((await served((await plain.json()).resourceId))["auth.subscriptionKey"]).toEqual(KEY);
+    const other = await publish("other", { "auth.subscriptionKey": { in: "query", name: "k" } });
+    expect(other.status).toBe(403);
+    expect(await detail(other)).toContain("auth.subscriptionKey");
+    // The same key spelled differently is the same key, and is not stored.
+    expect((await publish("same", { "auth.subscriptionKey": { in: "header", name: "x-api-key", forwardCredentials: false } })).status).toBe(202);
+    runOperations(cp.app);
+    expect(stored("auth.subscriptionKey")).toBe(0);
   });
 });
 
-describe("what may be attached, and by whom", () => {
-  test("the tier is admin-only", async () => {
-    const backend = startBackend();
-    try {
-      const api = await publishApi(cp, { backendUrl: backend.url });
-      const asOwner = await setGlobal(api.pavel, "timeoutMs", 5000);
-      // It changes every API in the environment at once, which is not an owner's decision.
-      expect(asOwner.status).toBe(403);
-      expect(
-        (await cp.call("DELETE", "/api/policy/global/units/timeoutMs?environment=dev", { cookie: api.pavel }))
-          .status,
-      ).toBe(403);
-    } finally {
-      backend.stop();
-    }
+describe("exceptions", () => {
+  test("switch a rule off, or give it another value, for one API and with a reason", async () => {
+    const [one, two] = [await api("one"), await api("two")];
+    const rule = await addGlobalRule(cp, "timeoutMs", 5000);
+    expect((await exempt(rule, one.resourceId, { kind: "value", value: 60_000 })).status).toBe(200);
+    expect((await exempt(rule, two.resourceId, { kind: "off" })).status).toBe(200);
+    expect([(await served(one.resourceId)).timeoutMs, (await served(two.resourceId)).timeoutMs]).toEqual([60_000, undefined]);
+
+    // The owner works within the exception as within a rule, and reads why it is there.
+    expect((await own(one.resourceId, "timeoutMs", 30_000, one.pavel)).status).toBe(200);
+    expect((await own(one.resourceId, "timeoutMs", 90_000, one.pavel)).status).toBe(403);
+    const shown = await view(one.resourceId, one.pavel);
+    expect(shown.rules[1]).toMatchObject({ state: "applies", value: 60_000, exception: { kind: "value", reason: "Agreed in INFRA-1", globalValue: 5000 } });
+    expect((await view(two.resourceId, two.pavel)).rules[1].state).toBe("off");
+    // Not a consumer's to read.
+    expect(JSON.stringify(await view(one.resourceId, await cp.login("clara")))).not.toContain("INFRA-1");
+
+    const report = await (await cp.call("GET", "/api/governance/exceptions", { cookie: alice })).json();
+    expect(report.ruleExceptions.sort((a: { kind: string }, b: { kind: string }) => a.kind.localeCompare(b.kind))).toMatchObject([
+      { unit: "timeoutMs", kind: "off" },
+      { unit: "timeoutMs", kind: "value", environment: "dev", reason: "Agreed in INFRA-1" },
+    ]);
+    expect((await change("DELETE", `/rules/${rule}/exceptions/${two.resourceId}`)).status).toBe(200);
+    expect((await served(two.resourceId)).timeoutMs).toBe(5000);
+    expect((await change("DELETE", `/rules/${rule}`)).status).toBe(200);
+    expect(cp.app.db.query("SELECT * FROM global_rule_exception").all()).toEqual([]);
   });
 
-  test("only allowlisted units may be attached globally", async () => {
-    const alice = await cp.login("alice");
-    // A backend is per API by definition; so is a rewrite, a passthrough, a transform.
-    for (const unitKey of ["rewrite", "backendAuth", "passthrough", "transform", "errorFormat"]) {
-      const refused = await setGlobal(alice, unitKey, {});
-      expect(refused.status).toBe(400);
-      expect((await refused.json()).detail).toContain("may not be attached globally");
-    }
-    // And a per-operation override never is: an operation id means nothing outside its own API.
-    const perOperation = await setGlobal(alice, 'operations["getPet"].rateLimit', {});
-    expect(perOperation.status).toBe(400);
-
-    for (const unitKey of GLOBAL_UNITS) {
-      expect(typeof unitKey).toBe("string");
-    }
-  });
-
-  test("a globally attached unit is still validated as a unit", async () => {
-    const alice = await cp.login("alice");
-    const refused = await setGlobal(alice, "rateLimit", { calls: 0, periodSec: 60 });
-    expect(refused.status).toBe(400);
-    expect((await refused.json()).detail).toContain("rateLimit");
+  test("need a reason, and confirmation where they open an API", async () => {
+    const { resourceId } = await api("opened");
+    const [key] = await globalRules(cp);
+    expect((await exempt(key!.id, resourceId, { kind: "off", reason: " " })).status).toBe(400);
+    const asked = await exempt(key!.id, resourceId, { kind: "off" });
+    expect(asked.status).toBe(409);
+    expect(await detail(asked)).toContain("without any credential: opened v1");
+    expect((await exempt(key!.id, resourceId, { kind: "off", confirm: true })).status).toBe(200);
+    expect((await served(resourceId))["auth.subscriptionKey"]).toBeUndefined();
   });
 });
 
-describe("a global write is validated against every API it would affect", () => {
-  test("it is refused, naming the API it would break", async () => {
-    const backend = startBackend();
-    try {
-      const alice = await cp.login("alice");
-      // This API has no subscription key, so a global rate limit counted by subscription would
-      // leave it with a limit it cannot attribute.
-      const open = await publishApi(cp, { backendUrl: backend.url, name: "wideopen", subscribe: false });
+describe("environments", () => {
+  test("a promotion carries the owner's rules, and the destination's rules decide", async () => {
+    const { resourceId, pavel } = await api("carried", { "auth.subscriptionKey": KEY, timeoutMs: 60_000, cors: { origins: ["https://a.example"] } });
+    const devRule = await addGlobalRule(cp, "headers.response", { set: { "X-Env": "dev" } });
+    expect((await exempt(devRule, resourceId, { kind: "off" })).status).toBe(200);
+    await addGlobalRule(cp, "timeoutMs", 5000, { environment: "test" });
+    await prepareEnvironment(cp, pavel, resourceId, "test", "/carried", backend.url);
 
-      const refused = await setGlobal(alice, "rateLimit", {
-        calls: 10,
-        periodSec: 60,
-        per: "instance",
-        by: "subscription",
-        scope: "route",
-      });
-      expect(refused.status).toBe(409);
-      const detail = (await refused.json()).detail;
-      // Naming the API is the difference between a message an admin can act on and one they cannot.
-      expect(detail).toContain("wideopen");
-      expect(detail).toContain("auth.subscriptionKey");
-      expect(open.resourceId).toBeTruthy();
+    const preview = await (await cp.call("GET", `/api/resources/${resourceId}/promotion-preview?to=test`, { cookie: pavel })).json();
+    expect(preview.policy.overruled).toMatchObject([{ unit: "timeoutMs", rule: "Timeout", why: "limit" }]);
+    const { plan, status } = await promote(cp, pavel, resourceId, "test");
+    expect([201, 202]).toContain(status);
+    expect(plan.plan.blockers).toEqual([]);
+    expect(plan.plan.warnings.join()).toContain("does not apply in test");
 
-      // Nothing was written.
-      const stored = cp.app.db
-        .query<{ n: number }, []>("SELECT COUNT(*) AS n FROM global_policy_entry")
-        .get()!;
-      expect(stored.n).toBe(0);
-    } finally {
-      backend.stop();
-    }
+    const there = await view(resourceId, pavel, "test");
+    expect(there.document).toMatchObject({ timeoutMs: 5000, cors: { origins: ["https://a.example"] }, "auth.subscriptionKey": KEY });
+    expect(there.document["headers.response"]).toBeUndefined();
+    expect(there.own.timeoutMs).toBe(60_000);
+    expect((await globalRules(cp, "test")).map((entry) => entry.unit)).toEqual(["auth.subscriptionKey", "timeoutMs"]);
   });
 
-  test("a global auth.subscriptionKey can be what satisfies a global rate limit", async () => {
-    const backend = startBackend();
-    try {
-      const alice = await cp.login("alice");
-      await publishApi(cp, { backendUrl: backend.url, name: "plain" });
-
-      // Attach the key first; now the rate limit has something to count by, estate-wide.
-      expect((await setGlobal(alice, "auth.subscriptionKey", KEY_UNIT)).status).toBe(200);
-      const rate = await setGlobal(alice, "rateLimit", {
-        calls: 10,
-        periodSec: 60,
-        per: "instance",
-        by: "subscription",
-        scope: "route",
-      });
-      expect(rate.status).toBe(200);
-
-      const { config } = await poll(cp);
-      expect(config!.routes[0]!.policy["auth.subscriptionKey"]).toEqual(KEY_UNIT);
-      expect(config!.routes[0]!.policy.rateLimit!.calls).toBe(10);
-    } finally {
-      backend.stop();
-    }
+  test("copying rules is explicit, shown first, and leaves the rest alone", async () => {
+    await api("copied");
+    await addGlobalRule(cp, "timeoutMs", 3000);
+    await addGlobalRule(cp, "cors", { origins: ["https://prod.example"] }, { environment: "test" });
+    const dry = await (await change("POST", "/copy-from?environment=test", { from: "dev", dryRun: true })).json();
+    expect(dry).toMatchObject({ applied: false, changes: [{ unit: "timeoutMs", after: 3000 }] });
+    expect(await globalRules(cp, "test")).toHaveLength(2);
+    expect((await (await change("POST", "/copy-from?environment=test", { from: "dev" })).json()).applied).toBe(true);
+    expect((await globalRules(cp, "test")).map((entry) => entry.unit)).toEqual(["auth.subscriptionKey", "cors", "timeoutMs"]);
+    expect((await (await change("POST", "/copy-from?environment=test", { from: "dev" })).json()).changes).toEqual([]);
   });
 
-  test("detaching is checked the same way, in the other direction", async () => {
-    const backend = startBackend();
-    try {
-      const alice = await cp.login("alice");
-      await publishApi(cp, { backendUrl: backend.url, name: "plain" });
-      await setGlobal(alice, "auth.subscriptionKey", KEY_UNIT);
-      await setGlobal(alice, "rateLimit", {
-        calls: 10,
-        periodSec: 60,
-        per: "instance",
-        by: "subscription",
-        scope: "route",
-      });
-
-      const refused = await cp.call(
-        "DELETE",
-        "/api/policy/global/units/auth.subscriptionKey?environment=dev",
-        { cookie: alice },
-      );
-      // Removing the key would leave the rate limit unattributable — found here rather than at the
-      // next poll.
-      expect(refused.status).toBe(409);
-      expect((await refused.json()).detail).toContain("plain");
-
-      // Remove them in an order that stays valid, and both go.
-      expect(
-        (await cp.call("DELETE", "/api/policy/global/units/rateLimit?environment=dev", { cookie: alice }))
-          .status,
-      ).toBe(204);
-      expect(
-        (
-          await cp.call("DELETE", "/api/policy/global/units/auth.subscriptionKey?environment=dev", {
-            cookie: alice,
-          })
-        ).status,
-      ).toBe(204);
-    } finally {
-      backend.stop();
-    }
+  test("copying an API's policy between stages copies its own part only", async () => {
+    const { resourceId, pavel } = await api("aligned", { "auth.subscriptionKey": KEY, timeoutMs: 4000 });
+    await addGlobalRule(cp, "cors", { origins: ["https://dev.example"] });
+    const copied = await cp.call("POST", `/api/resources/${resourceId}/policy/copy-from`, {
+      cookie: pavel, body: { fromEnvironment: "dev", environment: "test", units: ["timeoutMs", "cors"] },
+    });
+    expect(copied.status).toBe(200);
+    expect((await view(resourceId, pavel, "test")).own).toEqual({ timeoutMs: 4000 });
   });
 });
 
-describe("the tier is per environment and is never promoted", () => {
-  test("dev's globals do not appear in prod", async () => {
-    const backend = startBackend();
-    try {
-      const alice = await cp.login("alice");
-      await publishApi(cp, { backendUrl: backend.url });
-      await setGlobal(alice, "timeoutMs", 3000, "dev");
+describe("the policy tab", () => {
+  const editor = async (id: string, cookie: string) => (await cp.call("GET", `/api/resources/${id}/editor?environment=dev`, { cookie })).json();
+  const configure = async (id: string, cookie: string, policy: Record<string, unknown>) => {
+    const { resource } = await editor(id, cookie);
+    const response = await cp.call("POST", `/api/resources/${id}/configure`, {
+      cookie, body: { environment: "dev", domain: "IT", subdomain: "Solution", policy },
+      headers: { "idempotency-key": `cfg-${Math.random()}`, "if-match": resource.etag },
+    });
+    runOperations(cp.app);
+    return response;
+  };
 
-      const prod = await (
-        await cp.call("GET", "/api/policy/global?environment=prod", { cookie: alice })
-      ).json();
-      expect(prod.units).toHaveLength(0);
-      expect(prod.document).toEqual({});
-    } finally {
-      backend.stop();
-    }
+  test("holds the API's own policy, and says what else applies and from which rule", async () => {
+    const { resourceId, pavel } = await api("tab", { "auth.subscriptionKey": KEY, timeoutMs: 4000 });
+    const rule = await addGlobalRule(cp, "headers.response", { set: { "X-A": "1" } });
+    const loaded = await editor(resourceId, pavel);
+    expect(loaded.settings.policy).toEqual({ timeoutMs: 4000 });
+    expect(loaded.policy.document).toMatchObject({ timeoutMs: 4000, "headers.response": { set: { "X-A": "1" } } });
+    expect(loaded.policy.parts.find((part: { unit: string }) => part.unit === "headers.response")).toMatchObject({ rules: [rule], api: false });
+    expect(loaded.policy.parts.find((part: { unit: string }) => part.unit === "timeoutMs")).toMatchObject({ rules: [], api: true });
   });
 
-  test("copy-from is explicit, diffed, and refused when it would break the destination", async () => {
-    const backend = startBackend();
-    try {
-      const alice = await cp.login("alice");
-      const api = await publishApi(cp, { backendUrl: backend.url, name: "mover" });
-      await setGlobal(alice, "timeoutMs", 3000, "dev");
-      await setGlobal(alice, "auth.subscriptionKey", KEY_UNIT, "dev");
-
-      // A route and a binding in test, so the resource has state there to be affected.
-      await cp.call("PUT", `/api/resources/${api.resourceId}/routes`, {
-        cookie: api.pavel,
-        body: { environment: "test", host: "*", basePath: "/mover" },
-      });
-
-      const dry = await (
-        await cp.call("POST", "/api/policy/global/copy-from?environment=test", {
-          cookie: alice,
-          body: { from: "dev" },
-        })
-      ).json();
-      expect(dry.applied).toBe(false);
-      expect(dry.changes.map((c: { unitKey: string }) => c.unitKey).sort()).toEqual([
-        "auth.subscriptionKey",
-        "timeoutMs",
-      ]);
-      // Nothing has moved yet: a dry run is a dry run.
-      const before = await (
-        await cp.call("GET", "/api/policy/global?environment=test", { cookie: alice })
-      ).json();
-      expect(before.units).toHaveLength(0);
-
-      const applied = await (
-        await cp.call("POST", "/api/policy/global/copy-from?environment=test", {
-          cookie: alice,
-          body: { from: "dev", dryRun: false },
-        })
-      ).json();
-      expect(applied.applied).toBe(true);
-
-      const after = await (
-        await cp.call("GET", "/api/policy/global?environment=test", { cookie: alice })
-      ).json();
-      expect(after.document.timeoutMs).toBe(3000);
-    } finally {
-      backend.stop();
-    }
-  });
-
-  test("promoting a revision does not carry the global tier", async () => {
-    const backend = startBackend();
-    try {
-      const alice = await cp.login("alice");
-      const api = await publishApi(cp, { backendUrl: backend.url, name: "shipper" });
-      await setGlobal(alice, "timeoutMs", 3000, "dev");
-
-      const { promote, prepareEnvironment } = await import("./helpers.ts");
-      await prepareEnvironment(cp, api.pavel, api.resourceId, "test", "/shipper", backend.url);
-      const promoted = await promote(cp, api.pavel, api.resourceId, "test");
-      expect([201, 202]).toContain(promoted.status);
-
-      const testGlobals = await (
-        await cp.call("GET", "/api/policy/global?environment=test", { cookie: alice })
-      ).json();
-      // The two environments differ in exactly the ways a global policy is used to express, so
-      // carrying it along with a revision would be the wrong default.
-      expect(testGlobals.units).toHaveLength(0);
-    } finally {
-      backend.stop();
-    }
+  test("a save that sends the whole effective document back stores only what is the API's", async () => {
+    const { resourceId, pavel } = await api("echo");
+    const rule = await addGlobalRule(cp, "timeoutMs", 4000);
+    const { document } = await view(resourceId, pavel);
+    expect((await configure(resourceId, pavel, { ...document, cors: { origins: ["https://a.example"] } })).status).toBe(202);
+    expect([stored("timeoutMs"), stored("auth.subscriptionKey"), stored("cors")]).toEqual([0, 0, 1]);
+    // So the next change of the rule still reaches it.
+    expect((await change("PUT", `/rules/${rule}`, { value: 6000 })).status).toBe(200);
+    expect((await served(resourceId)).timeoutMs).toBe(6000);
+    expect((await configure(resourceId, pavel, { timeoutMs: 15_000 })).status).toBe(403);
+    // Leaving a rule's unit out is not an attempt to remove it: it was never the API's.
+    expect((await configure(resourceId, pavel, {})).status).toBe(202);
+    expect((await served(resourceId)).timeoutMs).toBe(6000);
   });
 });
 
-describe("what the global screen reports", () => {
-  test("it says how many APIs it affects and how many already override each unit", async () => {
-    const backend = startBackend();
-    try {
-      const alice = await cp.login("alice");
-      await publishApi(cp, { backendUrl: backend.url, name: "one" });
-      await publishApi(cp, {
-        backendUrl: backend.url,
-        name: "two",
-        policy: { timeoutMs: 9000 },
-      });
-      await setGlobal(alice, "timeoutMs", 3000);
-
-      const view = await (
-        await cp.call("GET", "/api/policy/global?environment=dev", { cookie: alice })
-      ).json();
-      expect(view.affectedResources).toBe(2);
-      // The number that says whether the global value is actually doing anything.
-      expect(view.units[0]!.overriddenBy).toBe(1);
-      expect(view.attachable).toContain("timeoutMs");
-      expect(view.canEdit).toBe(true);
-    } finally {
-      backend.stop();
-    }
-  });
-
-  test("the gateway serves the merged document, with no knowledge of the tier", async () => {
-    const backend = startBackend();
-    try {
-      const alice = await cp.login("alice");
-      await publishApi(cp, {
-        backendUrl: backend.url,
-        basePath: "/merged",
-        policy: { "auth.subscriptionKey": KEY_UNIT, rewrite: { stripBasePath: true } },
-      });
-      await setGlobal(alice, "headers.response", { set: { "X-Estate": "vw" } });
-
-      // The gateway receives one document and cannot tell which tier a unit came from, which is what
-      // keeps the merge in one place: the unit is in the route's own policy, and nothing else marks it.
-      const { config } = await poll(cp);
-      const route = config!.routes.find((candidate) => candidate.basePath.endsWith("/merged"))!;
-      expect(route.policy["headers.response"]).toEqual({ set: { "X-Estate": "vw" } });
-    } finally {
-      backend.stop();
-    }
-  });
+test("the downgrade list and the dashboard judge the policy that runs", async () => {
+  const downgrade = { request: "warning", downgradeReason: "still learning" };
+  const { resourceId } = await api("observing", { "auth.subscriptionKey": KEY, validate: downgrade });
+  await api("strict");
+  const listed = async () => (await (await cp.call("GET", "/api/validation/downgrades?environment=dev", { cookie: alice })).json()).items;
+  expect(await listed()).toMatchObject([{ resourceId, request: "warning", downgradeReason: "still learning", global: false }]);
+  const rule = await addGlobalRule(cp, "validate", { request: "blocking" });
+  expect(await listed()).toEqual([]);
+  await change("DELETE", `/rules/${rule}`);
+  await addGlobalRule(cp, "validate", downgrade, { ownerMay: "fixed" });
+  expect((await listed()).map((item: { global: boolean }) => item.global)).toContain(true);
+  expect(await listed()).toHaveLength(2);
 });
 
 /**
- * The workspace loads the **effective** document, so a global unit is on the API's own policy tab
- * looking exactly like one its owner wrote. That made two things go wrong at once, and both are
- * about the tier's whole point — that a global stays a global:
- *
- *  - saving anything at all wrote every unit of that document back as a `policy_entry` row, so the
- *    API silently detached from the tier and a later change on the Global policy screen reached
- *    every API except the ones somebody had touched;
- *  - removing a global unit's card appeared to work and then did nothing, because the value is
- *    merged back in at the next read.
+ * What no control-plane test can show: that the gateway takes a policy put together from several levels.
+ * Each route here carries one, built the way every route is, and the gateway's own test compiles them all
+ * (`data-plane-rust/src/tests/policies.rs`).
  */
-describe("a global unit survives an API's own save", () => {
-  let backend: ReturnType<typeof startBackend>;
-  beforeEach(() => {
-    backend = startBackend();
-  });
-  afterEach(() => {
-    backend.stop();
-  });
-
-  async function publish(name: string) {
-    // `publishApi` rather than the publish command, because the two differ in exactly the way
-    // these tests are about: a resource with a queued operation answers the workspace with that
-    // operation's snapshot, and a snapshot is a record of what somebody asked for. Only an API
-    // whose latest state is its stored rows is shown the *effective* document — which is where a
-    // global unit turns up on a page that otherwise looks like the API's own.
-    return (await publishApi(cp, { backendUrl: backend.url, name })).resourceId;
+test("policy_levels.json is what this control plane produces from rules of several levels", async () => {
+  const { resourceId } = await publishApi(cp, { backendUrl: FIXTURE_ORIGIN, name: "levels", policy: { "auth.subscriptionKey": KEY }, subscribe: false });
+  const [key] = storedRules(cp.app.db, "dev");
+  let state = 20_261_223;
+  const random = (below: number) => {
+    state = (Math.imul(state, 1_103_515_245) + 12_345) & 0x7fffffff;
+    return (state >> 8) % below;
+  };
+  // Without the unit that needs a definition of its own (kafkaProduce) or another kind's answer.
+  const units = (Object.keys(VALUES) as PolicyUnitKey[]).filter((unit) => !["kafkaProduce", "errorFormat"].includes(unit));
+  const pick = <T>(items: readonly T[]) => items[random(items.length)]!;
+  const { digest: _digest, ...template } = buildConfig(cp.app.db, cp.app.kek, "dev", cp.app.config);
+  const routes: typeof template.routes = [];
+  const references = structuredClone(template.references) as unknown as Record<string, Record<string, unknown>>;
+  let lists = 0;
+  for (let round = 0; routes.length < 80 && round < 600; round++) {
+    // Two limits meet too rarely by chance, and a list of them is a form of its own on the wire.
+    const limited = round % 6 === 0 ? pick(["rateLimit", "quota"] as const) : null;
+    const values = (unit: PolicyUnitKey, at: number) => (unit === limited ? VALUES[unit][at === 0 ? 0 : 2] : pick(VALUES[unit]));
+    writeRules(cp.app.db, "dev", [key!, ...Array.from({ length: 1 + random(5) }, (_, at) => {
+      const unit = at === 0 && limited ? limited : pick(units.filter((entry) => entry !== limited));
+      return { ...key!, id: `rule_levels_${round}_${at}`, unit, value: values(unit, 0), ownerMay: pick(["fixed", "stricter", "replace"] as const) };
+    })]);
+    cp.app.db.run("DELETE FROM policy_entry WHERE resource_id = ?", [resourceId]);
+    for (let n = 1 + random(4); n > 0; n--) {
+      const unit = n === 1 && limited ? limited : pick(units.filter((entry) => entry !== limited));
+      const name = ["timeoutMs", "cache", "rateLimit", "quota", "rewrite"].includes(unit) && unit !== limited && random(3) === 0 ? `operations["getX"].${unit}` : unit;
+      cp.app.db.run(
+        `INSERT OR REPLACE INTO policy_entry (resource_id, environment, unit_key, value_json, origin, updated_by, updated_at)
+         VALUES (?, 'dev', ?, ?, 'local', 'test', '2026-12-23T00:00:00Z')`,
+        [resourceId, name, JSON.stringify(values(unit, 1))],
+      );
+    }
+    const built = buildConfig(cp.app.db, cp.app.kek, "dev", cp.app.config);
+    // An owner's own mistake is refused where it is written, which this test went round.
+    const [route] = built.routes;
+    if (!route || built.errors.length > 0) continue;
+    if (Array.isArray(route.policy.rateLimit) || Array.isArray(route.policy.quota)) lists++;
+    const at = String(routes.length).padStart(3, "0");
+    routes.push({ ...route, resourceId: `res_levels${at}x`, basePath: `/it/solution/levels-${at}` });
+    for (const [kind, held] of Object.entries(built.references)) Object.assign((references[kind] ??= {}), held);
   }
-
-  async function editor(id: string) {
-    return (await cp.call("GET", `/api/resources/${id}/editor?environment=dev`, { cookie: await cp.login("pavel") })).json();
-  }
-
-  async function configure(id: string, body: Record<string, unknown>) {
-    const d = await editor(id);
-    return cp.call("POST", `/api/resources/${id}/configure`, {
-      cookie: await cp.login("pavel"),
-      body: { environment: "dev", domain: "IT", subdomain: "Solution", ...body },
-      headers: { "idempotency-key": `cfg-${Math.random()}`, "if-match": d.resource.etag },
-    }).then((response) => {
-      runOperations(cp.app);
-      return response;
-    });
-  }
-
-  function localRows(unitKey: string): number {
-    return cp.app.db
-      .query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM policy_entry WHERE unit_key = ?")
-      .get(unitKey)!.n;
-  }
-
-  test("saving an unrelated field does not freeze the global as a local copy", async () => {
-    const alice = await cp.login("alice");
-    const id = await publish("inheriting");
-    await setGlobal(alice, "timeoutMs", 4000);
-    expect(localRows("timeoutMs")).toBe(0);
-
-    const saved = await configure(id, { description: "Something else entirely." });
-    expect(saved.status).toBe(202);
-
-    // Still inherited, not copied — so the next global change still reaches this API. Asserted
-    // against the document the gateway is served rather than the workspace's, because the
-    // workspace answers with the last queued snapshot once there is an operation and that is a
-    // record of what was asked for rather than of what is in force.
-    expect(localRows("timeoutMs")).toBe(0);
-    await setGlobal(alice, "timeoutMs", 6000);
-    const { config } = await poll(cp);
-    expect(config!.routes.find((route) => route.resourceId === id)!.policy.timeoutMs).toBe(6000);
-  });
-
-  test("a save that carries the global's own value back is still an inheritance, not an override", async () => {
-    const alice = await cp.login("alice");
-    const id = await publish("echoing");
-    await setGlobal(alice, "timeoutMs", 4000);
-
-    // Exactly what the policy tab sends after somebody edits a different unit: the whole effective
-    // document, the global included, because that is what it loaded.
-    const d = await editor(id);
-    const saved = await configure(id, { policy: { ...d.settings.policy, "headers.response": { set: { "X-A": "1" } } } });
-    expect(saved.status).toBe(202);
-
-    expect(localRows("timeoutMs")).toBe(0);
-    expect(localRows("headers.response")).toBe(1);
-  });
-
-  test("a different value from the owner is refused, because overriding is an administrator's act", async () => {
-    const alice = await cp.login("alice");
-    const id = await publish("overriding");
-    await setGlobal(alice, "timeoutMs", 4000);
-
-    const d = await editor(id);
-    const refused = await configure(id, { policy: { ...d.settings.policy, timeoutMs: 15_000 } });
-    expect(refused.status).toBe(403);
-    expect((await refused.json()).detail as string).toContain("timeoutMs");
-    expect(localRows("timeoutMs")).toBe(0);
-  });
-
-  test("a different value from an administrator is stored, and wins over a later global change", async () => {
-    const alice = await cp.login("alice");
-    const id = await publish("overriding-admin");
-    await setGlobal(alice, "timeoutMs", 4000);
-
-    const d = await editor(id);
-    const saved = await cp.call("POST", `/api/resources/${id}/configure`, {
-      cookie: alice,
-      body: {
-        environment: "dev",
-        domain: "IT",
-        subdomain: "Solution",
-        policy: { ...d.settings.policy, timeoutMs: 15_000 },
-      },
-      headers: { "idempotency-key": `admin-${Math.random()}`, "if-match": d.resource.etag },
-    });
-    runOperations(cp.app);
-    expect(saved.status).toBe(202);
-    expect(localRows("timeoutMs")).toBe(1);
-
-    // And the override wins over a later global change, which is what an override means.
-    await setGlobal(alice, "timeoutMs", 1000);
-    expect((await editor(id)).settings.policy.timeoutMs).toBe(15_000);
-  });
-
-  /**
-   * The rule is about what a save *moves*, not about what the document contains. An exception an
-   * administrator granted stays in the document the owner loads and sends back on every save, and
-   * an owner who could not save at all while one existed would be locked out of their own API.
-   */
-  test("an administrator's exception does not lock the owner out of the rest of the document", async () => {
-    const alice = await cp.login("alice");
-    const id = await publish("coexisting");
-    await setGlobal(alice, "timeoutMs", 4000);
-    expect(
-      (await cp.call("PUT", `/api/resources/${id}/policy/units/timeoutMs`, {
-        cookie: alice,
-        body: { value: 15_000 },
-      })).status,
-    ).toBe(200);
-
-    const d = await editor(id);
-    expect(d.settings.policy.timeoutMs).toBe(15_000);
-    const saved = await configure(id, {
-      policy: { ...d.settings.policy, "headers.response": { set: { "X-A": "1" } } },
-    });
-    expect(saved.status).toBe(202);
-    expect(localRows("headers.response")).toBe(1);
-    expect((await editor(id)).settings.policy.timeoutMs).toBe(15_000);
-  });
-
-  test("dropping a global unit is refused, naming it and where it belongs", async () => {
-    const alice = await cp.login("alice");
-    const id = await publish("detaching");
-    await setGlobal(alice, "timeoutMs", 4000);
-
-    const d = await editor(id);
-    const { timeoutMs, ...without } = d.settings.policy as Record<string, unknown>;
-    expect(timeoutMs).toBe(4000);
-
-    const refused = await configure(id, { policy: without });
-    expect(refused.status).toBe(400);
-    const detail = (await refused.json()).detail as string;
-    expect(detail).toContain("timeoutMs");
-    expect(detail).toContain("Global policy");
-    // Refused rather than accepted-and-undone: the unit is still there afterwards.
-    expect((await editor(id)).settings.policy.timeoutMs).toBe(4000);
-  });
-
-  test("an administrator cannot do it either, because it is the environment's decision", async () => {
-    const alice = await cp.login("alice");
-    const id = await publish("admin-detaching");
-    await setGlobal(alice, "timeoutMs", 4000);
-
-    const d = await editor(id);
-    const { timeoutMs, ...without } = d.settings.policy as Record<string, unknown>;
-    const refused = await cp.call("POST", `/api/resources/${id}/configure`, {
-      cookie: alice,
-      body: { environment: "dev", domain: "IT", subdomain: "Solution", policy: without },
-      headers: { "idempotency-key": `admin-${Math.random()}`, "if-match": d.resource.etag },
-    });
-    expect(refused.status).toBe(400);
-    expect(timeoutMs).toBe(4000);
-  });
-
-  test("the workspace says which units are the environment's, so the editor can lock them", async () => {
-    const alice = await cp.login("alice");
-    const id = await publish("naming");
-    await setGlobal(alice, "timeoutMs", 4000);
-
-    const d = await editor(id);
-    expect(d.globalUnits).toEqual(["timeoutMs"]);
-    // The value is already in the document; what the screen was missing is the provenance.
-    expect(d.settings.policy.timeoutMs).toBe(4000);
-  });
+  expect(routes).toHaveLength(80);
+  expect(lists).toBeGreaterThan(5);
+  await writeFixture(
+    "policy_levels",
+    new Normaliser().document({ ...template, routes, references } as unknown as Record<string, unknown>),
+    "test/global-policy.test.ts",
+  );
 });

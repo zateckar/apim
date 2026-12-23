@@ -102,12 +102,13 @@ describe("Global policy", () => {
     expect(source).not.toContain("onEnvironment");
   });
 
-  test("detaching a global unit asks first", () => {
+  test("no rule is written before what it changes has been read", () => {
     const source = readFileSync(join(SRC, "views", "GlobalPolicyView.tsx"), "utf8");
-    const del = source.indexOf("api.del(");
-    const dialog = source.lastIndexOf("<Modal", del);
-    expect(dialog).toBeGreaterThan(-1);
-    expect(source.slice(dialog, del)).not.toContain("</Modal>");
+    // Every write passes its flags on, so the dry run and the change are one request with two answers.
+    const writes = source.split("\n").filter((line) => /api\.(post|put|del)</.test(line));
+    expect(writes.length).toBeGreaterThanOrEqual(6);
+    const blocks = source.split(/(?=api\.(?:post|put|del)<)/).slice(1);
+    for (const block of blocks) expect(block.slice(0, 260)).toMatch(/\.\.\.flags|ruleFlags\(flags\)/);
   });
 });
 

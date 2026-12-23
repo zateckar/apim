@@ -6,7 +6,7 @@ import { prunePlaygroundHistory } from "../control-plane/src/retention.ts";
 import { FIXTURE_ORIGIN } from "./fixtures.ts";
 import { dueChecks } from "../control-plane/src/checks.ts";
 import { validExpectations } from "../shared/checks.ts";
-import { makeCp, publishApi, type TestCp } from "./helpers.ts";
+import { keyException, makeCp, publishApi, type TestCp } from "./helpers.ts";
 
 /**
  * G1: a consumer calls a subscribed API from the portal, through the control plane, with history.
@@ -822,6 +822,17 @@ describe("history is the caller's own", () => {
     expect(item.reason).toContain("revoked");
   });
 
+  test("a call whose body was kept only in part cannot be loaded back", async () => {
+    const w = await world();
+    await send(w, w.api.clara, call(w));
+    expect((await history(w, w.api.clara)).items[0]!.replayable).toBe(true);
+    w.cp.app.config.playgroundHistoryBodyBytes = 8;
+    await send(w, w.api.clara, { ...call(w, { operationId: "addPet" }), body: JSON.stringify({ longer: "than eight bytes" }) });
+    const item = (await history(w, w.api.clara)).items[0]!;
+    expect(item.replayable).toBe(false);
+    expect(item.reason).toContain("only the beginning of its body");
+  });
+
   test("the caller can delete one entry or all of them, and only their own", async () => {
     const w = await world();
     await send(w, w.api.clara, call(w));
@@ -998,6 +1009,7 @@ describe("per variant", () => {
       body: { revision: 1, environment: "dev" },
     });
     expect(release.status).toBeLessThan(300);
+    await keyException(cp, created.id, undefined);
 
     const response = await cp.call("POST", "/api/playground", {
       cookie: pavel,

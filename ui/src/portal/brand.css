@@ -40,11 +40,11 @@
   --ok-soft: oklch(0.95 0.025 155);
   --warn: oklch(0.49 0.11 65);
   --warn-soft: oklch(0.96 0.05 85);
-  --err: oklch(0.58 0.18 25);
+  --err: oklch(0.52 0.18 25);
   --err-soft: oklch(0.96 0.04 25);
-  --info: oklch(0.58 0.11 240);
+  --info: oklch(0.50 0.11 240);
   --info-soft: oklch(0.96 0.03 240);
-  --violet: oklch(0.58 0.12 295);
+  --violet: oklch(0.52 0.12 295);
   --violet-soft: oklch(0.96 0.03 295);
 
   --font-sans: "Inter Tight", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -812,12 +812,12 @@ a { color: inherit; text-decoration: none; }
 /* AI-gateway API kinds: MCP servers (violet) and A2A agents (teal). */
 .api-kind-badge.mcp {
   width: auto; padding: 0 8px;
-  background: oklch(0.55 0.16 300);
+  background: oklch(0.50 0.16 300);
   color: oklch(0.97 0.03 300);
 }
 .api-kind-badge.a2a {
   width: auto; padding: 0 8px;
-  background: oklch(0.55 0.13 200);
+  background: oklch(0.46 0.10 200);
   color: oklch(0.97 0.03 200);
 }
 .api-kind-badge.soap {
@@ -1369,7 +1369,7 @@ a { color: inherit; text-decoration: none; }
   padding: 0 4px;
   border-radius: 99px;
   background: var(--err);
-  color: #fff;
+  color: var(--surface);
   font-size: 11px;
   font-weight: 600;
   line-height: 16px;
@@ -1396,7 +1396,7 @@ a { color: inherit; text-decoration: none; }
   padding: 12px 14px;
   border-bottom: 1px solid var(--border);
 }
-.notif-head h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.notif-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
 .notif-body {
   flex: 1;
   overflow-y: auto;
@@ -1916,7 +1916,7 @@ a { color: inherit; text-decoration: none; }
   display: flex; align-items: center; justify-content: space-between;
   gap: 12px;
 }
-.card .card-head h3 { font-size: 13px; font-weight: 600; margin: 0; letter-spacing: -0.005em; }
+.card .card-head :is(h2, h3) { font-size: 13px; font-weight: 600; margin: 0; letter-spacing: -0.005em; }
 .card .card-head .sub { font-size: 12px; color: var(--fg-subtle); }
 .card .card-body { padding: 16px; }
 .card.flat { box-shadow: none; }
@@ -3403,7 +3403,7 @@ a { color: inherit; text-decoration: none; }
 .health-status.unknown .s { color: var(--fg-subtle); }
 .health-label { font-size: 13px; font-weight: 500; }
 .health-row-meta { font-size: 11.5px; color: var(--fg-subtle); font-family: var(--font-mono); text-align: right; }
-.health-row-meta .t { color: var(--fg-faint); }
+.health-row-meta .t { color: var(--fg-subtle); }
 .health-row-meta .err-msg { color: var(--err); font-family: var(--font-sans); }
 /* Colored response time: <1s green, <5s amber, ≥5s red. */
 .health-row-meta .lat.ok { color: var(--ok); }
@@ -3869,7 +3869,7 @@ a { color: inherit; text-decoration: none; }
    separate preview underneath. Selected is a state you can see without reading the tick. */
 .native-portal .gateway-list .pick-list-head { margin-bottom: 10px; }
 .native-portal .gateway-list .pick-option {
-  padding: 12px 14px; margin-bottom: 8px;
+  cursor: auto; padding: 12px 14px; margin-bottom: 8px;
   border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface);
 }
 .native-portal .gateway-list .pick-option:hover { border-color: var(--border-strong); }
@@ -3877,6 +3877,18 @@ a { color: inherit; text-decoration: none; }
 .native-portal .gateway-list .pick-option:focus-within { box-shadow: 0 0 0 3px var(--accent-ring); }
 .native-portal .gateway-list .url-list { margin: 8px 0 0; }
 .native-portal .gateway-list .url-list li { font-size: 12.5px; }
+.native-portal .gateway-list .pick-option-body > label {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px; cursor: pointer;
+}
+.native-portal .gateway-list .url-list li.copy-row { flex-wrap: nowrap; }
+.native-portal .gateway-list .copy-row > code { flex: 0 1 auto; white-space: normal; }
+@media (max-width: 600px) {
+  .native-portal .gateway-list .url-list li.copy-row {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px;
+  }
+  .native-portal .gateway-list .copy-row > code { word-break: break-all; }
+  .native-portal .gateway-list .copy-row > .chip { grid-column: 1 / -1; justify-self: start; }
+}
 /* An unselected gateway still shows its addresses — they are what the choice is about — but dimmed,
    so what the API will actually answer on is legible without counting ticks. */
 .native-portal .gateway-list .pick-option:not(.on) .url-list { opacity: .55; }
@@ -3973,7 +3985,7 @@ a { color: inherit; text-decoration: none; }
 .native-portal .native-actions { gap: 8px; }
 .native-portal .card { border-radius: var(--r-md); margin-bottom: 16px; box-shadow: none; }
 .native-portal .card-head, .native-modal .card-head { padding: 12px 16px; flex-wrap: wrap; }
-.native-portal .card-head h3 { font-size: 14px; font-weight: 600; }
+.native-portal .card-head :is(h2, h3) { font-size: 14px; font-weight: 600; }
 .native-portal .card-body, .native-modal .card-body { padding: 16px; }
 .native-portal .card-body.flush, .native-modal .card-body.flush { padding: 0; }
 .native-portal .card-body:has(> table) { overflow-x: auto; }
@@ -3995,8 +4007,8 @@ a { color: inherit; text-decoration: none; }
   display: flex; align-items: center; gap: 12px;
   padding: 0; margin: 0 0 12px; background: none; border: 0;
 }
-.native-portal .card .card > .card-head:has(> h3:only-child)::after { content: ""; height: 1px; background: var(--border); flex: 1; }
-.native-portal .card .card > .card-head h3 { font-size: 13px; font-weight: 600; letter-spacing: .05em; color: var(--fg-muted); }
+.native-portal .card .card > .card-head:has(> :is(h2, h3):only-child)::after { content: ""; height: 1px; background: var(--border); flex: 1; }
+.native-portal .card .card > .card-head :is(h2, h3) { font-size: 13px; font-weight: 600; letter-spacing: .05em; color: var(--fg-muted); }
 .native-portal .card .card > .card-body { padding: 0; }
 .native-portal .native-field { gap: 5px; margin-bottom: 16px; }
 .native-portal :is(input:not([type=checkbox]):not([type=radio]), select, textarea),
@@ -4075,7 +4087,7 @@ a { color: inherit; text-decoration: none; }
   .native-portal .topbar > .native-actions > :is(.btn, .chip) { padding-inline: 3px; }
   .native-portal .topbar .native-actions .topbar-version { --version-padding: 5px; font-size: 11px; }
 }
-.native-portal .dashboard-attention h3 { scroll-margin-top: calc(var(--topbar-h) + 24px); }
+.native-portal .dashboard-attention h2 { scroll-margin-top: calc(var(--topbar-h) + 24px); }
 .native-portal .btn.icon-only { padding-inline: 7px; }
 /* The signed-in name is the link to your account. */
 .native-portal .sidebar .user a.info { color: inherit; text-decoration: none; border-radius: var(--r-sm); min-width: 0; }
@@ -4086,7 +4098,19 @@ a { color: inherit; text-decoration: none; }
 /* A value beside the button that copies it. */
 .native-portal .copy-row, .native-modal .copy-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .native-portal .copy-row > code, .native-modal .copy-row > code { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
-.native-portal .copy-btn, .native-modal .copy-btn { flex: 0 0 auto; }
+.icon-btn.action-icon {
+  width: 34px; height: 34px; padding: 0; flex: none; color: var(--fg);
+  background: var(--surface); border: 1px solid var(--border-strong);
+}
+.icon-btn.action-icon > span { display: inline-flex; }
+.icon-btn.action-icon:hover { background: var(--bg-muted); }
+.icon-btn.action-icon:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.icon-btn.action-icon:disabled { opacity: .55; cursor: default; }
+.native-portal .copy-btn, .native-modal .copy-btn {
+  display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; max-width: 100%;
+}
+.native-portal .gateway-list .copy-row:has(.copy-error) { flex-wrap: wrap; }
+.native-portal .gateway-list .copy-btn:has(.copy-error) { grid-column: 1 / -1; }
 .native-portal .native-row { padding: 12px 0; gap: 16px; }
 .native-portal .native-row > div { min-width: 0; overflow-wrap: anywhere; }
 .native-portal .native-row > .native-actions { flex-shrink: 0; }
@@ -4188,7 +4212,7 @@ dialog.native-modal { margin: auto; }
 .native-portal .btn.secondary:hover { color: var(--accent-fg); }
 .login { width: min(440px, calc(100% - 32px)); margin: 10vh auto; }
 .login .card { box-shadow: var(--shadow-sm); overflow: hidden; }
-.login .card-head h3 { font-size: 22px; }
+.login .card-head h2 { font-size: 22px; }
 :is(.login, .signin-body) input { width: 100%; min-height: 38px; padding: 8px 10px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface); }
 :is(.login, .signin-body) button { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface); color: var(--fg); }
 :is(.login, .signin-body) button:hover { background: var(--bg-muted); }
@@ -4234,7 +4258,7 @@ dialog.native-modal { margin: auto; }
 .native-portal .native-page-head > .native-actions { flex-shrink: 0; }
 .native-portal :is(.native-field .lbl, .field label, .field > .lbl) { font-size: 14px; font-weight: 500; color: var(--fg); }
 .native-portal :is(.native-field .hint, .field .hint, .small) { font-size: 13px; line-height: 1.5; }
-.native-portal .card-head h3 { font-size: 15px; }
+.native-portal .card-head :is(h2, h3) { font-size: 15px; }
 .native-portal .card-head .native-actions { margin-left: auto; }
 .native-portal .card-head .catalog-search { margin-left: auto; }
 .native-portal .btn, .native-modal .btn { font-size: 14px; }
@@ -4315,12 +4339,12 @@ dialog.native-modal { margin: auto; }
 /* A section heading: the words, then a rule to the right margin. The Gateways screen invented this
    and it is the right answer generally, so it is one selector rather than two — a section is how
    these screens separate topics now that they no longer nest a card per topic. */
-.native-portal :is(.gateway-env > h3, .workspace-section > h4) {
+.native-portal :is(.gateway-env > h2, .workspace-section > h3) {
   display: flex; align-items: center; gap: 12px; margin: 0 0 12px;
   font-size: 13px; letter-spacing: .05em; color: var(--fg-muted);
 }
-.native-portal :is(.gateway-env > h3, .workspace-section > h4)::after { content: ""; height: 1px; background: var(--border); flex: 1; }
-.native-portal .gateway-env > h3 { margin-top: 24px; }
+.native-portal :is(.gateway-env > h2, .workspace-section > h3)::after { content: ""; height: 1px; background: var(--border); flex: 1; }
+.native-portal .gateway-env > h2 { margin-top: 24px; }
 .policy-category { display: grid; place-items: center; width: 36px; height: 36px; flex: 0 0 36px; border-radius: var(--r-sm); }
 .policy-category-identity { color: var(--violet); background: var(--violet-soft); }
 .policy-category-traffic { color: var(--ok); background: var(--ok-soft); }
@@ -4340,6 +4364,18 @@ dialog.native-modal { margin: auto; }
 .policy-choice:disabled .policy-choice-arrow { visibility: hidden; }
 
 /* Page layouts follow the task: find, inspect, configure, then act. */
+.native-portal .usage-filters .native-field { margin: 0; }
+.native-portal .usage-table { max-width: 100%; overflow-x: auto; margin-bottom: 16px; }
+.native-portal .usage-table td { overflow-wrap: anywhere; min-width: 112px; }
+.native-portal .usage-table td:first-child { min-width: 180px; }
+@media (max-width: 860px) {
+  .native-portal .usage-table :is(table, tbody, tr) { display: block; }
+  .native-portal .usage-table thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .native-portal .usage-table tr { padding: 12px 0; border-top: 1px solid var(--border); }
+  .native-portal .native-legacy .usage-table tbody td { display: block; padding: 4px 0; border: 0; }
+  .native-portal .native-legacy .usage-table tbody td[data-label] { display: grid; grid-template-columns: 35% 1fr; gap: 8px; }
+  .native-portal .usage-table td[data-label]::before { content: attr(data-label); color: var(--fg-muted); }
+}
 .native-portal .directory-toolbar { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 16px; padding: 0 0 20px; }
 .native-portal .directory-toolbar > .field { flex: 0 1 340px; margin: 0; }
 .native-portal .directory-toolbar > .field + .field { flex-basis: 200px; }
@@ -4355,7 +4391,7 @@ dialog.native-modal { margin: auto; }
 .native-portal .journey-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .native-portal .journey { margin: 0; padding: 20px; border-color: var(--border); }
 .native-portal .journey header { align-items: flex-start; gap: 12px; }
-.native-portal .journey h4 { display: flex; align-items: center; gap: 10px; line-height: 1.5; }
+.native-portal .journey h3 { display: flex; align-items: center; gap: 10px; line-height: 1.5; }
 .native-portal .journey-number { display: grid; place-items: center; flex: 0 0 28px; height: 28px; border-radius: var(--r-sm); background: var(--accent-soft); color: var(--accent); }
 .native-portal .journey .btn { flex-shrink: 0; }
 .native-portal .journey li { margin-bottom: 6px; }
@@ -4424,8 +4460,6 @@ dialog.native-modal { margin: auto; }
 .publish-minimum { margin-bottom: 20px; }
 .publish-minimum ol { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px 24px; padding: 0; margin: 10px 0; list-style: none; }
 .publish-minimum li { border-inline-start: 3px solid var(--border); padding-inline-start: 12px; }
-.native-portal .workspace-catalog .catalog-search { position: relative; }
-.native-portal .workspace-catalog .catalog-search > span { position: absolute; top: 50%; left: 12px; transform: translateY(-50%); display: flex; color: var(--fg-subtle); }
 .native-portal .workspace-catalog .catalog-search input { padding-left: 36px; }
 /* The owner's list is a list, not a deck of cards. Rows separated by a rule rather than boxed and
    spaced, so a screenful is a dozen APIs instead of four — the domain-group headers that used to
@@ -4536,7 +4570,9 @@ dialog.native-modal { margin: auto; }
 .native-portal .catalog-search-field { min-width: 0; }
 .native-portal .catalog-search-field > label { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 6px; color: var(--fg); font-size: 13px; font-weight: 600; }
 .native-portal .catalog-search { position: relative; width: 100%; }
-.native-portal .catalog-search > svg { position: absolute; left: 13px; top: 50%; transform: translateY(-50%); color: var(--fg-subtle); pointer-events: none; }
+/* The icon sits in the field on every screen with one. It was placed screen by screen, so the one
+   nobody had written the rule for drew it above the box (review 2026-12-23, Low). */
+.native-portal .catalog-search > :is(svg, span) { position: absolute; display: flex; left: 13px; top: 50%; transform: translateY(-50%); color: var(--fg-subtle); pointer-events: none; }
 .native-portal .catalog-search input[type="search"] { width: 100%; min-height: 42px; padding: 9px 42px 9px 39px; font-size: 14px; border-color: var(--border-strong); }
 /* Chromium adds its own clear affordance to search inputs. The Catalog already owns that action,
    so leaving both rendered two adjacent x icons and made it unclear which one reset the query. */
@@ -4688,8 +4724,6 @@ dialog.native-modal { margin: auto; }
 .native-portal .api-workspace .workspace-head .workspace-summary { margin: 0 0 8px; }
 .native-portal .api-workspace .workspace-head .workspace-summary .api-kind-badge { vertical-align: middle; }
 .native-portal .api-workspace .workspace-head > .native-actions { align-items: flex-start; flex-wrap: wrap; }
-.native-portal .api-workspace .workspace-url { max-width: 720px; }
-.native-portal .api-workspace .workspace-url > code { font-size: 12.5px; }
 /* Which tabs hold unsaved edits. The accent dot, not a colour of its own. */
 .native-portal .workspace-tabs .tab-dirty { color: var(--accent); font-size: 10px; vertical-align: 2px; }
 /* The one Save for three tabs stays in reach while a long definition or policy list scrolls. */
@@ -4706,8 +4740,12 @@ dialog.native-modal { margin: auto; }
 /* The policy editor inside its Policies panel: the panel's padding is the only padding. */
 .native-portal .api-workspace .card-body > .policy-editor { padding: 0; border: 0; }
 
-/* The version/environment picker keeps its width on a row whose version is hidden. */
-.native-portal .version-picker-placeholder { visibility: hidden; }
+/* Proxy workspace chevrons select the screen stage. List chevrons still open resources. */
+.native-portal .workspace-environment .env-btn { min-width: 64px; }
+.native-portal .workspace-environment .env-btn[aria-pressed="true"] .env-btn-shape path { fill: var(--accent); }
+.native-portal .workspace-environment .env-btn[aria-pressed="true"] .env-btn-label { color: var(--accent-fg); }
+.native-portal .workspace-environment .env-btn.available:hover .env-btn-shape path { stroke: var(--accent); }
+.native-portal .workspace-environment .env-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 
 /* Operations panel: what the inline styles used to say, as classes. */
 .native-portal .op-list { list-style: none; margin: 0; padding: 0; }
@@ -4785,7 +4823,7 @@ dialog.native-modal { margin: auto; }
 .native-portal .call-target { padding: 12px 0; border-bottom: 1px solid var(--divider); }
 .native-portal .call-target:first-of-type { padding-top: 0; }
 .native-portal .call-target:last-child { border-bottom: 0; padding-bottom: 0; }
-.native-portal .call-target > h4 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 6px; }
+.native-portal .call-target > h3 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 6px; }
 .native-portal .subscription-resource-head .kv { margin: 0; }
 .native-portal .subscribe-form { border: 0; padding: 0; margin: 0; min-width: 0; }
 .native-portal .subscribe-form > details { margin: 4px 0 16px; border-top: 1px solid var(--border); }
@@ -4804,19 +4842,18 @@ dialog.native-modal { margin: auto; }
 /* A name and its chips on one line, wrapping: the approvals and proxy rows' head. */
 .native-portal .approval-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
 /* Sub-sections of a panel. */
-.native-portal .approval-list h4 { margin: 20px 0 12px; font-size: 15px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
-.native-portal .approval-list h4:first-child { margin-top: 0; }
+.native-portal .approval-list h3 { margin: 20px 0 12px; font-size: 15px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+.native-portal .approval-list h3:first-child { margin-top: 0; }
 /* The proxy row holds an address and two commands, so its text takes the row's width. */
 .native-portal .kafka-proxy .native-row > div:first-child { flex: 1; }
 .native-portal .kafka-proxy .native-row strong { font-family: var(--font-mono); font-size: 14px; }
-.native-portal .kafka-proxy h4 { margin: 14px 0 6px; font-size: 12px; font-weight: 600; color: var(--fg-muted); }
+.native-portal .kafka-proxy h3 { margin: 14px 0 6px; font-size: 12px; font-weight: 600; color: var(--fg-muted); }
 .native-portal .kafka-proxy .copy-row > code { font-family: var(--font-mono); font-size: 12px; padding: 8px 10px; background: var(--bg-subtle); border: 1px solid var(--border); border-radius: var(--r-sm); }
 
 /* Kafka Topics (kafka-workspace). The list is the predecessor's table: badge, title, the mono name
    and the size on the left; the version and the stage chevrons on the right. */
 .native-portal .kafka-topic-list .card-head { flex-wrap: wrap; gap: 10px; justify-content: flex-start; }
 .native-portal .kafka-topic-list .card-head .catalog-search { flex: 0 1 360px; width: auto; margin-left: 0; margin-right: auto; }
-.native-portal .kafka-topic-list .catalog-search > span { position: absolute; top: 50%; left: 12px; transform: translateY(-50%); display: flex; color: var(--fg-subtle); pointer-events: none; }
 .native-portal .kafka-topic-list .catalog-search input[type="search"] { min-height: 38px; padding-left: 36px; }
 .native-portal .kafka-topic-table td { padding-block: 14px; }
 /* The body scrolls the table sideways on a phone; positioned, so the header's absolutely placed
@@ -4920,4 +4957,14 @@ dialog.native-modal { margin: auto; }
   .native-portal .proxy-table .version-env-picker { flex-wrap: wrap; }
   .publish-minimum ol { gap: 6px; }
   .publish-minimum li > div { display: inline; margin-inline-start: 6px; }
+}
+
+/* On an ordinary laptop the menu is taller than the window, and what is lost is its end. Tighter
+   entries fit the whole of it; a touch screen keeps the larger ones. */
+@media (max-height: 960px) and (min-width: 901px) {
+  .native-portal .sidebar .nav-item {
+    min-height: 32px;
+    padding-block: 5px;
+    margin-block: 1px;
+  }
 }

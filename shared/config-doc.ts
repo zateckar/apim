@@ -18,8 +18,8 @@ export interface ConfigTool {
 }
 
 /**
- * v3 added: the effective policy document (the environment's global tier merged under the
- * resource's own units), an operation index, artifact references, a backend pool with a
+ * v3 added: the effective policy document (the environment's global rules and the resource's
+ * own units, resolved), an operation index, artifact references, a backend pool with a
  * load-balancing rule and a resolved TLS mode, and the MCP/A2A projections.
  *
  * v4 adds `trustAnchors` — the environment's trust store, which is what makes G4 an environment
@@ -105,6 +105,8 @@ export interface BackendEntry {
   url: string;
   /** 1–10, expanded into the round-robin rotation. */
   weight?: number;
+  /** An exception for this backend alone, in a pool of several. Absent, the route's `tls` applies. */
+  tls?: ConfigBackendTls;
 }
 
 /**
@@ -145,7 +147,7 @@ export interface ConfigRoute {
   sunsetAt: string | null;
   productIds: string[];
   backend: ConfigBackend;
-  /** The EFFECTIVE document: the environment's global units merged under the resource's own. */
+  /** The EFFECTIVE document: every level resolved, so the gateway never learns there were levels. */
   policy: PolicyDocument;
   operations: ConfigOperation[];
   /** Compiled validators to fetch before this config may be activated (design section 8.7). */

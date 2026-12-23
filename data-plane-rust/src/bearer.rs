@@ -48,6 +48,11 @@ const UNINTROSPECTED: Reject = (
     Status::SERVICE_UNAVAILABLE,
     Cow::Borrowed("the token could not be introspected"),
 );
+/// `key`: the same for a signed token whose key set could not be read (review 2026-12-23, round 6).
+const UNVERIFIED: Reject = (
+    Status::SERVICE_UNAVAILABLE,
+    Cow::Borrowed("the token could not be verified"),
+);
 /// `IntrospectionCache.check`: the provider answered that the token is not active, or its own
 /// `exp`/`nbf` no longer hold.
 const INACTIVE: Reject = (
@@ -104,6 +109,10 @@ struct IntrospectionWire {
 pub struct IdentityTransport {
     https: Option<SecureClient>,
     pending: Semaphore,
+    /// Introspection has its own slots. Anyone can send tokens that have never been seen, each of which asks
+    /// the provider, and that must not stop signing keys and backend tokens from being fetched
+    /// (review 2026-12-23 §M13).
+    introspections: Semaphore,
     claims_cache_bytes: Arc<AtomicUsize>,
 }
 
@@ -112,6 +121,7 @@ impl IdentityTransport {
         Self {
             https,
             pending: Semaphore::new(32),
+            introspections: Semaphore::new(32),
             claims_cache_bytes: Arc::default(),
         }
     }
@@ -121,7 +131,7 @@ impl IdentityTransport {
         http: &Client,
         request: Request<Body>,
     ) -> Result<Value, Reject> {
-        self.exchange(http, request).await.map_err(|_| INVALID)
+        self.exchange(http, request).await.map_err(|_| UNVERIFIED)
     }
 
     /// `request`, but a reply that is not a success carries its status out (`Err(Some(status))`), so the backend
@@ -132,7 +142,16 @@ impl IdentityTransport {
         http: &Client,
         request: Request<Body>,
     ) -> Result<Value, Option<Status>> {
-        let _slot = self.pending.try_acquire().map_err(|_| None)?;
+        self.exchange_within(&self.pending, http, request).await
+    }
+
+    async fn exchange_within(
+        &self,
+        slots: &Semaphore,
+        http: &Client,
+        request: Request<Body>,
+    ) -> Result<Value, Option<Status>> {
+        let _slot = slots.try_acquire().map_err(|_| None)?;
         timeout(Duration::from_secs(5), async {
             let response = if request.uri().scheme_str() == Some("https") {
                 self.https
@@ -218,9 +237,15 @@ struct Keys {
     expires: Option<Instant>,
     grace: Option<Instant>,
     keys: HashMap<String, Arc<SigningKey>>,
+    /// The last request brought no set, so a key that is not here may still be the provider's.
+    failed: bool,
 }
 
 impl Keys {
+    fn unknown(&self) -> Reject {
+        if self.failed { UNVERIFIED } else { INVALID }
+    }
+
     // Fresh keys answer until `expires`; the previous set answers until `grace` while a
     // refetch is failing or in flight.
     fn lookup(&self, kid: &str, now: Instant, stale_ok: bool) -> Option<Arc<SigningKey>> {
@@ -540,12 +565,13 @@ impl Jwt {
                 .last_request
                 .is_some_and(|last| now.duration_since(last) < self.min_refetch)
             {
-                return state.lookup(kid, now, true).ok_or(INVALID);
+                return state.lookup(kid, now, true).ok_or(state.unknown());
             }
             state.last_request = Some(now);
         }
         let fetched = self.fetch(transport, http).await;
         let mut state = self.keys.state.lock().await;
+        state.failed = fetched.is_err();
         if let Ok(set) = fetched {
             let refreshed = Instant::now();
             state.keys = set;
@@ -553,7 +579,9 @@ impl Jwt {
             state.grace = Some(refreshed + JWKS_TTL + JWKS_GRACE);
         }
         // A failed refetch leaves the previous set in place until its grace period ends.
-        let key = state.lookup(kid, Instant::now(), true).ok_or(INVALID);
+        let key = state
+            .lookup(kid, Instant::now(), true)
+            .ok_or(state.unknown());
         drop(gate);
         key
     }
@@ -842,7 +870,8 @@ impl Introspection {
             request = request.header(header::AUTHORIZATION, credential.clone());
         }
         let claims = transport
-            .request(
+            .exchange_within(
+                &transport.introspections,
                 http,
                 request
                     .body(full(encoded.into()))
@@ -886,8 +915,12 @@ fn in_window((nbf, exp): (Option<f64>, Option<f64>), skew: f64) -> bool {
     nbf.is_none_or(|start| start <= now + skew) && exp.is_none_or(|end| end >= now - skew)
 }
 
+/// Whether a signed token is inside its own dates. One without `exp` never is: nobody is asked about a
+/// signed token again, so without an expiry a leaked one works for as long as the issuer's key does
+/// (rust-gateway-qualification, "A signed token omits unconfigured claims"). An introspected token is
+/// asked about every cache lifetime, so its `exp` stays optional, as RFC 7662 has it.
 fn current(claims: &Value, skew: f64) -> bool {
-    validity(claims).is_some_and(|dates| in_window(dates, skew))
+    validity(claims).is_some_and(|dates| dates.1.is_some() && in_window(dates, skew))
 }
 
 fn strings(value: &Value, split: bool) -> Vec<&str> {

@@ -49,7 +49,7 @@ export function permit(
 }
 
 /**
- * The estate's own controls: registering a certificate authority, attaching a global policy unit,
+ * The estate's own controls: registering a certificate authority, adding a global rule,
  * minting or revoking a gateway. These are not per-object, so they are not in `capabilities[]`.
  * A non-admin who deep-links to one of these screens sees it with every control disabled and this
  * sentence — which is the plan's `[P1-26]` rule: sections follow capability, screens do not lie.

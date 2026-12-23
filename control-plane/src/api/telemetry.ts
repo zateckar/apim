@@ -1,12 +1,9 @@
-import {metricsDb,metricsPartial} from "../metrics-store.ts";
-import {
-  addBuckets,
-  emptyBuckets,
-  GATEWAY_REJECTIONS,
-  percentile,
-  roundMs,
-  SERVED_OUTCOMES,
-} from "../../../shared/telemetry.ts";
+import { completedHoursBefore } from "../metric-retention.ts";
+import { compactMetrics, scopedSamples } from "../metric-samples.ts";
+import { metricsDb, metricsPartial, queryTraffic } from "../metrics-store.ts";
+import { percentile } from "../../../shared/telemetry.ts";
+import { emptyTotals, groupBy, summarise, type Row } from "../metric-totals.ts";
+export { emptyTotals, fold, groupBy, summarise, type Row, type Totals } from "../metric-totals.ts";
 import { admin, badRequest, json, Router, requireUser, type Ctx, type SessionAccess } from "../router.ts";
 import { environmentOf } from "./common.ts";
 
@@ -20,206 +17,145 @@ import { environmentOf } from "./common.ts";
  *  - every surface reports **three numbers**, never one "errors" figure. A 429 we produced and a
  *    500 the backend produced are different signals (review V1-25).
  */
-const REJECTION_SET = new Set<string>(GATEWAY_REJECTIONS);
-const SERVED = new Set<string>(SERVED_OUTCOMES);
 
-export interface Row {
-  window_start: string;
-  resource_id: string;
-  subscription_id: string;
-  instance_id: string;
-  outcome: string;
-  status: number;
-  count: number;
-  duration_ms_sum: number;
-  duration_ms_max: number;
-  bytes_in: number;
-  bytes_out: number;
-  buckets_json: string;
-  gateway_buckets_json: string;
-  backend_ms_sum: number;
-  backend_count: number;
-}
-
-/** Aggregating in the process keeps the bucket maths in one place; the window bounds the scan. */
-export const MAX_SCANNED_ROWS = 200_000;
-
-function sinceOf(ctx: Ctx): { sinceIso: string; sinceMin: number } {
+function sinceOf(ctx: Ctx) {
   const raw = ctx.url.searchParams.get("sinceMin");
   const sinceMin = raw ? Number(raw) : 60;
   if (!Number.isInteger(sinceMin) || sinceMin < 1 || sinceMin > 60 * 24 * 7) {
     throw badRequest("sinceMin: expected an integer between 1 and 10080");
   }
-  return { sinceIso: new Date(Date.now() - sinceMin * 60_000).toISOString(), sinceMin };
+  const now = Date.now();
+  return {
+    sinceIso: new Date(now - sinceMin * 60_000).toISOString(),
+    until: new Date(now + 1).toISOString(),
+    sinceMin,
+  };
 }
 
-/**
- * The rollup rows one screen may see. Exported because the dashboard reads traffic through this
- * same function: two screens that computed "how much traffic" separately would eventually
- * disagree, and the one that disagreed would be the one somebody was looking at (plan §6.2).
- *
- * `untilIso` bounds the window from above, which is what makes the dashboard's `previous` block
- * the *same* aggregation over the preceding window rather than a second implementation.
- */
-export function rowsFor(ctx: Ctx, environment: string, sinceIso: string, untilIso?: string,
-  scope?: readonly string[] | null, subscribedOnly = false): Row[] {
+// Resolve ownership on the core connection before opening the metrics snapshot.
+export function allowedResources(
+  ctx: Ctx,
+  scope?: readonly string[] | null,
+  resourceIds?: readonly string[],
+) {
   const user = requireUser(ctx);
-  const applications = user.isAdmin ? scope ?? null :
-    user.applications.filter(id => !scope || scope.includes(id));
+  const applications = user.isAdmin
+    ? (scope ?? null)
+    : user.applications.filter((id) => !scope || scope.includes(id));
   // Cross-store reads never attach the metrics volume to a transaction on the core database.
-  const allowed = applications === null ? null : JSON.stringify(ctx.app.db.query<{id:string},[string]>(
-    "SELECT id FROM resource WHERE application_id IN (SELECT value FROM json_each(?))",
-  ).all(JSON.stringify(applications)).map(r=>r.id));
-  const rows = metricsDb(ctx.app.db).query<Row, (string|number)[]>(`
+  const allowed =
+    applications === null
+      ? (resourceIds ?? null)
+      : ctx.app.db
+          .query<{ id: string }, string[]>(
+            `SELECT id FROM resource WHERE application_id IN (SELECT value FROM json_each(?))
+       ${resourceIds ? "AND id IN (SELECT value FROM json_each(?))" : ""}`,
+          )
+          .all(JSON.stringify(applications), ...(resourceIds ? [JSON.stringify(resourceIds)] : []))
+          .map((r) => r.id);
+  return allowed;
+}
+
+// Offline qualification only. Callers supply small time slices for independent checks.
+export function readWindow(
+  db: ReturnType<typeof metricsDb>,
+  environment: string,
+  sinceIso: string,
+  untilIso: string | undefined,
+  allowed: readonly string[] | null,
+  subscribedOnly = false,
+): Row[] {
+  if (allowed?.length === 0) return [];
+  const packed = compactMetrics(db);
+  const resources = "resource_id IN (SELECT value FROM json_each(?))";
+  const scoped = packed && allowed !== null;
+  const filter = scoped ? `series IN (SELECT id FROM metric_series WHERE ${resources})` : resources;
+  if (packed && !db.query("SELECT 1 FROM metric_source WHERE environment=? LIMIT 1").get(environment))
+    return [];
+  const rows = db
+    .query<Row, (string | number)[]>(
+      `
     SELECT window_start, resource_id, subscription_id, instance_id, outcome, status,
            count, duration_ms_sum, duration_ms_max, bytes_in, bytes_out, buckets_json,
            gateway_buckets_json, backend_ms_sum, backend_count
-    FROM telemetry_rollup
+    FROM ${scoped ? scopedSamples : "telemetry_rollup"}
     WHERE environment=? AND window_start>=? AND window_start<?
-      ${allowed === null ? "" : "AND resource_id IN (SELECT value FROM json_each(?))"}
+      ${allowed === null ? "" : `AND ${filter}`}
     ${subscribedOnly ? "AND subscription_id<>''" : ""}
-    ORDER BY window_start DESC, rowid DESC LIMIT ?`)
-    .all(environment,sinceIso,untilIso ?? "9999-12-31T23:59:59.999Z",...(allowed===null?[]:[allowed]),MAX_SCANNED_ROWS);
+    ORDER BY window_start DESC${packed ? "" : ", rowid DESC"}`,
+    )
+    .all(
+      environment,
+      sinceIso,
+      untilIso ?? "9999-12-31T23:59:59.999Z",
+      ...(allowed === null ? [] : [JSON.stringify(allowed)]),
+    );
   return rows.reverse();
-}
-
-export interface Totals {
-  requests: number;
-  ok: number;
-  gatewayRejections: number;
-  upstreamErrors: number;
-  bytesIn: number;
-  bytesOut: number;
-  durationMsSum: number;
-  durationMsMax: number;
-  buckets: number[];
-  /** The gateway's own contribution, bucketed per request on the instance. */
-  gatewayBuckets: number[];
-  backendMsSum: number;
-  backendCount: number;
-}
-
-export function emptyTotals(): Totals {
-  return {
-    requests: 0,
-    ok: 0,
-    gatewayRejections: 0,
-    upstreamErrors: 0,
-    bytesIn: 0,
-    bytesOut: 0,
-    durationMsSum: 0,
-    durationMsMax: 0,
-    buckets: emptyBuckets(),
-    gatewayBuckets: emptyBuckets(),
-    backendMsSum: 0,
-    backendCount: 0,
-  };
-}
-
-export function fold(into: Totals, row: Row): Totals {
-  into.requests += row.count;
-  // Three buckets, and every outcome lands in exactly one. `served` is wider than the literal `ok`
-  // outcome: a cache hit, a completed stream and a JSON-RPC error are all requests that got an
-  // answer, and the detail survives in the outcome breakdown either way.
-  if (SERVED.has(row.outcome)) into.ok += row.count;
-  else if (REJECTION_SET.has(row.outcome)) into.gatewayRejections += row.count;
-  else into.upstreamErrors += row.count;
-  into.bytesIn += row.bytes_in;
-  into.bytesOut += row.bytes_out;
-  into.durationMsSum += row.duration_ms_sum;
-  into.durationMsMax = Math.max(into.durationMsMax, row.duration_ms_max);
-  into.backendMsSum += row.backend_ms_sum ?? 0;
-  into.backendCount += row.backend_count ?? 0;
-  addBuckets(into.buckets, JSON.parse(row.buckets_json) as number[]);
-  // `'[]'` is what a row written before v14 carries, and `addBuckets` folds it as nothing — which
-  // is the correct reading: those requests were counted, and their attribution was never recorded.
-  addBuckets(into.gatewayBuckets, JSON.parse(row.gateway_buckets_json || "[]") as number[]);
-  return into;
-}
-
-/** Percentiles are interpolated inside a bucket, so they are labelled approximate everywhere. */
-export function summarise(totals: Totals) {
-  /**
-   * How many requests carry a latency attribution, which is what qualifies the three `gateway*`
-   * percentiles below. It is not `requests`: rows written before v14 have none, and a stream's
-   * duration is deliberately excluded (see `InstanceTelemetry.record`). Reported rather than
-   * inferred, so a percentile drawn from a tenth of the traffic cannot be read as the whole of it.
-   */
-  const attributed = totals.gatewayBuckets.reduce((sum, n) => sum + n, 0);
-  return {
-    requests: totals.requests,
-    ok: totals.ok,
-    gatewayRejections: totals.gatewayRejections,
-    upstreamErrors: totals.upstreamErrors,
-    errorRate: totals.requests === 0 ? 0 : 1 - totals.ok / totals.requests,
-    bytesIn: totals.bytesIn,
-    bytesOut: totals.bytesOut,
-    // `roundMs`, not `Math.round`: an estate whose gateway answers in 0.34 ms reported an average
-    // of 0 before this, which reads as "no data" and is the opposite of the truth.
-    avgMs: totals.requests === 0 ? null : roundMs(totals.durationMsSum / totals.requests),
-    maxMs: totals.durationMsMax,
-    p50Ms: percentile(totals.buckets, 0.5),
-    p95Ms: percentile(totals.buckets, 0.95),
-    p99Ms: percentile(totals.buckets, 0.99),
-    /**
-     * What this gateway added, as opposed to what the caller waited for. The pair is the whole
-     * point: `p95Ms` of 500 with `gatewayP95Ms` of 0.4 is a slow backend, and the same `p95Ms` with
-     * a `gatewayP95Ms` of 480 is a slow gateway. Before v14 the estate could not tell those apart
-     * from this screen, and the difference is the only actionable thing in the row.
-     */
-    gatewayP50Ms: percentile(totals.gatewayBuckets, 0.5),
-    gatewayP95Ms: percentile(totals.gatewayBuckets, 0.95),
-    gatewayP99Ms: percentile(totals.gatewayBuckets, 0.99),
-    gatewayAttributed: attributed,
-    /** Averaged over the requests that made a backend call, never over the ones that did not. */
-    avgBackendMs: totals.backendCount === 0 ? null : roundMs(totals.backendMsSum / totals.backendCount),
-    backendCount: totals.backendCount,
-    approximate: true,
-  };
-}
-
-export function groupBy(rows: Row[], key: (row: Row) => string): Map<string, Totals> {
-  const groups = new Map<string, Totals>();
-  for (const row of rows) {
-    const id = key(row);
-    let totals = groups.get(id);
-    if (!totals) {
-      totals = emptyTotals();
-      groups.set(id, totals);
-    }
-    fold(totals, row);
-  }
-  return groups;
 }
 
 /**
  * The estate view is admin-only, and said here rather than only in the sidebar.
  *
- * `rowsFor` scopes rows to the caller's applications, so a member reading these endpoints was
+ * `allowedResources` scopes rows to the caller's applications, so a member reading these endpoints was
  * never seeing somebody else's *traffic* — but the screen they are for is the estate's, "By
  * gateway" names every replica behind the proxy, and a nav that gates a screen while its API
  * answers anyone is a gate that is not there (finding 2). The member-facing use of this data is
- * the dashboard, which calls `rowsFor` directly and is unaffected.
+ * the dashboard, which calls `allowedResources` directly and is unaffected.
  */
 const estateReader: SessionAccess = admin(
   "estate-wide telemetry is admin-only; your own traffic is on the dashboard",
 );
 
 export function registerTelemetryRoutes(router: Router): void {
-  router.add("GET", "/api/telemetry/summary", estateReader, (ctx) => {
+  router.add("GET", "/api/telemetry/hourly", estateReader, async (ctx) => {
     const environment = environmentOf(ctx);
-    const { sinceIso, sinceMin } = sinceOf(ctx);
-    const rows = rowsFor(ctx, environment, sinceIso);
+    const resourceId = ctx.url.searchParams.get("resourceId");
+    if (resourceId === null) throw badRequest("resourceId is required");
+    const db = metricsDb(ctx.app.db);
+    const { telemetryRetentionHours, telemetryHourlyRetentionHours } = ctx.app.config;
+    const enabled = compactMetrics(db) && telemetryHourlyRetentionHours > telemetryRetentionHours;
+    const since = new Date(Date.now() - telemetryHourlyRetentionHours * 3600000).toISOString();
+    const before = enabled ? completedHoursBefore(db) : "";
+    const rows = before
+      ? db
+          .query<Row, (string | number)[]>(
+            `
+      SELECT hour window_start, outcome, status, count, duration_ms_sum, duration_ms_max,
+        bytes_in, bytes_out, buckets_json, gateway_buckets_json, backend_ms_sum, backend_count
+      FROM metric_hour WHERE environment=? AND resource_id=? AND hour>=? AND hour<?
+      ORDER BY hour DESC`,
+          )
+          .iterate(environment, resourceId, since, before)
+      : [];
+    return json({
+      environment,
+      resourceId,
+      enabled,
+      since,
+      before: before || null,
+      truncated: metricsPartial(ctx.app.db),
+      items: [...groupBy(rows, (row) => row.window_start)]
+        .reverse()
+        .map(([windowStart, totals]) => ({ windowStart, ...summarise(totals) })),
+    });
+  });
 
-    const totals = rows.reduce(fold, emptyTotals());
-    const perMinute = groupBy(rows, (row) => row.window_start);
-    const outcomes = new Map<string, number>();
-    const statuses = new Map<number, number>();
-    for (const row of rows) {
-      outcomes.set(row.outcome, (outcomes.get(row.outcome) ?? 0) + row.count);
-      statuses.set(row.status, (statuses.get(row.status) ?? 0) + row.count);
-    }
-
+  router.add("GET", "/api/telemetry/summary", estateReader, async (ctx) => {
+    const environment = environmentOf(ctx);
+    const { sinceIso, sinceMin, until } = sinceOf(ctx);
+    const {
+      totals,
+      minutes: perMinute,
+      outcomes,
+      statuses,
+      truncated,
+    } = await queryTraffic(ctx.app.db, {
+      mode: "summary",
+      environments: [environment],
+      since: sinceIso,
+      until,
+      allowed: null,
+    });
     return json({
       environment,
       sinceMin,
@@ -235,20 +171,25 @@ export function registerTelemetryRoutes(router: Router): void {
           p95Ms: percentile(t.buckets, 0.95),
         })),
       outcomes: [...outcomes.entries()]
-        .sort((a, b) => b[1] - a[1])
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
         .map(([outcome, count]) => ({ outcome, count })),
       statuses: [...statuses.entries()]
-        .sort((a, b) => b[1] - a[1])
+        .sort((a, b) => b[1] - a[1] || a[0] - b[0])
         .map(([status, count]) => ({ status, count })),
-      truncated: metricsPartial(ctx.app.db) || rows.length >= MAX_SCANNED_ROWS,
+      truncated,
     });
   });
 
-  router.add("GET", "/api/telemetry/resources", estateReader, (ctx) => {
+  router.add("GET", "/api/telemetry/resources", estateReader, async (ctx) => {
     const environment = environmentOf(ctx);
-    const { sinceIso, sinceMin } = sinceOf(ctx);
-    const rows = rowsFor(ctx, environment, sinceIso);
-    const groups = groupBy(rows, (row) => row.resource_id);
+    const { sinceIso, sinceMin, until } = sinceOf(ctx);
+    const { groups, truncated } = await queryTraffic(ctx.app.db, {
+      mode: "resources",
+      environments: [environment],
+      since: sinceIso,
+      until,
+      allowed: null,
+    });
 
     const names = new Map(
       ctx.app.db
@@ -262,7 +203,7 @@ export function registerTelemetryRoutes(router: Router): void {
     return json({
       environment,
       sinceMin,
-      truncated: metricsPartial(ctx.app.db) || rows.length >= MAX_SCANNED_ROWS,
+      truncated,
       items: [...groups.entries()]
         .map(([resourceId, totals]) => {
           const resource = names.get(resourceId);
@@ -274,15 +215,20 @@ export function registerTelemetryRoutes(router: Router): void {
             ...summarise(totals),
           };
         })
-        .sort((a, b) => b.requests - a.requests),
+        .sort((a, b) => b.requests - a.requests || a.resourceId.localeCompare(b.resourceId)),
     });
   });
 
-  router.add("GET", "/api/telemetry/consumers", estateReader, (ctx) => {
+  router.add("GET", "/api/telemetry/consumers", estateReader, async (ctx) => {
     const environment = environmentOf(ctx);
-    const { sinceIso, sinceMin } = sinceOf(ctx);
-    const rows = rowsFor(ctx, environment, sinceIso, undefined, undefined, true);
-    const groups = groupBy(rows, (row) => row.subscription_id);
+    const { sinceIso, sinceMin, until } = sinceOf(ctx);
+    const { groups, truncated } = await queryTraffic(ctx.app.db, {
+      mode: "consumers",
+      environments: [environment],
+      since: sinceIso,
+      until,
+      allowed: null,
+    });
 
     const labels = new Map(
       ctx.app.db
@@ -299,7 +245,7 @@ export function registerTelemetryRoutes(router: Router): void {
     return json({
       environment,
       sinceMin,
-      truncated: metricsPartial(ctx.app.db) || rows.length >= MAX_SCANNED_ROWS,
+      truncated,
       items: [...groups.entries()]
         .map(([subscriptionId, totals]) => {
           const label = labels.get(subscriptionId);
@@ -311,15 +257,20 @@ export function registerTelemetryRoutes(router: Router): void {
             ...summarise(totals),
           };
         })
-        .sort((a, b) => b.requests - a.requests),
+        .sort((a, b) => b.requests - a.requests || a.subscriptionId.localeCompare(b.subscriptionId)),
     });
   });
 
-  router.add("GET", "/api/telemetry/instances", estateReader, (ctx) => {
+  router.add("GET", "/api/telemetry/instances", estateReader, async (ctx) => {
     const environment = environmentOf(ctx);
-    const { sinceIso, sinceMin } = sinceOf(ctx);
-    const rows = rowsFor(ctx, environment, sinceIso);
-    const groups = groupBy(rows, (row) => row.instance_id);
+    const { sinceIso, sinceMin, until } = sinceOf(ctx);
+    const { groups, truncated } = await queryTraffic(ctx.app.db, {
+      mode: "instances",
+      environments: [environment],
+      since: sinceIso,
+      until,
+      allowed: null,
+    });
 
     const instances = ctx.app.db
       .query<
@@ -343,7 +294,7 @@ export function registerTelemetryRoutes(router: Router): void {
     return json({
       environment,
       sinceMin,
-      truncated: metricsPartial(ctx.app.db) || rows.length >= MAX_SCANNED_ROWS,
+      truncated,
       items: instances.map((instance) => {
         const totals = groups.get(instance.id) ?? emptyTotals();
         return {

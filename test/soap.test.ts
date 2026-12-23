@@ -193,7 +193,7 @@ describe("a soap API in the control plane", () => {
       expect(route.policy.errorFormat).toEqual({ shape: "soap-fault", soapVersion: "1.1" });
       expect(route.soap.operations.map((o) => o.operationId).sort()).toEqual(["AddPet", "GetPet"]);
     } finally {
-      cpServer.stop();
+      await cpServer.stop();
     }
   });
 

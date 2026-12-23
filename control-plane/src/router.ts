@@ -9,6 +9,7 @@ import {
   sessionUser,
   sessionValid,
   SESSION_COOKIE,
+  sessionIdFor,
   type User,
 } from "./auth.ts";
 import { refreshClaimsIfDue } from "./auth-oidc.ts";
@@ -31,6 +32,7 @@ export interface App {
   config: CpConfig;
   kek: Buffer;
   gatewayConfig: GatewayConfigCache;
+  projections?: import("./projections.ts").Projections;
   /** Reports arrive on the gateway poll and are flushed in batches (plan section 10). */
   telemetry: TelemetryAggregator;
   /** Quota deltas arrive on the same poll and are summed the same way (design section 5.7). */
@@ -51,6 +53,7 @@ export interface Ctx {
   params: Record<string, string>;
   requestId: string;
   user: User | null;
+  /** The stored id, never the cookie's value: see `sessionIdFor`. */
   sessionId: string | null;
   instance: InstanceIdentity | null;
   /** Who may call the route this request matched — what `dispatch` and `reauthorize` enforce. */
@@ -184,7 +187,7 @@ export class Router {
       let ok = true;
       for (let i = 0; i < route.segments.length; i++) {
         const seg = route.segments[i]!;
-        if (seg.startsWith(":")) params[seg.slice(1)] = decodeURIComponent(parts[i]!);
+        if (seg.startsWith(":")) params[seg.slice(1)] = parts[i]!;
         else if (seg !== parts[i]) {
           ok = false;
           break;
@@ -192,7 +195,15 @@ export class Router {
       }
       if (!ok) continue;
       pathMatched = true;
-      if (route.method === method) return { route, params };
+      if (route.method !== method) continue;
+      // Decoded only for the route that answers, and a stray `%` is the caller's mistake rather than
+      // an unexpected error (review 2026-12-23 §M2).
+      try {
+        for (const name of Object.keys(params)) params[name] = decodeURIComponent(params[name]!);
+      } catch {
+        throw badRequest("the address is not valid percent-encoding");
+      }
+      return { route, params };
     }
     if (pathMatched) throw new HttpError(405, "Method Not Allowed", `${method} is not allowed here`);
     return null;
@@ -224,7 +235,7 @@ function checkOrigin(req: Request, config: CpConfig): void {
   const allowed = [config.publicUrl, config.uiDevOrigin].filter(Boolean) as string[];
   const origin = req.headers.get("origin");
   const referer = req.headers.get("referer");
-  const candidate = origin ?? (referer ? new URL(referer).origin : null);
+  const candidate = origin ?? (referer && URL.canParse(referer) ? new URL(referer).origin : null);
   if (!candidate) {
     throw forbidden(
       "cookie-authenticated writes require an Origin header (CSRF, design section 9). " +
@@ -270,7 +281,7 @@ export async function dispatch(app: App, router: Router, req: Request, url = new
     if (!matched) throw notFound(`no route for ${req.method} ${url.pathname}`);
 
     const cookies = parseCookies(req.headers.get("cookie"));
-    const sessionId = cookies[SESSION_COOKIE] ?? null;
+    const sessionId = sessionIdFor(cookies[SESSION_COOKIE]);
     const policy = policyOf(app.config);
     const access = matched.route.access;
     let user: User | null = null;
@@ -318,7 +329,14 @@ export async function dispatch(app: App, router: Router, req: Request, url = new
       return problemResponse(err.status, err.title, err.detail, requestId, err.extra);
     }
     console.error(`[cp] unhandled error on ${req.method} ${url.pathname}`, err);
-    return problemResponse(500, "Internal Server Error", String((err as Error)?.message ?? err), requestId);
+    // The message is logged above and not answered: it can name a table, a file or an internal host
+    // (auth-and-access, "An unexpected error escapes a handler").
+    return problemResponse(
+      500,
+      "Internal Server Error",
+      `Something went wrong in the portal. Give request ${requestId} to an administrator, who can find it in the log`,
+      requestId,
+    );
   }
 }
 
@@ -346,6 +364,12 @@ function authorize(ctx: Ctx): void {
       if (!ctx.body) return;
       const value = ctx.body.value;
       const body = value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
+      // A list passes the check when any one of its entries is the caller's, and the handler then binds
+      // all of it. The routes that name one application say one.
+      const named = (body as { applicationId?: unknown }).applicationId;
+      if (named !== undefined && named !== null && typeof named !== "string") {
+        throw badRequest("applicationId: expected one application id");
+      }
       assertOwns(user, access.of(body as never, ctx as SessionCtx), access.what);
       return;
     }
@@ -410,6 +434,32 @@ export function reauthorize(ctx: Ctx): void {
   }
 }
 
+/** A body as text, never holding more than `maxBytes` of it. The gateway's poll reads through this too. */
+export async function readBounded(req: Request, maxBytes: number, tooLarge: () => HttpError): Promise<string> {
+  const declared = Number(req.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > maxBytes) throw tooLarge();
+  const body = req.body;
+  if (!body) {
+    const text = await req.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) throw tooLarge();
+    return text;
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const result = await reader.read();
+    if (result.done) break;
+    size += result.value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw tooLarge();
+    }
+    chunks.push(result.value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 /**
  * The request body as JSON, refused **before** it is read if it is too large.
  *
@@ -432,30 +482,7 @@ export async function readJson<T>(ctx: Ctx, maxBytes = 1024 * 1024): Promise<T> 
     reauthorize(ctx);
     return ctx.body.value as T;
   }
-  const declared = Number(ctx.req.headers.get("content-length") ?? "");
-  if (Number.isFinite(declared) && declared > maxBytes) throw tooLarge();
-
-  const body = ctx.req.body;
-  let text: string;
-  if (!body) {
-    text = await ctx.req.text();
-    if (Buffer.byteLength(text, "utf8") > maxBytes) throw tooLarge();
-  } else {
-    const reader = body.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    for (;;) {
-      const result = await reader.read();
-      if (result.done) break;
-      size += result.value.byteLength;
-      if (size > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw tooLarge();
-      }
-      chunks.push(result.value);
-    }
-    text = Buffer.concat(chunks).toString("utf8");
-  }
+  const text = await readBounded(ctx.req, maxBytes, tooLarge);
 
   let value: unknown;
   try {

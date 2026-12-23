@@ -238,6 +238,7 @@ pub struct Exchange {
     /// This hop's trace context: continued from the caller's `traceparent` or started here.
     trace: Option<Trace>,
     telemetry: Option<(Arc<Telemetry>, usize, usize)>,
+    pub usage: Option<crate::usage::Admission>,
     route: Option<Arc<RouteLog>>,
     capture: bool,
     subscription: String,
@@ -277,6 +278,7 @@ impl Exchange {
             log: None,
             trace: None,
             telemetry,
+            usage: None,
             route: None,
             capture: false,
             subscription: String::new(),
@@ -576,7 +578,7 @@ impl Exchange {
                 .headers_mut()
                 .insert("server-timing", HeaderValue::from_str(&value).unwrap());
         }
-        if self.log.is_none() && self.telemetry.is_none() {
+        if self.log.is_none() && self.telemetry.is_none() && self.usage.is_none() {
             return None;
         }
         let coding = crate::encoding(response.headers());

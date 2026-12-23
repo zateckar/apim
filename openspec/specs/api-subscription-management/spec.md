@@ -479,7 +479,7 @@ The platform SHALL show a consumer what they have spent.
 - WHEN its usage is read
 - THEN it SHALL show what has been used in the current window, against the limit, and when the
   window resets
-- AND the limit SHALL be the `quota` unit of the API's effective policy in that environment whose
+- AND the limit SHALL be the `quota`, or the one of several, of the API's effective policy in that environment whose
   scope and period match the window, and SHALL be left out rather than guessed when none does
 - AND usage and consumer dashboard alerts SHALL use the same limit, matching the active unit,
   membership, scope and period. Operation counters SHALL match their own override only.
@@ -639,3 +639,31 @@ Management writes SHALL commit atomically with audit and durable delivery intent
 
 - WHEN a reader supplies a limit or cursor
 - THEN the server SHALL page visible relationships in descending creation time with ID ties after checking both sides, and retain the whole visible list without paging parameters
+
+### Requirement: Page subscriptions after authorization
+
+Subscription reads SHALL preserve both parties’ visibility. Scheduled expiry SHALL select up to 128 due relationships per pass using both key age indexes.
+
+#### Scenario: Page subscriptions after authorization
+
+- WHEN a caller narrows the subscription list
+- THEN the server SHALL apply scope and filters before paging in deterministic order and bound scheduled expiry work independently of warnings
+
+#### Scenario: Continue after a subscription leaves the list
+
+- WHEN a client supplies a limit and filters by one or more `products` identifiers
+- THEN the server SHALL return only visible subscriptions for those products in descending creation time and ascending identifier order
+- AND `cursor` and `nextCursor` SHALL return the same opaque continuation or both be null at the end
+- AND continuing with unchanged filters SHALL include the following row even if the previous page's last subscription left the list
+
+### Requirement: Preserve an approved relationship during inactivity suspension
+
+Suspension SHALL act independently of the seven approval and revocation states.
+
+#### Scenario: An approved consumer has not used a product
+
+- WHEN the consumer or publisher lists or inspects a suspended subscription
+- THEN the state chip SHALL read Suspended and the consumer SHALL have a route to recovery in Usage
+- AND the gateway projection SHALL omit that relationship across the environment while normal key expiry, rotation and revocation remain effective
+- AND product eligibility for a new subscription SHALL exclude suspended APIs
+- AND a later revocation SHALL supersede any recovery action

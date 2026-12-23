@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
   AUTH_UNITS,
-  GLOBAL_UNITS,
   OPERATION_OVERRIDABLE,
   POLICY_PHASES,
   POLICY_UNITS,
@@ -11,7 +10,7 @@ import {
 } from "../shared/policy.ts";
 
 /**
- * `POLICY_UNITS`, `GLOBAL_UNITS`, `OPERATION_OVERRIDABLE`, `AUTH_UNITS` and `UNIT_CATALOGUE` are
+ * `POLICY_UNITS`, `OPERATION_OVERRIDABLE`, `AUTH_UNITS` and `UNIT_CATALOGUE` are
  * now all derived from the one `UNITS` registry (openspec `project.md` § Policy Vocabulary). This
  * pins every one of them to its pre-refactor value — captured with a `bun -e` one-liner against
  * the hand-kept lists before the registry existed — so a change to `UNITS` that silently drops a
@@ -51,26 +50,6 @@ const EXPECTED_POLICY_UNITS: PolicyUnitKey[] = [
   "errorFormat",
 ];
 
-const EXPECTED_GLOBAL_UNITS: PolicyUnitKey[] = [
-  "auth.subscriptionKey",
-  "auth.basic",
-  "auth.jwt",
-  "auth.introspection",
-  "auth.mtls",
-  "ipAllow",
-  "cors",
-  "preconditions",
-  "validate",
-  "headers.request",
-  "headers.response",
-  "rateLimit",
-  "quota",
-  "timeoutMs",
-  "retries",
-  "circuitBreaker",
-  "concurrency",
-];
-
 // The five from before the registry, in the registry's order (the old literal put `cache` last, and
 // only error messages ever read the order), and `rewrite`, added for the migrated token services
 // whose operations each call a different backend path (api-policy-controls).
@@ -96,10 +75,6 @@ describe("the derived unit lists equal their pre-registry values", () => {
     expect([...POLICY_UNITS]).toEqual(EXPECTED_POLICY_UNITS);
   });
 
-  test("GLOBAL_UNITS: the same seventeen", () => {
-    expect([...GLOBAL_UNITS]).toEqual(EXPECTED_GLOBAL_UNITS);
-  });
-
   test("OPERATION_OVERRIDABLE: the same five, and rewrite", () => {
     expect([...OPERATION_OVERRIDABLE]).toEqual(EXPECTED_OPERATION_OVERRIDABLE);
   });
@@ -108,11 +83,8 @@ describe("the derived unit lists equal their pre-registry values", () => {
     expect([...AUTH_UNITS]).toEqual(EXPECTED_AUTH_UNITS);
   });
 
-  test("UNIT_CATALOGUE: same keys, same order, same global flags as before the refactor", () => {
+  test("UNIT_CATALOGUE: same keys, same order", () => {
     expect(UNIT_CATALOGUE.map((unit) => unit.key)).toEqual(EXPECTED_POLICY_UNITS);
-    expect(UNIT_CATALOGUE.filter((unit) => unit.global).map((unit) => unit.key)).toEqual(
-      EXPECTED_GLOBAL_UNITS,
-    );
   });
 
   test("UNIT_CATALOGUE: every non-derived field is unchanged from the pre-refactor catalogue", () => {
@@ -344,7 +316,7 @@ describe("the derived unit lists equal their pre-registry values", () => {
           "copied and bounded in bytes and seconds, never per message.",
         defaultValue: {
           sse: true,
-          streamIdleTimeoutSec: 300,
+          streamIdleTimeoutSec: 240,
           maxConnectionSec: 3600,
           maxConcurrentConnections: 50,
         },

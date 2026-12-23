@@ -27,7 +27,6 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
 };
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::{env, ffi::OsStr, fmt, sync::Arc};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -174,7 +173,7 @@ fn certificates(pem: &str) -> Result<Vec<CertificateDer<'static>>, &'static str>
 }
 
 fn fingerprint(cert: &CertificateDer<'_>) -> String {
-    format!("{:X}", Sha256::digest(cert.as_ref()))
+    format!("{:X}", crate::digest::sha256(cert.as_ref()))
 }
 
 fn parse_expiry(value: &str) -> Result<OffsetDateTime, &'static str> {
@@ -566,7 +565,12 @@ mod tests {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(Vec::new()).unwrap();
         params.subject_alt_names = names;
-        let cert = params.signed_by(&key, &issuer.cert, &issuer.key).unwrap();
+        let cert = params
+            .signed_by(
+                &key,
+                &rcgen::Issuer::from_ca_cert_der(issuer.cert.der(), &issuer.key).unwrap(),
+            )
+            .unwrap();
         Issued {
             chain: vec![cert.der().clone()],
             key: PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der())),

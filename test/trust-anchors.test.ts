@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { X509Certificate } from "node:crypto";
-import { rootCertificates } from "node:tls";
+import { getCACertificates } from "node:tls";
 import { thumbprintOf } from "../control-plane/src/certificates.ts";
 import { readIntegrations } from "../control-plane/src/config.ts";
 import type { Integrations } from "../control-plane/src/egress.ts";
@@ -473,6 +473,8 @@ describe("the gateway verifies through the anchor (G4)", () => {
 // --------------------------------------------------------------------------- the control plane's own fetches
 
 describe("the control plane's outbound trust (§8.5)", () => {
+  // What a fetch with no `ca` trusts: the built-in list, and the system store where it is turned on.
+  const roots = getCACertificates("default");
   test("the composed bundle is the system roots plus the anchors, never only the anchors", async () => {
     const alice = await cp.login("alice");
     expect(controlPlaneCaBundle(cp.app.db)).toBeNull();
@@ -480,13 +482,13 @@ describe("the control plane's outbound trust (§8.5)", () => {
 
     const bundle = controlPlaneCaBundle(cp.app.db)!;
     expect(bundle).toContain(ca.certPem.trim());
-    // Asserted against `tls.rootCertificates` rather than by calling the internet: setting `ca`
+    // Asserted against the default store rather than by calling the internet: setting `ca`
     // REPLACES the default store, so without this union one internal CA would break every
     // public-CA host the portal fetches from.
-    expect(rootCertificates.length).toBeGreaterThan(0);
-    expect(bundle).toContain(rootCertificates[0]!);
+    expect(roots.length).toBeGreaterThan(0);
+    expect(bundle).toContain(roots[0]!);
     const blocks = bundle.match(/BEGIN CERTIFICATE/g) ?? [];
-    expect(blocks.length).toBe(rootCertificates.length + 1);
+    expect(blocks.length).toBe(roots.length + 1);
   });
 
   test("the same CA registered in two environments is one certificate in the bundle", async () => {
@@ -498,7 +500,7 @@ describe("the control plane's outbound trust (§8.5)", () => {
     });
     const bundle = controlPlaneCaBundle(cp.app.db)!;
     const blocks = bundle.match(/BEGIN CERTIFICATE/g) ?? [];
-    expect(blocks.length).toBe(rootCertificates.length + 1);
+    expect(blocks.length).toBe(roots.length + 1);
   });
 
   test("a spec is importable from a TLS host once its CA is registered, and not before", async () => {

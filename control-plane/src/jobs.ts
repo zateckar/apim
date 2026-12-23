@@ -1,7 +1,10 @@
+import {publication} from "./publication.ts";
 import { runOperations } from "./operations.ts";
 import { runIntegrationEvents } from "./integrations.ts";
 import { runKafkaBroker } from "./kafka-broker.ts";
 import { runLeanIx } from "./leanix.ts";
+import { runInactivityMail } from "./inactivity-mail.ts";
+import { runInactivity } from "./inactivity.ts";
 import { runKeyExpiry } from "./key-expiry.ts";
 import type { App } from "./router.ts";
 import { newId, nowIso, retryAt, type DB } from "./db.ts";
@@ -163,7 +166,7 @@ function reconcile(app: App, payload: ReconcilePayload): string {
   const target = { id: handle?.id ?? affected[0]?.id ?? payload.targetId, environment };
 
   return withTargetLease(db, target.id, () => {
-    const apply = db.transaction(() => {
+    return publication(app,environment,({validate}) => {
       if (payload.intent === "remove") {
         db.run(
           "UPDATE release SET state = 'withdrawn' WHERE resource_id = ? AND environment = ? AND state = 'converged'",
@@ -342,6 +345,7 @@ function reconcile(app: App, payload: ReconcilePayload): string {
           );
         }
       }
+      validate(payload.resourceId);
       writeAudit(db, {
         actor: "reconciler",
         action: "reconcile.apply",
@@ -351,7 +355,6 @@ function reconcile(app: App, payload: ReconcilePayload): string {
       });
       return "converged";
     });
-    return apply();
   });
 }
 
@@ -363,10 +366,12 @@ export function runDueJobs(app: App): number {
   void runKafkaBroker(app);
   // And LeanIX's, when the real pathfinder API is configured; the same reasoning.
   void runLeanIx(app);
+  void runInactivityMail(app).catch(() => console.error("[cp] inactivity mail outbox unavailable"));
   // Before the operations pass reads the fleet's digests, not after: retiring a key changes the
   // environment's configuration document, and running it afterwards would leave one whole cycle in
   // which the control plane had decided a key was dead and the gateways had not been told.
-  runKeyExpiry(app);
+  // Warning ages are computed by reads. The timer only selects due slots.
+  runKeyExpiry(app,Date.now(),true);
   runOperations(app);
   const { db } = app;
   db.run("UPDATE job SET state='queued' WHERE state='running' AND updated_at<?", [new Date(Date.now()-60000).toISOString()]);
@@ -467,11 +472,18 @@ export function enqueueArtifactBackfill(db: DB): void {
 export function startJobRunner(app: App, intervalMs = 500): Timer {
   enqueueHourlyPrune(app.db);
   enqueueArtifactBackfill(app.db);
+  let nextInactivity = 0;
   return setInterval(() => {
     try {
       enqueueHourlyPrune(app.db);
       enqueueArtifactBackfill(app.db);
       runDueJobs(app);
+      if (Date.now() >= nextInactivity) {
+        // Walk through the minute so periodic deployments or poll batches cannot
+        // put every decision in the same short convergence gap.
+        nextInactivity = Date.now() + 61_000;
+        runInactivity(app);
+      }
     } catch (err) {
       console.error("[cp] job runner error", err);
     }

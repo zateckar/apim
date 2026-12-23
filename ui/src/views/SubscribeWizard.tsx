@@ -4,10 +4,12 @@ import type { Session } from "../App";
 import {
   api,
   type Application,
+  callLimits,
   type EffectivePolicyView,
   type MarketListingDetail,
 } from "../api";
 import {
+  Unread,
   Panel,
   CopyButton,
   EmptyState,
@@ -36,7 +38,7 @@ import { subscribeAsk, subscribeOutcome } from "../lib/subscribe";
  * address does not move a choice the reader has already made.
  */
 export function SubscribeWizard({ resourceId, session }: { resourceId: string; session: Session }) {
-  const listing = useAsync(() => api.get<MarketListingDetail>(`/api/catalog/${resourceId}`), [resourceId]);
+  const listing = useAsync(() => api.get<MarketListingDetail>(`/api/catalog/${resourceId}`), [resourceId], resourceId);
   const application = session.applications.find((app) => app.id === session.application
     && (session.user.isAdmin || session.user.applications.includes(app.id)));
   // "New subscription", not "Subscribe to …": what is subscribed to is a product carrying this
@@ -47,8 +49,7 @@ export function SubscribeWizard({ resourceId, session }: { resourceId: string; s
   const [done, setDone] = useState<{ id: string; state: string; warnings: string[]; environment: string } | null>(null);
   const [ask] = useState(() => subscribeAsk(window.location.search, session.meta.chain));
 
-  if (listing.error) return <Notice kind="error">{listing.error}</Notice>;
-  if (!listing.data) return <Skeleton rows={6} />;
+  if (!listing.data) return <Unread read={listing} rows={6} />;
   if (!application) {
     return (
       <EmptyState
@@ -139,11 +140,12 @@ function SubscriptionForm({
         `/api/resources/${resourceId}/policy/effective?environment=${environment}`,
       ),
     [resourceId, environment],
+    `${resourceId}:${environment}`,
   );
   const action = useAction();
-  const document = (policy.data?.document ?? {}) as Record<string, unknown>;
-  const rateLimit = document.rateLimit as { calls: number; periodSec: number; per?: string } | undefined;
-  const quota = document.quota as { calls: number; periodSec: number } | undefined;
+  // A list each: the environment and the API may both set one, and then both apply.
+  const rateLimits = callLimits(policy.data?.document, "rateLimit");
+  const quotas = callLimits(policy.data?.document, "quota");
   const trimmed = purpose.trim().length;
   const blocked = !live.includes(environment)
     ? "Choose an environment where this resource is live."
@@ -236,12 +238,10 @@ function SubscriptionForm({
               <Term name="rate limit" />
             </dt>
             <dd>
-              {policy.loading ? <span className="muted">Loading limits…</span> : policy.error ? <span className="muted">Unknown — limits could not be read.</span> : rateLimit ? (
+              {policy.loading ? <span className="muted">Loading limits…</span> : policy.error ? <span className="muted">Unknown — limits could not be read.</span> : rateLimits.length > 0 ? (
                 <>
-                  {rateLimit.calls.toLocaleString()} calls {perPeriod(rateLimit.periodSec)}
-                  {rateLimit.per === "instance" && (
-                    <span className="muted"> — counted on each gateway instance separately, so the total across instances is higher</span>
-                  )}
+                  {rateLimits.map((limit) => `${limit.calls.toLocaleString()} calls ${perPeriod(limit.periodSec)}`).join(", and ")}
+                  <span className="muted"> — counted on each gateway instance separately, so the total across instances is higher</span>
                 </>
               ) : (
                 <span className="muted">None set here.</span>
@@ -251,9 +251,9 @@ function SubscriptionForm({
               <Term name="quota" />
             </dt>
             <dd>
-              {policy.loading ? <span className="muted">Loading limits…</span> : policy.error ? <span className="muted">Unknown — limits could not be read.</span> : quota ? (
+              {policy.loading ? <span className="muted">Loading limits…</span> : policy.error ? <span className="muted">Unknown — limits could not be read.</span> : quotas.length > 0 ? (
                 <>
-                  {quota.calls.toLocaleString()} calls {perPeriod(quota.periodSec)}, counted across all gateways
+                  {quotas.map((limit) => `${limit.calls.toLocaleString()} calls ${perPeriod(limit.periodSec)}`).join(", and ")}, counted across all gateways
                 </>
               ) : (
                 <span className="muted">None set here.</span>

@@ -18,6 +18,10 @@ both use). Its steps are the five writers:
 * `withdraw` — `withdrawal.ts` settles unfinished operations for a removed stage and the
   unfinished snapshots that depend on them, or the whole resource on deletion. One step
   models one update inside that transaction. Arbitrary selection overapproximates this loop.
+  `POST /api/operations/:id/cancel` (`operations.ts`, through `cancelOperation` in
+  `withdrawal.ts`) is a second writer of the step, limited to rows in `queued`, `retrying` or
+  `blocked`, which is narrower than what the step admits. It repeats the step for the promotions
+  captured from the row and for every later pending row with the same key.
 * `fail` — the `catch`: `retrying`, or `blocked` from the fifth attempt. Both are picked up again
   (`state IN ('queued','retrying','blocked')`), so `blocked` is a slower `retrying`, not an end.
 * `converge` — the second loop: once `fleetApplied(environment)`, every `waiting-for-gateways` row
@@ -92,6 +96,29 @@ def failed (o : Op) : Op :=
   { o with state := if o.attempts + 1 ≥ maxAttempts then .blocked else .retrying,
            attempts := o.attempts + 1 }
 
+/-- The guarded publication transaction refines apply and fail. A small delta cannot
+    substitute for the complete target sizes. -/
+def publishSized (sizes : List Nat) (o : Op) : Op :=
+  if sizes.all (fun n => decide (n ≤ 512 * 1024 * 1024)) then {o with state := .waiting}
+  else failed o
+
+theorem over_budget_rolls_back (sizes : List Nat) (n : Nat) (o : Op)
+    (mem : n ∈ sizes) (large : 512 * 1024 * 1024 < n) :
+    publishSized sizes o = failed o := by
+  unfold publishSized
+  split
+  · next h =>
+      have bound := List.all_eq_true.mp h n mem
+      exact False.elim ((Nat.not_le.mpr large) (of_decide_eq_true bound))
+  · rfl
+
+theorem over_budget_not_applied (sizes : List Nat) (n : Nat) (o : Op)
+    (mem : n ∈ sizes) (large : 512 * 1024 * 1024 < n) :
+    (publishSized sizes o).state.applied = false := by
+  rw [over_budget_rolls_back sizes n o mem large]
+  unfold failed
+  split <;> rfl
+
 /-- One row under the convergence loop: `waiting-for-gateways → complete` if selected. -/
 def completeIf (selected : Bool) (o : Op) : Op :=
   if o.state = .waiting ∧ selected then { o with state := .complete } else o
@@ -100,6 +127,10 @@ def completeIf (selected : Bool) (o : Op) : Op :=
     blocks completion even when all other counted instances agree. -/
 def completePlaced (counted : Bool) (fresh : List Bool) (o : Op) : Op :=
   completeIf (counted && fresh.all id) o
+
+theorem pending_projection (fresh : List Bool) (o : Op) :
+    completePlaced false fresh o = o := by
+  simp [completePlaced, completeIf]
 
 theorem missing_target (pre post : List Bool) (counted : Bool) (o : Op) :
     completePlaced counted (pre ++ false :: post) o = o := by

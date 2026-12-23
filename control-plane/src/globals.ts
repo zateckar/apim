@@ -1,77 +1,122 @@
-import {
-  assembleDocument,
-  disabledUnits,
-  DISABLED_KEY,
-  isGloballyAttachable,
-  type PolicyDocument,
-} from "../../shared/policy.ts";
+import { readIndex, type StoredText } from "./revision-source.ts";
+import { platformUnitsFor } from "../../shared/kafka-proxy.ts";
+import { AUTH_UNITS, operationsFromIndex, UNIT_CATALOGUE, type PolicyDocument, type PolicyOperation } from "../../shared/policy.ts";
+import { resolvePolicy, type GlobalRule, type OwnerMay, type ResolvedPolicy } from "../../shared/policy-resolve.ts";
 import type { DB } from "./db.ts";
+import { DEFAULT_KEY_RULE } from "./migrate-global-rules.ts";
 
 /**
- * The global policy tier (goal G2, deviation D18).
+ * The global rules of an environment, the exceptions to them, and the policy each API ends up with
+ * (api-policy-controls, "Resolve policy rules by level, then by order").
  *
- * The design has no environment-wide tier: policy is per resource and per environment (§5, §6.1).
- * This adds one, and the addition is deliberately the **weaker** side of every conflict:
- *
- *     effective(resource, environment)[unit] = resource's value  if the resource has that unit
- *                                             the environment's value otherwise
- *
- * Whole units, never field-wise — the same rule §5 states for the promotion merge, for the same
- * reason: half a `rateLimit` is never a `rateLimit` anyone wrote.
- *
- * Two consequences are load-bearing:
- *  - only an allowlisted set of units may be attached globally (`isGloballyAttachable`), so a unit
- *    added later is not globally attachable until somebody decides it should be;
- *  - it is never promoted, so `copy-from` between environments is an explicit, diffed act.
+ * How the levels combine is `shared/policy-resolve.ts`'s to say. This module only reads what each
+ * level holds, so a save, a promotion, a screen and the configuration build ask one function about
+ * one API and get the document its gateway is given.
  */
 
-export interface UnitOrigin {
-  unitKey: string;
-  value: unknown;
-  origin: "resource" | "global";
+export interface StoredRule extends GlobalRule {
+  enabled: boolean;
+  updatedBy: string;
+  updatedAt: string;
 }
 
-function globalRows(db: DB, environment: string): Array<{ unit_key: string; value_json: string }> {
+export interface RuleException {
+  rule: string;
+  resourceId: string;
+  /** `off`: the rule does not apply to this API. `value`: it applies with this value instead. */
+  kind: "off" | "value";
+  value?: unknown;
+  reason: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+/** What the levels need to know about an API. `id` is null for one that is being published. */
+export interface ApiIdentity {
+  id: string | null;
+  kind: string;
+  kafka_topic?: string | null;
+  platform_role?: string | null;
+}
+
+/** An environment's rules in the administrator's order, the switched-off ones included. */
+export function storedRules(db: DB, environment: string): StoredRule[] {
   return db
-    .query<{ unit_key: string; value_json: string }, [string]>(
-      "SELECT unit_key, value_json FROM global_policy_entry WHERE environment = ? ORDER BY unit_key",
+    .query<
+      { id: string; unit_key: string; value_json: string; owner_may: string; enabled: number; updated_by: string; updated_at: string },
+      [string]
+    >(
+      `SELECT id, unit_key, value_json, owner_may, enabled, updated_by, updated_at
+         FROM global_rule WHERE environment = ? ORDER BY position, id`,
     )
-    .all(environment);
+    .all(environment)
+    .map((row) => ({
+      id: row.id,
+      unit: row.unit_key,
+      value: JSON.parse(row.value_json) as unknown,
+      ownerMay: row.owner_may as OwnerMay,
+      enabled: row.enabled === 1,
+      updatedBy: row.updated_by,
+      updatedAt: row.updated_at,
+    }));
 }
 
-export function globalUnits(db: DB, environment: string): Map<string, unknown> {
-  return new Map(globalRows(db, environment).map((row) => [row.unit_key, JSON.parse(row.value_json)]));
+type ExceptionRow = {
+  rule_id: string; resource_id: string; kind: string; value_json: string | null; reason: string; created_by: string; created_at: string;
+};
+const EXCEPTION_COLUMNS = "e.rule_id, e.resource_id, e.kind, e.value_json, e.reason, e.created_by, e.created_at";
+const toException = (row: ExceptionRow): RuleException => ({
+  rule: row.rule_id,
+  resourceId: row.resource_id,
+  kind: row.kind as RuleException["kind"],
+  ...(row.value_json === null ? {} : { value: JSON.parse(row.value_json) as unknown }),
+  reason: row.reason,
+  createdBy: row.created_by,
+  createdAt: row.created_at,
+});
+
+/** Every exception to an environment's rules, by the API it is for. */
+export function exceptionsIn(db: DB, environment: string): Map<string, RuleException[]> {
+  const out = new Map<string, RuleException[]>();
+  for (const row of db
+    .query<ExceptionRow, [string]>(
+      `SELECT ${EXCEPTION_COLUMNS} FROM global_rule_exception e JOIN global_rule g ON g.id = e.rule_id WHERE g.environment = ?`,
+    )
+    .all(environment)) {
+    const held = out.get(row.resource_id);
+    if (held) held.push(toException(row));
+    else out.set(row.resource_id, [toException(row)]);
+  }
+  return out;
 }
 
-/**
- * The globals that actually reach a resource's document — `globalUnits` narrowed to the
- * allowlist, which is the same narrowing `effectiveDocument` does.
- *
- * Separate from `globalUnits` because the difference matters wherever the question is "did this
- * unit come from the environment": a row for a unit that is not globally attachable is inert, and
- * treating it as inherited would refuse an owner's edit to a unit that is entirely their own.
- */
-export function inheritedUnits(db: DB, environment: string): Map<string, unknown> {
-  return new Map(
-    [...globalUnits(db, environment)].filter(([unit]) => isGloballyAttachable(unit)),
-  );
+export function exceptionsOf(db: DB, resourceId: string, environment: string): RuleException[] {
+  return db
+    .query<ExceptionRow, [string, string]>(
+      `SELECT ${EXCEPTION_COLUMNS} FROM global_rule_exception e JOIN global_rule g ON g.id = e.rule_id
+        WHERE e.resource_id = ? AND g.environment = ?`,
+    )
+    .all(resourceId, environment)
+    .map(toException);
 }
 
-export function globalDocument(db: DB, environment: string): PolicyDocument {
-  return assembleDocument(globalRows(db, environment));
+/** The rules as one API meets them: the switched-off ones gone, its exceptions applied. */
+export function withExceptions(rules: StoredRule[], exceptions: RuleException[]): GlobalRule[] {
+  const by = new Map(exceptions.map((entry) => [entry.rule, entry]));
+  return rules
+    .filter((rule) => rule.enabled && by.get(rule.id)?.kind !== "off")
+    .map(({ id, unit, value, ownerMay }) => {
+      const exception = by.get(id);
+      return { id, unit, value: exception?.kind === "value" ? exception.value : value, ownerMay };
+    });
 }
 
-/**
- * "Validation downgraded", as a predicate over `policy_entry p`: a `validate` unit whose `request`
- * is set and is not `blocking`. `json_extract` is NULL when the key is absent, and NULL fails the
- * comparison. One string because three places ask it — the dashboard's count, the attention rule
- * and `GET /api/validation/downgrades` — and a downgrade that is on one list and not another is a
- * screen contradicting itself.
- */
-export const VALIDATION_DOWNGRADED = `p.unit_key = 'validate'
-  AND json_extract(p.value_json, '$.request') IS NOT NULL
-  AND json_extract(p.value_json, '$.request') <> 'blocking'`;
+export function globalRulesFor(db: DB, resourceId: string | null, environment: string): GlobalRule[] {
+  const rules = storedRules(db, environment);
+  return withExceptions(rules, resourceId === null ? [] : exceptionsOf(db, resourceId, environment));
+}
 
+/** The units an API stores about itself, as its owner wrote them. */
 export function resourceUnits(db: DB, resourceId: string, environment: string): Map<string, unknown> {
   const rows = db
     .query<{ unit_key: string; value_json: string }, [string, string]>(
@@ -81,161 +126,180 @@ export function resourceUnits(db: DB, resourceId: string, environment: string): 
   return new Map(rows.map((row) => [row.unit_key, JSON.parse(row.value_json)]));
 }
 
-/**
- * The document the gateway is given and the document every write is validated against. One
- * function, so a resource write, a global write, a release plan and the config build cannot
- * disagree about what an API's policy actually is.
- */
-export function effectiveDocument(
-  db: DB,
-  resourceId: string,
-  environment: string,
-  overrides?: Map<string, unknown>,
-): PolicyDocument {
-  return effectiveOver(db, environment, overrides ?? resourceUnits(db, resourceId, environment));
+/** The operations of the definition an API serves in a stage, or of its newest one where it serves none. */
+function operationsServed(db: DB, resourceId: string, environment: string): PolicyOperation[] {
+  const row = db
+    .query<{ index_json: StoredText | null }, [string, string, string]>(
+      `SELECT index_json FROM revision WHERE id = COALESCE(
+         (SELECT revision_id FROM release WHERE resource_id = ? AND environment = ? AND state = 'converged'),
+         (SELECT id FROM revision WHERE resource_id = ? ORDER BY rev DESC LIMIT 1))`,
+    )
+    .get(resourceId, environment, resourceId);
+  return operationsFromIndex(readIndex(row?.index_json ?? null));
 }
 
-/**
- * The effective document for a set of own units that is not stored yet — a write being judged, a
- * promotion being planned. The same merge `effectiveDocument` applies to the stored units, so a
- * document judged before it is saved is the document the gateway will be given afterwards.
- */
-export function effectiveOver(db: DB, environment: string, own: Map<string, unknown>): PolicyDocument {
-  const merged: Record<string, unknown> = {};
-  for (const [unit, value] of globalUnits(db, environment)) {
-    if (isGloballyAttachable(unit)) merged[unit] = value;
-  }
-  // An undefined value is no unit: a key the caller set to nothing is absent, not a unit with no value.
-  for (const [unit, value] of own) if (value !== undefined) merged[unit] = value;
-  return merged as PolicyDocument;
+export interface ResolveInput {
+  own: Record<string, unknown>;
+  /** Left out, they are read when something in the policy depends on them. */
+  operations?: PolicyOperation[];
+  rules?: GlobalRule[];
 }
 
-/** The same merge, but keeping where each unit came from — what the policy screen renders. */
-export function effectiveWithOrigin(
-  db: DB,
-  resourceId: string,
-  environment: string,
-): UnitOrigin[] {
-  const own = resourceUnits(db, resourceId, environment);
-  const out = new Map<string, UnitOrigin>();
-  for (const [unitKey, value] of globalUnits(db, environment)) {
-    if (isGloballyAttachable(unitKey)) out.set(unitKey, { unitKey, value, origin: "global" });
-  }
-  for (const [unitKey, value] of own) out.set(unitKey, { unitKey, value, origin: "resource" });
-  return [...out.values()].sort((a, b) => a.unitKey.localeCompare(b.unitKey));
+/** One API's policy in one environment, for whatever units of its own the caller is asking about. */
+export function resolveApi(db: DB, api: ApiIdentity, environment: string, input: ResolveInput): ResolvedPolicy {
+  const global = input.rules ?? globalRulesFor(db, api.id, environment);
+  // Only `kafkaProduce` is checked against an API's operations, and an index is tens of kilobytes.
+  const operations =
+    input.operations ??
+    (api.id !== null && (input.own.kafkaProduce !== undefined || global.some((rule) => rule.unit === "kafkaProduce"))
+      ? operationsServed(db, api.id, environment)
+      : undefined);
+  return resolvePolicy({ platform: platformUnitsFor(api), global, own: input.own, kind: api.kind, operations });
 }
 
-// ------------------------------------------------------------------ overriding the global tier
-
-/** One way a resource's document departs from what the environment says that unit is. */
-export interface GlobalOverride {
-  unitKey: string;
-  /** `changed` — the resource gives the unit its own value. `disabled` — the resource switches it off. */
-  how: "changed" | "disabled";
-}
-
-/**
- * Overriding a global unit is an **administrator's** act, not the owning application's.
- *
- * A unit attached to the environment is a decision about the whole estate, and the three things an
- * API's own workspace can do about it — give it a different value, name it in `disabled`, or delete
- * the deviation somebody was granted — all end with that API running something other than what the
- * environment says. Whoever may do that may exempt their own API from an environment-wide
- * `auth.jwt`, `ipAllow` or `rateLimit`, which is the whole point of having attached one.
- *
- * So the tier and every per-API departure from it belong to the same person. The owner keeps every
- * unit the environment does not define, which is almost all of them.
- *
- * Removing a global unit by *omission* is refused for everybody, administrators included, and that
- * is a different rule for a different reason — see `readPublishInput` in `operations.ts`.
- */
-export function globalOverrides(
-  environmentWide: Map<string, unknown>,
-  document: Record<string, unknown>,
-): GlobalOverride[] {
-  const out: GlobalOverride[] = [];
-  for (const unitKey of environmentWide.keys()) {
-    const state = globalUnitState(environmentWide, document, unitKey);
-    if (state.how !== null) out.push({ unitKey, how: state.how });
-  }
-  return out.sort((a, b) => a.unitKey.localeCompare(b.unitKey));
-}
-
-/**
- * What one globally attached unit actually is in a document: the value that would reach the
- * gateway, and whether that departs from the environment. `signature` is the whole of it, so
- * "did this write touch this unit" is a string comparison rather than a second set of rules.
- */
-function globalUnitState(
-  environmentWide: Map<string, unknown>,
-  document: Record<string, unknown>,
-  unitKey: string,
-): { how: "changed" | "disabled" | null; signature: string } {
-  // `disabled` is itself globally attachable, so it is compared as a value like any other unit
-  // rather than read as a list here; the units it *names* are the caller's other iterations.
-  const off =
-    unitKey !== DISABLED_KEY && disabledUnits(document as PolicyDocument).includes(unitKey);
-  const own = document[unitKey];
-  const value = own === undefined ? environmentWide.get(unitKey) : own;
-  const how = off
-    ? ("disabled" as const)
-    : own !== undefined && JSON.stringify(own) !== JSON.stringify(environmentWide.get(unitKey))
-      ? ("changed" as const)
-      : null;
-  return { how, signature: `${off ? "off" : "on"}:${JSON.stringify(value) ?? "undefined"}` };
-}
-
-/**
- * The globally attached units this write would move, whichever direction it moves them: attaching
- * an override, editing one somebody was already granted, switching a unit off, or putting any of
- * that back. All four are the same permission question, so they are one comparison rather than
- * four rules that can disagree — the third and fourth matter because an exception an administrator
- * granted is the administrator's to revise, and an owner who could revise it could first widen it.
- *
- * A unit nobody touched compares equal, which is what makes this usable at all: the policy editor
- * sends the whole effective document back on every save, including the inherited parts.
- */
-export function globalUnitChanges(
-  environmentWide: Map<string, unknown>,
-  before: Record<string, unknown>,
-  after: Record<string, unknown>,
-): GlobalOverride[] {
-  const out: GlobalOverride[] = [];
-  for (const unitKey of environmentWide.keys()) {
-    const was = globalUnitState(environmentWide, before, unitKey);
-    const now = globalUnitState(environmentWide, after, unitKey);
-    if (was.signature === now.signature) continue;
-    out.push({ unitKey, how: now.how ?? was.how ?? "changed" });
-  }
-  return out.sort((a, b) => a.unitKey.localeCompare(b.unitKey));
-}
-
-/**
- * The sentence a refused owner reads. It names the units, says where the decision lives and names
- * the two ways forward, because "403" on a policy screen teaches nobody who to ask. One sentence
- * for all four directions: attaching an override, editing one, switching a unit off, putting any
- * of that back.
- */
-export function globalOverrideRefusal(environment: string, overrides: GlobalOverride[]): string {
-  const units = overrides.map((o) => o.unitKey).join(", ");
-  const plural = overrides.length > 1;
-  const it = plural ? "them" : "it";
+function identityOf(db: DB, resourceId: string): ApiIdentity {
   return (
-    `${units}: ${plural ? "these units are" : "this unit is"} set for the whole of ` +
-    `${environment.toUpperCase()}, and how ${it} applies to one API is a platform ` +
-    `administrator's decision. Ask an administrator for an exception, or change ${it} for every ` +
-    "API on the Global policy screen."
+    db
+      .query<ApiIdentity, [string]>("SELECT id, kind, kafka_topic, platform_role FROM resource WHERE id = ?")
+      .get(resourceId) ?? { id: resourceId, kind: "rest" }
   );
 }
 
-/** Every resource that has any per-environment state in this environment — what a global write affects. */
+/** The policy an API runs as it is stored, with where each part of it came from. */
+export function resolvedFor(db: DB, resourceId: string, environment: string): ResolvedPolicy {
+  return resolveApi(db, identityOf(db, resourceId), environment, {
+    own: Object.fromEntries(resourceUnits(db, resourceId, environment)),
+  });
+}
+
+/** The document the gateway is given. */
+export function effectiveDocument(db: DB, resourceId: string, environment: string): PolicyDocument {
+  return resolvedFor(db, resourceId, environment).document;
+}
+
+/** Whether a document asks a caller who they are. */
+export const isOpen = (document: Record<string, unknown>) => !AUTH_UNITS.some((unit) => document[unit] !== undefined);
+
+/** What a rule of this type is called on the screens, for a message that has to name one. */
+export function unitTitle(unit: string): string {
+  return UNIT_CATALOGUE.find((entry) => entry.key === unit)?.title ?? unit;
+}
+
+export interface ResolvedApi {
+  id: string;
+  name: string;
+  api_version: string;
+  kind: string;
+  application_id: string;
+  kafka_topic: string | null;
+  platform_role: string | null;
+  own: Record<string, unknown>;
+  policy: ResolvedPolicy;
+}
+
+/**
+ * Every API in an environment with the policy it would run under `rules` and `exceptions` — what a
+ * change to a global rule reaches. Reads the environment once rather than once per API.
+ */
+export function resolveEnvironment(
+  db: DB,
+  environment: string,
+  rules: StoredRule[],
+  exceptions: Map<string, RuleException[]>,
+): ResolvedApi[] {
+  const own = new Map<string, Record<string, unknown>>();
+  for (const row of db
+    .query<{ resource_id: string; unit_key: string; value_json: string }, [string]>(
+      "SELECT resource_id, unit_key, value_json FROM policy_entry WHERE environment = ? ORDER BY resource_id, unit_key",
+    )
+    .all(environment)) {
+    const units = own.get(row.resource_id) ?? {};
+    units[row.unit_key] = JSON.parse(row.value_json);
+    own.set(row.resource_id, units);
+  }
+  return resourcesInEnvironment(db, environment).map((resource) => {
+    const units = own.get(resource.id) ?? {};
+    return {
+      ...resource,
+      own: units,
+      policy: resolveApi(db, resource, environment, {
+        own: units,
+        rules: withExceptions(rules, exceptions.get(resource.id) ?? []),
+      }),
+    };
+  });
+}
+
+/** What the governance rules ask of one API's policy, without keeping the document itself. */
+export interface PolicyFacts {
+  open: boolean;
+  uncapped: boolean;
+  /** `validate.request`, where the policy that runs sets it to something that does not reject. */
+  downgraded: { request: string; response?: string; reason?: string; rule: string | null } | null;
+  /** How many of the API's own settings a global rule outranks, by rule. */
+  overruled: Map<string, number>;
+  skipped: ResolvedPolicy["skipped"];
+  cnOnly: boolean;
+}
+
+const factsKept = new WeakMap<DB, Map<string, { version: string; facts: Map<string, PolicyFacts> }>>();
+
+/**
+ * The facts for every API in an environment, by resource. The dashboard, the attention rules and the
+ * governance lists read these rather than the stored rows: a unit an API stores may be overruled, and
+ * one it does not store may come from a global rule. Kept until the configuration's epoch moves, which
+ * every table read here moves by a trigger.
+ */
+export function policyFacts(db: DB, environment: string): Map<string, PolicyFacts> {
+  const at = db
+    .query<{ epoch: number; local: number }, [string]>(
+      `SELECT g.epoch, coalesce(l.epoch, 0) local FROM gateway_config_epoch g
+         LEFT JOIN gateway_local_epoch l ON l.environment = ? WHERE singleton = 1`,
+    )
+    .get(environment)!;
+  const version = `${at.epoch}:${at.local}`;
+  let kept = factsKept.get(db);
+  if (!kept) factsKept.set(db, (kept = new Map()));
+  const held = kept.get(environment);
+  // Inside a transaction that may still roll back, an epoch can be used again for something else.
+  if (held?.version === version && !db.inTransaction) return held.facts;
+
+  const facts = new Map<string, PolicyFacts>();
+  for (const api of resolveEnvironment(db, environment, storedRules(db, environment), exceptionsIn(db, environment))) {
+    const { document, parts, overruled, skipped } = api.policy;
+    const { validate } = document;
+    const mtls = document["auth.mtls"];
+    const counts = new Map<string, number>();
+    for (const entry of overruled) counts.set(entry.rule, (counts.get(entry.rule) ?? 0) + 1);
+    facts.set(api.id, {
+      open: isOpen(document),
+      uncapped: document.concurrency === undefined,
+      downgraded:
+        validate?.request !== undefined && validate.request !== "blocking"
+          ? {
+              request: validate.request,
+              response: validate.response,
+              reason: validate.downgradeReason,
+              rule: parts.find((part) => part.unit === "validate" && !part.api)?.rules[0] ?? null,
+            }
+          : null,
+      overruled: counts,
+      skipped,
+      cnOnly: mtls?.acknowledgeCnOnly === true,
+    });
+  }
+  if (!db.inTransaction) kept.set(environment, { version, facts });
+  return facts;
+}
+
+/** Every resource that has any per-environment state in this environment — what a global rule affects. */
 export function resourcesInEnvironment(
   db: DB,
   environment: string,
-): Array<{ id: string; name: string; kind: string; api_version: string }> {
+): Array<Omit<ResolvedApi, "own" | "policy">> {
   return db
-    .query<{ id: string; name: string; kind: string; api_version: string }, [string, string, string]>(
-      `SELECT DISTINCT r.id, r.name, r.kind, r.api_version
+    .query<Omit<ResolvedApi, "own" | "policy">, [string, string, string]>(
+      `SELECT DISTINCT r.id, r.name, r.kind, r.api_version, r.application_id, r.kafka_topic, r.platform_role
          FROM resource r
         WHERE EXISTS (SELECT 1 FROM route      t WHERE t.resource_id = r.id AND t.environment = ?)
            OR EXISTS (SELECT 1 FROM policy_entry p WHERE p.resource_id = r.id AND p.environment = ?)
@@ -243,4 +307,57 @@ export function resourcesInEnvironment(
         ORDER BY r.name, r.api_version`,
     )
     .all(environment, environment, environment);
+}
+
+/** Writes an environment's rules in the order given. Their exceptions stay with the rules that stay. */
+export function writeRules(db: DB, environment: string, rules: StoredRule[]): void {
+  const stay = new Set(rules.map((rule) => rule.id));
+  const stored = new Map(storedRules(db, environment).map((rule, position) => [rule.id, { rule, position }]));
+  for (const id of stored.keys()) if (!stay.has(id)) db.run("DELETE FROM global_rule WHERE id = ?", [id]);
+  rules.forEach((rule, position) => {
+    const was = stored.get(rule.id);
+    // Only what moved is written: an untouched rule keeps its author, and the fleet its configuration.
+    if (was && was.position === position && JSON.stringify(was.rule) === JSON.stringify(rule)) return;
+    db.run(
+      `INSERT INTO global_rule (id, environment, position, unit_key, value_json, owner_may, enabled, updated_by, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET position = excluded.position, value_json = excluded.value_json,
+         owner_may = excluded.owner_may, enabled = excluded.enabled, updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
+      [rule.id, environment, position, rule.unit, JSON.stringify(rule.value), rule.ownerMay, rule.enabled ? 1 : 0, rule.updatedBy, rule.updatedAt],
+    );
+  });
+}
+
+export function writeException(db: DB, entry: RuleException): void {
+  db.run(
+    `INSERT INTO global_rule_exception (rule_id, resource_id, kind, value_json, reason, created_by, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (rule_id, resource_id) DO UPDATE SET kind = excluded.kind, value_json = excluded.value_json,
+       reason = excluded.reason, created_by = excluded.created_by, created_at = excluded.created_at`,
+    [entry.rule, entry.resourceId, entry.kind, entry.kind === "value" ? JSON.stringify(entry.value) : null, entry.reason, entry.createdBy, entry.createdAt],
+  );
+}
+
+/**
+ * Gives each environment its subscription-key rule, once (api-publish-flow, "Require a subscription
+ * key by default"). An environment that has been given one keeps whatever an administrator did to it,
+ * its removal included.
+ */
+export function seedKeyRules(db: DB, environments: readonly string[], id: () => string): void {
+  const at = new Date().toISOString();
+  for (const environment of environments) {
+    db.transaction(() => {
+      const { changes } = db.run(
+        "INSERT INTO global_rule_seed (environment, seeded_at) VALUES (?, ?) ON CONFLICT (environment) DO NOTHING",
+        [environment, at],
+      );
+      if (changes === 0) return;
+      const rules = storedRules(db, environment);
+      if (rules.some((rule) => rule.unit === "auth.subscriptionKey")) return;
+      writeRules(db, environment, [
+        { id: id(), unit: "auth.subscriptionKey", value: { ...DEFAULT_KEY_RULE }, ownerMay: "fixed", enabled: true, updatedBy: "system", updatedAt: at },
+        ...rules,
+      ]);
+    })();
+  }
 }

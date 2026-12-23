@@ -1,6 +1,6 @@
 import { ChecksPanel } from "./ChecksPanel";
 import { formatDateTime, formatDuration } from "../lib/datetime";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   ApiError,
@@ -13,6 +13,7 @@ import {
   type PlaygroundResponse,
 } from "../api";
 import {
+  ReadNotice,
   CopyButton,
   Panel,
   EmptyState,
@@ -118,10 +119,11 @@ export function PlaygroundPanel({
   const form = useAsync(
     () => api.get<PlaygroundForm>(`/api/playground/form?resourceId=${resourceId}&environment=${environment}`),
     [resourceId, environment],
+    `${resourceId}:${environment}`,
   );
 
   if (form.loading) return <Skeleton rows={8} />;
-  if (form.error) {
+  if (form.error && !form.data) {
     return (
       <Refusal
         message={form.error}
@@ -189,6 +191,41 @@ export function Refusal({
   );
 }
 
+/**
+ * How long the console's own limit asks for, from the refusal's `retryAfterSec`. It was the first
+ * number in the sentence, which is the limit itself, so every wait was "60 seconds" (review
+ * 2026-12-23 §M24).
+ */
+export function retryAfterOf(err: unknown): number | null {
+  if (!(err instanceof ApiError) || err.status !== 429) return null;
+  const seconds = Number(err.problem.retryAfterSec);
+  return Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : null;
+}
+
+/**
+ * The path parameters of a recorded call, read back from the address it was sent to: the history keeps
+ * the path as sent and not the values, and a call loaded without them went to another object (review
+ * 2026-12-23, round 2). Matched from the end, because the API's base path stands before the template.
+ */
+export function pathParamsOf(template: string, path: string): Record<string, string> {
+  const names: string[] = [];
+  const pattern = template
+    .split(/(\{[^}]+\})/)
+    .map((part, index) => {
+      if (index % 2 === 0) return part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      names.push(part.slice(1, -1));
+      return "([^/]+)";
+    })
+    .join("");
+  const found = new RegExp(`${pattern}$`).exec(path);
+  if (!found) return {};
+  try {
+    return Object.fromEntries(names.map((name, index) => [name, decodeURIComponent(found[index + 1]!)]));
+  } catch {
+    return {};
+  }
+}
+
 function Console({
   form,
   resourceId,
@@ -212,6 +249,18 @@ function Console({
   const [error, setError] = useState<string | null>(null);
   const [retryAfter, setRetryAfter] = useState<number | null>(null);
   const [historyTick, setHistoryTick] = useState(0);
+  // Which send the console is waiting for. An answer belongs to the call it was made for, so one
+  // that lands after the form has moved on goes to the history and not under another operation's
+  // heading (review 2026-12-23 §M25).
+  const attempt = useRef(0);
+  const restored = useRef(false);
+  const forget = () => {
+    attempt.current++;
+    setBusy(false);
+    setResult(null);
+    setError(null);
+    setRetryAfter(null);
+  };
 
   const operation = useMemo(
     () => form.operations.find((candidate) => candidate.id === operationId) ?? null,
@@ -246,14 +295,18 @@ function Console({
   // Choosing an operation replaces the form with that operation's own prefill. Deliberately not
   // merged with what was typed: a body from the last operation is never valid for this one.
   useEffect(() => {
+    const keep = restored.current;
+    restored.current = false;
     if (!operation) return;
+    // A call loaded from the history brings its own parameters, headers and body.
+    if (keep) return;
     setPathParams(Object.fromEntries(operation.pathParams.map((p) => [p.name, p.value])));
     setQuery(operation.query.map(rowOf));
     setHeaders(operation.headers.map(rowOf));
     setBody(operation.body ?? "");
-    setResult(null);
-    setError(null);
   }, [operation]);
+  // The agent card is a different call with the same operation still chosen behind it.
+  useEffect(forget, [operation, agentCard]);
 
   const bodyBytes = new TextEncoder().encode(body).length;
   const overBodyLimit = !agentCard && bodyBytes > form.limits.maxBodyBytes;
@@ -274,9 +327,9 @@ function Console({
             : null;
 
   async function send() {
+    forget();
+    const mine = attempt.current;
     setBusy(true);
-    setError(null);
-    setRetryAfter(null);
     try {
       const response = await api.post<PlaygroundResponse>("/api/playground", {
         resourceId,
@@ -290,31 +343,39 @@ function Console({
         headers: entries(headers),
         body: agentCard ? null : body || null,
       });
-      setResult(response);
       setHistoryTick((tick) => tick + 1);
+      if (mine === attempt.current) setResult(response);
     } catch (err) {
+      if (mine !== attempt.current) return;
       // A refusal is a sentence with a remedy in it, shown inline beside the control that caused
       // it — never a toast, which is gone before it has been read.
       setError(describeError(err));
-      if (err instanceof ApiError && err.status === 429) {
-        setRetryAfter(Number(/(\d+)/.exec(err.detail)?.[1] ?? 0) || null);
-      }
+      setRetryAfter(retryAfterOf(err));
     } finally {
-      setBusy(false);
+      if (mine === attempt.current) setBusy(false);
     }
   }
 
   function load(entry: PlaygroundHistoryEntry) {
+    forget();
     if (entry.operationId === "agent-card") setAgentCard(true);
     else {
       setAgentCard(false);
+      // Choosing an operation replaces the form with its prefill, which would write over the call
+      // being loaded the moment it came from another operation.
+      restored.current = (entry.operationId ?? "") !== operationId;
       setOperationId(entry.operationId ?? "");
+      const called = form.operations.find((candidate) => candidate.id === entry.operationId);
+      if (called) setPathParams(pathParamsOf(called.template, entry.path));
     }
-    setSubscriptionId(entry.subscriptionId ?? "");
-    setQuery(entry.query.map((row) => ({ name: row.name, value: row.value, enabled: true })));
+    // A call from another environment used a subscription and a gateway this one does not have.
+    setSubscriptionId(form.subscriptions.find((row) => row.id === entry.subscriptionId)?.id ?? "");
+    setKeyKind(entry.keyKind === "secondary" ? "secondary" : "primary");
+    const through = form.gateways.find((row) => row.label === entry.gateway);
+    if (through) setGatewayLabel(through.label);
+    setQuery(entry.query.map((row) => ({ name: row.name, value: row.value, enabled: row.enabled !== false })));
     setHeaders(Object.entries(entry.headers).map(([name, value]) => ({ name, value, enabled: true })));
     setBody(entry.body ?? "");
-    setResult(null);
   }
 
   return (
@@ -550,7 +611,7 @@ function Console({
         {retryAfter !== null && (
           <p className="muted small">
             This is the portal's own limit — {form.limits.ratePerMin} calls a minute per person — not
-            your subscription's. Try again in {retryAfter} seconds.
+            your subscription's. Try again in {plural(retryAfter, "second")}.
           </p>
         )}
 
@@ -594,7 +655,7 @@ function ResultCard({ result }: { result: PlaygroundResponse }) {
   return (
     <Panel
       title="Response"
-      actions={shown !== null ? <CopyButton value={shown} label="Copy body" what="the response body" /> : undefined}
+      actions={shown !== null ? <CopyButton value={shown} what="the response body" /> : undefined}
     >
       {response.error ? (
         // An outcome, not an error banner: the call happened, and this is what happened (§5.3).
@@ -679,6 +740,7 @@ function History({
   const history = useAsync(
     () => api.get<PlaygroundHistory>(`/api/playground/history?resourceId=${resourceId}`),
     [resourceId, tick],
+    resourceId,
   );
   // The delete had no error handling at all: a refused or failed request did nothing, and the row
   // stayed where it was with no word about why. It is an action like any other now, and its failure
@@ -686,14 +748,15 @@ function History({
   const remove = useAction();
   // A history that failed to load is not a history that is empty, and the difference matters to
   // somebody looking for a call they know they made.
-  if (history.error) return <Notice kind="error">Your calls could not be listed: {history.error}</Notice>;
-  if (!history.data || history.data.items.length === 0) return null;
+  if (!history.data) return <Notice kind="error">{history.error && `Your calls could not be listed: ${history.error}`}</Notice>;
+  if (history.data.items.length === 0) return null;
 
   return (
     <Panel
       title="Your calls"
       hint={`The last ${history.data.cap} you made, across every environment, kept for ${plural(history.data.retentionDays, "day")}. Only you can see them.`}
     >
+      <ReadNotice read={history} />
       <Notice kind="error">{remove.error}</Notice>
       <table>
         <thead>

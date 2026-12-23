@@ -98,6 +98,19 @@ impl Policy {
         provider.kx_groups = self.groups();
         Arc::new(provider)
     }
+
+    /// The provider for a client that offers a group this policy puts before secp384r1. A rustls server
+    /// takes secp384r1 over X25519 and secp256r1 wherever both sides have it, whatever the order here
+    /// (0.23.49), and a client that sent an X25519 share then pays a retry for the slower curve. Leaving
+    /// it out is the only way to keep this policy's order; `edge_tls::Acceptors` decides which to use.
+    pub fn listener_provider(self) -> Arc<CryptoProvider> {
+        let mut provider = aws_lc_rs::default_provider();
+        provider.kx_groups = self.groups();
+        provider
+            .kx_groups
+            .retain(|group| group.name() != NamedGroup::secp384r1);
+        Arc::new(provider)
+    }
 }
 
 static CONTROL_PLANE: OnceLock<Policy> = OnceLock::new();

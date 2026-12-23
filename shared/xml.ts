@@ -183,7 +183,7 @@ export function scan(input: string, handlers: ScanHandlers, options: ScanOptions
       const end = input.indexOf("?>", i);
       if (end === -1) return truncated();
       const target = input.slice(i + 2, end).trimStart();
-      if (!target.startsWith("xml") || sawDeclaration || sawRoot) {
+      if (!/^xml\s/.test(target) || sawDeclaration || sawRoot) {
         throw new XmlError(
           "processing instructions are not allowed (only a leading XML declaration is)",
           i,

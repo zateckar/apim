@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
+import { convertGlobalRules } from "./migrate-global-rules.ts";
 import { reindexAll } from "./search.ts";
 
 export type DB = Database;
@@ -85,6 +86,14 @@ export const MIGRATIONS: Migration[] = [
   { version: 35, name: "gateway scale and quota receipts", file: "schema-035-scale.sql" },
   { version: 36, name: "storage integrity and catalog paths", file: "schema-036-integrity.sql", foreignKeysOff: true },
   { version: 37, name: "catalog projection keys and smaller indexes", file: "schema-037-catalog.sql" },
+  { version: 38, name: "compact search and subscription paging", file: "schema-038-projection.sql" },
+  { version: 39, name: "retained request totals", file: "schema-039-popularity.sql" },
+  { version: 40, name: "usage and reversible suspension", file: "schema-040-inactivity.sql" },
+  { version: 41, name: "verified inactivity intervals", file: "schema-041-coverage.sql" },
+  { version: 42, name: "dedicated gateway usage", file: "schema-042-usage.sql" },
+  { version: 43, name: "sessions keyed by a digest", file: "schema-043-session-digest.sql" },
+  { version: 44, name: "cut playground bodies", file: "schema-044-playground-body.sql" },
+  { version: 45, name: "global rules and exceptions", file: "schema-045-global-rules.sql" },
 ];
 
 /**
@@ -167,6 +176,7 @@ export function migrate(db: DB): void {
     const apply = db.transaction(() => {
       if (migration.version === 36) preflight36(db);
       db.exec(sqlFor(migration.file));
+      if (migration.version === 45) convertGlobalRules(db);
       if (migration.foreignKeysOff) {
         // `query` rather than `prepare`: a prepared statement that is never finalized keeps the
         // database file open, which on Windows makes the file undeletable afterwards.

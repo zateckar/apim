@@ -1,0 +1,19 @@
+{
+  "_comment": "INTEGRATIONS_FILE for a deployment. Unlike config/integrations.json, which is for the local stack, this denies loopback. Every key is explained there and in openspec/project.md, Configuration Files.",
+
+  "_denyCidrs": "Applied after DNS resolution to every URL an owner writes. Add narrower internal ranges nothing should reach. Not 10/8, 172.16/12 or 192.168/16 as a whole: most backends live there.",
+  "denyCidrs": ["0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16"],
+
+  "xml": {
+    "maxPrefixBytes": 8192,
+    "maxDepth": 32,
+    "maxElements": 100000,
+    "maxBytes": 8388608,
+    "contentTypes": ["text/xml", "application/soap+xml"]
+  },
+  "validationCeilings": {
+    "maxBodyBytes": 8388608,
+    "minSampleRate": 0.01
+  },
+  "tlsExceptionMaxDays": 30
+}

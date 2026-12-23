@@ -16,10 +16,21 @@ render() {
       sed -i "s/server 127.0.0.1:$port;/server 127.0.0.1:$port down;/g" "$dir/candidate"
     fi
   done
+  token=$(sha256sum "$dir/candidate" | cut -d' ' -f1)
+  sed -i "s/membership-token/$token/" "$dir/candidate"
   if ! cmp -s "$config" "$dir/candidate"; then
     nginx -t -q -c "$dir/candidate" || return 1
     mv "$dir/candidate" "$config"
-    if [ "${1:-}" = reload ]; then nginx -c "$config" -s reload; fi
+  fi
+  [ "${1:-}" = reload ] || return 0
+  # Only new workers serving the desired token confirm a reload. Retry on the
+  # next pass even when the file is unchanged.
+  if printf 'GET /membership HTTP/1.0\r\nHost: localhost\r\n\r\n' |
+      busybox nc -w 1 127.0.0.1 18199 2>/dev/null | grep -q "$token"; then
+    cp "$config" "$dir/observed.tmp" && mv "$dir/observed.tmp" "$dir/observed"
+  else
+    rm -f "$dir/observed"
+    nginx -c "$config" -s reload || return 1
   fi
 }
 render

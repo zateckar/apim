@@ -15,7 +15,7 @@
  * Expectations come from the specs, not from what the gateway did last time: data-plane-gateway
  * "Apply the pipeline in a fixed order", api-policy-controls "Refuse a passthrough combination…",
  * "Merge two tiers by whole unit", and the per-unit refusals in rust-gateway-qualification.
- * Also checked: the global tier reaching all 1000 APIs and a resource's own unit winning over it, the
+ * Also checked: a global rule reaching all 1000 APIs and applying beside a resource's own unit, the
  * per-operation overrides, and the limits (rate, quota, concurrency, breaker) at their thresholds,
  * measured on one replica so the count is exact.
  */
@@ -421,13 +421,8 @@ async function refusals(publisher: Client) {
     await del(b);
     await del(a);
   }
-  const rate = await (async () => {
-    await del("auth.subscriptionKey");
-    const r = await put("rateLimit", UNITS.rateLimit);
-    await del("rateLimit");
-    return r;
-  })();
-  record("refusals", ["rateLimit"], "refused: rateLimit without a subscription key", rate.status === 400 ? null : `→ ${rate.status}`);
+  const key = await put("auth.subscriptionKey", { in: "header", name: "x-another-key" });
+  record("refusals", ["auth.subscriptionKey"], "refused: an owner changing what a fixed global rule decides", key.status === 403 ? null : `→ ${key.status}`);
   const jsonrpc = await put("errorFormat", { shape: "jsonrpc" });
   record("refusals", ["errorFormat"], "refused: errorFormat jsonrpc on a REST API", jsonrpc.status === 400 ? null : `→ ${jsonrpc.status}`);
   const soap = await put("transform", { request: "none", response: "soap-to-json" });
@@ -441,8 +436,8 @@ async function refusals(publisher: Client) {
   await publisher.request("DELETE", `/api/resources/${scratch.id}`);
 }
 
-/** The global tier reaches every API, and a resource's own unit replaces it whole. */
-async function globalTier(root: Client, state: ReturnType<typeof loadState>) {
+/** A global rule reaches every API, beside whatever an API sets on other headers. */
+async function globalRule(root: Client, state: ReturnType<typeof loadState>) {
   const marker = `g-${SALT}`;
   const sample = state.apis.filter((a) => !a.gone && a.productId && state.keys[a.productId]?.[ENV] && ["rest-plain", "rest-latency", "rest-backend-tls"].includes(a.profile)).slice(0, 12);
   const own = state.apis.find((a) => a.profile === "rest-headers-cors" && !a.gone && a.productId && state.keys[a.productId]?.[ENV]);
@@ -452,29 +447,30 @@ async function globalTier(root: Client, state: ReturnType<typeof loadState>) {
     return r.headers;
   };
   const t0 = Date.now();
-  const put = await root.request("PUT", `/api/policy/global/units/headers.response?environment=${ENV}`, { value: { set: { "x-rw-global": marker } } });
+  const put = await root.request("POST", `/api/policy/global/rules?environment=${ENV}`, { unit: "headers.response", value: { set: { "x-rw-global": marker } } });
   if (put.status >= 300) {
-    record("global", ["headers.response"], "global tier: written", `→ ${put.status} ${put.text.slice(0, 200)}`);
+    record("global", ["headers.response"], "global rule: written", `→ ${put.status} ${put.text.slice(0, 200)}`);
     return;
   }
+  const rule = (JSON.parse(put.text) as { rule: { id: string } }).rule.id;
   const apiMs = Date.now() - t0;
   try {
     await waitFor("the global header on every sampled API", async () => (await Promise.all(sample.map((a) => probe(a)))).every((h) => h.get("x-rw-global") === marker), { timeoutMs: 180_000, intervalMs: 1000 });
     const ms = Date.now() - t0;
-    record("global", ["headers.response"], `global tier reaches the estate (${sample.length} sampled)`, null, `write ${apiMs} ms, served after ${ms} ms`);
+    record("global", ["headers.response"], `global rule reaches the estate (${sample.length} sampled)`, null, `write ${apiMs} ms, served after ${ms} ms`);
     if (own) {
       const h = await probe(own);
-      record("global", ["headers.response"], "a resource's own headers.response replaces the global one whole",
-        h.get("x-rw-global") === null && h.get("x-rw-policy") === "headers" ? null : `x-rw-global=${h.get("x-rw-global")}, x-rw-policy=${h.get("x-rw-policy")}`);
+      record("global", ["headers.response"], "a resource's own headers.response applies beside the global one",
+        h.get("x-rw-global") === marker && h.get("x-rw-policy") === "headers" ? null : `x-rw-global=${h.get("x-rw-global")}, x-rw-policy=${h.get("x-rw-policy")}`);
     }
   } catch (err) {
-    record("global", ["headers.response"], "global tier reaches the estate", (err as Error).message);
+    record("global", ["headers.response"], "global rule reaches the estate", (err as Error).message);
   } finally {
     const t1 = Date.now();
-    await root.request("DELETE", `/api/policy/global/units/headers.response?environment=${ENV}`);
+    await root.request("DELETE", `/api/policy/global/rules/${rule}?environment=${ENV}`);
     await waitFor("the global header to go", async () => (await Promise.all(sample.map((a) => probe(a)))).every((h) => !h.has("x-rw-global")), { timeoutMs: 180_000, intervalMs: 1000 })
-      .then(() => record("global", ["headers.response"], "removing the global unit removes it everywhere", null, `${Date.now() - t1} ms`))
-      .catch((err) => record("global", ["headers.response"], "removing the global unit removes it everywhere", (err as Error).message));
+      .then(() => record("global", ["headers.response"], "removing the global rule removes it everywhere", null, `${Date.now() - t1} ms`))
+      .catch((err) => record("global", ["headers.response"], "removing the global rule removes it everywhere", (err as Error).message));
   }
 }
 
@@ -529,7 +525,7 @@ async function main() {
   const general = combos.filter((c) => !Object.values(dedicated).includes(c));
   await pool(general, 4, (c) => probeCombo(c, keys.primaryKey, creds, publisher));
   if (Object.values(dedicated).every(Boolean)) await limits(publisher, keys.primaryKey, dedicated);
-  if (!pairsWith) await globalTier(root, state);
+  if (!pairsWith) await globalRule(root, state);
 
   if (!process.env.RW_KEEP) {
     await publisher.request("DELETE", `/api/subscriptions/${keys.subscriptionId}`).catch(() => {});

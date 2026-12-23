@@ -9,7 +9,7 @@
  *
  * A **unit** is the smallest thing that can independently exist or be absent; everything beneath a
  * unit is its values and moves as one piece. That is what makes the per-unit promotion merge
- * (§6.3) and the global tier (D18) expressible: half a `rateLimit` is never merged.
+ * (§6.3) expressible: half a `rateLimit` is never merged.
  *
  * One definition, used by both planes: the control plane validates on write, the data plane
  * interprets. Unknown unit keys and unknown fields are rejected, so nothing passes through unread.
@@ -17,7 +17,7 @@
 import { referencedHeadersDeep, referencedQueriesDeep, templateErrorsDeep } from "./template.ts";
 
 /*
- * The unit lists — `POLICY_UNITS`, `GLOBAL_UNITS`, `OPERATION_OVERRIDABLE`, `AUTH_UNITS`,
+ * The unit lists — `POLICY_UNITS`, `OPERATION_OVERRIDABLE`, `AUTH_UNITS`,
  * `UNIT_CATALOGUE` — and `validateUnit`'s dispatch are all derived from one registry, `UNITS`, at
  * the end of this file. It sits there rather than here because its defaults read constants
  * (`DEFAULT_TIMEOUT_MS`) declared further down.
@@ -36,13 +36,6 @@ export function parseOperationUnitKey(
 
 export function operationUnitKey(operationId: string, unit: string): string {
   return `operations["${operationId}"].${unit}`;
-}
-
-export function isGloballyAttachable(unitKey: string): boolean {
-  // An operation id means nothing outside the API that declares it, so no per-operation unit is
-  // globally attachable, whatever its base unit.
-  if (parseOperationUnitKey(unitKey)) return false;
-  return GLOBAL_UNITS.includes(unitKey) || unitKey === DISABLED_KEY;
 }
 
 /**
@@ -446,6 +439,8 @@ export interface PolicyDocument {
  */
 export const DEFAULT_TIMEOUT_MS = 120_000;
 export const MAX_TIMEOUT_MS = 240_000;
+/** A new streaming unit leaves ten seconds before the supplied NGINX read timeout. */
+export const STREAM_IDLE_PRESET_SEC = 240;
 /** Deviation D8: JS RegExp backtracks where design section 5.6 assumed RE2. */
 export const MAX_PATTERN_LENGTH = 200;
 /** The ceiling a single route may claim of one instance. Above it, use more instances. */
@@ -694,6 +689,41 @@ function hasNestedQuantifier(pattern: string): boolean {
   return false;
 }
 
+/** What the gateway's `pattern.rs` accepts: `MAX_PROGRAM`, the steps with counted repetitions written out. */
+const MAX_WRITTEN_PATTERN = 10_000;
+
+/**
+ * A pattern's size with its repetitions written out, never less than the gateway counts. A pattern over
+ * its bound matches nothing there, so every value was refused for a contract that had published cleanly
+ * (review 2026-12-23, round 3).
+ */
+function writtenSize(pattern: string): number {
+  const groups: Array<{ total: number; last: number }> = [{ total: 1, last: 0 }];
+  const atom = (size: number) => {
+    const group = groups.at(-1)!;
+    group.total += group.last;
+    group.last = size;
+  };
+  const tokens = /\\[pPu]\{[^}]*\}|\\.|\[(?:\\.|[^\]\\])*\]|\((?:\?(?::|<[^>]*>))?|\{(\d+)(?:,(\d*))?\}|[\s\S]/g;
+  for (const match of pattern.matchAll(tokens)) {
+    const token = match[0];
+    const group = groups.at(-1)!;
+    if (token.startsWith("(")) groups.push({ total: 0, last: 0 });
+    else if (token === ")" && groups.length > 1) {
+      groups.pop();
+      atom(group.total + group.last);
+    } else if (token === "|") atom(2);
+    else if (token === "*" || token === "+") group.last = 2 * group.last + 2;
+    else if (token === "?") group.last += 1;
+    else if (match[1] !== undefined) {
+      const least = Number(match[1]);
+      const open = match[2] === "";
+      group.last = Math.max(least, Number(match[2] || 0)) * (group.last + 1) + (open ? group.last + 2 : 0);
+    } else atom(1);
+  }
+  return groups.reduce((sum, group) => sum + group.total + group.last, 0);
+}
+
 /**
  * Design section 5.6 relies on RE2, which cannot backtrack. Bun has no RE2, and the value being
  * matched is caller-controlled, so a pattern like `(a+)+$` would be a CPU denial of service
@@ -721,6 +751,11 @@ export function lintPattern(pattern: string, where = "pattern"): string[] {
     const lo = Number(m[1]);
     const hi = m[2] === undefined || m[2] === "" ? lo : Number(m[2]);
     if (lo > 1000 || hi > 1000) errors.push(`${where}: repetition bounds above 1000 are not allowed`);
+  }
+  if (errors.length === 0 && writtenSize(pattern) > MAX_WRITTEN_PATTERN) {
+    errors.push(
+      `${where}: its repetitions add up to more than ${MAX_WRITTEN_PATTERN} steps, which the gateway does not run`,
+    );
   }
   try {
     new RegExp(pattern);
@@ -1225,6 +1260,14 @@ function validateHeaderRules(value: unknown, unit: string): string[] {
   for (const action of ["set", "append", "skip"] as const) {
     if (value[action] !== undefined) stringMap(value[action], `${unit}.${action}`, errors);
   }
+  // One header under two spellings is one header, and the gateway refuses a route that edits it twice.
+  for (const action of ["set", "append", "skip"] as const) {
+    const seen = new Set<string>();
+    for (const name of Object.keys((value[action] ?? {}) as object)) {
+      if (seen.has(name.toLowerCase())) errors.push(`${unit}.${action}: "${name}" is named twice; header names have no case`);
+      seen.add(name.toLowerCase());
+    }
+  }
   return errors;
 }
 
@@ -1638,11 +1681,10 @@ function validateDisabled(value: unknown): string[] {
 export interface DocumentOptions {
   kind?: string;
   /**
-   * `global` relaxes the constraints a *resource* may satisfy: an environment-wide `rateLimit`
-   * with per-resource authentication is legitimate, and the effective document is the real gate
-   * (plan `[R2-17]`).
+   * The document is what `resolvePolicy` made of every level, which may hold several rate limits or
+   * quotas where one per level was stored. Nobody writes a list, so a stored document may not have one.
    */
-  tier?: "resource" | "global";
+  resolved?: boolean;
   /**
    * The operations the API declares, when the caller knows them. A `kafkaProduce` route is checked
    * against them: the gateway produces every operation's body to the topic named in its path, so each
@@ -1679,7 +1721,7 @@ export function operationsFromIndex(indexJson: string | null | undefined): Polic
 
 /**
  * Validates the assembled document, however it was produced (design section 5): authored, edited,
- * merged during a promotion, or merged with the environment's global tier. Per-unit validity is
+ * merged during a promotion, or resolved against the environment's global rules. Per-unit validity is
  * not enough — cross-unit constraints hold too.
  */
 export function validateDocument(
@@ -1690,19 +1732,21 @@ export function validateDocument(
   // Every unit's own value is checked as *stored*, disabled ones included: switching a policy off
   // is not licence to leave nonsense in it, and the value has to be valid on the day it is
   // switched back on.
-  for (const [key, value] of Object.entries(stored)) errors.push(...validateUnit(key, value));
+  for (const [key, value] of Object.entries(stored)) {
+    const limits = opts.resolved && (key === "rateLimit" || key === "quota") && Array.isArray(value) ? value : [value];
+    for (const entry of limits) errors.push(...validateUnit(key, entry));
+  }
   // The cross-unit rules are about what actually runs, so they read the document the gateway will
   // be given. A disabled rateLimit does not count against anything, and must not demand a
   // subscription key on its behalf.
   const doc = activeDocument(stored);
-  const global = opts.tier === "global";
 
   // Only auth.subscriptionKey resolves to a subscription, and that is what these count against.
   const counted = (["rateLimit", "quota"] as const).filter((unit) => doc[unit] !== undefined);
-  if (!global && counted.length > 0 && doc["auth.subscriptionKey"] === undefined) {
+  if (counted.length > 0 && doc["auth.subscriptionKey"] === undefined) {
     errors.push(
       `${counted.join(" and ")} count by "subscription", and only auth.subscriptionKey resolves to ` +
-        "one, so it must be attached on the same route (directly or from the environment's global policy)",
+        "one, so it must be attached on the same route (directly or from a global rule)",
     );
   }
 
@@ -1883,17 +1927,10 @@ export function validateDocument(
     }
   }
 
-  if (!global) {
-    for (const key of Object.keys(doc)) {
-      const scoped = parseOperationUnitKey(key);
-      if (!scoped) continue;
-      if (scoped.unit === "rateLimit" || scoped.unit === "quota") {
-        if (doc["auth.subscriptionKey"] === undefined) {
-          errors.push(
-            `${key}: counts by subscription, so auth.subscriptionKey must be attached on the route`,
-          );
-        }
-      }
+  for (const key of Object.keys(doc)) {
+    const scoped = parseOperationUnitKey(key);
+    if ((scoped?.unit === "rateLimit" || scoped?.unit === "quota") && doc["auth.subscriptionKey"] === undefined) {
+      errors.push(`${key}: counts by subscription, so auth.subscriptionKey must be attached on the route`);
     }
   }
   return errors;
@@ -2058,14 +2095,6 @@ export function lintDocument(
   return warnings;
 }
 
-export function assembleDocument(
-  entries: Array<{ unit_key: string; value_json: string }>,
-): PolicyDocument {
-  const doc: Record<string, unknown> = {};
-  for (const entry of entries) doc[entry.unit_key] = JSON.parse(entry.value_json);
-  return doc as PolicyDocument;
-}
-
 /** What a unit is *about*: the policy editor's category icon. */
 export type PolicyUnitGroup = "identity" | "traffic" | "shape" | "backend" | "protocol";
 
@@ -2079,9 +2108,9 @@ export type PolicyPhase = (typeof POLICY_PHASES)[number];
 /**
  * Everything the platform decides about one unit, declared once.
  *
- * Adding `kafkaProduce` (commit 60f1a8a) meant editing a unit list, the global allowlist, the
- * catalogue entry and its separate `global` flag, the validator switch and the editor's own list
- * of units by pipeline phase — five hand-kept lists in two files that nothing held equal. Each is
+ * Adding `kafkaProduce` (commit 60f1a8a) meant editing a unit list, the
+ * catalogue entry, the validator switch and the editor's own list
+ * of units by pipeline phase — hand-kept lists in two files that nothing held equal. Each is
  * now a field here, and every list the rest of the system reads is derived from this one table.
  */
 interface UnitSpec {
@@ -2103,14 +2132,6 @@ interface UnitSpec {
   defaultValue: unknown;
   /** Which variants offer this unit. Absent means every kind. */
   appliesToKinds?: string[];
-  /**
-   * Attachable to an environment's **global** tier (goal G2, deviation D18). Required rather than
-   * defaulted, so a unit added later is not globally attachable until somebody decides it should
-   * be `[R2-08]`. The ones that are not are per-API by nature: `errorFormat` is derived from the
-   * variant; `rewrite`, `transform`, `kafkaProduce`, `backendAuth` and `cache` describe one backend
-   * and one contract; `passthrough` changes what a route *is*.
-   */
-  global: boolean;
   /**
    * A per-operation override may carry it (plan `[R2-04]`). `OPERATION_OVERRIDABLE` lists these in
    * the registry's order; the pre-registry literal had its own, but only error messages ever read
@@ -2145,7 +2166,6 @@ const UNITS = {
       "Attached means a subscription key is required on this route. Absent means the route is open. " +
       'With scheme "Bearer" the key is read from a header sent as "Bearer <key>", such as Authorization.',
     defaultValue: { in: "header", name: "X-Api-Key", forwardCredentials: false },
-    global: true,
     auth: true,
     consumer: true,
     validate: validateSubscriptionKey,
@@ -2159,7 +2179,6 @@ const UNITS = {
       "HTTP Basic against one of this application's own credentials, or one an administrator " +
       "registered. The comparison is constant-time; the secret is never written into the policy.",
     defaultValue: { credentialRef: "", realm: "api" },
-    global: true,
     auth: true,
     consumer: true,
     validate: validateBasic,
@@ -2173,7 +2192,6 @@ const UNITS = {
       "Verifies a bearer token against an admin-registered issuer's JWKS, with the algorithm " +
       "allowlist, audience and scopes that issuer declares. scopeMap adds per-operation scopes.",
     defaultValue: { issuerRef: "", headerName: "Authorization", scheme: "Bearer", audience: [] },
-    global: true,
     auth: true,
     consumer: true,
     validate: validateJwt,
@@ -2187,7 +2205,6 @@ const UNITS = {
       "RFC 7662 introspection against an admin-registered issuer, with a per-instance cache whose " +
       "TTL bounds revocation lag.",
     defaultValue: { issuerRef: "", cacheTtlSec: 60 },
-    global: true,
     auth: true,
     consumer: true,
     validate: validateIntrospection,
@@ -2201,7 +2218,6 @@ const UNITS = {
       "Reads the verified client certificate the reverse proxy passes in headers. The gateway " +
       "refuses to activate a config using this without a trusted-proxy boundary configured.",
     defaultValue: { allowedIssuers: [], allowedSubjectCns: [] },
-    global: true,
     auth: true,
     consumer: true,
     validate: validateMtls,
@@ -2215,7 +2231,6 @@ const UNITS = {
       "CIDR ranges the effective client IP must fall inside. Behind a proxy that is the rightmost " +
       "untrusted address in X-Forwarded-For, not the proxy's own.",
     defaultValue: ["10.0.0.0/8"],
-    global: true,
     validate: validateIpAllow,
   },
   cors: {
@@ -2227,7 +2242,6 @@ const UNITS = {
       "Preflight and response headers. The headers are added to every response including the " +
       "gateway's own rejections, so a browser sees a 401 rather than an opaque CORS failure.",
     defaultValue: { origins: ["https://portal.example"], methods: ["GET"], maxAgeSec: 600 },
-    global: true,
     validate: validateCors,
   },
   preconditions: {
@@ -2248,7 +2262,6 @@ const UNITS = {
         },
       },
     ],
-    global: true,
     validate: validatePreconditions,
   },
   validate: {
@@ -2261,7 +2274,6 @@ const UNITS = {
       "this is the one unit whose absence is not 'off', it is 'at the defaults'. Downgrading " +
       "requires a reason and is listed in the governance report.",
     defaultValue: { request: "blocking", response: "disabled" },
-    global: true,
     overridable: true,
     validate: (value) => validateValidate(value),
   },
@@ -2274,7 +2286,6 @@ const UNITS = {
       "Strip the base path, rewrite the path from the matched operation's parameters, and set or " +
       "remove query parameters. An operation may carry its own, which replaces the route's whole.",
     defaultValue: { stripBasePath: true },
-    global: false,
     // Per operation because a migrated token service sends each of its operations to a different
     // backend path with a different query (`choose` on `context.Operation.UrlTemplate` around one
     // `rewrite-uri` each). The upstream URL is built after the operation is matched, so nothing
@@ -2294,7 +2305,6 @@ const UNITS = {
       "Remove a header, overwrite it, append alongside it, or set it only when it is missing. " +
       "Values may use ${...} template variables.",
     defaultValue: { set: { "X-Subscription-Name": "${subscription.name}" } },
-    global: true,
     validate: (value) => validateHeaderRules(value, "headers.request"),
   },
   "headers.response": {
@@ -2306,7 +2316,6 @@ const UNITS = {
       "The same four actions — remove, overwrite, append, set if missing — applied to the " +
       "response on its way out.",
     defaultValue: { set: { "X-Served-By": "integration-portal" } },
-    global: true,
     validate: (value) => validateHeaderRules(value, "headers.response"),
   },
   transform: {
@@ -2321,7 +2330,6 @@ const UNITS = {
       "SOAP: that would mean writing XML from the XSD, which the gateway does not do.",
     defaultValue: { reshape: { select: "/data/0" } },
     appliesToKinds: ["rest", "soap"],
-    global: false,
     validate: validateTransform,
   },
   kafkaProduce: {
@@ -2336,7 +2344,6 @@ const UNITS = {
       "back as it is. Replaces Rewrite and Transform on the same API.",
     defaultValue: { clusterId: "" },
     appliesToKinds: ["rest"],
-    global: false,
     validate: validateKafkaProduce,
   },
   cache: {
@@ -2348,7 +2355,6 @@ const UNITS = {
       "Per instance, in memory, bounded, keyed under the active config digest so activating a new " +
       "config empties it. GET and HEAD only.",
     defaultValue: { ttlSec: 60, varyBySubscription: true, downstream: "private" },
-    global: false,
     overridable: true,
     validate: validateCache,
   },
@@ -2369,7 +2375,6 @@ const UNITS = {
       scope: "route",
       emitHeaders: true,
     },
-    global: true,
     overridable: true,
     consumer: true,
     validate: validateRateLimit,
@@ -2390,7 +2395,6 @@ const UNITS = {
       scope: "product",
       emitHeaders: true,
     },
-    global: true,
     overridable: true,
     consumer: true,
     validate: validateQuota,
@@ -2404,7 +2408,6 @@ const UNITS = {
       "Milliseconds for the whole upstream exchange, retries included — so attempts do not " +
       "multiply what a caller waits.",
     defaultValue: DEFAULT_TIMEOUT_MS,
-    global: true,
     overridable: true,
     validate: validateTimeout,
   },
@@ -2419,7 +2422,6 @@ const UNITS = {
     // No "timeout": attempts share one deadline, so a timed-out attempt leaves no time for another.
     // The value is still accepted, and inert, so documents that carry it keep their route.
     defaultValue: { attempts: 1, on: ["502", "503", "504", "connect"], idempotentOnly: true },
-    global: true,
     validate: validateRetries,
   },
   circuitBreaker: {
@@ -2431,7 +2433,6 @@ const UNITS = {
       "Per instance, per backend. A backend that fails repeatedly is taken out and probed back in " +
       "after openSec, so one gateway's connectivity fault does not take the backend away from the others.",
     defaultValue: { failures: 5, windowSec: 60, openSec: 30, halfOpenProbes: 1 },
-    global: true,
     validate: validateCircuitBreaker,
   },
   concurrency: {
@@ -2444,7 +2445,6 @@ const UNITS = {
       "requests are shed with 503 and Retry-After instead of queueing. This is what stops one " +
       "slow backend from consuming the whole gateway.",
     defaultValue: { maxInFlight: 64, per: "instance", retryAfterSec: 1 },
-    global: true,
     validate: validateConcurrency,
   },
   backendAuth: {
@@ -2457,7 +2457,6 @@ const UNITS = {
       "application's own; anything with a URL behind it stays administrator-registered, so no " +
       "owner writes an address the gateway will call.",
     defaultValue: { type: "none" },
-    global: false,
     validate: validateBackendAuth,
   },
   passthrough: {
@@ -2470,11 +2469,10 @@ const UNITS = {
       "copied and bounded in bytes and seconds, never per message.",
     defaultValue: {
       sse: true,
-      streamIdleTimeoutSec: 300,
+      streamIdleTimeoutSec: STREAM_IDLE_PRESET_SEC,
       maxConnectionSec: 3600,
       maxConcurrentConnections: 50,
     },
-    global: false,
     validate: validatePassthrough,
   },
   errorFormat: {
@@ -2486,7 +2484,6 @@ const UNITS = {
       "How a gateway rejection is rendered. The default is derived from the variant; attach this " +
       "unit only to override it.",
     defaultValue: { shape: "problem+json" },
-    global: false,
     validate: validateErrorFormat,
   },
 } satisfies Record<string, UnitSpec>;
@@ -2499,9 +2496,6 @@ const keysWhere = (test: (spec: UnitSpec) => boolean): PolicyUnitKey[] =>
 
 /** Every unit in the vocabulary. Anything else in a document is refused. */
 export const POLICY_UNITS: readonly PolicyUnitKey[] = keysWhere(() => true);
-
-/** Which units may be attached to an environment's global tier — see `UnitSpec.global`. */
-export const GLOBAL_UNITS: readonly string[] = keysWhere((spec) => spec.global);
 
 /** The units a per-operation override may carry (plan `[R2-04]`) — see `UnitSpec.overridable`. */
 export const OPERATION_OVERRIDABLE: readonly string[] = keysWhere((spec) => spec.overridable === true);

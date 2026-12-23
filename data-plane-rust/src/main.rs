@@ -11,6 +11,7 @@ mod client_mtls;
 mod compressed_body;
 mod config;
 mod config_delta;
+mod digest;
 mod edge_tls;
 mod exchange;
 mod json_reshape;
@@ -21,6 +22,7 @@ mod mcp_rest;
 mod origin_pool;
 mod paced_body;
 mod parameters;
+mod pattern;
 mod policies;
 mod proxy_protocol;
 mod response_pipeline;
@@ -34,6 +36,7 @@ mod telemetry;
 mod template;
 mod transform;
 mod unix_ingress;
+mod usage;
 mod validation;
 mod warning;
 mod wire;
@@ -82,7 +85,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpSocket},
     signal::unix::{SignalKind, signal},
-    sync::watch,
+    sync::{oneshot, watch},
     task::JoinSet,
     time::{Instant, Sleep, timeout},
 };
@@ -92,7 +95,7 @@ use warning::{Observation, Warnings};
 
 type BoxError = Box<dyn Error + Send + Sync>;
 type Body = UnsyncBoxBody<Bytes, BoxError>;
-type Client = HyperClient<HttpConnector, Body>;
+type Client = HyperClient<buffered_io::OriginConnector, Body>;
 const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const KAFKA_RECORD: &[u8] = b"{\"value\":{\"type\":\"JSON\",\"data\":";
 const KAFKA_END: &[u8] = b"}}";
@@ -123,7 +126,7 @@ fn full(bytes: Bytes) -> Body {
 }
 
 fn client() -> Client {
-    client_builder().build(backend_connector())
+    client_builder().build(buffered_io::OriginConnector(backend_connector()))
 }
 
 fn backend_connector() -> HttpConnector {
@@ -173,6 +176,21 @@ fn check_body(
     }
 }
 
+/// Whether a backend could read a dot segment in this one path segment. Servers differ in what they undo
+/// before they resolve a path: a servlet container drops `;parameters` first, so `..;` is `..` to it, and
+/// others decode `%2f` or read `\` as a separator (review 2026-12-23 §M16). An encoded separator on its own
+/// is ordinary data, an identifier such as `a%2Fb`, and passes.
+fn climbs(segment: &str) -> bool {
+    if !segment.contains(['.', '%']) {
+        return false;
+    }
+    let decoded = percent_encoding::percent_decode_str(segment).collect::<Vec<u8>>();
+    decoded.split(|b| matches!(b, b'/' | b'\\')).any(|part| {
+        let name = part.split(|&b| b == b';').next().unwrap_or_default();
+        matches!(name, b"." | b"..")
+    })
+}
+
 /// Whether a blocking body is charged as it arrives instead of up front: bodies of unknown
 /// length, and known bodies large enough that reserving their declared length before the first
 /// byte would idle much of the budget while a slow sender is still uploading.
@@ -219,7 +237,9 @@ async fn collect_charged(
         if written > charge.amount {
             let target = written
                 .next_multiple_of(body_admission::GROWTH_STEP)
-                .min(capacity.next_multiple_of(4096));
+                .min(capacity.next_multiple_of(4096))
+                // Rounded past the whole budget, a body that fits it was refused.
+                .min(budget.max(written));
             let patience = match kind {
                 body_admission::Reservation::Request => body_admission::Patience::Request,
                 _ => body_admission::Patience::Response,
@@ -501,8 +521,7 @@ struct TimedBody {
     idle: Duration,
     until: Instant,
     // Keep an admitted exchange charged until even passthrough bodies finish or disconnect.
-    _flight: Charge,
-    _route_flight: Option<Charge>,
+    _flight: UploadEnd,
     expired: bool,
 }
 
@@ -511,6 +530,32 @@ struct StreamUpload {
     prefix: Bytes,
     remaining: usize,
     exceeded: Arc<AtomicBool>,
+    /// The exchange's slots, handed over when the response ends before the upload does.
+    ended: oneshot::Receiver<ExchangeSlots>,
+    slots: Option<ExchangeSlots>,
+    /// Set once the response has ended: how long the rest of the upload may still take.
+    deadline: Option<Pin<Box<Sleep>>>,
+    patience: Duration,
+}
+
+/// The instance slot and the route slot one exchange holds.
+type ExchangeSlots = (Charge, Option<Charge>);
+
+/// Gives an exchange's slots to its upload when the response is over. An origin may answer before it has
+/// read the request, and the upload then goes on with no response to bound it: without this it ran for as
+/// long as the caller liked and counted toward no ceiling (review 2026-12-23 §M19).
+struct UploadEnd {
+    sender: Option<oneshot::Sender<ExchangeSlots>>,
+    slots: Option<ExchangeSlots>,
+}
+
+impl Drop for UploadEnd {
+    fn drop(&mut self) {
+        if let (Some(sender), Some(slots)) = (self.sender.take(), self.slots.take()) {
+            // An upload that has finished has dropped its receiver, and the slots are released here.
+            let _ = sender.send(slots);
+        }
+    }
 }
 
 struct StreamDownload(Incoming);
@@ -574,6 +619,18 @@ impl HttpBody for StreamUpload {
         mut self: Pin<&mut Self>,
         ctx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        if self.deadline.is_none()
+            && let Poll::Ready(ended) = Pin::new(&mut self.ended).poll(ctx)
+        {
+            self.slots = ended.ok();
+            self.deadline = Some(Box::pin(tokio::time::sleep(self.patience)));
+        }
+        if let Some(deadline) = &mut self.deadline
+            && deadline.as_mut().poll(ctx).is_ready()
+        {
+            self.slots = None;
+            return Poll::Ready(Some(Err("request body outlived its response".into())));
+        }
         let data = if self.prefix.is_empty() {
             match std::task::ready!(Pin::new(&mut self.incoming).poll_frame(ctx)) {
                 Some(Ok(frame)) => frame.into_data().unwrap_or_default(),
@@ -859,6 +916,11 @@ impl Gateway {
                         control.simulate(snapshot);
                     }
                     self.serving_from_cache.store(false, Relaxed);
+                    // Only an accepted batch can release the next one. Outages and missing
+                    // acknowledgements retain the regular interval and the exact outstanding report.
+                    if control.quota_backlog_ready() || self.telemetry.usage.backlog_ready() {
+                        fast = Some(acknowledge);
+                    }
                     reported = None;
                 }
                 Err(ControlError::Revoked) => {
@@ -916,11 +978,19 @@ impl Gateway {
         match control.restore().await {
             Ok(Some(snapshot)) => self.activate(snapshot, true),
             Ok(None) => {}
-            Err(ControlError::Retry(reason) | ControlError::Resync(reason)) => {
+            // A document saved by another build is nothing to restore, not a reason to stop: an upgrade
+            // leaves one behind, and the poll loop has to outlive it to receive the document this build
+            // can read (review 2026-12-23 §H1). The admission block is the poll's to set and clear.
+            Err(
+                ControlError::Retry(reason)
+                | ControlError::Resync(reason)
+                | ControlError::Skew(reason),
+            ) => {
                 eprintln!("could not restore the gateway snapshot: {reason}")
             }
-            Err(ControlError::Skew(_) | ControlError::Revoked) => {
-                unreachable!("snapshot restoration uses local assets")
+            // Restoring asks the control plane nothing, so nothing can answer that the token is revoked.
+            Err(ControlError::Revoked) => {
+                eprintln!("could not restore the gateway snapshot: the instance token was refused")
             }
         }
     }
@@ -1219,15 +1289,7 @@ impl Gateway {
             trusted_peer || request.extensions().get::<edge_tls::DirectTls>().is_some();
         let public_scheme = rpc::public_scheme(&request, trusted_peer);
         let path = ingress_uri.path();
-        if path.contains("//")
-            || path.split('/').any(|segment| {
-                matches!(segment, "." | "..")
-                    || (segment.contains('%')
-                        && ["%2e", ".%2e", "%2e.", "%2e%2e"]
-                            .iter()
-                            .any(|dot| segment.eq_ignore_ascii_case(dot)))
-            })
-        {
+        if path.contains(['\\']) || path.contains("//") || path.split('/').any(climbs) {
             return problem(Status::BAD_REQUEST, "Unsupported path encoding", request_id);
         }
         let authority = request
@@ -2016,9 +2078,16 @@ impl Gateway {
         } else {
             None
         };
+        let admit_usage = || {
+            self.telemetry.usage.admit(
+                &rules.resource_id,
+                subscription.map(|s| (s.id.as_str(), s.product_id.as_str())),
+            )
+        };
         if let Some((_, key)) = &cache
             && let Some(mut reply) = config.cache.get(key)
         {
+            observed.usage = admit_usage();
             observed.outcome("cache-hit");
             with_policy_headers(reply.headers_mut(), policy_headers, |headers| {
                 rules.response.apply(headers, &template_context);
@@ -2026,6 +2095,7 @@ impl Gateway {
             return reply;
         }
         let mut exceeded = None;
+        let mut upload_end = None;
         // A generated tool's REST request, once its arguments have passed the tool's schema (mcp-from-rest).
         let mut mapped: Option<mcp_rest::Mapped> = None;
         // The body as far as a retry can repeat it: `Some` when it is already in memory (or absent),
@@ -2043,6 +2113,7 @@ impl Gateway {
                 let Some(reply) = generated.answer(&op.id, &errors.id, &body) else {
                     return errors.problem(Status::NOT_FOUND, "Operation not found");
                 };
+                observed.usage = admit_usage();
                 let mut answer = match reply {
                     mcp_rest::Reply::Json(bytes) => response(
                         Status::OK,
@@ -2286,12 +2357,18 @@ impl Gateway {
                 request.headers(),
                 input_length(original, prefix.len()).unwrap_or_default(),
             );
+            let (sender, ended) = oneshot::channel();
+            upload_end = Some(sender);
             request.map(|_| {
                 let body = StreamUpload {
                     incoming: input.take().expect("stream owns the request body"),
                     prefix,
                     remaining: rules.cap,
                     exceeded: over_limit,
+                    ended,
+                    slots: None,
+                    deadline: None,
+                    patience: op.timeout,
                 }
                 .boxed_unsync();
                 match observation {
@@ -2515,11 +2592,12 @@ impl Gateway {
                     parts.uri = upstream(&rules.origins[index].uri, upstream_path, query)
                         .map_err(|_| Failure::Transport)?;
                 }
+                observed.usage = admit_usage();
                 observed.upstream_attempt(&parts.uri);
                 let (switching, client_connection, expectation) = upgrade.switch();
                 let request = Request::from_parts(parts, full(Bytes::new()));
                 let connection = self.client.clone();
-                let secure = rules.secure.clone();
+                let secure = rules.origins[index].secure.clone();
                 let backend: streaming::BackendUpgrade = Box::pin(async move {
                     let response = open_upstream(&connection, secure.as_deref(), request)
                         .await
@@ -2533,6 +2611,7 @@ impl Gateway {
                 ));
             }
             let request = Request::from_parts(parts, body);
+            observed.usage = admit_usage();
             observed.upstream_attempt(request.uri());
             let result = self
                 .proxy_origins(
@@ -2637,8 +2716,10 @@ impl Gateway {
                     timer: Box::pin(tokio::time::sleep_until(now + op.timeout)),
                     idle: op.timeout,
                     until: now + RELAYED_BODY_LIFETIME,
-                    _flight: flight,
-                    _route_flight: route_flight,
+                    _flight: UploadEnd {
+                        sender: upload_end,
+                        slots: Some((flight, route_flight)),
+                    },
                     expired: false,
                 };
                 Response::from_parts(parts, body.boxed_unsync())
@@ -2651,8 +2732,10 @@ impl Gateway {
                     self.stream_access.subscribe(),
                     subscription.map(|subscription| subscription.id.clone()),
                     slots,
-                    flight,
-                    route_flight,
+                    UploadEnd {
+                        sender: upload_end,
+                        slots: Some((flight, route_flight)),
+                    },
                 )
                 .with_observer(observed.event_stream());
                 Response::from_parts(parts, body.boxed_unsync())
@@ -2780,7 +2863,9 @@ impl Gateway {
         // route was silently inert here while the reference gateway retried it (real-world run,
         // 2026-12-08: every transient 503 reached the caller).
         if rules.origins.len() == 1 && rules.origins[0].breaker.is_none() && can_retry.is_none() {
-            return self.send_upstream(rules, request, observed).await;
+            return self
+                .send_upstream(&rules.origins[0], request, observed)
+                .await;
         }
         let mut remaining = can_retry.map_or(1, |retry| retry.attempts + 1);
         let (parts, body) = request.into_parts();
@@ -2803,6 +2888,11 @@ impl Gateway {
                     // is still tried, which is the pool failover this route has always had.
                     remaining = remaining.saturating_sub(1);
                     observed.breaker_refused(&origin.uri);
+                    // An attempt that used up the exchange's time is a 504, whatever the breaker of
+                    // the next origin says (review 2026-12-23, round 7).
+                    if matches!(last, Err(Failure::Timeout)) && Instant::now() >= deadline {
+                        return last;
+                    }
                     last = Err(Failure::Pool);
                     continue;
                 };
@@ -2833,7 +2923,7 @@ impl Gateway {
             // dropped unsettled by the outer timeout.
             let attempt_started = Instant::now();
             let attempted =
-                tokio::time::timeout_at(deadline, self.send_upstream(rules, request, observed))
+                tokio::time::timeout_at(deadline, self.send_upstream(origin, request, observed))
                     .await;
             let result = match attempted {
                 Ok(result) => result,
@@ -3737,12 +3827,15 @@ async fn serve() -> Result<(), BoxError> {
         .filter(|path| !path.is_empty())
         .unwrap_or_else(|| format!(".data/dp-{name}-config.json").into());
     let cache = Some(snapshot_cache::SnapshotCache::new(
-        cache_path.into(),
+        cache_path.clone().into(),
         &url,
         &name,
         token.as_bytes(),
     )?);
     let telemetry = Arc::new(telemetry::Telemetry::default());
+    telemetry
+        .usage
+        .recover(std::path::Path::new(&cache_path), token.as_bytes());
     let warnings = Arc::new(Warnings::default());
     // Waiting is the default: a full budget is transient whenever admitted exchanges are making
     // progress, and a 503 for it was the dominant failure at four-vCPU capacity. Two seconds,
@@ -3893,9 +3986,8 @@ async fn serve() -> Result<(), BoxError> {
                             // `tlsKeyExchange` change picks another prebuilt acceptor and touches no
                             // connection already made (gateway-settings, "The TLS key exchange is changed").
                             let policy = gateway.active.load().as_ref().map_or(key_exchange::Policy::default(), |cfg| cfg.settings.tls_key_exchange);
-                            let acceptor = tls.get(policy).clone();
                             let stream = tokio::select! {
-                                result = timeout(Duration::from_secs(10), acceptor.accept(buffered_io::BufferedTcp::new(socket))) => result,
+                                result = timeout(Duration::from_secs(10), tls.accept(policy, buffered_io::BufferedTcp::new(socket))) => result,
                                 _ = async { let _ = shutdown.wait_for(|stop| *stop).await; } => return,
                             };
                             match stream {
@@ -3963,6 +4055,9 @@ async fn serve() -> Result<(), BoxError> {
     })
     .await;
     peers.shutdown().await;
+    // The journal is written by its own thread. What it still holds belongs on disk before the process ends.
+    let usage = gateway.telemetry.clone();
+    let _ = tokio::task::spawn_blocking(move || usage.usage.flush()).await;
     drop(gateway);
     let _ = log_task.await;
     Ok(())

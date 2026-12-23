@@ -7,7 +7,7 @@ import {
   type SettingScope,
   type SettingValue,
 } from "../api";
-import { DangerZone, envLabel, Field, Link, Notice, Panel, Skeleton, useAction, useAsync } from "../components";
+import { ReadNotice, DangerZone, envLabel, Field, Link, Notice, Panel, Skeleton, useAction, useAsync } from "../components";
 import { ALLOWED } from "../lib/capabilities";
 import { formatDateTime } from "../lib/datetime";
 
@@ -101,11 +101,13 @@ export function formatValue(def: SettingDef, value: SettingValue): string {
   if (!unitsOf(def)) return amount.toLocaleString("en-GB");
   const unit = unitFor(def, amount);
   const size = sizeOf(def, unit);
-  // Below the smallest unit is only reachable for bytes — a body cap of 1500 — and saying "1.46 KB"
-  // there would hide the number somebody actually typed.
-  if (def.kind === "bytes" && amount > 0 && amount < size) return `${amount} bytes`;
   const scaled = amount / size;
-  return `${Number.isInteger(scaled) ? scaled : scaled.toFixed(2)} ${unit}`;
+  const shown = Number.isInteger(scaled) ? String(scaled) : scaled.toFixed(2);
+  // Only an exact figure: "1.46 KB" for a body cap of 1500 would hide the number somebody typed.
+  if (def.kind === "bytes" && amount > 0 && (amount < size || Number(shown) * size !== amount)) {
+    return `${amount} bytes`;
+  }
+  return `${shown} ${unit}`;
 }
 
 /**
@@ -210,7 +212,7 @@ export function GatewaySettingsView() {
         </div>
       </header>
 
-      <Notice kind="error">{model.error}</Notice>
+      <ReadNotice read={model} />
 
       {model.data && layer && (
         <>

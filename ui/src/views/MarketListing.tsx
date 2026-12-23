@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import { api, type Application, type EffectivePolicyView, type MarketListingDetail, type Meta, type Subscription, type User } from "../api";
 import {
+  ReadNotice,
   Panel,
   Action,
   CopyButton,
@@ -62,10 +63,11 @@ export function MarketListing({
   const listing = useAsync(
     () => api.get<MarketListingDetail>(`/api/catalog/${resourceId}`),
     [resourceId],
+    resourceId,
   );
   // The reader's own subscriptions, to say *where* they already have access and through which of
   // their applications. The card's `subscribed` flag says only that some application somewhere does.
-  const mine = useAsync(() => api.get<{ items: Subscription[] }>("/api/subscriptions"), []);
+  const mine = useAsync(() => api.get<{ items: Subscription[] }>("/api/subscriptions?resource="+encodeURIComponent(resourceId)), [resourceId], resourceId);
   const [asked] = useState(() => new URLSearchParams(window.location.search).get("tab"));
   const [chosen, setChosen] = useState<Tab | null>(null);
   const tabId = useId();
@@ -87,7 +89,7 @@ export function MarketListing({
     }
   }, [tab, item]);
 
-  if (listing.error) {
+  if (listing.error && !item) {
     return (
       <EmptyState
         title="This listing could not be opened"
@@ -285,9 +287,9 @@ function Overview({ item }: { item: MarketListingDetail }) {
       >
         {item.endpoints.map((endpoint) => (
           <div key={endpoint.environment} className="endpoint-block">
-            <h4>
+            <h3>
               {envLabel(endpoint.environment)} <StatusChip chip={endpointChip(endpoint.live)} />
-            </h4>
+            </h3>
             {endpoint.urls.length > 0 ? (
               <ul className="url-list">
                 {endpoint.urls.map((entry) => (
@@ -388,9 +390,9 @@ function Operations({ item }: { item: MarketListingDetail }) {
         {item.operations.map((operation) => (
           <div className="unit" key={operation.id}>
             <header>
-              <h4>
+              <h3>
                 {operation.title ?? operation.name} <span className="mono muted">{operation.name}</span>
-              </h4>
+              </h3>
             </header>
             <p className="desc">{operation.summary ?? "No description."}</p>
             {operation.inputSchema ? (
@@ -413,9 +415,9 @@ function Operations({ item }: { item: MarketListingDetail }) {
         {item.operations.map((operation) => (
           <div className="unit" key={operation.id}>
             <header>
-              <h4>
+              <h3>
                 {operation.name} <span className="mono muted">{operation.id}</span>
-              </h4>
+              </h3>
             </header>
             <p className="desc">{operation.summary ?? "No description."}</p>
             <div className="listing-tags">
@@ -489,6 +491,7 @@ function GettingStarted({ item }: { item: MarketListingDetail }) {
         ? api.get<EffectivePolicyView>(`/api/resources/${item.id}/policy/effective?environment=${encodeURIComponent(endpoint.environment)}`)
         : Promise.resolve(null),
     [item.id, endpoint?.environment],
+    `${item.id}:${endpoint?.environment}`,
   );
   const key = (policy.data?.document["auth.subscriptionKey"] as KeyUnit | undefined) ?? null;
 
@@ -522,7 +525,7 @@ function GettingStarted({ item }: { item: MarketListingDetail }) {
         title="2 · Call it"
         hint="Set SUBSCRIPTION_KEY to your subscription's key first; the example sends it the way this resource asks for it."
       >
-        <Notice kind="error">{policy.error}</Notice>
+        <ReadNotice read={policy} />
         {endpoint ? (
           <>
             {callable.length > 1 && (

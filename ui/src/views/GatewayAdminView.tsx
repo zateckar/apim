@@ -4,6 +4,7 @@ import { ReadinessButton } from "../portal/objectives";
 import { useState } from "react";
 import { api, type GatewayRow } from "../api";
 import {
+  ReadNotice,
   DangerZone,
   EmptyState,
   envLabel,
@@ -69,14 +70,14 @@ export function GatewayAdminView() {
         </div>
       </header>
 
-      <Notice kind="error">{gateways.error}</Notice>
+      <ReadNotice read={gateways} />
       {gateways.loading && !gateways.data && <Skeleton rows={4} />}
       {environments.map((environment) => {
         const rows = (gateways.data?.items ?? []).filter((g) => g.environment === environment);
         return (
           <section key={environment} className="gateway-env">
             <div className="page-toolbar">
-              <h3>{envLabel(environment)}</h3>
+              <h2>{envLabel(environment)}</h2>
               <ReadinessButton environment={environment} />
             </div>
             {rows.length === 0 ? (

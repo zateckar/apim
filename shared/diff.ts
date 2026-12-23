@@ -178,7 +178,7 @@ function diffOperation(
   toModel: ApiModel,
 ): OperationDiff | null {
   const details: DiffDetail[] = [];
-  const budget = { nodes: MAX_SCHEMA_NODES, exhausted: false };
+  const budget: Budget = { nodes: MAX_SCHEMA_NODES, exhausted: false, cuts: 0 };
 
   if (before.method !== after.method) {
     details.push({
@@ -226,7 +226,7 @@ function diffOperation(
     });
   }
 
-  details.push(...diffParameters(before.parameters ?? [], after.parameters ?? []));
+  details.push(...diffParameters(before.parameters ?? [], after.parameters ?? [], fromModel, toModel, budget));
   details.push(...diffRequestBody(before, after, fromModel, toModel, budget));
   details.push(...diffResponses(before, after, fromModel, toModel, budget));
 
@@ -247,7 +247,13 @@ function firstRule(details: DiffDetail[]): BreakingRule | undefined {
   return details.find((detail) => detail.breaking)?.rule;
 }
 
-function diffParameters(before: ApiParameter[], after: ApiParameter[]): DiffDetail[] {
+function diffParameters(
+  before: ApiParameter[],
+  after: ApiParameter[],
+  fromModel: ApiModel,
+  toModel: ApiModel,
+  budget: Budget,
+): DiffDetail[] {
   const details: DiffDetail[] = [];
   const key = (parameter: ApiParameter) => `${parameter.in}:${parameter.name}`;
   const beforeByKey = new Map(before.map((parameter) => [key(parameter), parameter]));
@@ -277,19 +283,22 @@ function diffParameters(before: ApiParameter[], after: ApiParameter[]): DiffDeta
         rule: "required-added",
       });
     }
-    const wasType = typeOf(was.schema);
-    const nowType = typeOf(now.schema);
+    const wasSchema = flatten(was.schema, fromModel.components ?? {}, budget);
+    const nowSchema = flatten(now.schema, toModel.components ?? {}, budget);
+    const wasType = typeOf(wasSchema);
+    const nowType = typeOf(nowSchema);
     if (wasType !== nowType) {
+      const narrower = !takesTypesOf(nowSchema, wasSchema);
       details.push({
         kind: "parameter",
         path: id,
         was: wasType ?? "—",
         now: nowType ?? "—",
-        breaking: true,
-        rule: "type-changed",
+        breaking: narrower,
+        ...(narrower ? { rule: "type-changed" as BreakingRule } : {}),
       });
     }
-    const lost = enumLoss(was.schema, now.schema);
+    const lost = enumLoss(wasSchema, nowSchema);
     if (lost.length > 0) {
       details.push({
         kind: "parameter",
@@ -460,6 +469,19 @@ function diffResponses(
 interface Budget {
   nodes: number;
   exhausted: boolean;
+  /** How many comparisons were given up, so that a pair of references cut short is not taken as compared. */
+  cuts: number;
+}
+
+/** False when the budget is spent. Every schema looked at costs one, folded into another or compared. */
+function spend(budget: Budget): boolean {
+  if (budget.nodes > 0) {
+    budget.nodes -= 1;
+    return true;
+  }
+  budget.exhausted = true;
+  budget.cuts += 1;
+  return false;
 }
 
 interface CompareContext {
@@ -480,26 +502,38 @@ interface CompareContext {
  * minute of CPU.
  */
 function compareSchemas(rawWas: unknown, rawNow: unknown, ctx: CompareContext): DiffDetail[] {
-  if (ctx.budget.nodes <= 0 || ctx.depth > MAX_SCHEMA_DEPTH) {
+  if (ctx.depth > MAX_SCHEMA_DEPTH) {
     ctx.budget.exhausted = true;
+    ctx.budget.cuts += 1;
     return [];
   }
-  ctx.budget.nodes -= 1;
+  if (!spend(ctx.budget)) return [];
 
   const wasRef = refOf(rawWas);
   const nowRef = refOf(rawNow);
-  if (wasRef || nowRef) {
-    // The pair of pointers, deliberately **without** the position they were reached from: two
-    // schemas compared once cannot compare differently the second time, and a recursive type
-    // reached at a new path every time is how a cycle would otherwise run to the depth bound and
-    // report itself as too large to diff. The consequence is that a difference inside a recursive
-    // type is reported at the first path it was reached by, which is where a reader wants it.
-    const key = `${wasRef ?? "-"}|${nowRef ?? "-"}`;
-    if (ctx.seen.has(key)) return [];
-    ctx.seen.add(key);
-  }
-  const was = deref(rawWas, ctx.fromComponents);
-  const now = deref(rawNow, ctx.toComponents);
+  // Only when both sides are references. An inline schema ends by itself, and remembered as "-" a second
+  // one compared with the same reference was taken for the first and not compared at all.
+  if (!wasRef || !nowRef) return compareShapes(rawWas, rawNow, ctx);
+  // The pair of pointers, deliberately **without** the position they were reached from: two
+  // schemas compared once cannot compare differently the second time, and a recursive type
+  // reached at a new path every time is how a cycle would otherwise run to the depth bound and
+  // report itself as too large to diff. The consequence is that a difference inside a recursive
+  // type is reported at the first path it was reached by, which is where a reader wants it.
+  const key = `${wasRef}|${nowRef}`;
+  if (ctx.seen.has(key)) return [];
+  ctx.seen.add(key);
+  const cuts = ctx.budget.cuts;
+  const details = compareShapes(rawWas, rawNow, ctx);
+  // Cut at the depth bound here, the pair may still fit where it is reached by a shorter path.
+  if (ctx.budget.cuts !== cuts) ctx.seen.delete(key);
+  return details;
+}
+
+function compareShapes(rawWas: unknown, rawNow: unknown, ctx: CompareContext): DiffDetail[] {
+  const was = flatten(rawWas, ctx.fromComponents, ctx.budget);
+  const now = flatten(rawNow, ctx.toComponents, ctx.budget);
+  // Half a schema folded in would report the other half as removed.
+  if (ctx.budget.nodes <= 0 && ctx.budget.exhausted) return [];
   if (!isObject(was) || !isObject(now)) return [];
 
   const details: DiffDetail[] = [];
@@ -508,16 +542,19 @@ function compareSchemas(rawWas: unknown, rawNow: unknown, ctx: CompareContext): 
   const wasType = typeOf(was);
   const nowType = typeOf(now);
   if (wasType !== nowType && (wasType || nowType)) {
+    // A request that takes more than before, a number where it was an integer, refuses nobody. An answer
+    // that says less than before, a string where it was a string or null, surprises nobody.
+    const breaking = ctx.side === "response" ? !takesTypesOf(was, now) : !takesTypesOf(now, was);
     details.push({
       kind: ctx.kind,
       path: at,
       was: wasType ?? "untyped",
       now: nowType ?? "untyped",
-      breaking: true,
-      rule: ctx.side === "request" ? "type-changed" : "response-property-retyped",
+      breaking,
+      ...(breaking ? { rule: (ctx.side === "request" ? "type-changed" : "response-property-retyped") as BreakingRule } : {}),
     });
     // A different type makes a property-by-property comparison meaningless.
-    return details;
+    if (breaking) return details;
   }
 
   if (ctx.side === "request") {
@@ -541,7 +578,7 @@ function compareSchemas(rawWas: unknown, rawNow: unknown, ctx: CompareContext): 
 
   for (const name of Object.keys(nowProperties)) {
     const pointer = `${ctx.pointer}/properties/${name}`;
-    if (!(name in wasProperties)) {
+    if (!Object.hasOwn(wasProperties, name)) {
       const required = nowRequired.has(name);
       details.push({
         kind: ctx.kind,
@@ -571,7 +608,7 @@ function compareSchemas(rawWas: unknown, rawNow: unknown, ctx: CompareContext): 
     );
   }
   for (const name of Object.keys(wasProperties)) {
-    if (name in nowProperties) continue;
+    if (Object.hasOwn(nowProperties, name)) continue;
     // A request property nobody reads any more is ignored; a response property nobody sends any
     // more is a field the caller was parsing.
     details.push({
@@ -582,6 +619,58 @@ function compareSchemas(rawWas: unknown, rawNow: unknown, ctx: CompareContext): 
       breaking: ctx.side === "response",
       ...(ctx.side === "response" ? { rule: "response-property-removed" as BreakingRule } : {}),
     });
+  }
+
+  for (const keyword of ["oneOf", "anyOf"] as const) {
+    if (!Array.isArray(was[keyword]) || !Array.isArray(now[keyword])) {
+      if (Array.isArray(was[keyword]) === Array.isArray(now[keyword])) continue;
+      // A choice where there was none, like a list of values, refuses what fits none of it. When the type
+      // has moved into the alternatives, one of them may still take all that was taken.
+      const added = Array.isArray(now[keyword]) ? (now[keyword] as unknown[]) : null;
+      const moved = wasType !== nowType &&
+        added?.some((branch) => takesTypesOf(flatten(branch, ctx.toComponents, ctx.budget), was));
+      const breaking = ctx.side === "request" && added !== null && !moved;
+      details.push({
+        kind: ctx.kind,
+        path: `${ctx.pointer}/${keyword}`,
+        was: added ? "any" : "a choice",
+        now: added ? "a choice" : "any",
+        breaking,
+        ...(breaking ? { rule: "enum-value-removed" as BreakingRule } : {}),
+      });
+      continue;
+    }
+    const { pairs, gone, added, loose } = pairBranches(was[keyword], now[keyword]);
+    const branch = { ...ctx, pointer: `${ctx.pointer}/${keyword}`, depth: ctx.depth + 1 };
+    for (const [before, after] of pairs) details.push(...compareSchemas(before, after, branch));
+    // A response alternative that is new to the caller breaks it only when it breaks against each of those
+    // it may have come from; the nearest one is reported (review 2026-12-23, round 8).
+    if (ctx.side === "response") {
+      for (const after of loose.now) {
+        const tried = loose.was.map((before) => compareSchemas(before, after, branch).filter((detail) => detail.breaking));
+        details.push(...tried.sort((a, b) => a.length - b.length)[0]!);
+      }
+    }
+    // An alternative is like a value of an enum: one a request no longer takes refuses who sent it.
+    if (gone > 0) {
+      const breaking = ctx.side === "request";
+      details.push({
+        kind: ctx.kind,
+        path: `${ctx.pointer}/${keyword}`,
+        was: `${was[keyword].length} alternatives`,
+        now: String(now[keyword].length),
+        breaking,
+        ...(breaking ? { rule: "enum-value-removed" as BreakingRule } : {}),
+      });
+    } else if (added > 0) {
+      details.push({
+        kind: ctx.kind,
+        path: `${ctx.pointer}/${keyword}`,
+        was: `${was[keyword].length} alternatives`,
+        now: String(now[keyword].length),
+        breaking: false,
+      });
+    }
   }
 
   if (was.items !== undefined || now.items !== undefined) {
@@ -596,16 +685,71 @@ function compareSchemas(rawWas: unknown, rawNow: unknown, ctx: CompareContext): 
   return details;
 }
 
+/** Alternatives have no names. Those written alike are the same one, and the rest are taken in their order. */
+function pairBranches(was: unknown[], now: unknown[]) {
+  const left = now.map((branch) => ({ branch, text: JSON.stringify(branch) }));
+  const pairs: Array<[unknown, unknown]> = [];
+  const changed: unknown[] = [];
+  for (const branch of was) {
+    const text = JSON.stringify(branch);
+    const at = left.findIndex((other) => other.text === text);
+    if (at === -1) changed.push(branch);
+    else pairs.push([branch, left.splice(at, 1)[0]!.branch]);
+  }
+  // With fewer than before, which one went cannot be told from what is left, so those stay unpaired.
+  const fewer = changed.length > left.length;
+  const both = fewer ? 0 : changed.length;
+  for (let i = 0; i < both; i++) pairs.push([changed[i], left[i]!.branch]);
+  const loose = { was: changed, now: fewer ? left.map((other) => other.branch) : [] };
+  return { pairs, gone: Math.max(0, changed.length - left.length), added: left.length - both, loose };
+}
+
 function refOf(schema: unknown): string | null {
   return isObject(schema) && typeof schema.$ref === "string" ? schema.$ref : null;
 }
 
-/** One hop is enough: a `$ref` to a `$ref` is resolved by the next recursion. */
+/** Follows a `$ref` to the end, because an alias of an alias compared as it stands has no properties. */
 function deref(schema: unknown, components: Record<string, unknown>): unknown {
-  const ref = refOf(schema);
-  if (!ref || !ref.startsWith("#/")) return schema;
-  const target = resolvePointer(components, ref);
-  return target === undefined ? schema : target;
+  let current = schema;
+  for (let hop = 0; hop < MAX_SCHEMA_DEPTH; hop++) {
+    const ref = refOf(current);
+    if (!ref || !ref.startsWith("#/")) return current;
+    const target = resolvePointer(components, ref);
+    if (target === undefined) return current;
+    current = target;
+  }
+  return current;
+}
+
+/**
+ * The shape a schema has with its `allOf` members folded in. Compared member by member they have no
+ * place to be reported at, and not compared a removed property read as "no change" (review 2026-12-23,
+ * round 3). A property two members describe keeps both descriptions. Each member is charged to the
+ * budget: twenty schemas that each name the one before twice are a million members.
+ */
+function flatten(raw: unknown, components: Record<string, unknown>, budget: Budget, open: unknown[] = []): unknown {
+  const schema = deref(raw, components);
+  if (!isObject(schema) || !Array.isArray(schema.allOf)) return schema;
+  if (open.includes(schema) || open.length >= MAX_SCHEMA_DEPTH) return schema;
+  const { allOf, ...rest } = schema;
+  const out: Record<string, unknown> = { ...rest };
+  for (const member of allOf as unknown[]) {
+    if (!spend(budget)) break;
+    const part = flatten(member, components, budget, [...open, schema]);
+    if (!isObject(part)) continue;
+    for (const [key, value] of Object.entries(part)) if (!(key in out)) out[key] = value;
+    if (isObject(part.properties) && out.properties !== part.properties) {
+      const merged: Record<string, unknown> = { ...(out.properties as Record<string, unknown>) };
+      for (const [name, value] of Object.entries(part.properties)) {
+        merged[name] = Object.hasOwn(merged, name) ? { allOf: [merged[name], value] } : value;
+      }
+      out.properties = merged;
+    }
+    if (part.required) {
+      out.required = [...new Set([...stringArray(out.required), ...stringArray(part.required)])];
+    }
+  }
+  return out;
 }
 
 function typeOf(schema: unknown): string | null {
@@ -616,11 +760,19 @@ function typeOf(schema: unknown): string | null {
   return null;
 }
 
-/** Values the old revision accepted and the new one does not. */
+/** Whether every type `was` names is one `now` takes. A schema without a type takes them all. */
+function takesTypesOf(now: unknown, was: unknown): boolean {
+  const types = (schema: unknown) => (isObject(schema) && schema.type !== undefined ? [schema.type].flat() : null);
+  const [taken, sent] = [types(now), types(was)];
+  if (!taken) return true;
+  return sent !== null && sent.every((type) => taken.includes(type) || (type === "integer" && taken.includes("number")));
+}
+
+/** Values the old revision accepted and the new one does not. A list where there was none refuses the rest. */
 function enumLoss(was: unknown, now: unknown): string[] {
   if (!isObject(was) || !isObject(now)) return [];
-  if (!Array.isArray(was.enum)) return [];
   if (!Array.isArray(now.enum)) return [];
+  if (!Array.isArray(was.enum)) return ["any other value"];
   const allowed = new Set(now.enum.map((value) => JSON.stringify(value)));
   return was.enum
     .filter((value) => !allowed.has(JSON.stringify(value)))

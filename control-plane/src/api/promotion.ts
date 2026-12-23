@@ -1,5 +1,6 @@
 import { readSource, type StoredText } from "../revision-source.ts";
-import { UNIT_CATALOGUE, validateDocument, validateUnit, POLICY_UNITS } from "../../../shared/policy.ts";
+import { POLICY_UNITS } from "../../../shared/policy.ts";
+import { withoutRepeats } from "../../../shared/policy-resolve.ts";
 import type { ReleaseDryRun, ReleasePlan } from "../../../shared/promotion.ts";
 import { diffModels } from "../../../shared/diff.ts";
 import { digestOf } from "../../../shared/canonical.ts";
@@ -7,7 +8,6 @@ import type { ApiModel } from "../../../shared/types.ts";
 import { can } from "../auth.ts";
 import { impact, evidenceStart } from "../integration-map.ts";
 import { writeAudit } from "../audit.ts";
-import { policyFor } from "../config-build.ts";
 import { newId, nowIso } from "../db.ts";
 import { enqueueJob, runDueJobs } from "../jobs.ts";
 import {
@@ -36,15 +36,12 @@ import {
 import { assertEnvironment, getResource, resourceOwner, type ResourceRow } from "./common.ts";
 import { latestOperations } from "./resources.ts";
 import { currentSnapshot, promotionFingerprint } from "../operations.ts";
-import { assertNoWithdrawal } from "../withdrawal.ts";
-import { boundGatewayNames } from "./fleet.ts";
-import { managedUnitsFor, topicApiBinding } from "../kafka-proxy.ts";
-import {
-  effectiveDocument,
-  globalOverrideRefusal,
-  globalUnitChanges,
-  inheritedUnits,
-} from "../globals.ts";
+import { assertNothingPending, assertNoWithdrawal } from "../withdrawal.ts";
+import { boundGatewayNames, gatewaysIn } from "./fleet.ts";
+import { nginxErrors } from "../nginx.ts";
+import { topicApiBinding } from "../kafka-proxy.ts";
+import { effectiveDocument, globalRulesFor, resolveApi, resourceUnits, unitTitle } from "../globals.ts";
+import { authorizePolicy, refused } from "../policy-authority.ts";
 
 /**
  * Promotion endpoints (design section 6.2, 6.3, 6.4).
@@ -119,8 +116,8 @@ export function promotionPreview(ctx: Ctx, row: ResourceRow, environment: string
   const target = currentSnapshot(ctx, row.id, environment);
   const first = target === null;
 
-  // The one per-unit rule both promotion paths apply (`mergePromotedPolicy`). The platform's own
-  // units are laid over it, as `settings` does.
+  // The one per-unit rule both promotion paths apply (`mergePromotedPolicy`), under this stage's global
+  // rules. What one of them outranks is carried and stored but does not run, so it is listed.
   const merge = mergePromotedPolicy(
     sourceUnits(db, row.id, sourceEnvironment, source.policy),
     unitsWithOrigin(db, row.id, environment),
@@ -128,14 +125,17 @@ export function promotionPreview(ctx: Ctx, row: ResourceRow, environment: string
     environment,
   );
   const carried = Object.fromEntries([...merge.units].map(([unit, entry]) => [unit, entry.value]));
-  const nextPolicy = effectiveDocument(
-    db,
-    row.id,
-    environment,
-    new Map(Object.entries({ ...carried, ...(managedUnitsFor(row) ?? {}) })),
-  ) as Record<string, unknown>;
+  const resolved = resolveApi(db, row, environment, { own: carried });
+  const nextPolicy = resolved.document as Record<string, unknown>;
   const servedPolicy = effectiveDocument(db, row.id, environment) as Record<string, unknown>;
-  const policy = { added: [] as PreviewUnit[], removed: [] as PreviewUnit[], changed: [] as PreviewUnit[] };
+  const policy = {
+    added: [] as PreviewUnit[],
+    removed: [] as PreviewUnit[],
+    changed: [] as PreviewUnit[],
+    overruled: resolved.overruled.map((entry) => ({
+      unit: entry.unit, title: unitTitle(entry.unit), label: entry.label, rule: unitTitle(entry.ruleUnit), why: entry.why,
+    })),
+  };
   for (const unit of [...new Set([...Object.keys(servedPolicy), ...Object.keys(nextPolicy)])].sort()) {
     const was = servedPolicy[unit];
     const now = nextPolicy[unit];
@@ -235,6 +235,10 @@ export function promotionPreview(ctx: Ctx, row: ResourceRow, environment: string
     },
     // The picker below decides the gateways, so the server only says where the API is now.
     gateways: { current: target?.gateways ?? null },
+    nginxConflicts: managed ? gatewaysIn(db, environment).flatMap(({ name }) =>
+      nginxErrors(ctx.app.config, environment, [name], row.kind, nextPolicy)
+        .map(detail => ({ gateway: name, detail })),
+    ) : [],
     // Whether anything the server can see differs. The dialog adds a backend URL typed on it and a
     // gateway picked on it before it says "nothing differs".
     differs,
@@ -264,11 +268,6 @@ interface PreviewDefinition {
 
 const NO_CHANGE = { added: 0, removed: 0, changed: 0, breaking: 0 };
 const EMPTY_MODEL = { operations: [] } as unknown as ApiModel;
-
-/** The title the policy editor shows for a unit, so the preview names it the way the page does. */
-function unitTitle(unit: string): string {
-  return UNIT_CATALOGUE.find((entry) => entry.key === unit)?.title ?? unit;
-}
 
 /** The URLs a backend binding points at, in the order its pool lists them; null when it has none. */
 function poolUrls(backend: Record<string, unknown> | undefined): string[] | null {
@@ -377,6 +376,9 @@ export function registerPromotionRoutes(router: Router): void {
     );
     const row = getResource(ctx, ctx.params.id!);
     assertNoWithdrawal(ctx.app.db, row.id, environment);
+    // A pending configure or promotion carries the revision it was built on and would put it back over
+    // this release when it applied, with nothing said (round 2 §F3). Nothing below awaits.
+    assertNothingPending(ctx.app.db, row.id, environment);
     const revision = revisionFor(ctx, row.id, body.revision);
     const db = ctx.app.db;
 
@@ -552,36 +554,41 @@ export function registerPromotionRoutes(router: Router): void {
       if (!POLICY_UNITS.includes(unit as never)) throw badRequest(`unknown policy unit "${unit}"`);
     }
 
-    const source = policyFor(ctx.app.db, row.id, from) as Record<string, unknown>;
-    const before = policyFor(ctx.app.db, row.id, to) as Record<string, unknown>;
-    const after = { ...before };
+    assertNothingPending(ctx.app.db, row.id, to);
+    // The API's own units only. What the source stage's global rules add is that stage's to decide, and
+    // copying it would turn a rule there into the owner's setting here.
+    const source = Object.fromEntries(resourceUnits(ctx.app.db, row.id, from));
+    const here = Object.fromEntries(resourceUnits(ctx.app.db, row.id, to));
+    const before = effectiveDocument(ctx.app.db, row.id, to);
+    const own: Record<string, unknown> = { ...here };
     for (const unit of units) {
-      if (source[unit] === undefined) delete after[unit];
-      else after[unit] = source[unit];
+      const value = withoutRepeats({ [unit]: source[unit] }, globalRulesFor(ctx.app.db, row.id, to))[unit];
+      if (value === undefined) delete own[unit];
+      else own[unit] = value;
     }
-    // Copying is the fourth way a unit the target environment defines globally could be given a
-    // different value here — the source environment's globals differ, so a unit that is inherited
-    // in `from` arrives as an override in `to`. Same rule, same sentence.
-    if (!user.isAdmin) {
-      const moved = globalUnitChanges(inheritedUnits(ctx.app.db, to), before, after);
-      if (moved.length > 0) throw forbidden(globalOverrideRefusal(to, moved));
-    }
-
-    const errors = validateDocument(after, { kind: row.kind, operations: latestOperations(ctx.app.db, row.id) });
-    if (errors.length > 0) throw conflict(`the result would be invalid: ${errors.join("; ")}`);
+    const operations = latestOperations(ctx.app.db, row.id);
+    const refusal = authorizePolicy(ctx.app, user, {
+      api: row,
+      ownerApplicationId: row.application_id,
+      environment: to,
+      gateways: boundGatewayNames(ctx.app.db, row.id, to),
+      operations,
+      own,
+      before: here,
+    });
+    if (refusal) throw refusal.status === 400 ? conflict(`the result would be invalid: ${refusal.detail}`) : refused(refusal);
+    const after = resolveApi(ctx.app.db, row, to, { own, operations }).document;
 
     const at = nowIso();
     const write = ctx.app.db.transaction(() => {
       for (const unit of units) {
-        if (source[unit] === undefined) {
+        if (own[unit] === undefined) {
           ctx.app.db.run(
             "DELETE FROM policy_entry WHERE resource_id = ? AND environment = ? AND unit_key = ?",
             [row.id, to, unit],
           );
           continue;
         }
-        const unitErrors = validateUnit(unit, source[unit]);
-        if (unitErrors.length > 0) throw badRequest(unitErrors.join("; "));
         ctx.app.db.run(
           `INSERT INTO policy_entry (resource_id, environment, unit_key, value_json, origin,
                                      updated_by, updated_at)
@@ -589,7 +596,7 @@ export function registerPromotionRoutes(router: Router): void {
            ON CONFLICT (resource_id, environment, unit_key) DO UPDATE SET
              value_json = excluded.value_json, origin = 'local',
              updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
-          [row.id, to, unit, JSON.stringify(source[unit]), user.id, at],
+          [row.id, to, unit, JSON.stringify(own[unit]), user.id, at],
         );
       }
     });

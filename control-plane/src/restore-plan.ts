@@ -2,7 +2,8 @@ import { digestOf } from "../../shared/canonical.ts";
 import { readBackendPool } from "../../shared/backend.ts";
 import { etagOf, getResource } from "./api/common.ts";
 import { boundGatewayNames } from "./api/fleet.ts";
-import { effectiveDocument, inheritedUnits } from "./globals.ts";
+import { globalRulesFor, resolveApi, resourceUnits } from "./globals.ts";
+import { sameEffect } from "../../shared/policy-resolve.ts";
 import { conflict, forbidden, notFound, type SessionCtx } from "./router.ts";
 import { assertNoWithdrawal } from "./withdrawal.ts";
 
@@ -30,11 +31,17 @@ export function restorePlan(ctx: SessionCtx) {
     WHERE r.resource_id=? AND r.environment=? AND r.state='converged'`).get(id,environment);
   if (!current) throw conflict("Only a live resource can have its settings restored");
   const prior = JSON.parse(source.input_json).policy as Record<string, unknown>;
-  const policy = { ...effectiveDocument(db,id,environment) } as Record<string,unknown>;
-  const globals = inheritedUnits(db, environment);
+  const own = Object.fromEntries(resourceUnits(db,id,environment));
+  const policy: Record<string,unknown> = { ...own };
+  const rules = globalRulesFor(db, id, environment);
+  // Only what the owner may still set here. A limit a global rule decides now is not the owner's to
+  // bring back, and one it already gives the API needs no restoring.
+  const theirs = (unit: string, value: unknown) =>
+    !rules.some(rule => rule.unit === unit && sameEffect(unit, rule.value, value)) &&
+    !resolveApi(db, row, environment, { own: { ...policy, [unit]: value }, rules }).overruled.some(entry => entry.unit === unit);
   const changes = [];
   for (const unit of TUNING) {
-    if (globals.has(unit) || !Object.hasOwn(prior, unit) || digestOf([prior[unit]]) === digestOf([policy[unit]])) continue;
+    if (!Object.hasOwn(prior, unit) || !theirs(unit, prior[unit]) || digestOf([prior[unit]]) === digestOf([policy[unit]])) continue;
     changes.push({ unit, before: policy[unit] ?? null, after: prior[unit] });
     policy[unit] = prior[unit];
   }
@@ -42,9 +49,9 @@ export function restorePlan(ctx: SessionCtx) {
   const gateways = boundGatewayNames(db,id,environment);
   if (!gateways.length || !backend.pool.length) throw conflict("The live binding is incomplete");
   const snapshot = { revisionId: current.revisionId, host: current.host, basePath: current.basePath,
-    backend: { ...backend }, gateways, policy: effectiveDocument(db,id,environment) };
+    backend: { ...backend }, gateways, policy: own };
   const etag = etagOf(row);
-  const digest = digestOf({ operationId, environment, etag, snapshot, changes, globals: [...globals] });
+  const digest = digestOf({ operationId, environment, etag, snapshot, changes, rules });
   return { row, snapshot, body: { environment, policy, pool: backend.pool, rule: backend.rule, gateways },
     preview: { digest, etag, environment, changes } };
 }

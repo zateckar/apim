@@ -79,7 +79,7 @@ const JOURNEYS: Array<{ title: string; who: string; steps: string[]; ends: strin
     who: "You are an administrator.",
     steps: [
       "Register the certificate authority that signed your internal backends, once per environment, so the gateways verify them instead of skipping the check.",
-      "Attach a policy unit to a whole environment when every API in it should have the same control.",
+      "Add a global rule when every API in an environment should have the same control, and say what owners may change about it.",
       "Mint or revoke a gateway instance, and read what each one is running.",
     ],
     ends: "The change, and what it will do at the next poll of every gateway in that environment.",
@@ -129,7 +129,7 @@ export function HowView({ user }: { user: User }) {
           {journeys.map((journey, index) => (
             <div key={journey.title} className="unit journey">
               <header>
-                <h4><span className="journey-number">{index + 1}</span>{journey.title}</h4>
+                <h3><span className="journey-number">{index + 1}</span>{journey.title}</h3>
                 {journey.to && (
                   <Link to={journey.to} className="btn sm">
                     Start →
@@ -157,7 +157,7 @@ export function HowView({ user }: { user: User }) {
       <Panel title="Where things are">
         {navigation(user.isAdmin).map((group) => (
           <div key={group.title ?? "top"} className="glossary-group">
-            {group.title && <h4 className="glossary-group-title">{group.title}</h4>}
+            {group.title && <h3 className="glossary-group-title">{group.title}</h3>}
             <dl className="glossary">
               {group.routes.map((route) => (
                 <Fragment key={route.id}>
@@ -180,7 +180,7 @@ export function HowView({ user }: { user: User }) {
             .sort(([a], [b]) => a.localeCompare(b));
           return (
             <div key={group} className="glossary-group">
-              <h4 className="glossary-group-title">{GROUP_LABEL[group]}</h4>
+              <h3 className="glossary-group-title">{GROUP_LABEL[group]}</h3>
               <dl className="glossary">
                 {entries.map(([key, entry]) => (
                   <Fragment key={key}>

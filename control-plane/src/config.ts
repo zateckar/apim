@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { parseNginx } from "./nginx.ts";
 import { MAX_QUOTA_ENTRIES } from "../../shared/quota.ts";
 import { TELEMETRY_DEFAULTS } from "../../shared/telemetry.ts";
 import { SUBSCRIPTION_KEY_DEFAULTS } from "../../shared/types.ts";
@@ -6,6 +7,7 @@ import { DEFAULT_ARTIFACT_MAX_BYTES } from "./artifacts.ts";
 import { DEFAULT_MAX_DENY_RULES } from "./deny-rules.ts";
 import {
   checkEgress,
+  checkEgressAt,
   DEFAULT_TLS_EXCEPTION_MAX_DAYS,
   DEFAULT_VALIDATION_CEILINGS,
   DEFAULT_XML_LIMITS,
@@ -258,6 +260,8 @@ export interface CpConfig {
   instanceStaleAfterSec: number;
   /** When a silent replica stops holding the environment's convergence open. See `fleetApplied`. */
   instanceAbandonedAfterSec: number;
+  inactivityMail?: { url: string; token: string };
+  inactivity: { enabled: boolean; idleDays: number; warningDays: number; suspendedDays: number; finalDays: number };
   /** When a subscription key is complained about, and when the gateway stops accepting it. */
   subscriptionKeyWarnDays: number;
   subscriptionKeyExpireDays: number;
@@ -306,6 +310,8 @@ export interface CpConfig {
   // it, so the telemetry row count is arithmetic rather than a hope (plan section 10).
   telemetryFlushIntervalSec: number;
   telemetryRetentionHours: number;
+  telemetryHourlyRetentionHours: number;
+  telemetryBudgetMiB: number;
   jobRetentionHours: number;
   maxReportBytes: number;
   maxInstancesPerTarget: number;
@@ -532,6 +538,7 @@ export function readTargets(path: string): TargetDef[] {
     // Two gateways with one name in an environment is the schema's unique constraint, and finding
     // out at boot names the file rather than the SQLite error.
     const key = `${target.environment}/${target.name}`;
+    parseNginx(target.config?.nginx, `${path}: ${key}`);
     if (seen.has(key)) {
       throw new Error(`${path}: ${target.environment} has two gateways named "${target.name}"`);
     }
@@ -600,18 +607,23 @@ export function gatewayUrlsFor(config: CpConfig, environment: string): GatewayUr
  * no part of the composed URL came from a caller. Checked at boot because a playground that can
  * reach nothing should say so at startup, naming the target — not at the first click.
  *
+ * A name that does not resolve is reported and not refused. A gateway starts after the control plane it
+ * polls, and its name exists only while it runs, so refusing would stop a first start and every restart
+ * while a gateway is down. The playground checks the address again on each request.
+ *
  * The denied **ranges** only: see `assertIssuerAllowed` for why no deny rule is consulted here.
  */
 export async function assertGatewayUrlsAllowed(config: CpConfig): Promise<void> {
   const problems: string[] = [];
   for (const target of config.targets) {
     for (const gateway of parseGatewayUrls(target, `target "${target.environment}"`)) {
-      const errors = await checkEgress(
+      const { errors, unresolved } = await checkEgressAt(
         gateway.url,
         `${target.environment} gateway "${gateway.label}"`,
         { integrations: config.integrations },
       );
-      problems.push(...errors);
+      if (unresolved) console.warn(`[config] ${errors[0]}; the playground checks it on each request`);
+      else problems.push(...errors);
     }
   }
   if (problems.length > 0) {
@@ -650,6 +662,16 @@ export function loadConfig(overrides: Partial<CpConfig> = {}): CpConfig {
   const config: CpConfig = {
     port: intFromEnv("PORT", 8080),
     standby: boolFromEnv("CONTROL_PLANE_STANDBY", false),
+    inactivityMail: process.env.INACTIVITY_MAIL_URL || process.env.INACTIVITY_MAIL_TOKEN
+      ? {url: process.env.INACTIVITY_MAIL_URL ?? "", token: process.env.INACTIVITY_MAIL_TOKEN ?? ""}
+      : undefined,
+    inactivity: {
+      enabled: boolFromEnv("INACTIVITY_ENFORCE", false),
+      idleDays: intFromEnv("INACTIVITY_IDLE_DAYS", 180),
+      warningDays: intFromEnv("INACTIVITY_WARNING_DAYS", 30),
+      suspendedDays: intFromEnv("INACTIVITY_SUSPENDED_DAYS", 90),
+      finalDays: intFromEnv("INACTIVITY_FINAL_DAYS", 30),
+    },
     telemetryPath: process.env.TELEMETRY_DB_PATH || undefined,
     backupDir: process.env.BACKUP_DIR || undefined,
     backupReplicaDir: process.env.BACKUP_REPLICA_DIR || undefined,
@@ -743,6 +765,8 @@ export function loadConfig(overrides: Partial<CpConfig> = {}): CpConfig {
       TELEMETRY_DEFAULTS.flushIntervalSec,
     ),
     telemetryRetentionHours: intFromEnv("TELEMETRY_RETENTION_HOURS", TELEMETRY_DEFAULTS.retentionHours),
+    telemetryHourlyRetentionHours: intFromEnv("TELEMETRY_HOURLY_RETENTION_HOURS", 0),
+    telemetryBudgetMiB: intFromEnv("TELEMETRY_BUDGET_MIB", 0),
     jobRetentionHours: intFromEnv("JOB_RETENTION_HOURS", TELEMETRY_DEFAULTS.jobRetentionHours),
     maxReportBytes: intFromEnv("MAX_REPORT_BYTES", TELEMETRY_DEFAULTS.maxReportBytes),
     maxInstancesPerTarget: intFromEnv(
@@ -808,6 +832,16 @@ export function loadConfig(overrides: Partial<CpConfig> = {}): CpConfig {
           `(${config.promotionChain.join(",")}); a target nothing can be released to is a misconfiguration`,
       );
     }
+  }
+  if (config.inactivity.enabled || config.inactivityMail) {
+    const mail = config.inactivityMail;
+    const url = URL.parse(mail?.url ?? "");
+    if (url?.protocol !== "https:" || url.username || url.password || !mail?.token.trim() || /[\r\n]/.test(mail.token))
+      throw new Error("Inactivity enforcement requires HTTPS INACTIVITY_MAIL_URL and INACTIVITY_MAIL_TOKEN");
+  }
+  for (const [name,days] of Object.entries(config.inactivity)) {
+    if (name !== "enabled" && (typeof days !== "number" || !Number.isInteger(days) || days < 1 || days > 36500))
+      throw new Error("Inactivity policy "+name+" must be between 1 and 36500 days");
   }
   return config;
 }

@@ -38,4 +38,4 @@ A 1,000-delta change against 135,000 counters took about 129–201 ms per new co
 
 The next storage candidates are compaction scheduling and cold gateway memory. Physical revision rewrites still conservatively advance configuration epochs. Bypassing invalidation based on SQLite storage class alone could hide changed content. Keep bounded maintenance and measure concurrent poll impact before changing those guards. The 60-operation manifest sampled about 2.4 GiB RSS. Exercise real schemas, high-cardinality operation names and history on deployment hardware before choosing capacity limits.
 
-The [subsequent quota and configuration work](../optimize-quota-and-config/qualification.md) implements negotiated updates and measures generation with repeated and distinct operation indexes.
+The [subsequent quota and configuration work](../2026-12-23-optimize-quota-and-config/qualification.md) implements negotiated updates and measures generation with repeated and distinct operation indexes.

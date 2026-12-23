@@ -1,6 +1,7 @@
 import { Fragment, useState } from "react";
 import {
   DEFAULT_TIMEOUT_MS,
+  STREAM_IDLE_PRESET_SEC,
   DISABLED_KEY,
   disabledUnits,
   MAX_TIMEOUT_MS,
@@ -65,7 +66,7 @@ export const EMPTY_CATALOGUE: CredentialCatalogue = {
 
 // Category colour helps scan the catalogue; the title remains the identifier.
 const GROUP_ICONS = { identity: I.Shield, traffic: I.Activity, shape: I.Edit, backend: I.Server, protocol: I.Globe };
-function PolicyIcon({ group }: { group: UnitCatalogueEntry["group"] }) {
+export function PolicyIcon({ group }: { group: UnitCatalogueEntry["group"] }) {
   const Icon = GROUP_ICONS[group];
   return <span className={`policy-category policy-category-${group}`} aria-hidden="true"><Icon size={18} /></span>;
 }
@@ -480,19 +481,6 @@ export function attachedKeys(document: Record<string, unknown>): string[] {
   return Object.keys(document).filter((key) => key !== "operations");
 }
 
-/** Said on Remove, which takes an inherited unit off this one API and is refused for everybody. */
-const INHERITED_TITLE =
-  "Set for everything in this environment — it cannot be taken off one here, on Global policy " +
-  "instead";
-
-/**
- * Said wherever an inherited unit's own controls are closed to the reader. Overriding the
- * environment's tier — a different value here, or switching it off for this API — is an
- * administrator's decision, so for everybody else the card is a reading of the current state.
- */
-const INHERITED_ADMIN_ONLY =
-  "Set for every API in this environment. Only a platform administrator can override it for this " +
-  "API; you can see the current value here.";
 
 export function PolicyForm({
   value,
@@ -500,14 +488,14 @@ export function PolicyForm({
   disabled,
   units,
   kind,
-  isAdmin,
   instances,
   poolSize,
   certificates,
   certificate,
   onCertificate,
   catalogue,
-  globalUnits = [],
+  overruled = {},
+  onMakeGlobal,
 }: {
   /** The document as JSON text, because that is what the workspace holds and sends. */
   value: string;
@@ -515,7 +503,6 @@ export function PolicyForm({
   disabled: boolean;
   units: UnitCatalogueEntry[];
   kind: string;
-  isAdmin: boolean;
   instances: number;
   poolSize: number;
   certificates: Array<{ id: string; name: string }>;
@@ -523,13 +510,13 @@ export function PolicyForm({
   onCertificate: (id: string) => void;
   catalogue: CredentialCatalogue;
   /**
-   * The units this environment sets for every API. The document the workspace loads is the
-   * *effective* one, so without this list an inherited unit is indistinguishable from the API's
-   * own — and the editor offered to remove both, which for an inherited one was an edit the
-   * control plane quietly undid at the next read. Empty on the global screen itself, where every
-   * unit on the page is the environment's by definition.
+   * The policies of this API that a global rule decides instead, in whole or in part, by unit, with
+   * the sentence that says so. The document here is the API's own and nothing else, so without this a
+   * card would show a value that is stored and does not run (api-policy-controls).
    */
-  globalUnits?: string[];
+  overruled?: Record<string, string>;
+  /** Offers one of these policies as a global rule. Given to an administrator only. */
+  onMakeGlobal?: (unit: string, value: unknown) => void;
 }) {
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
@@ -598,9 +585,9 @@ export function PolicyForm({
 
       {cards.length === 0 && (
         <p className="muted">
-          No policy is attached in this environment, so this route runs on the platform defaults —
-          which are not "nothing": requests are still validated against the definition, and the
-          gateway's own limits still apply.
+          There is no policy of its own here in this environment. The global rules above and the
+          platform's defaults still apply: requests are validated against the definition, and the
+          gateway's own limits hold.
         </p>
       )}
 
@@ -633,16 +620,8 @@ export function PolicyForm({
                 onChange={(next) => set(unit.key, next)}
                 onRemove={() => remove(unit.key)}
                 disabled={disabled}
-                inherited={globalUnits.includes(unit.key)}
-                canOverrideGlobal={isAdmin}
-                lockedReason={
-                  globalUnits.includes(unit.key) && !isAdmin
-                    ? INHERITED_ADMIN_ONLY
-                    : unit.key === "auth.subscriptionKey" && !isAdmin
-                      ? "Whether a subscription key is required here is an administrator's " +
-                        "decision. You can see it here; ask an administrator to change it."
-                      : null
-                }
+                overruled={overruled[unit.key] ?? null}
+                onMakeGlobal={onMakeGlobal && (() => onMakeGlobal(unit.key, document[unit.key]))}
                 warning={
                   NEEDS_POOL[unit.key] && poolSize < 2
                     ? `${NEEDS_POOL[unit.key]} It has ${poolSize === 1 ? "one backend" : "no backends"}.`
@@ -705,11 +684,7 @@ export function PolicyForm({
                 </div>
                 {section.map((unit) => {
                   const blocked =
-                    unit.key === "auth.subscriptionKey" && !isAdmin
-                      ? "Only an administrator can attach this."
-                      : NEEDS_POOL[unit.key] && poolSize < 2
-                        ? NEEDS_POOL[unit.key]
-                        : null;
+                    NEEDS_POOL[unit.key] && poolSize < 2 ? NEEDS_POOL[unit.key] : null;
                   return (
                       <button
                         key={unit.key}
@@ -760,9 +735,8 @@ function PolicyCard({
   onChange,
   onRemove,
   disabled,
-  lockedReason,
-  inherited,
-  canOverrideGlobal,
+  overruled,
+  onMakeGlobal,
   warning,
   instances,
   certificates,
@@ -782,11 +756,9 @@ function PolicyCard({
   onChange: (next: unknown) => void;
   onRemove: () => void;
   disabled: boolean;
-  lockedReason: string | null;
-  /** The environment sets this unit for every API, so what this one API may do about it is bounded. */
-  inherited: boolean;
-  /** Whether the reader is an administrator, and so may override the environment for this API. */
-  canOverrideGlobal: boolean;
+  /** Why this policy, or part of it, is stored and does not run. */
+  overruled: string | null;
+  onMakeGlobal?: () => void;
   warning: string | null;
   instances: number;
   certificates: Array<{ id: string; name: string }>;
@@ -794,18 +766,7 @@ function PolicyCard({
   onCertificate: (id: string) => void;
   catalogue: CredentialCatalogue;
 }) {
-  const locked = disabled || Boolean(lockedReason);
-  // Two different rules meet on an inherited unit's controls, and they are not the same rule.
-  //
-  // **Remove** is refused for everybody, administrators included: the unit is not stored on this
-  // API, so removing it stores nothing and the environment's value merges straight back in at the
-  // next read. Undoing it on Global policy is the only thing that works.
-  //
-  // **Switching it off**, and editing its fields, are overrides — the API keeps running, on
-  // something other than what the environment says — so they are an administrator's decision.
-  // A non-admin gets `lockedReason` instead, which closes the fields for the same reason.
-  const detachable = !locked && !inherited;
-  const switchable = !locked && (!inherited || canOverrideGlobal);
+
   return (
     <div className="policy-item">
       <div className={`policy-card${enabled ? "" : " off"}`}>
@@ -815,7 +776,7 @@ function PolicyCard({
               the JSON needs and somebody choosing a policy does not: a tooltip, not the title. */}
           <div className="policy-card-title" title={unit.key}>
             {unit.title}
-            {inherited && <span className="chip">whole environment</span>}
+            {overruled && enabled && <span className="chip warn">global rule decides</span>}
           </div>
           <div className="policy-card-summary">
             {summary ?? unit.description.split(".")[0]}
@@ -825,14 +786,12 @@ function PolicyCard({
           <button
             type="button"
             className={`icon-btn${enabled ? "" : " inactive"}`}
-            disabled={!switchable}
+            disabled={disabled}
             aria-pressed={enabled}
             title={
-              inherited && !canOverrideGlobal
-                ? INHERITED_ADMIN_ONLY
-                : enabled
-                  ? "Switch off — the configuration is kept and the gateway stops applying it"
-                  : "Switch back on"
+              enabled
+                ? "Switch off — the configuration is kept and the gateway stops applying it"
+                : "Switch back on"
             }
             aria-label={`${enabled ? "Switch off" : "Switch on"} ${unit.title}`}
             onClick={onToggle}
@@ -851,8 +810,8 @@ function PolicyCard({
           <button
             type="button"
             className="icon-btn danger"
-            disabled={!detachable}
-            title={inherited ? INHERITED_TITLE : "Remove — deletes the configuration as well"}
+            disabled={disabled}
+            title="Remove — deletes the configuration as well"
             aria-label={`Remove ${unit.title}`}
             onClick={onRemove}
           >
@@ -865,29 +824,12 @@ function PolicyCard({
           Switched off. Its configuration is kept here and no gateway is told about it.
         </p>
       )}
-      {inherited && canOverrideGlobal && (
-        <p className="muted small">
-          Set for every API in this environment. As an administrator you can give this one its own
-          value, or switch it off here; taking it off the API altogether is a decision for the
-          whole environment, on <Link to="/policy">Global policy</Link>.
-        </p>
-      )}
-      {lockedReason && (
-        <p className="muted small">
-          {lockedReason}
-          {inherited && !canOverrideGlobal && (
-            <>
-              {" "}
-              The current value is on <Link to="/policy">Global policy</Link>.
-            </>
-          )}
-        </p>
-      )}
+      {overruled && enabled && <p className="muted small">{overruled}</p>}
       {warning && <Notice kind="warn">{warning}</Notice>}
       {open && (
         <div className="policy-item-open">
           <p className="muted small">{unit.description}</p>
-          <fieldset disabled={locked} className="native-form-grid">
+          <fieldset disabled={disabled} className="native-form-grid">
             <UnitForm
               unitKey={unit.key}
               value={value}
@@ -900,6 +842,11 @@ function PolicyCard({
               kind={kind}
             />
           </fieldset>
+          {onMakeGlobal && (
+            <button type="button" className="btn sm" onClick={onMakeGlobal}>
+              Make it a global rule…
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -955,7 +902,12 @@ export function UnitForm({
     return (
       <>
         <Field label="The key is sent in">
-          <select value={value?.in ?? "header"} onChange={(e) => onChange({ ...value, in: e.target.value })}>
+          <select value={value?.in ?? "header"} onChange={(e) => {
+              // The scheme is asked only of a header, so it leaves with it: kept, Save was refused for a
+              // field no longer on the form.
+              const { scheme, ...rest } = value ?? {};
+              onChange({ ...rest, in: e.target.value, ...(scheme && e.target.value === "header" ? { scheme } : {}) });
+            }}>
             <option value="header">a header</option>
             <option value="query">a query parameter</option>
           </select>
@@ -1405,7 +1357,8 @@ export function UnitForm({
         </Field>
         <DurationField
           label="Per"
-          min={1}
+          min={unitKey === "rateLimit" ? 1 : 60}
+          max={unitKey === "rateLimit" ? 86_400 : 366 * 86_400}
           value={periodSec}
           onChange={(next) => onChange({ ...value, periodSec: next })}
         />
@@ -1477,6 +1430,7 @@ export function UnitForm({
           <input
             type="number"
             min={1}
+            max={5}
             value={value?.attempts ?? 1}
             onChange={(e) => onChange({ ...value, attempts: num(e.target.value) })}
           />
@@ -1487,7 +1441,8 @@ export function UnitForm({
             onChange={(e) => onChange({ ...value, idempotentOnly: e.target.value === "yes" })}
           >
             <option value="yes">Yes</option>
-            <option value="no">No — the backend is idempotent by key</option>
+            {/* Shown only where it is stored: the server refuses it, and offered here it failed at Save. */}
+            {value?.idempotentOnly === false && <option value="no">No</option>}
           </select>
         </Field>
         <Field label="Retry on">
@@ -1511,7 +1466,7 @@ export function UnitForm({
         </Field>
         {value?.idempotentOnly === false && (
           <Notice kind="warn">
-            Retrying a POST means the backend may process it twice.
+            The gateway never retries a request that may have changed something. Choose Yes to save.
           </Notice>
         )}
       </>
@@ -1740,7 +1695,7 @@ export function UnitForm({
         <DurationField
           label="Close an idle stream after"
           min={1}
-          value={value?.streamIdleTimeoutSec ?? 300}
+          value={value?.streamIdleTimeoutSec ?? STREAM_IDLE_PRESET_SEC}
           onChange={(next) => onChange({ ...value, streamIdleTimeoutSec: next })}
         />
         <DurationField

@@ -6,7 +6,7 @@ import {
   type SyntheticsSnapshot,
   type User,
 } from "../api";
-import { EmptyState, envLabel, Link, Notice, Panel, Segmented, Skeleton, useAsync } from "../components";
+import { ReadNotice, RefreshButton, EmptyState, envLabel, Link, Notice, Panel, Segmented, Skeleton, useAsync } from "../components";
 import { formatAgo, formatDateTime } from "../lib/datetime";
 import { SimulatedNotice, UptimeRow } from "./UptimeRow";
 
@@ -124,12 +124,13 @@ export function HealthView({ user }: { user: User }) {
             </>
           )}
         </div>
-        <button className="btn" onClick={() => void refresh()} disabled={probing}>
-          {probing ? "Probing…" : "Refresh"}
-        </button>
+        <div className="native-actions">
+          <span role="status">{probing ? "Probing…" : ""}</span>
+          <RefreshButton onClick={() => void refresh()} disabled={probing} />
+        </div>
       </div>
 
-      <Notice kind="error">{health.error}</Notice>
+      <ReadNotice read={health} asOf={snapshot?.generatedAt} />
 
       <div className="health-hero">
         {(snapshot?.environments ?? []).map((rollup) => {
@@ -198,7 +199,7 @@ function ComponentGroup({ title, items }: { title: string; items: HealthItem[] }
   if (items.length === 0) return null;
   return (
     <section className="workspace-section health-group">
-      <h4>{title}</h4>
+      <h3>{title}</h3>
       <div className="health-rows">
           {items.map((item) => {
             const tone = STATUS_TONE[item.status];
@@ -209,6 +210,9 @@ function ComponentGroup({ title, items }: { title: string; items: HealthItem[] }
                   <span className="s">{STATUS_LABEL[item.status]}</span>
                 </div>
                 <div className="health-label">
+                  {/* The stage, in words: "local address" and "local replicas" are the same two labels
+                      in every one of them (review 2026-12-23 §M26). */}
+                  {item.environment && <span className="chip">{envLabel(item.environment)}</span>}
                   {item.tag && <span className={`health-tag ${tagClass(item.tag)}`}>{item.tag}</span>}
                   {item.label}
                 </div>
@@ -295,17 +299,17 @@ function Synthetics({ admin, chain }: { admin: boolean; chain: string[] }) {
         </div>
       }
     >
-      <Notice kind="error">{history.error}</Notice>
+      <ReadNotice read={history} asOf={snapshot?.generatedAt} />
       {/* The fix is a variable on the control plane's host, which only an administrator can act on;
           a member told to set it has been handed somebody else's task. */}
       {snapshot?.simulated && <SimulatedNotice admin={admin} />}
       {!selected ? (
         history.loading ? (
           <Skeleton rows={2} />
-        ) : history.error ? (
+        ) : history.error && !snapshot ? (
           // A failed read said "No gateway is registered in any environment yet" under the error
           // banner — a false statement about the estate, with an "Add a gateway" button after it.
-          <button className="btn sm" onClick={history.reload}>Try again</button>
+          null
         ) : (
           <EmptyState
             title="No gateway is registered in any environment yet"

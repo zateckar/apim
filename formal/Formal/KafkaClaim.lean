@@ -19,8 +19,14 @@ The statements this file covers, with their `kafka-broker.ts` `handle` cases:
 * `finish` writes ready only while provisioning with confirmed ownership.
 * `finishStale` leaves the durable delete event in charge. `deleteFail` preserves its claim.
 * `del` — `UPDATE kafka_topic SET state='deleted'` (the owner's delete).
+* `confirm` — `UPDATE kafka_topic SET broker_claim=2 WHERE … state='deleted' AND broker_claim=4`:
+  `topic.delete` of a row whose create was sent and never answered finds the topic on the broker,
+  with the settings the portal's create writes, and claims it before deleting it (owner decision
+  2026-12-23). A topic without those settings is left alone, which the model has no event for: by the
+  assumption at `foreign` it does not arise.
 * `deleteOurs` / `deleteSkip` — `topic.delete` deletes the broker's topic and its ACLs only when the
-  claim is `ours`; otherwise it leaves the broker alone. `topicGone` and `subjectGone` are the
+  claim is `ours`; a name never sent or refused is left alone, and a sent one the broker does not
+  hold needs nothing. The API queues one `topic.delete` for a row, on the change to `deleted`. `topicGone` and `subjectGone` are the
   checkpoints written to the event payload before the next external step. A retry preserves these
   checkpoints. The model starts each checkpoint at its successful SQLite write and assumes no
   external name reuse during a single call or between that call and its write.
@@ -36,8 +42,10 @@ Proved: a `ready` row is on a topic this portal created (`ready_is_ours`); a top
 not create is not deleted by it (`foreign_survives_delete`); a refused name is never adopted
 (`refused_never_adopted`); a create that lands after its row was deleted leaves nothing behind
 (`deleted_mid_create_leaves_nothing`); a topic the portal created is deleted with its row
-(`created_topic_deleted_with_its_row`); a retry after a lost answer adopts its own topic and
-finishes (`lost_answer_is_adopted_and_finished`).
+(`created_topic_deleted_with_its_row`), also when its create was never answered
+(`lost_answer_deleted_with_its_row`), and a delete is never skipped while the broker holds the
+portal's own topic (`skip_leaves_nothing_of_ours`); a retry after a lost answer adopts its own topic
+and finishes (`lost_answer_is_adopted_and_finished`).
 -/
 
 namespace KafkaClaim
@@ -73,7 +81,7 @@ def init (foreign : Bool) : Sys := ⟨.provisioning, .unsent, foreign, false, fa
 
 inductive Ev where
   | discoverFail | existing | deleteFail | start | postCreate | postLost | postFail | postAdopt | postRefuse
-  | finish | finishStale | del | deleteOurs | deleteSkip | foreign | deleteSubject | sweep
+  | finish | finishStale | del | confirm | deleteOurs | deleteSkip | foreign | deleteSubject | sweep
   deriving DecidableEq, Repr
 
 def step (s : Sys) : Ev → Option Sys
@@ -115,8 +123,10 @@ def step (s : Sys) : Ev → Option Sys
   | .deleteOurs =>
     if s.row = .deleted ∧ s.claim = .ours ∧ s.ph = .idle then some { s with broker := false, ours := false, ph := .topicGone }
     else none
+  | .confirm =>
+    if s.row = .deleted ∧ s.claim = .sent ∧ s.broker = true ∧ s.ph = .idle then some { s with claim := .ours } else none
   | .deleteSkip =>
-    if s.row = .deleted ∧ s.claim ≠ .ours ∧ s.ph = .idle then some s else none
+    if s.row = .deleted ∧ s.claim ≠ .ours ∧ (s.claim = .sent → s.broker = false) ∧ s.ph = .idle then some s else none
   | .foreign =>
     if (s.claim = .unsent ∨ s.ph = .topicGone ∨ s.ph = .subjectGone) ∧ s.broker = false then
       some { s with broker := true, ours := false }
@@ -217,6 +227,19 @@ theorem deleted_mid_create_leaves_nothing :
 theorem created_topic_deleted_with_its_row :
     (run (init false) [.start, .postCreate, .finish, .del, .deleteOurs]).map
       (fun s => (s.row, s.claim, s.broker)) = some (.deleted, .ours, false) := by decide
+
+/-- So is one whose create was never answered: the delete finds it, claims it and removes it. -/
+theorem lost_answer_deleted_with_its_row :
+    (run (init false) [.start, .postLost, .del, .confirm, .deleteOurs]).map
+      (fun s => (s.row, s.claim, s.broker)) = some (.deleted, .ours, false) := by decide
+
+/-- A skipped delete leaves nothing of the portal's on the broker. -/
+theorem skip_leaves_nothing_of_ours {f : Bool} {s t : Sys} (h : Reachable f s) (hs : step s .deleteSkip = some t) :
+    s.ours = false := by
+  have hi := reachable_inv h
+  rcases s with ⟨row, claim, broker, ours, adopt, ph⟩
+  cases row <;> cases claim <;> cases broker <;> cases ours <;> cases adopt <;> cases ph <;>
+    simp (config := { decide := true }) [step] at hs <;> revert hi <;> decide
 
 /-- Name reuse during a registry outage leaves no destructive retry enabled. -/
 theorem replacement_survives_cleanup :

@@ -569,5 +569,6 @@ describe("the fixtures the Rust gateway loads", () => {
     } finally {
       plane.close();
     }
-  });
+    // It publishes the whole policy estate, which is 4 to 7 seconds and more beside other suites.
+  }, 30_000);
 });

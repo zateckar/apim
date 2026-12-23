@@ -59,7 +59,7 @@ describe("the status vocabulary", () => {
   });
 
   test("names every Kafka topic state", () => {
-    for (const state of STATUS_DOMAINS.kafkaTopic) assertChip(kafkaTopicChip(state), state);
+    for (const state of [...STATUS_DOMAINS.kafkaTopic, "deleting"] as const) assertChip(kafkaTopicChip(state), state);
   });
 
   test("names every Kafka grant state", () => {

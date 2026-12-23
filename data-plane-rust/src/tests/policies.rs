@@ -563,6 +563,9 @@ async fn jwt_checks_iss_aud_exp_and_nbf_and_every_failure_answers_the_same() {
         json!({"iss": ISSUER, "aud": "another-api", "sub": "u1", "exp": now + 600}),
         json!({"iss": ISSUER, "aud": "orders-api", "sub": "u1", "exp": now - 3600}),
         json!({"iss": ISSUER, "aud": "orders-api", "sub": "u1", "exp": now + 600, "nbf": now + 3600}),
+        // No expiry at all, and one that is not a number.
+        json!({"iss": ISSUER, "aud": "orders-api", "sub": "u1"}),
+        json!({"iss": ISSUER, "aud": "orders-api", "sub": "u1", "exp": "never"}),
     ] {
         let token = bearer(&signer.token("k1", "ES256", claims));
         answers.push(
@@ -726,6 +729,50 @@ async fn an_introspected_token_is_admitted_and_its_answer_is_cached() {
             .status,
         StatusCode::UNAUTHORIZED
     );
+}
+
+/// Review 2026-12-23 §M13: tokens nobody has seen cost their sender nothing, and each asks the provider. They
+/// shared 32 slots with the signing keys, so a flood of them refused every caller whose keys were not cached.
+#[tokio::test]
+async fn a_flood_of_unknown_tokens_leaves_signing_keys_within_reach() {
+    let (plane, _backend, hooks) = estate(&[POLICIES]).await;
+    let signer = Signer::new();
+    *hooks.jwks.lock().unwrap() = signer.jwks("k1");
+    hooks.slow_introspection.store(true, Relaxed);
+    let address = plane.address;
+    let flood: Vec<_> = (0..64)
+        .map(|n| {
+            tokio::spawn(async move {
+                let token = format!("Bearer unknown-{n}");
+                call(
+                    address,
+                    "GET",
+                    &at("/introspect/orders"),
+                    &[("authorization", token.as_str())],
+                    "",
+                )
+                .await
+                .status
+            })
+        })
+        .collect();
+    // Every slot is taken: the endpoint has the first 32 and has answered none of them.
+    eventually(async || hooks.calls("/idp/introspect") >= 32).await;
+
+    let claims = json!({"iss": ISSUER, "sub": "u1", "exp": now() + 600});
+    let valid = bearer(&signer.token("k1", "ES256", claims));
+    assert_eq!(
+        plane
+            .get("/jwt/orders", &[("authorization", valid.as_str())])
+            .await
+            .status,
+        StatusCode::OK
+    );
+    // Refused as unknown, or as not asked about when no slot was free.
+    for answer in flood {
+        let status = answer.await.unwrap();
+        assert!([StatusCode::UNAUTHORIZED, StatusCode::SERVICE_UNAVAILABLE].contains(&status));
+    }
 }
 
 #[tokio::test]
@@ -988,11 +1035,16 @@ async fn a_hit_is_served_without_the_backend_and_only_safe_methods_are_stored() 
         plane.get("/cache-hits/orders", &[]).await.json(),
         json!({"n": 1})
     );
+    let ledger = &plane.gateway.telemetry.usage;
+    let first = ledger.report();
+    ledger.acknowledge(Some(1), None);
     assert_eq!(
         plane.get("/cache-hits/orders", &[]).await.json(),
         json!({"n": 1})
     );
     assert_eq!(to(&backend, "cache-hits").len(), 1);
+    assert_eq!(ledger.report()["calls"], first["calls"]);
+    assert_eq!(first["calls"].as_array().unwrap().len(), 1);
 
     // A POST is neither served from the cache nor stored in it.
     let post = call(
@@ -1259,6 +1311,24 @@ async fn each_precondition_has_one_meaning_and_its_deny_is_the_owners() {
             .status,
         StatusCode::CONFLICT
     );
+    // Every occurrence is held to the check: the origin is sent all of them and may read any.
+    for query in [
+        "mode=live&mode=test",
+        "mode=test&mode=live",
+        "mode=live&m%6Fde=test",
+    ] {
+        assert_eq!(
+            plane
+                .get(
+                    &format!("/checks/orders?{query}"),
+                    &[("x-tenant", "skoda"), ("x-gate", gate)]
+                )
+                .await
+                .status,
+            StatusCode::CONFLICT,
+            "{query}"
+        );
+    }
     assert_eq!(
         plane
             .get(
@@ -2066,5 +2136,27 @@ async fn a_response_the_transform_cannot_read_is_passed_through_unconverted() {
         answer
             .header("content-type")
             .is_some_and(|value| value.contains("text/xml"))
+    );
+}
+
+/// Policies put together from global rules and an API's own (api-policy-controls), as the control plane
+/// builds them: every one has to be a policy this gateway serves, because one it cannot compile takes its
+/// API down.
+#[tokio::test]
+async fn every_policy_resolved_from_several_levels_compiles() {
+    let backend = Backend::echo().await;
+    let levels = include_str!("../testdata/policy_levels.json");
+    // Behind a trusted proxy, which is what `auth.mtls` needs to be configured at all.
+    let mut plane = Plane::start_configured(&[levels], backend.addr, |gateway| {
+        gateway.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+    })
+    .await;
+    assert!(plane.poll().await.unwrap());
+    let snapshot = plane.gateway.active.load_full().unwrap();
+    assert!(
+        snapshot.complete(),
+        "{} of {} routes compiled",
+        snapshot.supported,
+        snapshot.total
     );
 }

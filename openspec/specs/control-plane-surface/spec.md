@@ -110,6 +110,30 @@ carried out by a runner, not inside the request.
 - WHEN it is dispatched
 - THEN it SHALL be refused with `400` naming the header and the limit
 
+#### Scenario: A part of an API is edited while a whole change to it is pending
+
+- GIVEN an operation for an API and environment that is `queued`, `retrying` or `blocked`
+- WHEN one of its policy units is set, removed or copied in from another environment, its backend or
+  route is set, or a revision is released, in that environment
+- THEN it SHALL be refused with `409`, `code: "operation_pending"` and the operation's id, checked
+  beside the write
+- AND the reason SHALL be that the pending operation carries a copy taken when it was submitted and
+  replaces every row with it, so the edit would be answered `200` and then undone
+
+#### Scenario: A pending operation is cancelled
+
+- GIVEN an operation that is `queued`, `retrying` or `blocked`
+- WHEN a member of its application or an administrator calls `POST /api/operations/:id/cancel`
+- THEN it SHALL become `superseded`, with who cancelled it as its error, and SHALL NOT be retried
+- AND unapplied promotions captured from it SHALL be cancelled with it, since they wait for a
+  completion that cannot come, and the answer SHALL name every operation cancelled
+- AND unapplied later operations for the same API and environment SHALL be cancelled with it, because
+  each started from the pending snapshot and would apply the cancelled change
+- AND a configure still being validated when the change it started from is cancelled SHALL be refused
+  with `409`
+- AND an operation already applied, complete or superseded SHALL be refused with `409`
+- AND it SHALL be audited
+
 #### Scenario: Two operations queue for the same resource in the same environment
 
 - GIVEN an earlier operation for the same resource and environment that is neither `complete` nor
@@ -320,6 +344,27 @@ The platform SHALL compile validators onto a separate channel.
   known to compile reported the second operation as validated while it checked nothing, which is
   worse than the honest downgrade the first one got
 
+#### Scenario: A definition would expand far beyond its size
+
+- GIVEN a definition whose references or groups multiply as they are followed
+- WHEN it is compiled
+- THEN an operation whose body schema expands to more than `MAX_EXPANDED_SCHEMA` schemas, leads through
+  more than `MAX_REF_CHAIN` references, or is nested deeper than `MAX_ARTIFACT_DEPTH` levels of JSON SHALL
+  be marked `unsupported-schema`
+- AND a WSDL whose types expand to more than `MAX_XSD_NODES` elements and attributes, or are nested that
+  deep, SHALL be refused, naming the construct
+- AND a schema that contains itself SHALL stay legal
+- AND the reason SHALL be that every gateway writes the references out, so two kilobytes of definition
+  could ask each of them for gigabytes, and an artifact too deep to read stops a gateway from taking
+  the whole document
+
+#### Scenario: A definition carries a regular expression
+
+- GIVEN a `pattern` in a JSON schema or an XSD pattern facet
+- WHEN it is compiled
+- THEN it SHALL be held to the rule every policy pattern is, because the text it is matched against is
+  the caller's
+
 #### Scenario: An instance has not fetched an artifact
 
 - GIVEN a configuration whose routes reference artifacts an instance does not hold
@@ -437,3 +482,23 @@ The control plane SHALL validate ownership, placement and storage domains and re
 - AND compact and legacy revisions SHALL produce the same model, operation index, export, digest and uncompressed UTF-8 byte count
 - AND the same gzip threshold SHALL apply independently to the normalized model and operation index on ingest and correction, with literal TEXT fallback and a decoded limit of 128 MiB per binary field
 - AND each retention pass SHALL compact at most 128 unpruned legacy rows and stop after crossing 4 MiB of decoded data, preserving tombstones and distinguishing empty indexes from missing indexes
+
+### Requirement: Check the recovery budget on publication
+
+Publication SHALL check the canonical UTF-8 bytes of the complete selected target document against 512 MiB in the release transaction. Management descriptions SHALL remain searchable.
+
+#### Scenario: Check the recovery budget on publication
+
+- WHEN a release is about to become current
+- THEN the writer SHALL reject a selected target above the full document limit even if a small delta could deliver the edit, and SHALL omit descriptive operation summaries from gateway bindings
+
+### Requirement: Record usage before acknowledging gateway windows
+
+The service SHALL persist the latest qualifying gateway minute independently of short-lived rollups.
+
+#### Scenario: A replica reports calls through the existing poll
+
+- WHEN the control plane processes the report
+- THEN the authenticated target and environment SHALL constrain attribution before a response acknowledges the windows
+- AND the heartbeat and usage evidence SHALL commit together
+- AND an incompatible report, missing telemetry, dropped counts, a process restart or a gap beyond the freshness limit SHALL pause accrual without discarding verified time. The service SHALL enforce only after the active digest matches the current projection and closed minutes are drained

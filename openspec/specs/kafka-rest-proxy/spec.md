@@ -275,15 +275,18 @@ predecessor portal's dedicated proxy page is.
 - GIVEN a topic's API
 - WHEN its page opens, or any address of it as an API (`/apis/<id>…`), which SHALL be replaced by the
   proxy's own
-- THEN its head SHALL show the KAFKA PROXY badge, a *Published* chip, and the callable address
-  `POST <address>/topics/<topic>`, with Kafka's stages to switch between — those the proxy is not in
-  disabled — and Refresh, where an API's version, *New version* and *Promote* sit; a proxy has none
-  of those
+- THEN its head SHALL show the KAFKA PROXY badge, a *Published* chip, Kafka stage controls and
+  Refresh. Unavailable stages SHALL be disabled. A proxy has no version, *New version* or *Promote*
+- AND a loaded, published proxy SHALL host the screen's sole environment selector as local Kafka chevrons beside Refresh, with the active stage pressed and unavailable stages explained on hover and focus (D16)
+- AND during loading, failure, missing publication or recovery from a non-Kafka stage, the shell selector SHALL remain the only selector
 - AND its tabs SHALL be Definition, Overview, Logs, Policies and Subscriptions, opening on Overview;
   an address naming any other panel SHALL land on Overview
 - AND a proxy with no release in any configured Kafka stage SHALL show the topic name and offer Kafka Topics as recovery without linking to a potentially absent record
 - AND otherwise Overview SHALL name the topic it produces to, linked to the topic's page, and its gateway
   publication, and nothing else: its name and address are the topic's, its backend the shared proxy
+- AND the head SHALL omit the URL. On Overview, Gateway publication SHALL show one complete
+  `POST <gateway address><base path>/topics/<topic>` per gateway and network, with a copy control
+  for the URL alone. A missing address SHALL NOT produce a relative fallback (D17)
 - AND Policies' *Add* SHALL offer the predecessor's curated proxy set in this vocabulary —
   `auth.mtls`, `auth.jwt`, `rateLimit`, `ipAllow`, `headers.request`, `cors` — while every unit the
   proxy already carries, or the environment sets for every API, stays on the page as a card; the
@@ -360,13 +363,13 @@ The platform SHALL protect derived configuration from direct edits.
 #### Scenario: The platform's key is presented only where the platform put it
 
 - GIVEN any publish, configure or promote, by anybody, administrators included — or any write of a
-  global policy unit
+  global rule or an exception
 - WHEN its policy names a `platform:` reference in any `…Ref` field of a unit the platform does not
   manage on that API
 - THEN it SHALL be refused with `403` saying only the portal writes one
-- AND on a topic's API the managed `backendAuth` SHALL be forced back into every document, whatever
-  the request sent, rather than refused — the editor sends the whole effective document on every
-  save, and a save about a rate limit should not fail over a unit the owner never touched
+- AND on a topic's API the managed `auth.subscriptionKey` and `backendAuth` SHALL be the platform's,
+  above every global rule and whatever the request sent, rather than refused — a save about a rate
+  limit should not fail over a unit the owner never touched
 
 #### Scenario: A topic's API's definition, backend or certificate is edited
 
@@ -438,7 +441,8 @@ The platform SHALL provide a dedicated Kafka REST Proxy view.
   SHALL be refused there with the reason, because it is one API carried through the stages and a
   stage is not taken back out of the chain one at a time (the predecessor deletes PROD's and keeps
   TEST's, which are separate APIs there)
-- AND with none, an empty state SHALL say what a proxy is and offer *New HTTP Proxy*
+- AND with no proxies, the empty state SHALL explain the JSON topic prerequisite and link to *Open Kafka Topics* in the selected application
+- AND the page head SHALL hold the only *New HTTP Proxy* button, even with eligible topics (D14)
 - AND while the shared proxy is not published in that environment, a panel above the list SHALL say
   so — to an administrator with the form for its Kafka REST Proxy URL and cluster id, whose button
   says what it will do: publish it, promote it here, or save; to anybody else as a sentence

@@ -275,6 +275,16 @@ describe("read_committed (review 2026-12-11 §W7)", () => {
     ]);
   });
 
+  test("the offset gone through is told also where there is no record to show (review 2026-12-23, round 5)", () => {
+    const aborted = Buffer.concat([
+      asProducer(text("a"), { baseOffset: 3, producerId: 7, attributes: 0x10 }),
+      asProducer(text("b"), { baseOffset: 4, producerId: 7, attributes: 0x10 }),
+    ]);
+    let reached = 0;
+    const records = decodeRecordSet(0, aborted, { aborted: [{ producerId: 7, firstOffset: 3 }], reached: (offset) => (reached = offset) });
+    expect([records.length, reached]).toEqual([0, 5]);
+  });
+
   test("without the aborted list the aborted records are the ones shown, which is the defect", () => {
     expect(shown(partition).map(([offset]) => offset)).toContain(4);
   });

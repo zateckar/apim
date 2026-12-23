@@ -41,6 +41,8 @@ const PROBE_INTEGRATION_MS = 60_000;
 
 /** How long a gateway address may take to answer before the probe calls it down. */
 const GATEWAY_TIMEOUT_MS = 5_000;
+/** Shorter than anybody waits between two deliberate presses of Refresh. */
+const REFRESH_COOLDOWN_MS = 5_000;
 
 interface ProbeDef {
   id: string;
@@ -70,7 +72,8 @@ function nowIso(): string {
  */
 export class UptimeMonitor {
   private readonly latest = new Map<string, HealthItem>();
-  private readonly timers: ReturnType<typeof setInterval>[] = [];
+  private readonly timers = new Map<string, ReturnType<typeof setInterval>>();
+  private registry: ReturnType<typeof setInterval> | null = null;
   private started = false;
   private readonly startedAt = Date.now();
 
@@ -391,9 +394,32 @@ export class UptimeMonitor {
     }
   }
 
-  /** Every probe once, concurrently. Used on a cold start and by the screen's Refresh button. */
-  async refreshAll(): Promise<void> {
-    await Promise.all(this.probes().map((probe) => this.runProbe(probe)));
+  private round: Promise<void> | null = null;
+  private roundEndedAt = 0;
+
+  /**
+   * Every probe once, concurrently. Used on a cold start and by the screen's Refresh button.
+   *
+   * A round is a request to every gateway and external system, so callers that arrive during one
+   * share it.
+   */
+  refreshAll(): Promise<void> {
+    if (this.round) return this.round;
+    this.round = Promise.all(this.probes().map((probe) => this.runProbe(probe))).then(() => {
+      this.round = null;
+      this.roundEndedAt = Date.now();
+    });
+    return this.round;
+  }
+
+  /**
+   * The Refresh button's round. Anybody signed in may press it, so a press within
+   * `REFRESH_COOLDOWN_MS` of the last round's end is given what that one found (review 2026-12-23,
+   * health probes).
+   */
+  async refreshOnRequest(): Promise<void> {
+    if (!this.round && Date.now() - this.roundEndedAt < REFRESH_COOLDOWN_MS) return;
+    await this.refreshAll();
   }
 
   /**
@@ -403,20 +429,45 @@ export class UptimeMonitor {
   start(): void {
     if (this.started) return;
     this.started = true;
-    for (const probe of this.probes()) {
+    this.syncTimers();
+    this.registry = setInterval(() => this.syncTimers(), PROBE_FLEET_MS);
+    this.registry.unref();
+  }
+
+  /**
+   * One timer per component there is now. A gateway registered after the start had none, so its rows
+   * kept the first verdict until somebody pressed Refresh; a removed one kept its timer (round 2,
+   * health probes).
+   */
+  syncTimers(): void {
+    if (!this.started) return;
+    const probes = this.probes();
+    const current = new Set(probes.map((probe) => probe.id));
+    for (const [id, timer] of this.timers) {
+      if (current.has(id)) continue;
+      clearInterval(timer);
+      this.timers.delete(id);
+      this.latest.delete(id);
+    }
+    for (const probe of probes) {
+      if (this.timers.has(probe.id)) continue;
       void this.runProbe(probe);
       const timer = setInterval(() => void this.runProbe(probe), probe.intervalMs);
       // Never a reason to keep the process alive; the server's own listener does that.
-      if (typeof (timer as { unref?: () => void }).unref === "function") {
-        (timer as unknown as { unref: () => void }).unref();
-      }
-      this.timers.push(timer);
+      timer.unref();
+      this.timers.set(probe.id, timer);
     }
   }
 
+  get timed(): string[] {
+    return [...this.timers.keys()];
+  }
+
   stop(): void {
-    for (const timer of this.timers) clearInterval(timer);
-    this.timers.length = 0;
+    if (this.registry) clearInterval(this.registry);
+    this.registry = null;
+    for (const timer of this.timers.values()) clearInterval(timer);
+    this.timers.clear();
     this.started = false;
   }
 

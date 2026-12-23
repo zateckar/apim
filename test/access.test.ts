@@ -277,7 +277,7 @@ describe("how an API is wired is its owner's to read", () => {
 
     const consumer = (await (await cp.call("GET", path, { cookie: clara })).json()) as {
       document: Record<string, unknown>;
-      units: Array<{ unitKey: string }>;
+      parts: Array<{ unit: string }>;
       warnings: string[];
       redacted?: boolean;
     };
@@ -286,7 +286,7 @@ describe("how an API is wired is its owner's to read", () => {
     expect(consumer.document["auth.subscriptionKey"]).toBeDefined();
     expect(consumer.document.rateLimit).toMatchObject({ calls: 50 });
     expect(consumer.document["headers.request"]).toBeUndefined();
-    expect(consumer.units.map((unit) => unit.unitKey)).not.toContain("headers.request");
+    expect(consumer.parts.map((part) => part.unit)).not.toContain("headers.request");
     expect(JSON.stringify(consumer)).not.toContain("X-Internal-Route");
     expect(consumer.warnings).toEqual([]);
 

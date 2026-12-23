@@ -50,6 +50,8 @@ estate believes.
 - WHEN a policy names one
 - THEN it SHALL resolve **only** through the administrator-registered integrations file
 - AND an application SHALL NOT be able to register one
+- AND a write that names one the file does not have SHALL be refused with `400`; a reference already
+  stored SHALL NOT stop an unrelated change
 - AND the reason SHALL be that both carry an address the gateway itself calls — one to decide whose
   tokens this estate believes, the other to send a client secret to
 
@@ -171,6 +173,13 @@ The platform SHALL prevent readback of stored secrets.
 - THEN the audit row SHALL name the application, environment, credential name, kind and principal
 - AND it SHALL never contain the secret
 
+#### Scenario: The rendered configuration is read by an administrator
+
+- GIVEN `GET /api/environments/:environment/config`
+- WHEN it is answered
+- THEN every reference the document resolves SHALL be named and every value behind one SHALL be hidden:
+  backend secrets, secret hashes, HMAC keys, and token provider and introspection credentials
+
 ### Requirement: Rotate a credential in place
 
 The platform SHALL rotate a credential in place.
@@ -204,7 +213,7 @@ The platform SHALL delete a credential only when no policy names it.
 
 #### Scenario: A credential is still named
 
-- GIVEN a credential named by a resource policy or by the environment's global tier
+- GIVEN a credential named by a resource policy, a global rule or an exception
 - WHEN deletion is requested
 - THEN it SHALL be refused with `409`, listing what names it and the unit key in each
 - AND the reason SHALL be that a gateway refuses a request whose credential it cannot resolve, so
@@ -223,8 +232,8 @@ The platform SHALL choose a reference, never type one.
 - AND the application's own credentials and the administrator-registered names SHALL be two labelled
   groups, because only one of them is something the reader can add to
 - AND only the kinds that can answer that field SHALL be offered
-- AND the reason SHALL be that a typo in a reference is not a validation error: it saves cleanly and
-  answers 503 at the first request
+- AND the reason SHALL be that a typo in a credential's name is not a validation error: it saves
+  cleanly and answers 503 at the first request
 
 #### Scenario: The document names a reference that no longer resolves
 

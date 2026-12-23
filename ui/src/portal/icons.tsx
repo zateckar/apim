@@ -28,6 +28,8 @@ export const Apps = (p: P) => <S {...p}><rect x="3" y="3" width="7" height="7"/>
 export const Book = (p: P) => <S {...p}><path d="M4 5v14a2 2 0 0 0 2 2h14V7a2 2 0 0 0-2-2H4z"/><path d="M4 5a2 2 0 0 1 2-2h12"/></S>;
 export const ChevDown = (p: P) => <S {...p}><path d="M6 9l6 6 6-6"/></S>;
 export const ChevRight = (p: P) => <S {...p}><path d="M9 6l6 6-6 6"/></S>;
+export const ArrowUp = (p: P) => <S {...p}><path d="M12 19V5M6 11l6-6 6 6"/></S>;
+export const ArrowDown = (p: P) => <S {...p}><path d="M12 5v14M6 13l6 6 6-6"/></S>;
 export const ChevLeft = (p: P) => <S {...p}><path d="M15 6l-6 6 6 6"/></S>;
 export const Check = (p: P) => <S {...p}><path d="M5 12l5 5 9-11"/></S>;
 export const X = (p: P) => <S {...p}><path d="M6 6l12 12M18 6L6 18"/></S>;
@@ -66,6 +68,7 @@ export const Mail = (p: P) => <S {...p}><rect x="3" y="5" width="18" height="14"
 // reader scanning the sidebar nothing. Every entry has its own now; `routes.test.ts` keeps it so.
 export const Bot = (p: P) => <S {...p}><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M12 4v4"/><circle cx="12" cy="3.5" r="0.6"/><circle cx="9" cy="14" r="0.8"/><circle cx="15" cy="14" r="0.8"/></S>;
 export const Plug = (p: P) => <S {...p}><path d="M9 3v5M15 3v5"/><path d="M6 8h12v3a6 6 0 0 1-12 0z"/><path d="M12 17v4"/></S>;
+export const Usage = (p: P) => <S {...p}><path d="M3 20h18M5 16v-4m6 4V8m6 8V4"/></S>;
 export const Chart = (p: P) => <S {...p}><path d="M4 20V4"/><path d="M4 20h16"/><rect x="7" y="12" width="3" height="5"/><rect x="12" y="8" width="3" height="9"/><rect x="17" y="10" width="3" height="7"/></S>;
 export const Lock = (p: P) => <S {...p}><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></S>;
 export const Sun = (p: P) => <S {...p}><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></S>;

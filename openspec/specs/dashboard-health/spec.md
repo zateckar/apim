@@ -59,6 +59,13 @@ The platform SHALL keep displayed metrics tied to the selected window.
 
 The platform SHALL probe each component on its own timer.
 
+#### Scenario: A gateway is registered or removed while the control plane runs
+
+- GIVEN a control plane that has been running for a while
+- WHEN a gateway is registered
+- THEN its probes SHALL start within one fleet-probe interval, without a restart or a manual refresh
+- AND a removed gateway's probes SHALL stop
+
 #### Scenario: The Health screen is opened
 
 - GIVEN a caller opening Health Status
@@ -70,6 +77,8 @@ The platform SHALL probe each component on its own timer.
   struggling
 - AND the server SHALL declare the polling interval, because it knows how often its own probes run
   and a browser polling faster would only re-read the same snapshot
+- AND a poll that fails SHALL leave the last snapshot on screen with the error and the snapshot's own
+  time, because this is the screen that is open during an outage
 
 #### Scenario: A probe throws
 
@@ -86,6 +95,8 @@ The platform SHALL probe each component on its own timer.
 - GIVEN the Refresh action
 - WHEN it is pressed
 - THEN a fresh probe round SHALL be requested explicitly
+- AND requests that arrive during a round SHALL share it, and one within five seconds of its end SHALL
+  be given its results, because anybody signed in can ask and each round calls every external system
 - AND the button SHALL say it is probing while in flight
 - AND the periodic re-read SHALL NOT change or disable the button, and SHALL pause while the page
   is hidden, because a button that turns into "Probing…" on its own every thirty seconds cannot be
@@ -135,8 +146,8 @@ The platform SHALL name components in the estate's own vocabulary.
   **Platform** (the control plane and its database), **External systems** (the log index and the six
   surrounding systems), and **Other** for anything a group did not claim
 - AND an "Other" group SHALL exist so a probe added later shows up somewhere rather than vanishing
-- AND each row SHALL show its status, its label, its latency or its failure message, and how long
-  ago it was checked
+- AND each row SHALL show its status, its environment where it has one, its label, its latency or its
+  failure message, and how long ago it was checked
 - AND the status SHALL be written *Up*, *Down* or *Not configured*, the last in the hero's own words
   for `disabled`, rather than the column value in capitals
 - AND the groups SHALL be **sections of one panel** — a heading and a rule each, not a panel nested
@@ -217,6 +228,9 @@ The platform SHALL show availability over a window, and say when it is simulated
 - AND a bucket with no data SHALL say "no data" rather than a count, because the difference between
   "nobody checked" and "every check passed" is the one thing a grey mark has to convey
 - AND a failed bucket's error text SHALL be shown only to administrators
+- AND the strip and the response-time chart SHALL each have a text alternative that summarises them,
+  and the failed intervals SHALL be listed for a screen reader, because a tooltip is reachable only
+  with a pointer
 - AND the environment and the range SHALL each be one segmented control, the portal's shared one,
   with the environment written as its label (`DEV`) and the range as `1 h`, `6 h`, `24 h`, `48 h`
 - AND every stage of the chain SHALL be offered, one with no gateway disabled with the reason written
@@ -275,6 +289,9 @@ The platform SHALL serve the application dashboard from one endpoint.
 - WHEN traffic is summarised
 - THEN it SHALL be **three** numbers — served, refused by the gateway, and failed upstream — with
   the error rate defined beside them
+- AND *failed upstream* SHALL mean a `4xx` or `5xx` the backend itself answered, and *refused by the
+  gateway* any answer the gateway wrote, including the one for a backend that timed out or could not
+  be reached; every screen that names them SHALL say so in the same terms
 - AND a single "errors" figure SHALL NOT be used, because a gateway `429` and a backend `500` are
   different signals and one figure hides which is happening
 
@@ -284,6 +301,8 @@ The platform SHALL serve the application dashboard from one endpoint.
 - WHEN the trend is computed
 - THEN the previous figure SHALL be `null` rather than wrong, the response SHALL say the trend is
   unavailable, and the screen SHALL omit the delta
+- AND an unchanged figure SHALL show no trend, one that was zero SHALL say *new*, and one that was
+  below ten or changed tenfold or more SHALL name the figure it started from instead of a percentage
 
 #### Scenario: A list is long
 
@@ -359,7 +378,7 @@ The platform SHALL serve per-API health for one application's list.
 - GIVEN an application and one environment
 - WHEN the APIs, MCP Servers or A2A Agents list loads
 - THEN `GET /api/dashboard/resources?applicationId=&environment=&sinceMin=` SHALL answer once, with
-  one item per API the application publishes, including the ones with no traffic
+  one item per API the application publishes, including the ones with no traffic, restricted to the requested identifiers when supplied
 - AND `environment` SHALL be required and SHALL be one of the promotion chain, never `all`, because a
   total across the chain matches no row on the list
 - AND `sinceMin` SHALL default to 1440 — or to telemetry retention when retention is shorter — and an
@@ -372,7 +391,7 @@ The platform SHALL serve per-API health for one application's list.
 
 - GIVEN a window
 - WHEN an item is computed
-- THEN it SHALL be aggregated through `rowsFor`, the function the dashboard's traffic uses, so a row
+- THEN it SHALL be aggregated through the shared traffic reader, so a row
   and the dashboard's traffic table cannot disagree
 - AND it SHALL carry requests, gateway rejections and upstream errors as **separate** counts
 - AND it SHALL carry the gateway-rejected share and the upstream-failed share, each `null` when there
@@ -396,7 +415,7 @@ The platform SHALL serve per-API health for one application's list.
 - GIVEN an application that publishes more APIs than the dashboard's top ten
 - WHEN its health is returned
 - THEN every owned API SHALL be an item, because the list it serves is not capped
-- AND `truncated` SHALL be true when the scan reached the telemetry row ceiling, so the figures are a floor
+- AND `truncated` SHALL signal incomplete evidence during a store failure or migration
 
 ### Requirement: Aggregate telemetry on the control plane, bounded
 
@@ -408,6 +427,19 @@ The platform SHALL aggregate telemetry on the control plane, bounded.
 - WHEN it is accepted
 - THEN it SHALL be flushed into rollups on `TELEMETRY_FLUSH_INTERVAL_SEC`
 - AND only the windows the control plane names in `acceptedWindows` SHALL be considered taken over
+- AND a closed window SHALL be named there only once it is stored, on a later poll than the one that
+  brought it, so a control plane that stops before its flush loses nothing
+- AND runs past `MAX_RUNS_PER_INSTANCE_WINDOW` SHALL share one row to which each adds its closed window
+  once, however often it is re-sent
+- AND that shared row SHALL be exact only while one control plane process lives: a restart of it within
+  the hour of such a crash loop MAY lose or repeat the shared runs' counts, which is accepted
+
+#### Scenario: A telemetry worker stops answering
+
+- GIVEN the worker that writes or reads the telemetry file does not answer within its deadline
+- WHEN the deadline passes
+- THEN it SHALL be replaced, the unwritten batch SHALL be kept for the next flush, and a waiting query
+  SHALL fail rather than wait
 
 #### Scenario: A telemetry flush rolls back
 
@@ -421,8 +453,7 @@ The platform SHALL aggregate telemetry on the control plane, bounded.
 
 - GIVEN a telemetry query
 - WHEN it runs
-- THEN it SHALL be bounded by a stated maximum number of scanned rows, and truncation SHALL be
-  reported rather than silent
+- THEN it SHALL aggregate all matching retained minutes in the selected window and bound memory by streaming uncovered detail
 - AND rows older than `TELEMETRY_RETENTION_HOURS` SHALL have been pruned
 
 #### Scenario: The estate's telemetry is read
@@ -440,7 +471,7 @@ The platform SHALL aggregate telemetry on the control plane, bounded.
   grouped by gateway, because it counts replicas and was titled as though it counted gateways; a
   replica whose gateway the fleet read cannot place SHALL be listed last with no gateway rather
   than a guessed one
-- AND a query that reached its scan bound SHALL say that its figures cover part of the window
+- AND the screen SHALL disclose incomplete evidence during migration or a storage failure
 
 #### Scenario: Validation at the gateways is read
 
@@ -453,7 +484,7 @@ The platform SHALL aggregate telemetry on the control plane, bounded.
 - AND a shed or schema-less request SHALL be raised as an error naming where to act — Gateway
   settings for the budget, Health Status for a replica's activation
 - AND the reason it lives here rather than on Global policy SHALL be that it is a reading of the
-  fleet at run time, and among the global tier's controls it read as one of them
+fleet at run time, and among the global rules it read as one of them
 
 #### Scenario: Latency is shown
 
@@ -524,17 +555,17 @@ The platform SHALL keep dashboard and telemetry context consistent with the shel
 
 ### Requirement: Filter traffic before bounding it
 
-Resource ownership SHALL restrict the scan before its ceiling and unavailable or incomplete evidence SHALL be signalled.
+Resource ownership SHALL restrict aggregation before any result limit and unavailable or incomplete evidence SHALL be signalled.
 
 #### Scenario: Filter traffic before bounding it
 
 - WHEN a member requests traffic for a time range
-- THEN resource ownership SHALL restrict the scan before its ceiling and unavailable or incomplete evidence SHALL be signalled
+- THEN resource ownership SHALL restrict all traffic figures before the top-ten limit
 
 #### Scenario: The earlier comparison period is incomplete
 
-- WHEN either period exceeds its scan bound or metrics are migrating or unavailable
-- THEN the response SHALL flag partial coverage even when no authorized samples remain
+- WHEN metrics are migrating or unavailable
+- THEN the response SHALL flag partial coverage even when no authorized samples remain and suppress the previous figure and trend
 
 ### Requirement: Count visible subscriptions before limiting the dashboard
 
@@ -545,3 +576,62 @@ The dashboard SHALL count every subscription in the selected scope and apply its
 - GIVEN one active subscription behind 220 newer revoked subscriptions for the same consumer
 - WHEN the consumer reads the dashboard
 - THEN the subscription list SHALL show 50 rows, report 171 more and still evaluate the active subscription for attention
+
+### Requirement: Expose pending fleet projections
+
+Fleet status SHALL expose pending summaries and their generation timestamps. Retained telemetry totals SHALL track inserts, updates and retention deletes.
+
+#### Scenario: Expose pending fleet projections
+
+- WHEN the dashboard lacks a current projection
+- THEN it SHALL request refresh in the background and mark convergence pending until current counts and digests are available
+
+#### Scenario: Request health for the visible API versions
+
+- WHEN a list supplies repeated `resource` identifiers to the application health endpoint
+- THEN the server SHALL restrict results to those identifiers within the specified application before aggregating traffic or route errors
+- AND the selection SHALL preserve the caller's existing visibility restrictions
+
+### Requirement: Preserve exact minute evidence in compact telemetry storage
+
+The separate metrics database SHALL store minute samples with integer dimension keys and lossless sparse histograms. Configuration, quota and usage observation SHALL remain independent.
+
+#### Scenario: An absolute sample is retried or upgraded
+
+- WHEN a series arrives again or is copied from either legacy store
+- THEN the latest absolute values SHALL count once and migration SHALL never replace a newer sample
+- AND the dashboard SHALL retain minute boundaries, application scope, outcome and status splits, bytes, maxima, both histograms and backend denominators throughout detail retention
+- AND a failed store or unfinished transfer SHALL signal partial evidence
+
+#### Scenario: Minute detail expires
+
+- WHEN longer hourly retention is configured
+- THEN only expired detail SHALL feed separate per-API UTC hour totals without subscription or replica identifiers
+- AND completed hours SHALL be available to administrators without adding them to minute queries or popularity
+- AND replay of expired samples SHALL never inflate the archive
+- AND a configured SQLite page budget SHALL limit database growth and surface a failed write as partial evidence without evicting current detail
+
+### Requirement: Read complete retained traffic windows
+
+The dashboard, API health, service objectives and telemetry breakdowns SHALL use all matching retained samples. Request volume SHALL NOT shorten the requested window. The production server SHALL perform large detail reads outside the control-plane request thread.
+
+#### Scenario: An estate exceeds 200,000 matching samples
+
+- WHEN a reader selects one or all environments and a window up to detail retention
+- THEN totals, the minute series and rankings SHALL reflect all authorized samples in that window
+- AND the platform SHALL merge histogram counts before computing approximate percentiles
+- AND top APIs SHALL be ranked after combining the selected environments
+- AND a preceding period within retention SHALL use the same snapshot with no overlap
+
+#### Scenario: Summary data is missing or changes
+
+- WHEN a minute arrives late, is replaced, is migrated or expires
+- THEN affected summaries SHALL be invalidated in the same transaction
+- AND readers SHALL use exact minute evidence for any uncovered portion without double counting
+- AND a configured storage budget SHALL prioritize detail over rebuildable summaries
+
+#### Scenario: Membership changes after aggregation
+
+- WHEN a reader selects an application or requests API health
+- THEN current resource ownership SHALL restrict both periods, rankings and sparklines
+- AND the no-route bucket and deleted resources SHALL remain visible only to unfiltered administrators

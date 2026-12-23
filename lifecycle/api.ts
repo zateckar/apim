@@ -40,7 +40,9 @@ export interface WorldOptions {
  * it with the minted token — the provisioning path a deployment has, rather than a seeded row.
  */
 export async function startWorld(options: WorldOptions = {}): Promise<World> {
-  const cp = await ControlPlane.start();
+  const replicas = options.replicas ?? { dev: 1 };
+  const nginxEnvironments = options.front !== false && Nginx.available() ? Object.keys(replicas) : [];
+  const cp = await ControlPlane.start({ nginxEnvironments });
   const stops: Array<() => Promise<void>> = [() => cp.stop()];
   try {
     const [admin, publisher, consumer] = await Promise.all([
@@ -50,7 +52,7 @@ export async function startWorld(options: WorldOptions = {}): Promise<World> {
     ]);
     const gateways: Record<string, Gateway[]> = {};
     const fronts: Record<string, Nginx> = {};
-    for (const [environment, count] of Object.entries(options.replicas ?? { dev: 1 })) {
+    for (const [environment, count] of Object.entries(replicas)) {
       gateways[environment] = [];
       for (let i = 1; i <= count; i++) {
         const name = `${environment}-${i}`;
@@ -67,7 +69,7 @@ export async function startWorld(options: WorldOptions = {}): Promise<World> {
         stops.push(() => gateway.stop());
         gateways[environment]!.push(gateway);
       }
-      if (options.front !== false && Nginx.available()) {
+      if (nginxEnvironments.includes(environment)) {
         const front = await Nginx.start(gateways[environment]![0]!);
         stops.push(() => front.stop());
         fronts[environment] = front;
@@ -158,7 +160,7 @@ export async function bundle(world: World, name: string, apis: RestApi[]): Promi
 }
 
 export async function setUnit(world: World, resourceId: string, unit: string, value: unknown, environment = "dev") {
-  // The step path starts with no key policy. Only an administrator can enable it.
+  // The key is a global rule of every environment, which only an administrator can make an exception to.
   const actor = unit === "auth.subscriptionKey" ? world.admin : world.publisher;
   return actor.put(
     `/api/resources/${resourceId}/policy/units/${encodeURIComponent(unit)}?environment=${environment}`,

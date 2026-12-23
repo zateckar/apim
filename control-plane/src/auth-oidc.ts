@@ -100,7 +100,10 @@ async function fetchJson(app: App, url: string, init: RequestInit, what: string)
   // trust anchor (G4). An internal Keycloak signed by an internal CA is therefore reachable
   // without a TLS exception, which is the whole point of having registered the CA.
   try {
-    return await trustedFetch(app.db)(url, { ...init, signal: AbortSignal.timeout(10_000) });
+    // Never following a redirect by default: a 307 or 308 repeats the body or the `Authorization`
+    // header — the client's secret, a refresh token — to whatever address the answer names, which
+    // nothing vetted (review 2026-12-23 §M10). A caller that sends no secret asks for `follow`.
+    return await trustedFetch(app.db)(url, { redirect: "manual", ...init, signal: AbortSignal.timeout(10_000) });
   } catch (err) {
     throw serviceUnavailable(
       `the identity provider did not answer at its ${what} (${(err as Error).message})`,
@@ -118,7 +121,7 @@ export async function discover(app: App, oidc: OidcConfig): Promise<Discovery> {
 
   const url = `${oidc.issuer}/.well-known/openid-configuration`;
   const promise = (async () => {
-    const response = await fetchJson(app, url, { method: "GET" }, "discovery document");
+    const response = await fetchJson(app, url, { method: "GET", redirect: "follow" }, "discovery document");
     if (!response.ok) {
       throw serviceUnavailable(
         `the identity provider's discovery document answered ${response.status} at ${url}`,
@@ -462,30 +465,38 @@ export function applicationIdForGroup(group: string): string | null {
  * `certificate` and `membership` all carry `application_id` — so "no mapping required" means the row
  * is provisioned from the token rather than that there is no row.
  *
- * Three cases, and the third is the only one that still reports back:
+ * Four cases, and the last is the only one that still reports back:
  *
  *   - a row already carries this `source_group` (whole value or last segment, case-insensitively,
  *     because directory exports are not careful) — use it;
- *   - the derived id is free, or held by a row with no `source_group` at all — create or adopt it.
- *     Adopting covers the application an administrator made by hand before the group existed, which
- *     is the same thing under a different origin;
- *   - the derived id is held by a row already bound to a *different* group — leave it alone and
- *     report the group as unmapped. Two groups that both want one id is the one case where guessing
- *     would hand somebody another group's application.
+ *   - an application with no `source_group` has the group's name (its last segment, in any case) —
+ *     adopt it. An application's name is unique, so the one an administrator made by hand before the
+ *     group existed is the same thing under a different origin, whatever id it was given;
+ *   - no application has the name, and the derived id is free, or held by a row with no
+ *     `source_group` — create or adopt it;
+ *   - the application of that name or id is bound to a *different* group — leave it alone and
+ *     report the group as unmapped. Two groups that both want one application is the one case where
+ *     guessing would hand somebody another group's.
  */
 export function mapGroupsToApplications(
   db: DB,
   groups: string[],
   onCreate?: (application: { id: string; name: string; sourceGroup: string }) => void,
+  onAdopt?: (application: { id: string; sourceGroup: string }) => void,
 ): { applicationIds: string[]; unmapped: string[] } {
   const rows = db
-    .query<{ id: string; source_group: string | null }, [string]>(
-      "SELECT id, source_group FROM application WHERE id <> ?",
+    .query<{ id: string; name: string; source_group: string | null }, []>(
+      "SELECT id, name, source_group FROM application",
     )
-    .all(PLATFORM_APPLICATION_ID);
+    .all();
   const bySourceGroup = new Map<string, string>();
   const byId = new Map<string, string | null>();
+  const byName = new Map<string, string>();
   for (const row of rows) {
+    // The portal's own application is in the names, so its name is not given out again, and in
+    // nothing a group is matched by.
+    byName.set(row.name.trim().toLowerCase(), row.id);
+    if (row.id === PLATFORM_APPLICATION_ID) continue;
     byId.set(row.id, row.source_group);
     if (row.source_group && row.source_group.trim()) {
       bySourceGroup.set(row.source_group.trim().toLowerCase(), row.id);
@@ -511,7 +522,8 @@ export function mapGroupsToApplications(
       continue;
     }
 
-    const id = applicationIdForGroup(value);
+    const name = candidates[1] || value;
+    const id = byName.get(name.toLowerCase()) ?? applicationIdForGroup(value);
     // A group spelled like the portal's own application is reported, never matched or provisioned:
     // holding it would otherwise make its members the owners of the shared Kafka proxy.
     if (!id || id === PLATFORM_APPLICATION_ID) {
@@ -526,10 +538,11 @@ export function mapGroupsToApplications(
         continue;
       }
       db.run("UPDATE application SET source_group = ? WHERE id = ?", [value, id]);
+      onAdopt?.({ id, sourceGroup: value });
     } else {
-      const name = candidates[1] || value;
       db.run("INSERT INTO application (id, name, source_group) VALUES (?, ?, ?)", [id, name, value]);
       onCreate?.({ id, name, sourceGroup: value });
+      byName.set(name.toLowerCase(), id);
     }
     bySourceGroup.set(value.toLowerCase(), id);
     byId.set(id, value);
@@ -582,6 +595,15 @@ export function applyClaims(
       subject: `application:${created_.id}`,
       outcome: "ok",
       detail: { name: created_.name, sourceGroup: created_.sourceGroup, reason: "idp group" },
+    });
+  }, (adopted) => {
+    // Everybody in the group now owns what the application owns, so taking it over is on the record.
+    writeAudit(app.db, {
+      actor: row.id,
+      action: "application.update",
+      subject: `application:${adopted.id}`,
+      outcome: "ok",
+      detail: { sourceGroup: adopted.sourceGroup, reason: "idp group" },
     });
   });
   app.db.run(

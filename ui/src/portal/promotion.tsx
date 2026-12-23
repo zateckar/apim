@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { Session } from "../App";
 import { api, type Locality } from "../api";
-import { type Async, Field, Modal, Notice, Skeleton, envLabel, useAction, useAsync, whenLeaving } from "../components";
+import { ReadNotice, type Async, Field, Modal, Notice, Skeleton, envLabel, useAction, useAsync, whenLeaving } from "../components";
 import { ConsumerImpact } from "./integrations";
 import type { Impact } from "../../../shared/integrations";
 import { command } from "./client";
@@ -50,6 +50,7 @@ export function PromoteDialog({
   const calendar = useAsync(
     () => api.get<{latest: null | {id: string; state: string; dueAt: string}}>(schedules + "?environment=" + encodeURIComponent(to)),
     [resourceId, to],
+    `${resourceId}:${to}`,
   );
   const latest = calendar.data?.latest;
   const pending = latest?.state === "pending";
@@ -62,6 +63,7 @@ export function PromoteDialog({
   const there = useAsync(
     () => api.get<any>(`/api/resources/${resourceId}/editor?environment=${to}`),
     [resourceId, to],
+    `${resourceId}:${to}`,
   );
   const first = there.data ? !there.data.published : false;
   const selected =
@@ -75,7 +77,9 @@ export function PromoteDialog({
   const changes = useAsync(
     () => api.get<PromotionPreview>(`/api/resources/${resourceId}/promotion-preview?to=${to}`),
     [resourceId, to],
+    `${resourceId}:${to}`,
   );
+  const conflicts = changes.data?.nginxConflicts?.filter(c => selected.includes(c.gateway)) ?? [];
 
   return (
     <Modal title={`Promote to ${envLabel(to)}`} close={close}>
@@ -117,14 +121,14 @@ export function PromoteDialog({
             they should go to {envLabel(to)}.
           </Notice>
         )}
-        <Notice kind="error">{there.error}</Notice>
+        <ReadNotice read={there} />
         {there.loading && !there.data ? (
           <Skeleton rows={3} />
         ) : there.error && !there.data ? (
           // Without the target's state the form cannot say whether a backend URL is required or
           // which gateways the API already answers on — it defaulted to "not first" and "every
           // gateway", the very default the comment above rules out. So it does not offer itself.
-          <button type="button" className="btn sm" onClick={there.reload}>Try again</button>
+          null
         ) : (
           <>
             <Field
@@ -149,6 +153,7 @@ export function PromoteDialog({
               path={there.data?.settings?.basePath ?? basePath}
               onChange={setGateways}
             />
+            {conflicts.map(c => <Notice key={c.detail} kind="error">{c.detail}</Notice>)}
           </>
         )}
         <PromotionChanges
@@ -159,7 +164,7 @@ export function PromoteDialog({
         />
         {changes.data && changes.data.definition.summary.breaking > 0 && newVersion &&
           <button type="button" className="btn" onClick={newVersion} disabled={w.busy}>Create a separate version</button>}
-        <Notice kind="error">{calendar.error}</Notice>
+        <ReadNotice read={calendar} />
         {latest && <p role="status">Last schedule · {formatDateTime(latest.dueAt)} · {latest.state}
           {latest.state === "refused" && " · Check access and the latest preview before scheduling again."}
           {pending && <button className="btn sm" type="button" disabled={w.busy} onClick={() => void w.run(async () => {
@@ -180,7 +185,7 @@ export function PromoteDialog({
         <div className="native-actions">
           <button
             className="btn primary"
-            disabled={!!dueError || w.busy || calendar.loading || pending || (!!due && (!changes.data || !!calendar.error)) || there.loading || !there.data || changes.loading || selected.length === 0}
+            disabled={conflicts.length > 0 || !!dueError || w.busy || calendar.loading || pending || (!!due && (!changes.data || !!calendar.error)) || there.loading || !there.data || changes.loading || selected.length === 0}
           >
             {w.busy ? "Saving…" : due ? "Schedule and notify consumers" : `Promote to ${envLabel(to)}`}
           </button>
@@ -195,6 +200,7 @@ export function PromoteDialog({
 
 /** `GET /api/resources/:id/promotion-preview` — what promoting would change, as the server computes it. */
 interface PromotionPreview {
+  nginxConflicts: Array<{ gateway: string; detail: string }>;
   reviewDigest: string | null;
   impact: Impact | null;
   /** The stage the revision is carried from. */
@@ -212,6 +218,8 @@ interface PromotionPreview {
     added: Array<{ unit: string; title: string }>;
     removed: Array<{ unit: string; title: string }>;
     changed: Array<{ unit: string; title: string }>;
+    /** Settings this API brings along that a global rule of the stage decides instead. */
+    overruled: Array<{ unit: string; title: string; label: string; rule: string; why: "fixed" | "limit" }>;
   };
   routing: {
     host: { current: string | null; after: string };
@@ -242,12 +250,12 @@ function PromotionChanges({
   gateways: string[];
 }) {
   const name = envLabel(to);
-  const heading = <h4>What changes in {name}</h4>;
+  const heading = <h3>What changes in {name}</h3>;
   if (changes.error) {
     return (
       <section>
         {heading}
-        <Notice kind="error">{changes.error}</Notice>
+        <ReadNotice read={changes} />
         <Notice kind="warn">
           The changes could not be read, so Promote goes ahead without showing them.
         </Notice>
@@ -357,6 +365,19 @@ function PromotionChanges({
                   </div>
                 )}
               </>
+            )}
+            {p.overruled.length > 0 && (
+              <Notice kind="warn">
+                {name}'s global rules come first, so these settings are carried and do not run there:
+                <ul className="small">
+                  {p.overruled.map((entry, index) => (
+                    <li key={index}>
+                      {entry.title}{entry.label && entry.label !== entry.unit ? ` · ${entry.label}` : ""}:{" "}
+                      {entry.why === "limit" ? "not as strict as" : "decided by"} the rule {entry.rule}
+                    </li>
+                  ))}
+                </ul>
+              </Notice>
             )}
           </span>
         </div>

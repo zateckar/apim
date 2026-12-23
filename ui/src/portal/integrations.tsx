@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { Session } from "../App";
 import { api } from "../api";
-import { EmptyState, Field, Link, RosterLink, Notice, Panel, Skeleton, useAction, useAsync } from "../components";
+import { ReadNotice, RefreshButton, EmptyState, Field, Link, RosterLink, Notice, Panel, Skeleton, useAction, useAsync } from "../components";
 import { canOpenApplication, resourceAddress } from "../lib/routes";
 import { Simulation } from "./simulation";
 import { ReadinessButton, OutboxButton } from "./objectives";
@@ -60,7 +60,8 @@ function Announce({ resource, endpoint, reload }: { resource: Integration; endpo
   const dateError = migrationDateError(targetDate);
   const action = useAction();
   return <div>
-    <Notice kind="error">{targets.error ?? (action.error !== dateError ? action.error : null)}</Notice>
+    <Notice kind="error">{targets.error}</Notice>
+    <Notice kind="error">{action.error !== dateError ? action.error : null}</Notice>
     <Notice kind="ok">{action.message}</Notice>
     <div className="native-form-grid">
       <Field label="Successor">
@@ -142,7 +143,7 @@ function MapPage({ session: s, estate }: { session: Session; estate: boolean }) 
   const result = useAsync(() => api.get<IntegrationPage>(url), [url], url);
   const data = result.data;
   return <>
-    <Notice kind="error">{result.error}</Notice>
+    <ReadNotice read={result} />
     {result.loading && !data && <Skeleton rows={3} />}
     {data && !data.resources.length && !data.topics.length && <EmptyState title="No integrations on this page"
       detail="Browse the catalog to find a resource." action={<Link to="/catalog">Open catalog</Link>} />}
@@ -165,7 +166,7 @@ function MapPage({ session: s, estate }: { session: Session; estate: boolean }) 
       <button className="btn sm" disabled={result.loading || page === 0} onClick={() => setPage(page-1)}>Previous</button>
       <span>Page {page+1}</span>
       <button className="btn sm" disabled={result.loading || !data?.more} onClick={() => setPage(page+1)}>Next</button>
-      <button className="btn sm" disabled={result.loading} onClick={result.reload}>Refresh integrations</button>
+      <RefreshButton label="Refresh integrations" onClick={result.reload} disabled={result.loading} />
     </div>
     {estate && data && <QualitySettings checks={data.checks} reload={result.reload} />}
   </>;

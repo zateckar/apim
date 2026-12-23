@@ -26,6 +26,7 @@ import { MarketView } from "./views/MarketView";
 import { ProductsView } from "./views/ProductsView";
 import { SubscribeWizard } from "./views/SubscribeWizard";
 import { SubscriptionView } from "./views/SubscriptionView";
+import { UsageView } from "./views/UsageView";
 import { TelemetryView } from "./views/TelemetryView";
 import { TrustView } from "./views/TrustView";
 import { UsersView, UserView } from "./views/UsersView";
@@ -52,19 +53,21 @@ export interface ScreenContext {
   /** True until the shell's first read of those operations has answered, so a screen can tell
    *  "nothing yet" from "not asked yet". */
   operationsLoading: boolean;
+  /** Reads them again, for the screen that has just changed one. */
+  reloadOperations: () => void;
   /** The shell's clock. A screen that has to re-read after somebody's action depends on it. */
   tick: number;
 }
 
 export const SCREENS: Record<string, (context: ScreenContext) => ReactNode> = {
   // ------------------------------------------------------------------ the selected application
-  dashboard: ({ session, operations, operationsLoading, tick }) => (
-    <Dashboard session={session} operations={operations} operationsLoading={operationsLoading} tick={tick} />
+  dashboard: ({ session, operations, operationsLoading, reloadOperations, tick }) => (
+    <Dashboard session={session} operations={operations} operationsLoading={operationsLoading} reloadOperations={reloadOperations} tick={tick} />
   ),
   apis: ({ session, tick }) => <Catalog session={session} section="apis" tick={tick} />,
   mcp: ({ session, tick }) => <Catalog session={session} section="mcp" tick={tick} />,
   a2a: ({ session, tick }) => <Catalog session={session} section="a2a" tick={tick} />,
-  api: ({ match, session, operations, operationsLoading, tick }) => (
+  api: ({ match, session, operations, operationsLoading, reloadOperations, tick }) => (
     <Editor
       // Remounted per API and per environment: everything on the workspace is per environment, and
       // a form that kept its state across the switch would show one environment's values under the
@@ -76,6 +79,7 @@ export const SCREENS: Record<string, (context: ScreenContext) => ReactNode> = {
       session={session}
       operations={operations}
       operationsLoading={operationsLoading}
+      reloadOperations={reloadOperations}
       tick={tick}
     />
   ),
@@ -91,7 +95,7 @@ export const SCREENS: Record<string, (context: ScreenContext) => ReactNode> = {
   ),
   "kafka-proxy": ({ session, tick }) => <KafkaProxy session={session} tick={tick} />,
   // The same workspace in its proxy mode, which it takes from the resource itself.
-  "kafka-proxy-edit": ({ match, session, operations, operationsLoading, tick }) => (
+  "kafka-proxy-edit": ({ match, session, operations, operationsLoading, reloadOperations, tick }) => (
     <Editor
       unprefixed={match.applicationId === null}
       key={`${match.params.resourceId}:${session.environment}`}
@@ -100,6 +104,7 @@ export const SCREENS: Record<string, (context: ScreenContext) => ReactNode> = {
       session={session}
       operations={operations}
       operationsLoading={operationsLoading}
+      reloadOperations={reloadOperations}
       tick={tick}
     />
   ),
@@ -107,8 +112,8 @@ export const SCREENS: Record<string, (context: ScreenContext) => ReactNode> = {
     <CredentialsView key={`${session.application}:${session.environment}`} session={session} />
   ),
   mail: ({ session, tick }) => <Mailbox session={session} tick={tick} />,
-  activity: ({ operations, operationsLoading }) => (
-    <Activity items={operations} loading={operationsLoading} />
+  activity: ({ operations, operationsLoading, reloadOperations }) => (
+    <Activity items={operations} loading={operationsLoading} onChanged={reloadOperations} />
   ),
 
   // ------------------------------------------------------------------ the same for everybody
@@ -193,6 +198,7 @@ export const SCREENS: Record<string, (context: ScreenContext) => ReactNode> = {
     ) : (
       <AdministratorsOnly answer="people" />
     ),
+  usage: ({ session }) => <UsageView key={typeof location==="undefined"?"":location.search} admin={session.user.isAdmin} />,
   telemetry: ({ session }) =>
     session.user.isAdmin ? (
       <TelemetryView meta={session.meta} environment={session.environment} />

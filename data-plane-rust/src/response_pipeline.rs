@@ -1,19 +1,20 @@
 //! Upstream transport, buffered validation and response transforms.
 use super::*;
+use crate::origin_pool::Origin;
 
 impl Gateway {
     /// One attempt at one origin. The transport error goes to the exchange in the exchange's two words, so the 502
     /// says it could not reach the backend and the access line can say why (`exchange::Transport`).
     pub(super) async fn send_upstream(
         &self,
-        rules: &RouteRules,
+        origin: &Origin,
         request: Request<Body>,
         observed: &mut Exchange,
     ) -> Result<Response<Incoming>, Failure> {
         let uri = request.uri().clone();
         if request.uri().scheme_str() == Some("https") {
             let mut detail = None;
-            let result = rules
+            let result = origin
                 .secure
                 .as_ref()
                 .ok_or(Failure::Transport)?

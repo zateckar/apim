@@ -1,12 +1,12 @@
 import { readIndex, type StoredText } from "./revision-source.ts";
 import { digestOf } from "../../shared/canonical.ts";
-import { activeDocument, operationsFromIndex } from "../../shared/policy.ts";
+import { operationsFromIndex } from "../../shared/policy.ts";
 import type { Blocker, PolicyPlanEntry, ReleasePlan } from "../../shared/promotion.ts";
 import { REACHED_FLEET_STATES } from "../../shared/types.ts";
 import { nowIso, type DB } from "./db.ts";
-import { effectiveOver, inheritedUnits } from "./globals.ts";
-import { managedUnitsFor } from "./kafka-proxy.ts";
+import { isOpen, resolveApi, resourceUnits, unitTitle } from "./globals.ts";
 import { authorizePolicy } from "./policy-authority.ts";
+import { boundGatewayNames, gatewaysIn } from "./api/fleet.ts";
 import type { App } from "./router.ts";
 
 /**
@@ -51,15 +51,6 @@ export function furthestPoint(db: DB, revisionId: string, chain: string[]): stri
   return furthest;
 }
 
-function unitsIn(db: DB, resourceId: string, environment: string): Map<string, unknown> {
-  const rows = db
-    .query<{ unit_key: string; value_json: string }, [string, string]>(
-      "SELECT unit_key, value_json FROM policy_entry WHERE resource_id = ? AND environment = ? ORDER BY unit_key",
-    )
-    .all(resourceId, environment);
-  return new Map(rows.map((row) => [row.unit_key, JSON.parse(row.value_json)]));
-}
-
 /** A stage's own units with where each came from: set on the stage, or carried by a promotion. */
 export function unitsWithOrigin(db: DB, resourceId: string, environment: string): Map<string, StageUnit> {
   const rows = db
@@ -86,9 +77,8 @@ export function unitsWithOrigin(db: DB, resourceId: string, environment: string)
  * Its rows, unless an operation there has not been applied yet: then its snapshot, because the rows
  * are written only when it is (`runOperations`), and a promotion queued behind it waits for it. Not
  * the last operation's snapshot regardless — a unit edited on the stage since writes the row and no
- * operation, so a snapshot read then would carry the stage as it was before the edit. From a
- * snapshot, a unit whose value is exactly the environment's is inherited rather than the API's, by
- * the same rule the operation applies when it writes the rows.
+ * operation, so a snapshot read then would carry the stage as it was before the edit. Either holds the
+ * API's own units only: a stage's global rules and exceptions are never carried.
  */
 export function sourceUnits(
   db: DB,
@@ -99,13 +89,7 @@ export function sourceUnits(
   const unapplied = db
     .query("SELECT 1 FROM operation WHERE resource_id = ? AND environment = ? AND state IN ('queued','retrying','blocked') LIMIT 1")
     .get(resourceId, environment);
-  if (!unapplied) return unitsIn(db, resourceId, environment);
-  const inherited = inheritedUnits(db, environment);
-  return new Map(
-    Object.entries(snapshotPolicy).filter(
-      ([unit, value]) => !(inherited.has(unit) && digestOf(inherited.get(unit)) === digestOf(value)),
-    ),
-  );
+  return unapplied ? new Map(Object.entries(snapshotPolicy)) : resourceUnits(db, resourceId, environment);
 }
 
 export interface StageUnit {
@@ -179,8 +163,9 @@ export interface PlanInput {
     api_version: string;
     kind: string;
     application_id: string;
-    /** A topic's API carries the platform's units (kafka-rest-proxy), so the plan judges them too. */
+    /** An API the platform generates carries the platform's units, so the plan judges them too. */
     kafka_topic?: string | null;
+    platform_role?: string | null;
   };
   revision: { id: string; rev: number };
   environment: string;
@@ -223,7 +208,7 @@ export function computePlan(app: App, input: PlanInput): ReleasePlan {
 
   // The predecessor's rows: a release needs the revision to have reached it, so nothing there is
   // waiting to be written.
-  const carried = from ? unitsIn(db, input.resource.id, from) : new Map<string, unknown>();
+  const carried = from ? resourceUnits(db, input.resource.id, from) : new Map<string, unknown>();
   const { units, ...lists } = mergePromotedPolicy(carried, unitsWithOrigin(db, input.resource.id, to), from, to);
   const { create } = lists;
 
@@ -232,24 +217,23 @@ export function computePlan(app: App, input: PlanInput): ReleasePlan {
   const revisionIndex = db
     .query<{ index_json: StoredText | null }, [string]>("SELECT index_json FROM revision WHERE id = ?")
     .get(input.revision.id);
-  // The plan judges what the gateway will be given: the destination's globals under the carried units,
-  // with the platform's units laid over them, as a configuration build does. Judging the rows alone
-  // refused a rate limit that the environment's subscription key satisfies (review 2026-12-11 §P3).
-  // `isAdmin` because a plan checks the document, not who may write it; the owner rules were applied
-  // when each unit was written, and the carried units are the predecessor's own.
-  const managed = managedUnitsFor({ kafka_topic: input.resource.kafka_topic ?? null });
+  // The plan judges what the gateway will be given: the carried units under this stage's global rules,
+  // as a configuration build combines them (review 2026-12-11 §P3). `isAdmin` because a plan checks the
+  // document, not who may write it; what a rule here outranks is carried, stored and listed below.
+  const operations = operationsFromIndex(readIndex(revisionIndex?.index_json));
+  const bound = boundGatewayNames(db, input.resource.id, to);
   const refusal = authorizePolicy(
-    db,
+    app,
     { isAdmin: true },
     {
+      api: input.resource,
       ownerApplicationId: input.resource.application_id,
       environment: to,
-      kind: input.resource.kind,
-      operations: operationsFromIndex(readIndex(revisionIndex?.index_json)),
+      gateways: bound.length ? bound : gatewaysIn(db, to).map(t => t.name),
+      operations,
       own,
-      managed,
-      served: null,
-      defaults: {},
+      before: Object.fromEntries(resourceUnits(db, input.resource.id, to)),
+      carried: own,
     },
   );
   if (refusal) {
@@ -258,8 +242,14 @@ export function computePlan(app: App, input: PlanInput): ReleasePlan {
       detail: `the merged policy document would be invalid: ${refusal.detail}`,
     });
   }
-  const served = activeDocument(effectiveOver(db, to, new Map(Object.entries({ ...own, ...(managed ?? {}) }))));
-  if (served["auth.subscriptionKey"] === undefined) {
+  const policy = resolveApi(db, input.resource, to, { own, operations });
+  for (const entry of policy.overruled) {
+    warnings.push(
+      `${entry.unit}${entry.label && entry.label !== entry.unit ? ` (${entry.label})` : ""} is carried but does not apply in ${to}: ` +
+        `the global rule “${unitTitle(entry.ruleUnit)}” decides it there`,
+    );
+  }
+  if (isOpen(policy.document as Record<string, unknown>)) {
     warnings.push(
       `no authentication policy attached in ${to}: this route is open to anyone who can reach the gateway`,
     );
@@ -403,8 +393,8 @@ export function divergence(app: App, resourceId: string): DivergenceEnvironment[
 
   return chain.map((environment) => {
     const predecessor = predecessorOf(chain, environment);
-    const here = unitsIn(db, resourceId, environment);
-    const there = predecessor ? unitsIn(db, resourceId, predecessor) : new Map<string, unknown>();
+    const here = resourceUnits(db, resourceId, environment);
+    const there = predecessor ? resourceUnits(db, resourceId, predecessor) : new Map<string, unknown>();
     const units: DivergenceUnit[] = [];
 
     for (const unit of new Set([...here.keys(), ...there.keys()])) {

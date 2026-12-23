@@ -123,12 +123,16 @@ export class BrokerError extends Error {
 }
 
 const TIMEOUT_MS = 15_000;
+/** How long after its answer was lost a create may still make its topic: the REST Proxy gives up on the broker sooner. */
+const LATE_CREATE_MS = 60_000;
 const DAY_MS = 86_400_000;
 
 /**
  * What the portal knows about the broker's topic of a row's name (`kafka_topic.broker_claim`, migration
  * 28; review 2026-12-11 §K1). Only `ours` is deleted on the broker or swept of its ACLs: a topic the
- * portal never sent, or was refused, is someone else's until shown otherwise.
+ * portal never sent, or was refused, is someone else's until shown otherwise. A deleted row whose
+ * create was `sent` and never answered becomes `ours` when the broker holds the topic that create
+ * would have made (`madeByPortal`).
  */
 // Older workers wrote 1 before discovery. Treat it as unverified, never as evidence of a POST.
 export const CLAIM = { none: 0, legacy: 1, ours: 2, refused: 3, sent: 4 } as const;
@@ -366,6 +370,20 @@ export class KafkaRestBroker {
     return { partitions: meta.partitions_count!, grants };
   }
 
+  /** Every topic the cluster holds, whoever made it: the REST Proxy answers them all at once. */
+  async topics(): Promise<Array<{ name: string; partitions: number; replication: number; internal: boolean }>> {
+    const list = (await this.call("GET", `${await this.base()}/topics`)) as {
+      data?: Array<{ topic_name: string; partitions_count: number; replication_factor: number; is_internal: boolean }>;
+    };
+    if (!Array.isArray(list?.data)) throw new BrokerError("the Kafka REST Proxy did not list the topics", 502);
+    return list.data.map((t) => ({
+      name: t.topic_name,
+      partitions: t.partitions_count,
+      replication: t.replication_factor,
+      internal: t.is_internal === true,
+    }));
+  }
+
   async topicExists(name: string): Promise<boolean> {
     try {
       await this.call("GET", `${await this.base()}/topics/${encodeURIComponent(name)}`);
@@ -374,6 +392,20 @@ export class KafkaRestBroker {
       if (error instanceof BrokerError && error.status === 404 && error.code === 40403) return false;
       throw error;
     }
+  }
+
+  /**
+   * Whether the broker's topic of this name carries what every create of the portal's writes: a
+   * size cap, and a segment of exactly half of it. Asked before a topic whose create was never
+   * answered is deleted. The name was free when that create was sent, but a deletion cannot be taken
+   * back, and somebody may have made the topic by hand once the portal seemed to have failed.
+   */
+  async madeByPortal(name: string): Promise<"absent" | "yes" | "no"> {
+    if (!(await this.topicExists(name))) return "absent";
+    const path = `${await this.base()}/topics/${encodeURIComponent(name)}/configs`;
+    const read = async (config: string) => Number(((await this.call("GET", `${path}/${config}`)) as { value?: string | null } | null)?.value ?? -1);
+    const [retention, segment] = [await read("retention.bytes"), await read("segment.bytes")];
+    return retention > 0 && segment === Math.floor(retention / 2) ? "yes" : "no";
   }
 
   private configs(topic: BrokerTopic) {
@@ -832,14 +864,39 @@ async function handle(
       if (!t || t.state !== "deleted") return { skipped: `the topic is ${t?.state ?? "gone"}` };
       // A topic this portal never created, or was refused, is not deleted: its name on the broker may
       // be someone else's topic, and deleting it by name would delete their data (review 2026-12-11 §K1).
-      // A create that was sent and never confirmed is left too; the row says it was not seen to succeed.
-      if (t.broker_claim !== CLAIM.ours)
+      if (t.broker_claim !== CLAIM.ours && t.broker_claim !== CLAIM.sent)
         return { topic: t.name, skipped: "the broker's topic was not created by this portal, so it is left alone" };
       // A retry after the registry or ACL service failed must never delete a second
       // topic of this name. Keep completed steps in the durable event, separate from
       // result_json, which the retry loop replaces with each attempt's error.
-      const progress = JSON.parse(event.payload_json) as { deleted?: { existed: boolean }; subjectDeleted?: boolean };
+      const progress = JSON.parse(event.payload_json) as {
+        deleted?: { existed: boolean };
+        subjectDeleted?: boolean;
+        absentSince?: string;
+      };
       const save = () => db.run("UPDATE integration_event SET payload_json=? WHERE id=?", [JSON.stringify(progress), event.id]);
+      if (t.broker_claim === CLAIM.sent) {
+        // The create was sent and its answer lost: it may have made the topic, or may still. What it
+        // made goes with the row, or the broker keeps a topic no screen shows (owner decision 2026-12-23).
+        const made = await broker.madeByPortal(t.name);
+        if (made === "no")
+          return {
+            topic: t.name,
+            skipped:
+              "the create was never confirmed, and the broker's topic of this name does not have the size settings " +
+              "this portal writes, so it is left alone: somebody else made it",
+          };
+        if (made === "absent") {
+          if (!progress.absentSince) {
+            progress.absentSince = nowIso();
+            save();
+          }
+          if (Date.now() - Date.parse(progress.absentSince) < LATE_CREATE_MS)
+            throw new BrokerError(`${t.name} is not on the broker; asking again in case its unanswered create still lands`, 0);
+          return { topic: t.name, existed: false };
+        }
+        db.run("UPDATE kafka_topic SET broker_claim=? WHERE id=? AND state='deleted' AND broker_claim=?", [CLAIM.ours, t.id, CLAIM.sent]);
+      }
       if (!progress.deleted) {
         progress.deleted = await broker.deleteTopic(t.name);
         save();

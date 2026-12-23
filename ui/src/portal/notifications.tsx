@@ -1,7 +1,7 @@
 import { readLocal, removeLocal } from "../lib/storage";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { api } from "../api";
-import { describe as errorText, EmptyState, Link, Notice, Panel, Skeleton, StatusChip, envLabel, go, useAsync } from "../components";
+import { ReadNotice, describe as errorText, EmptyState, Link, Notice, Panel, Skeleton, StatusChip, envLabel, go, useAsync } from "../components";
 import { formatAgo, formatDateTime } from "../lib/datetime";
 import { mailChip } from "../lib/status";
 import * as I from "./icons";
@@ -100,6 +100,7 @@ function useFeed(applicationId: string, limit: number, tick: unknown) {
       return api.get<Feed>(`/api/notifications?applicationId=${encodeURIComponent(applicationId)}&limit=${limit}`);
     },
     [applicationId, limit, tick],
+    applicationId,
   );
   const { reload } = feed;
   useEffect(() => {
@@ -245,7 +246,7 @@ export function NotificationsBell({
           tabIndex={-1}
         >
           <div className="notif-head">
-            <h3>Notifications</h3>
+            <h2>Notifications</h2>
             <button
               type="button"
               className="btn sm"
@@ -257,7 +258,7 @@ export function NotificationsBell({
           </div>
           <div className="notif-body">
             <Notice kind="error">{error}</Notice>
-            <Notice kind="error">{feed.error}</Notice>
+            <ReadNotice read={feed} />
             {/* The first read still in flight is not an empty feed: "Nothing yet" for the second it
                 took the request to land told somebody with mail that they had none. */}
             {!feed.data && !feed.error && <Skeleton rows={3} />}
@@ -313,7 +314,7 @@ export function NotificationsBell({
 
 /**
  * The mailbox: the same feed with the message shown rather than summarised, and the row's own
- * state on it. `queued` means the outbox has it and the simulated transport has not run yet.
+ * state on it. `queued` means the outbox has it and delivery has not run yet.
  */
 export function Mailbox({ session: s, tick }: { session: Session; tick: number }) {
   const feed = useFeed(s.application, 200, tick);
@@ -329,7 +330,7 @@ export function Mailbox({ session: s, tick }: { session: Session; tick: number }
       title={feed.data ? `${unread} unread` : "Messages"}
       hint={!feed.data ? undefined : feed.data.transport === "simulated"
         ? "Sent means handed to the simulated mail transport."
-        : "Sent means handed to the mail transport."}
+        : "Sent means handed to the indicated mail transport."}
       actions={
         <button
           className="btn sm"
@@ -341,7 +342,7 @@ export function Mailbox({ session: s, tick }: { session: Session; tick: number }
       }
     >
       <Notice kind="error">{error}</Notice>
-      <Notice kind="error">{feed.error}</Notice>
+      <ReadNotice read={feed} />
       {/* Loading is not empty (the bell's rule too): "No mail yet" while the first read was still
           on its way was a false answer for as long as the request took. */}
       {!feed.data && !feed.error && <Skeleton rows={4} />}
@@ -381,6 +382,7 @@ export function Mailbox({ session: s, tick }: { session: Session; tick: number }
                       <span className="chip">{envLabel(item.environment)}</span>
                     )}
                     <StatusChip chip={mailChip(item.state)} />
+                    <span>{item.simulated ? "Simulated" : "Mail relay"}</span>
                     <span className="notif-when">{formatDateTime(item.at)}</span>
                   </span>
                 </span>

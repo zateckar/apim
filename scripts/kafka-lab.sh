@@ -36,11 +36,11 @@ DOCKER=${DOCKER:-docker}
 NET=apim-kafka
 KAFKA_IMAGE=apache/kafka:3.9.1
 REST_IMAGE=confluentinc/cp-kafka-rest:7.9.2
-FRONT_IMAGE=nginx:1.27-alpine
+FRONT_IMAGE=nginx:1.30.9-alpine
 # The portal's super user at the REST Proxy front: the certificate an administrator uploads for the
 # Integration Portal application and picks for the shared Kafka proxy (kafka-rest-proxy).
 PORTAL_DN="CN=integration-portal,O=Integration Portal Lab"
-BUN_IMAGE=oven/bun:1.4.5-alpine
+BUN_IMAGE=oven/bun:1.5.0-alpine
 
 # One leaf, signed by the lab CA: `<name>.key`, `<name>.crt`, and `<name>.pem` (key then
 # certificate) which is what a PEM keystore — the broker's, the REST Proxy's, a librdkafka client's

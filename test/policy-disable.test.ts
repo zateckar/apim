@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { ownerAttention } from "../control-plane/src/attention.ts";
 import { buildConfig } from "../control-plane/src/config-build.ts";
 import { activeDocument, disabledUnits, validateDocument } from "../shared/policy.ts";
-import { makeCp, publishApi, startBackend, type TestCp } from "./helpers.ts";
+import { keyException, makeCp, publishApi, startBackend, type TestCp } from "./helpers.ts";
 
 /**
  * Configured, but not running.
@@ -130,7 +130,7 @@ describe("what reaches the gateway", () => {
     expect(view.document.timeoutMs).toBeUndefined();
     expect(view.disabled).toEqual(["timeoutMs"]);
     // The reserved key is not offered as a policy row of its own.
-    expect((view.units as Array<{ unitKey: string }>).map((u) => u.unitKey)).not.toContain(
+    expect((view.parts as Array<{ unit: string }>).map((part) => part.unit)).not.toContain(
       "disabled",
     );
 
@@ -147,25 +147,18 @@ describe("what reaches the gateway", () => {
 });
 
 describe("what the estate notices", () => {
-  test("switching off the only authentication makes the route read as open", async () => {
+  test("an exception from the only authentication makes the route read as open", async () => {
     const api = await publishApi(cp, {
       backendUrl: backend.url,
       subscribe: false,
       policy: { "auth.subscriptionKey": { in: "header", name: "X-Api-Key" } },
     });
-    const alice = await cp.login("alice");
-
     const scope = { environments: ["dev"], applications: null };
     expect(ownerAttention(cp.app, scope).map((r) => r.code)).not.toContain("no-auth-policy");
 
-    const off = await cp.call(
-      "PUT",
-      `/api/resources/${api.resourceId}/policy/units/disabled`,
-      { cookie: alice, body: { value: ["auth.subscriptionKey"] } },
-    );
-    expect(off.status).toBe(200);
+    await keyException(cp, api.resourceId, undefined);
 
-    // Attached, stored, and not running — which is exactly the state this rule exists to notice.
+    // The rule is there and does not reach this API — which is exactly the state this exists to notice.
     expect(ownerAttention(cp.app, scope).map((r) => r.code)).toContain("no-auth-policy");
   });
 });

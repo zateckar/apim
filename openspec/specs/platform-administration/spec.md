@@ -73,8 +73,8 @@ screen explains something about their own APIs.
 - AND every control SHALL be disabled with one sentence saying only a platform administrator can
   change it and that the current state is readable here
 - AND the reason SHALL be that these explain why a member's own API behaves as it does — which
-  authorities its backend is checked against, which units every API inherits, who owns what
-- AND whoever wrote a row — an exception, a deny rule, a global unit, a downgrade — SHALL be shown
+authorities its backend is checked against, which global rules every API follows, who owns what
+- AND whoever wrote a row — an exception, a deny rule, a global rule, a downgrade — SHALL be shown
   by display name, resolved by the control plane, with the principal id only as a tooltip: a
   member cannot read the directory, so an id on these screens is one they cannot look up
 
@@ -275,16 +275,20 @@ replicas, settings and uptime, and the controls that belong to the gateway as a 
 - GIVEN an administrator and a gateway in an environment
 - WHEN its page renders
 - THEN the page title SHALL identify the gateway and environment together
+- AND the page head SHALL offer one compact Health Status link to the same environment's uptime without introductory prose or a duplicate link in empty uptime (D15)
 - AND it SHALL show its internet and intranet addresses with copy buttons, its locality, and how
   many APIs are published on it
 - AND it SHALL show whether its deployments are paused, with the pause or resume control
+- AND it SHALL show the declared HTTP proxy limits from the gateway list as the gateway picker does
 - AND it SHALL list its replicas as Health Status does (config digest, last seen, requests, TLS key
   exchange where the replica terminates TLS, and state with a refused config's reason inline), with
   a Revoke control on each live replica and a mint control
 - AND it SHALL show the settings in force for this gateway, each with the layer it came from, and a
   link that opens Gateway settings on this gateway's layer
 - AND it SHALL show this gateway's uptime strip for the last 24 hours, matched by its environment and
-  name, or an empty state saying none has reported
+  name, or an empty state saying none has reported with a Refresh uptime action
+- AND a failed uptime read SHALL offer a retry without claiming that no checks reported, and a failed replica
+  read SHALL NOT claim that nothing serves the gateway
 
 #### Scenario: A gateway's page reads the same data as the screens it summarises
 

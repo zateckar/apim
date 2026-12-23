@@ -15,7 +15,10 @@ const BUCKETS: usize = BOUNDS_US.len() + 1;
 const DEFAULT_REPORT_BYTES: usize = 768 << 10;
 
 #[derive(Default)]
-pub struct Telemetry(Mutex<State>);
+pub struct Telemetry {
+    state: Mutex<State>,
+    pub usage: crate::usage::Ledger,
+}
 
 /// The validation counters a poll reports (design section 5.1). Each field is a running total; what
 /// a poll sends is the part not yet acknowledged, `since` the last accepted poll's totals.
@@ -106,6 +109,7 @@ struct Series<'a> {
 }
 
 pub struct Report {
+    pub held_series: usize,
     pub value: Value,
     sent: Vec<SentWindow>,
 }
@@ -190,7 +194,7 @@ impl Telemetry {
         max_series: usize,
         max_windows: usize,
     ) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         match sample.key.outcome {
             "validation-rejected" => state.validation.rejected += 1,
             "validation-unavailable" => state.validation.unavailable += 1,
@@ -224,7 +228,7 @@ impl Telemetry {
     }
 
     pub fn report(&self, at: OffsetDateTime, max_windows: usize, max_bytes: usize) -> Report {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         state.sealed_before = state.sealed_before.max(minute(at));
         let budget = max_bytes.min(DEFAULT_REPORT_BYTES);
         let mut used = 0;
@@ -260,8 +264,18 @@ impl Telemetry {
                 keys,
             });
         }
+        // Acknowledging a partial minute must not authorize inactivity enforcement.
+        // The current open minute can still have series, so held_series alone cannot tell.
+        let closed: usize = state
+            .windows
+            .range(..state.sealed_before)
+            .map(|(_, rows)| rows.len())
+            .sum();
+        let drained = sent.iter().map(|batch| batch.keys.len()).sum::<usize>() == closed;
+        let complete_before = drained.then_some(state.sealed_before * 1000);
         Report {
-            value: json!({"droppedSeries": state.dropped_series, "droppedWindows": state.dropped_windows, "windows": windows}),
+            held_series: state.windows.values().map(HashMap::len).sum(),
+            value: json!({"completeBeforeMs": complete_before, "droppedSeries": state.dropped_series, "droppedWindows": state.dropped_windows, "windows": windows}),
             sent,
         }
     }
@@ -269,7 +283,7 @@ impl Telemetry {
     /// The running validation totals. The gateway's warning counters are passed in, since they are
     /// counted where the sampler runs, not here.
     pub fn validation(&self, observed: u64, sample_dropped: u64) -> ValidationTotals {
-        let state = self.0.lock().unwrap();
+        let state = self.state.lock().unwrap();
         ValidationTotals {
             observed,
             sample_dropped,
@@ -279,16 +293,16 @@ impl Telemetry {
 
     /// The totals the last accepted poll reported, taken back from what is counted now.
     pub fn validation_acked(&self) -> ValidationTotals {
-        self.0.lock().unwrap().validation_acked
+        self.state.lock().unwrap().validation_acked
     }
 
     /// Records the totals an accepted poll carried (`Control::poll_document`).
     pub fn acknowledge_validation(&self, counted: ValidationTotals) {
-        self.0.lock().unwrap().validation_acked = counted;
+        self.state.lock().unwrap().validation_acked = counted;
     }
 
     pub fn acknowledge(&self, report: Report, accepted: &[String]) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         for sent in report.sent {
             if accepted.contains(&sent.stamp)
                 && let Some(cells) = state.windows.get_mut(&sent.minute)
@@ -346,6 +360,7 @@ mod tests {
         }
         assert!(resources(&telemetry.report(at(119), 5, 2048)).is_empty());
         let first = telemetry.report(at(120), 5, 2048);
+        assert!(first.value["completeBeforeMs"].is_null());
         let sent = resources(&first);
         assert!(!sent.is_empty() && sent.len() < 10);
         assert_eq!(first.value, telemetry.report(at(120), 5, 2048).value);
@@ -353,7 +368,10 @@ mod tests {
         assert_eq!(sent, resources(&telemetry.report(at(120), 5, 2048)));
         let first = telemetry.report(at(120), 5, 2048);
         telemetry.acknowledge(first, &[timestamp(at(60))]);
-        let rest = resources(&telemetry.report(at(120), 5, DEFAULT_REPORT_BYTES));
+        telemetry.record(sample("still-open".into()), at(120), 100, 5);
+        let last = telemetry.report(at(120), 5, DEFAULT_REPORT_BYTES);
+        assert_eq!(last.value["completeBeforeMs"], 120_000);
+        let rest = resources(&last);
         assert!(rest.is_disjoint(&sent));
         assert_eq!(rest.len() + sent.len(), 10);
     }

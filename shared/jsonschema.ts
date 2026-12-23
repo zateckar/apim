@@ -26,7 +26,7 @@
  */
 import { canonicalJson } from "./canonical.ts";
 import { lintPattern } from "./policy.ts";
-import { regexFor } from "./regex.ts";
+import { jsonDepth, MAX_ARTIFACT_DEPTH, MAX_EXPANDED_SCHEMA, MAX_REF_CHAIN } from "./schema-bounds.ts";
 
 export type JsonSchemaNode = Record<string, unknown>;
 
@@ -151,17 +151,76 @@ export class SchemaCompiler {
 
   /** Hoists `schema` into `defs` and returns the def name to reference it by. */
   hoist(schema: unknown, where: string): string {
-    const node = this.compile(schema, where, 0);
+    const node = this.bounded(this.compile(schema, where, 0), where);
+    // Judged at each hoisted schema, because that is what a gateway compiles.
+    if (this.expandedSize(node) > MAX_EXPANDED_SCHEMA) {
+      throw new SchemaUnsupported(
+        "$ref",
+        where,
+        `following its references expands it to more than ${MAX_EXPANDED_SCHEMA} schemas`,
+      );
+    }
     const name = `s${++this.counter}`;
     this.defs[name] = node;
     return name;
   }
 
+  private bounded(node: JsonSchemaNode, where: string): JsonSchemaNode {
+    if (jsonDepth(node) > MAX_ARTIFACT_DEPTH) {
+      throw new SchemaUnsupported("schema", where, "it is nested deeper than a gateway reads");
+    }
+    return node;
+  }
+
+  /** Per def, once: a def never changes after it is compiled. `0` while its own size is being added up. */
+  private readonly sizes = new Map<string, number>();
+
+  /**
+   * How many schemas `node` becomes with every `$ref` written out, stopping past the limit. The defs
+   * are a graph and this walks it as one, so eighteen levels that each name the next twice cost
+   * eighteen steps here — and up to 262,144 visits on the gateway for one value, which it stops at a
+   * budget of its own (review 2026-12-23 §H3). So this is the early word to the author and not the guard:
+   * a schema that contains itself is legal and is counted once per cycle, and what is counted for its
+   * parts then depends on which of them was reached first.
+   */
+  private expandedSize(node: JsonSchemaNode): number {
+    let total = 1;
+    const add = (child: unknown) => {
+      if (total <= MAX_EXPANDED_SCHEMA && isObject(child)) total += this.expandedSize(child);
+    };
+    if (typeof node.$ref === "string") {
+      const ref = node.$ref;
+      let size = this.sizes.get(ref);
+      if (size === undefined) {
+        this.sizes.set(ref, 0);
+        size = this.expandedSize(this.defs[ref] ?? {});
+        this.sizes.set(ref, size);
+      }
+      total += size;
+    }
+    for (const keyword of ["properties", "patternProperties"]) {
+      for (const child of Object.values((node[keyword] as object | undefined) ?? {})) add(child);
+    }
+    for (const keyword of ["additionalProperties", "propertyNames", "not", "if", "then", "else", "contains", "items"]) {
+      add(node[keyword]);
+    }
+    for (const keyword of ["prefixItems", "allOf", "anyOf", "oneOf"]) {
+      for (const child of (node[keyword] as unknown[] | undefined) ?? []) add(child);
+    }
+    return total;
+  }
+
+  private chain = 0;
+
   private componentDef(pointer: string, where: string): string {
     const existing = this.byComponent.get(pointer);
     if (existing) return existing;
 
-    const name = pointer.replace(/[^A-Za-z0-9]+/g, "_");
+    // `a-b` and `a.b` are written alike here. Under one name the second replaced the first, and what
+    // referred to the first was validated against the wrong schema (review 2026-12-23, round 5).
+    const written = pointer.replace(/[^A-Za-z0-9]+/g, "_");
+    let name = written;
+    for (let n = 2; Object.hasOwn(this.defs, name); n++) name = `${written}_${n}`;
 
     // Resolved before anything is registered. The placeholder below makes a self-referencing
     // schema terminate, but it is also an *accept-anything* schema, and registering it for a
@@ -177,14 +236,21 @@ export class SchemaCompiler {
     // Registered before compiling, so a schema that references itself terminates.
     this.byComponent.set(pointer, name);
     this.defs[name] = {};
+    this.chain++;
     try {
-      this.defs[name] = this.compile(target, pointer, 0);
+      // Each reference restarts `depth`, so a chain of them is bounded here or by the stack.
+      if (this.chain > MAX_REF_CHAIN) {
+        throw new SchemaUnsupported("$ref", where, `references lead on for more than ${MAX_REF_CHAIN} schemas`);
+      }
+      this.defs[name] = this.bounded(this.compile(target, pointer, 0), pointer);
     } catch (err) {
       // Same reasoning one level down: a component whose *body* is unsupported must not leave an
       // accept-anything stub for the next operation that references it.
       this.byComponent.delete(pointer);
       delete this.defs[name];
       throw err;
+    } finally {
+      this.chain--;
     }
     return name;
   }
@@ -337,11 +403,25 @@ export function resolvePointer(root: unknown, pointer: string): unknown {
   const parts = pointer.slice(2).split("/");
   let current: unknown = root;
   for (const rawPart of parts) {
-    const part = rawPart.replace(/~1/g, "/").replace(/~0/g, "~");
     if (!isObject(current)) return undefined;
-    current = current[part];
+    current = current[pointerKey(current, rawPart)];
   }
   return current;
+}
+
+/**
+ * The key one step of a pointer names. A `$ref` is a URI fragment, so `My%20Pet` is `My Pet` (RFC 6901
+ * §6) — unless the object has the key as it is written, which documents do with names that hold a `%`.
+ */
+export function pointerKey(object: object, written: string): string {
+  const key = (text: string) => text.replace(/~1/g, "/").replace(/~0/g, "~");
+  const plain = key(written);
+  if (Object.hasOwn(object, plain) || !written.includes("%")) return plain;
+  try {
+    return key(decodeURIComponent(written));
+  } catch {
+    return plain;
+  }
 }
 
 // --------------------------------------------------------------------------- validation

@@ -193,8 +193,13 @@ describe("interaction hygiene", () => {
     },
     {
       file: "views/GlobalPolicyView.tsx",
-      endpoint: "/api/policy/global/units/",
-      why: "detaching a global policy unit: a unit is not a named object anybody created, the dialog before it says which APIs stop receiving it, and attaching it again is one action",
+      endpoint: "/api/policy/global/rules/",
+      why: "removing a global rule: a rule has no name of its own to type back, and the dialog before it lists every API that would change, read from the control plane",
+    },
+    {
+      file: "portal/global-rules.tsx",
+      endpoint: "${endpoint(rule.id)}",
+      why: "ending an exception from a global rule: it puts the rule back on one API, and the dialog before it says what that changes",
     },
     {
       file: "views/AccountView.tsx",
@@ -533,4 +538,53 @@ test("the dependency map and unprefixed corrections only navigate to selectable 
     expect(source, screen).toContain("canOpenApplication(");
     expect(source, screen).not.toContain("/applications/$" + "{r.owner}");
   }
+});
+
+test("the workspace summary does not repeat the version from the heading", () => {
+  const editor = withoutComments(readFileSync(join(SRC, "portal/apis.tsx"), "utf8"));
+  expect(editor).not.toMatch(/<KindBadge[^>]*\/>\s*·\s*\{d\.resource\.apiVersion\}/);
+  expect(editor).toContain("versions.length > 1");
+});
+
+test("first publication has an action without a second absence sentence", () => {
+  const editor = withoutComments(readFileSync(join(SRC, "portal/apis.tsx"), "utf8"));
+  expect(editor).not.toContain("Nothing has been published to");
+  expect(editor).toContain("publishAddress(s.application, d.resource.kind)");
+});
+
+test("the proxy list has one creation trigger and always offers topic discovery when empty", () => {
+  const screen = withoutComments(readFileSync(join(SRC, "portal/processes.tsx"), "utf8"));
+  expect(screen.match(/onClick=\{\(\) => setCreating\(true\)\}/g)).toHaveLength(1);
+  expect(screen).toContain("Open Kafka Topics</Link>");
+});
+
+test("a gateway links to fleet health once from its page actions", () => {
+  const detail = withoutComments(readFileSync(join(SRC, "views/GatewayDetailView.tsx"), "utf8"));
+  expect(detail).toContain("<PageActions>");
+  expect(detail.match(/\/fleet\?environment=/g)).toHaveLength(1);
+  expect(detail).not.toContain("the environment as a whole");
+});
+
+test("workspaces host the shell selector instead of adding a second stage picker", () => {
+  const editor = withoutComments(readFileSync(join(SRC, "portal/apis.tsx"), "utf8"));
+  expect(editor).not.toContain("<VersionEnvPicker");
+  expect(editor).toContain("<WorkspaceEnvironmentSlot");
+  for (const file of ["portal/apis.tsx", "portal/kafka.tsx", "portal/processes.tsx", "portal/catalog.tsx"]) {
+    const screen = withoutComments(readFileSync(join(SRC, file), "utf8"));
+    expect(screen, file).not.toMatch(/<EnvironmentPicker\b|<Segmented\s+label="Environment"/);
+  }
+});
+
+test("workspace addresses belong to the gateway list", () => {
+  const editor = withoutComments(readFileSync(join(SRC, "portal/apis.tsx"), "utf8"));
+  expect(editor).not.toMatch(/workspace-url|publicUrl|It answers on/);
+});
+
+test("plain clipboard and refresh actions use named icons", () => {
+  const offenders = files(SRC, ".tsx").filter(file =>
+    />\s*(?:Copy|Refresh(?: (?:results|timeline|events|integrations|uptime))?)\s*<\/button>/.test(
+      withoutComments(readFileSync(file, "utf8")),
+    ),
+  );
+  expect(offenders.map(file => relative(SRC, file))).toEqual([]);
 });

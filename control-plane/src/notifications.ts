@@ -22,8 +22,7 @@ import { resourceSection } from "../../shared/resource-kind.ts";
  * browser mark the whole mailbox unread again. It is still one person's fact rather than the
  * estate's, so the marker is keyed by the reader and nobody else's view changes when it is written.
  *
- * The transport is simulated in this phase, like the other five external systems, and every item
- * says so. The *events* are real: they are emitted by real decisions and they survive a restart.
+ * Inactivity events use a real relay. Historical simulated deliveries keep their original marker.
  */
 
 /** The closed vocabulary. A kind the portal has not heard of still renders, as its own subject. */
@@ -38,7 +37,7 @@ export interface NotificationItem {
   kind: string;
   /** One line. What happened, to what, where. */
   title: string;
-  /** The message, when the simulated transport has rendered one. */
+  /** The original message or the delivery result. */
   body: string | null;
   /** Who it went to, once sent. */
   to: string[];
@@ -49,7 +48,7 @@ export interface NotificationItem {
   tone: NotificationTone;
   /** The screen that acts on it, or `null` when there is nothing to do but know. */
   href: string | null;
-  /** Always true in this phase: the message was composed and never handed to a mail server. */
+  /** True when the transport only simulates external delivery. */
   simulated: boolean;
   /** Whether the reader this page was built for has read it (`mail_read_state`). */
   read: boolean;
@@ -121,6 +120,17 @@ function subjectsOf(app: App, rows: Row[]): Map<string, Subject> {
 
   // Delivery ids are scoped to one recipient. Retain the original headline in Mail even
   // after a replacement or withdrawal, but link only while this recipient can still act.
+  const usage = rows.filter(row => row.kind.startsWith("inactivity."));
+  if (usage.length) {
+    const current = app.db.query<{notice_id:string;id:string},[string]>(
+      "SELECT notice_id,id FROM usage_activity WHERE notice_id IN (SELECT value FROM json_each(?))"
+    ).all(JSON.stringify(usage.map(row=>row.id)));
+    const ids = new Map(current.map(item=>[item.notice_id,item.id]));
+    for (const row of usage) {
+      const id = ids.get(row.id);
+      if (id) out.set(row.subject,{ what:"",environment:null,href:"/usage?id="+encodeURIComponent(id) });
+    }
+  }
   const notices = rows.filter(row => row.kind === "migration.announced");
   if (notices.length) {
     const active = app.db.query<{subject: string; environment: string; recipient: string},string[]>(`
@@ -262,8 +272,9 @@ export function notificationsFor(
 
   return rows.map((row) => {
     const payload = JSON.parse(row.payload_json) as { subject?: string; body?: string; environment?: string };
-    const announcement = row.kind === "migration.announced" || row.kind.startsWith("promotion.");
-    const result = row.result_json ? (JSON.parse(row.result_json) as { to?: string[]; body?: string; subject?: string }) : null;
+    const inactivity = row.kind.startsWith("inactivity.");
+    const announcement = inactivity || row.kind === "migration.announced" || row.kind.startsWith("promotion.");
+    const result = row.result_json ? (JSON.parse(row.result_json) as { simulated?: boolean; to?: string[]; body?: string; subject?: string }) : null;
     const known = TITLES[row.kind];
     const subject = subjects.get(row.subject);
     const what = subject?.what ?? row.subject;
@@ -281,9 +292,9 @@ export function notificationsFor(
       state: row.state,
       at: row.created_at,
       environment: subject?.environment ?? (announcement ? payload.environment ?? null : null),
-      tone: known?.tone ?? "info",
+      tone: inactivity ? "warn" : known?.tone ?? "info",
       href: known?.act ? `/${row.application_id}/approvals` : (subject?.href ?? null),
-      simulated: true,
+      simulated: result?.simulated ?? !inactivity,
       read: row.is_read === 1,
     };
   });
@@ -371,12 +382,12 @@ export function registerNotificationRoutes(router: Router): void {
     const asked = Number(ctx.url.searchParams.get("limit") ?? 50);
     const limit = Number.isFinite(asked) ? Math.min(200, Math.max(1, Math.trunc(asked))) : 50;
     const scope = scopeFor(user, applicationId);
+    const items = notificationsFor(ctx.app, scope, limit, user.id);
     return json({
-      items: notificationsFor(ctx.app, scope, limit, user.id),
+      items,
       unread: unreadFor(ctx.app, scope, user.id),
-      // The transport, not the events. Said on the wire so the screen does not have to guess from
-      // the absence of a real mail server.
-      transport: "simulated",
+      // Real deliveries retain their provenance even after enforcement is disabled.
+      transport: items.some(item => !item.simulated) ? "mixed" : "simulated",
     });
   });
 

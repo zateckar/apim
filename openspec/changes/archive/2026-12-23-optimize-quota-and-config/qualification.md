@@ -27,7 +27,7 @@ All 60 measured responses used patches when negotiated. They used 97.1% fewer se
 
 ## Configuration generation
 
-Run in the Linux lifecycle harness with nginx and the release gateway available, as described in the [operator guide](../../../README.md).
+Run in the Linux lifecycle harness with nginx and the release gateway available, as described in the [operator guide](../../../../README.md).
 
 ```sh
 bun scripts/qualify-scale.ts 5000 10

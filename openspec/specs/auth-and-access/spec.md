@@ -213,6 +213,18 @@ An OIDC session SHALL NOT be a frozen copy of the claims it was issued with.
 - AND the session SHALL NOT be ended by the expiry bound, which applies only where a refresh can
   re-read the claims
 
+### Requirement: Send the identity provider's secrets only where they were configured to go
+
+The platform SHALL NOT follow a redirect on a call to the identity provider that carries a secret.
+
+#### Scenario: A provider endpoint answers with a redirect
+
+- GIVEN the token, revocation or userinfo endpoint answers `3xx`
+- WHEN the platform reads the answer
+- THEN it SHALL be treated as a failure and the target SHALL NOT be called, because `307` and `308`
+  repeat the client secret, refresh token or access token to an address nobody vetted
+- AND the discovery document, which is fetched without a secret, MAY be redirected
+
 ### Requirement: The identity provider's signing keys are cached on a bounded clock
 
 The control plane SHALL NOT trust a signing key the identity provider has withdrawn for longer than
@@ -263,14 +275,19 @@ provisioned from the token rather than by hand.
 
 #### Scenario: An administrator already created the application by hand
 
-- GIVEN an application whose id a group derives, carrying no `source_group`
+- GIVEN an application carrying no `source_group`, whose name is the group's last path segment in any
+  letter case, or whose id the group derives
 - WHEN that group is applied
-- THEN the existing application SHALL be adopted and bound to the group, not duplicated
+- THEN the existing application SHALL be adopted and bound to the group, not duplicated, because an
+  application's name is unique
+- AND a match by name SHALL win over a match by id
+- AND its id, its APIs and its members SHALL stay as they are, and the adoption SHALL be audited
+  against the principal whose token carried the group
 
 #### Scenario: Two groups would take one name
 
 - GIVEN an application already bound to one group
-- WHEN a different group derives the same id
+- WHEN a different group carries the same name or derives the same id
 - THEN the existing application SHALL be left alone and the second group SHALL be reported as
   unprovisioned
 - AND the reason SHALL be that handing it over would give one group's holders another group's APIs
@@ -368,6 +385,16 @@ The two bounds SHALL be distinct and both SHALL be enforced.
 - AND on the account page the controls SHALL say **Revoke**, the word the portal uses for ending a
   session wherever it is offered, and the list SHALL show a loading placeholder until it arrives
   rather than an empty table, which reads as "signed in nowhere"
+- AND revoking every other session SHALL ask first and say how many it ends
+
+#### Scenario: A session's id is not its cookie
+
+- GIVEN a session listed to its user or to an administrator
+- WHEN its `id` is read
+- THEN it SHALL be the stored digest, which names the session for revoking and SHALL NOT be accepted
+  as a session cookie
+- AND the reason SHALL be that an administrator could otherwise sign in as anybody whose sessions they
+  listed, and any script could read the value `HttpOnly` withholds from it
 
 #### Scenario: A password change signs the user out everywhere else
 
@@ -435,6 +462,7 @@ The platform SHALL set HttpOnly and SameSite=Lax on session cookies and add Secu
 - GIVEN a successful sign-in
 - WHEN the cookie is set
 - THEN it SHALL be named `apim_session`, with `Path=/`, `HttpOnly` and `SameSite=Lax`
+- AND its value SHALL be random and at least 128 bits, and only its SHA-256 SHALL be stored
 - AND `Secure` SHALL be added when `PUBLIC_URL` is `https://`
 
 ### Requirement: Check the origin of every cookie-authenticated write
@@ -630,7 +658,15 @@ The platform SHALL shape every refusal as a problem document.
 - WHEN it reaches the dispatcher
 - THEN it SHALL be logged with the method and path, and answered as `500` with the same problem
   shape
-- AND no internal host, connection string or stack trace SHALL appear in the body
+- AND no internal host, connection string or stack trace SHALL appear in the body, nor the error's own
+  message: `detail` SHALL give the `requestId` to look the logged error up by
+
+#### Scenario: A request is malformed before any route reads it
+
+- GIVEN a path segment that is not valid percent-encoding
+- WHEN it is dispatched
+- THEN it SHALL be refused with `400`
+- AND a cookie that is not valid percent-encoding SHALL be ignored, whoever set it
 
 #### Scenario: A path exists but the method does not
 
@@ -648,3 +684,14 @@ The platform SHALL validate password length before saving.
 - WHEN its fields are edited
 - THEN it SHALL read the configured minimum from the public authentication-provider metadata and enforce it with the 200-character maximum before submission
 - AND it SHALL keep confirmation matching and render metadata-loading errors
+
+### Requirement: Scope usage and inactivity administration
+
+Usage SHALL show administrators the estate and members the APIs they publish and subscriptions they hold.
+
+#### Scenario: A publisher tries to restore a consumer grant
+
+- WHEN a caller requests recovery through a notice
+- THEN the server SHALL recheck current ownership of the exact API or consuming application, or administrator authority, after the body arrives
+- AND owning a product SHALL NOT authorize restoration of another application's grant
+- AND confirmation of a suspended API deletion SHALL require administrator authority

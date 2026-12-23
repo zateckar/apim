@@ -65,7 +65,7 @@ export function registerHealthRoutes(router: Router): void {
      */
     const refresh = ctx.url.searchParams.get("refresh") === "1";
     if (refresh || snapshot.warming) {
-      await monitor.refreshAll();
+      await (snapshot.warming ? monitor.refreshAll() : monitor.refreshOnRequest());
       return json(monitor.snapshot());
     }
     return json(snapshot);

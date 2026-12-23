@@ -56,3 +56,28 @@ async fn after_a_refused_delta_the_gateway_asks_for_the_whole_document() {
     assert_eq!(next["instance"]["acceptsDelta"], false);
     assert_eq!(plane.health().await["configDigest"], expected["digest"]);
 }
+
+/// Review 2026-12-23 §M15: the delta verifies, and the answer names another digest for the document. Asking for
+/// the same delta again would be answered with the same bytes, so the gateway never converged.
+#[tokio::test]
+async fn a_rebuilt_document_that_fails_a_later_check_is_asked_for_whole() {
+    let base = document(BASE);
+    let expected = document(EXPECTED);
+    let mut plane = Plane::start_sealed(vec![base.clone(), expected.clone()]).await;
+    assert!(plane.poll().await.unwrap());
+
+    plane.fake.serve_delta(Some(document(DELTA)));
+    plane.fake.serve(1);
+    let answer = json!({"wireVersion": 8, "digest": "sha256:other", "delta": document(DELTA)});
+    plane
+        .fake
+        .refuse(200, "application/json", &answer.to_string());
+    assert!(matches!(plane.poll().await, Err(ControlError::Resync(_))));
+    assert_eq!(plane.health().await["configDigest"], base["digest"]);
+
+    plane.fake.resume();
+    assert!(plane.poll().await.unwrap());
+    let next = plane.fake.polls().last().unwrap().clone();
+    assert_eq!(next["instance"]["acceptsDelta"], false);
+    assert_eq!(plane.health().await["configDigest"], expected["digest"]);
+}

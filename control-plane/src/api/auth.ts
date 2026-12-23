@@ -428,7 +428,7 @@ function signedIn(
   returnTo: string | null = null,
 ): Response {
   const user = userOf(ctx.app.db, row);
-  const sessionId = createSession(ctx.app.db, user, policyOf(ctx.app.config), {
+  const session = createSession(ctx.app.db, user, policyOf(ctx.app.config), {
     provider,
     refreshTokenEnc: refreshToken ? encrypt(refreshToken, ctx.app.kek) : null,
     userAgent: userAgentOf(ctx),
@@ -437,7 +437,7 @@ function signedIn(
   // A sign-in has just verified its claims (`signedIn` is only reached after `applyClaims`), so the
   // verified time starts where the refresh time does (review 2026-12-11 §O4).
   if (provider === "oidc") {
-    ctx.app.db.run("UPDATE session SET claims_verified_at = claims_refreshed_at WHERE id = ?", [sessionId]);
+    ctx.app.db.run("UPDATE session SET claims_verified_at = claims_refreshed_at WHERE id = ?", [session.id]);
   }
   ctx.app.db.run("UPDATE principal SET last_login_at = ? WHERE id = ?", [nowIso(), row.id]);
   writeAudit(ctx.app.db, {
@@ -448,7 +448,7 @@ function signedIn(
     detail: { provider, mustChangePassword: row.must_change === 1 },
   });
 
-  const cookie = sessionCookie(sessionId, ctx.app.config.publicUrl);
+  const cookie = sessionCookie(session.token, ctx.app.config.publicUrl);
   if (returnTo !== null) return redirect(returnTo, [cookie, clearedFlowCookie()]);
   return json(
     { user, mustChangePassword: row.must_change === 1 },

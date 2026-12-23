@@ -45,8 +45,10 @@ An answer may carry the document as a difference from one the instance already h
 send `b` delivered". The instance rebuilds the whole document and activates it only if its digest
 reproduces — which, digests being collision-free, is exactly "the table holds `b`'s document". So
 `apply (.delta b) k t` is `some k` when `t = some b`, and `t` otherwise: a refused delta is an
-answer that leaves the table alone, and the next poll asks for the whole document. A whole document
-whose members do not hash to its stated digest is refused the same way, and is a `keep` here.
+answer that leaves the table alone, and the next poll asks for the whole document. That includes a
+delta whose rebuilt document fails a check made after its digest reproduced, the length bound and the
+envelope's own `digest` (review 2026-12-23 §M15): the table is the same `t`, and only what the next
+poll asks for changed, which the model does not represent. A whole document whose members do not hash to its stated digest is refused the same way, and is a `keep` here.
 
 The model identifies a document with the send that delivered it, which is stricter than the code:
 the code also applies a delta on top of an identical document delivered by another send. That case
@@ -75,7 +77,9 @@ nothing and clears nothing the table holds. Admission is gated separately below.
 the same answer on every poll until one side is upgraded, and the reason is reported as
 `activationBlocked` (not modelled, as above). The Rust gateway (`data-plane-rust/src/config.rs`,
 `ControlError::Skew`) takes the same branch: the table is left alone, and its poll loop only
-restores the snapshot from disk when nothing has been activated yet. A `400` that does not name
+restores the snapshot from disk when nothing has been activated yet. A saved snapshot of another wire
+version is reported and left unused, which is a `keep` with an empty table; the loop goes on polling
+(review 2026-12-23 §H1). A `400` that does not name
 both versions is an ordinary refusal and is not modelled as a skew.
 
 A `200` whose body does not state this build's wire version is a `keep` too, and it is refused
@@ -364,4 +368,21 @@ end Unguarded
    merge as complete snapshots. A gap requires the full baseline.
    A failed decode follows the existing retry branch and clears the quota receipt.
    RustQuota.reuse_requires_install covers the separate completeness guard. -/
+-- A page has a stable sequence. Calls arriving during the poll accumulate
+-- separately and cannot be dropped by an acknowledgement for the frozen page.
+-- An exchange still open when a round is frozen is one of that round's calls, in memory and in the
+-- journal alike (`usage.rs`, `freeze`), so `page` already holds it here.
+def usageAfter (accepted : Bool) (ack : Option Nat) (seq : Nat)
+    (page pending : List Nat) : List Nat :=
+  if accepted && decide (ack = some seq) then pending else page ++ pending
+
+theorem usage_retry (seq : Nat) (p q : List Nat) :
+    usageAfter true none seq p q = p ++ q := by simp [usageAfter]
+
+theorem usage_interleaved (seq : Nat) (p q : List Nat) :
+    usageAfter true (some seq) seq p q = q := by simp [usageAfter]
+
+theorem usage_wrong_ack (ack seq : Nat) (p q : List Nat) (h : ack ≠ seq) :
+    usageAfter true (some ack) seq p q = p ++ q := by simp [usageAfter, h]
+
 end ConfigClient

@@ -2,20 +2,20 @@
 
 ## Purpose
 
-Define policy as a closed, declarative JSON vocabulary in two tiers — the environment's global
-tier and the resource's own — and the form that edits it. See *Policy Vocabulary* in
-`openspec/project.md`.
+Define policy as a closed, declarative JSON vocabulary, written as rules on three levels — the
+platform's, the environment's global rules and the API's own — and resolved into the one document a
+gateway runs. See *Policy Vocabulary* in `openspec/project.md`.
 
 ## Requirements
 
-### Requirement: Name the full population affected by global units
+### Requirement: Name the full population affected by global rules
 
-The platform SHALL name the full population affected by global units.
+The platform SHALL name the full population affected by global rules.
 
 #### Scenario: An environment contains several resource kinds
 
 - GIVEN REST, SOAP, MCP or A2A resources
-- WHEN a reader checks counts, overrides or validation downgrades
+- WHEN a reader checks counts, exceptions or validation downgrades
 - THEN the screen SHALL refer to resources and SHALL report an empty downgrade list without claiming that every request was validated.
 
 ### Requirement: Invalidate a copy preview when its source changes
@@ -41,7 +41,7 @@ The platform SHALL restrict policies to the native vocabulary.
 
 #### Scenario: A policy document is written
 
-- GIVEN any policy write, on either tier
+- GIVEN any policy write, on any level
 - WHEN it is validated
 - THEN every key SHALL be one of the twenty-four declared unit keys, or an
   `operations["<id>"].<unit>` key
@@ -69,146 +69,154 @@ The platform SHALL restrict policies to the native vocabulary.
 - AND half a unit SHALL never be merged, because half a `rateLimit` is not a `rateLimit` anyone
   wrote
 
-### Requirement: Merge two tiers by whole unit, with the resource winning
+### Requirement: Resolve policy rules by level, then by order
 
-The platform SHALL merge two tiers by whole unit, with the resource winning.
+The platform SHALL resolve an API's policy from the rules of every level that apply to it: first what
+the platform sets on the APIs it generates, then the environment's global rules, then the API's own.
+A higher level SHALL win over a lower one. Within the global level a later rule SHALL win over an
+earlier one. An operation's own settings are the API's rules and meet the global ones the same way.
 
 #### Scenario: The effective document is computed
 
-- GIVEN an environment's global units and a resource's own units
+- GIVEN an environment's global rules, one API's own policies and an administrator's exceptions
 - WHEN the effective document is computed
-- THEN a unit the resource carries SHALL be the resource's value, and any other globally attachable
-  unit SHALL be the environment's
-- AND this SHALL be computed by **one function**, so a resource write, a global write, a release
-  plan and the configuration build cannot disagree about what an API's policy actually is
-- AND the global tier SHALL be the weaker side of every conflict
+- THEN it SHALL be computed by **one function**, so a save, a promotion's plan, a preview, a screen and
+  the configuration build cannot disagree about what an API's policy is
+- AND the answer SHALL be the same for the same rules, and resolving it again SHALL change nothing
+- AND the gateway SHALL be given the answer and never the levels
 
-#### Scenario: A unit is not globally attachable
+#### Scenario: Two rules touch different things
 
-- GIVEN a global entry for `rewrite`, `transform`, `kafkaProduce`, `backendAuth`, `cache`,
-  `passthrough` or `errorFormat`
-- WHEN the effective document is computed
-- THEN it SHALL be excluded
-- AND attaching one globally SHALL be refused, because they are per-API by nature: `errorFormat` is
-  derived from the variant, five of them describe one backend and one contract, and `passthrough`
-  changes what a route *is*
+- GIVEN a global rule setting the header `X-User` and an API's own policy setting `X-Users`
+- WHEN the policy is resolved
+- THEN both SHALL apply, because rules meet only where they touch the same thing
 
-#### Scenario: A per-operation unit is attached globally
+#### Scenario: Two rules touch the same thing
 
-- GIVEN a key of the form `operations["getPet"].rateLimit`
-- WHEN a global attachment is attempted
-- THEN it SHALL be refused, because an operation id means nothing outside the API that declares it
+- GIVEN a global rule setting the header `X-User` and an API's own policy setting `x-user`
+- WHEN the policy is resolved
+- THEN the global rule SHALL decide that header and the rest of the API's own header policy SHALL apply
+- AND rules SHALL be compared by effect and not by spelling: header names in any case are one name,
+  a value left out equals its default, and query names and JSON pointers are case-sensitive
+- AND rules of different types SHALL meet too, where one header, credential or value is what both touch
+- AND a template that reads what a global rule removes SHALL NOT pass it on under another name
 
-### Requirement: Only an administrator may override a global unit, and nobody may remove one
+#### Scenario: Two requirements stand together
 
-The server SHALL refuse removal and require an administrator for overrides.
+- GIVEN rules that each require something: IP ranges, preconditions, scopes, validation, a token check
+- WHEN they are resolved
+- THEN all of them SHALL hold, and no lower rule SHALL weaken a higher one
+- AND `auth.jwt` and `auth.introspection` on one bearer token SHALL both be checked
 
-#### Scenario: Editing effective policy
+#### Scenario: Two limits stand together
 
-- WHEN an API inherits a global unit
-- THEN the server SHALL refuse removal and require an administrator for overrides
+- GIVEN a global rate limit or quota and an API's own with another period or scope
+- WHEN they are resolved
+- THEN both SHALL apply, each with its own counter (data-plane-gateway, "Apply several limits at once")
+- AND of two with one period and scope, and of two timeouts, the stricter SHALL apply where the rule
+  allows a stricter one
 
-Attaching a unit to the environment is a decision about the environment, undone in the one place it
-was made. Two different rules meet on one API's workspace, and they are not the same rule.
+#### Scenario: CORS meets a header rule
 
-**Removing** a globally attached unit from one API is refused for everybody, an administrator
-included: the unit is not stored on that API, so removing it stores nothing and the environment's
-value merges back in at the next read.
+- GIVEN a global CORS rule and another global rule that writes one CORS response header
+- WHEN they are resolved
+- THEN CORS SHALL stay and the later rule SHALL decide that header
+- AND an API's own CORS that meets such a global header rule SHALL be overruled, because a preflight is
+  answered before any header rule runs
 
-**Overriding** one — giving it a different value here, or switching it off here — is refused for
-everybody except an administrator. Whoever may do it may exempt their own API from an
-environment-wide `auth.jwt`, `ipAllow` or `rateLimit`, which is the whole reason one was attached;
-the tier and every per-API departure from it therefore belong to the same person. The owning
-application keeps every unit the environment does not define, which is almost all of them.
+#### Scenario: A global rule cannot run on one API
 
-Both have to be enforced on the server rather than assumed, because the workspace edits the
-**effective** document: an inherited unit is on the page looking exactly like one the owner wrote,
-and the raw-document editor beside the cards has no locks at all.
+- GIVEN a global rule whose type does not fit an API's kind, or that needs something the API lacks
+- WHEN the policy is resolved
+- THEN the rule SHALL be left out on that API and named with the reason wherever the API's policy or
+  the rule is shown
+- AND a stored rule whose value can no longer be read SHALL be left out the same way, so one bad row
+  cannot stop an environment's configuration
 
-#### Scenario: A save omits a unit the environment defines
+### Requirement: Let the administrator say what an owner may do about a global rule
 
-- GIVEN an API workspace whose loaded document carries a globally attached unit
-- WHEN a save omits that unit
-- THEN the save SHALL be refused, naming the unit and saying that its value is the environment's
-- AND the refusal SHALL apply to an administrator as well, because the tier is not a per-API
-  setting that an administrator happens to be allowed to change
-- AND the reason SHALL be that the alternative is silent: nothing is stored, so the environment's
-  value merges straight back in at the next read and the edit appears to have worked
+Each global rule SHALL carry one of three settings: **fixed** (an owner cannot change what it
+decides), **stricter** (an owner may only tighten it) or **replace** (an owner may use a value of their
+own). Requirements and limits SHALL start as *stricter* and everything else as *fixed*.
 
-#### Scenario: A save carries a unit at the environment's own value
+#### Scenario: An owner's save meets a global rule
 
-- GIVEN a save whose document contains a globally attached unit with exactly the environment's
-  value — which is what the editor sends whenever it loaded the effective document
-- WHEN the configuration is applied
-- THEN that unit SHALL NOT be stored as one of the resource's own
-- AND the reason SHALL be that storing it freezes this API's copy at today's value and detaches it
-  from the tier, so a later change on the global screen reaches every API except the ones somebody
-  has saved
+- GIVEN a caller who may edit the API
+- WHEN a save would add or change a setting that a global rule decides — by any path: a unit write, a
+  whole document, a publish or a copy between stages
+- THEN it SHALL be refused, naming the setting, the rule, the environment and what the reader can do
+- AND it SHALL never be stored and silently not run
+- AND an administrator SHALL be held to the same rule with `409` rather than `403`, because a value
+  stored under a rule that outranks it does nothing for them either; they have the exception
 
-#### Scenario: A member of the owning application gives a global unit its own value
+#### Scenario: An owner tightens a rule that allows it
 
-- GIVEN a caller who is not an administrator
-- WHEN their write would give a globally attached unit a value other than the environment's — a
-  unit write, a `configure`, a `publish`, a `promote` or a `copy-from` that lands one here
-- THEN it SHALL be refused with `403`, naming the unit, naming the environment, and saying that an
-  administrator can grant the exception and that the Global policy screen changes it for every API
-- AND the environment's value SHALL still be what reaches the gateway afterwards, because the
-  refusal is a refusal rather than an edit that is quietly dropped
+- GIVEN a global timeout of 30 seconds that owners may make stricter
+- WHEN an owner sets 10 seconds
+- THEN 10 seconds SHALL apply on that API
+- AND 60 seconds SHALL be refused, saying that only a stricter value is allowed
 
-#### Scenario: An administrator gives a global unit its own value
+#### Scenario: An owner replaces a rule that allows it
 
-- GIVEN an administrator
-- WHEN their save gives a globally attached unit a value of its own
-- THEN it SHALL be stored as the resource's unit and SHALL win over the environment's, now and
-  after the environment's value changes again
+- GIVEN a global rule that owners may replace
+- WHEN an owner sets their own value
+- THEN their value SHALL apply on that API, and the global one SHALL apply again when they remove it
 
-#### Scenario: A member switches a globally attached unit off
+#### Scenario: A save changes something else
 
-- GIVEN a caller who is not an administrator
-- WHEN their write would add a globally attached unit to the document's reserved `disabled` list
-- THEN it SHALL be refused with `403` and the unit SHALL keep reaching the gateway
-- AND the reason SHALL be that `disabled` is subtracted from the **merged** document, so naming an
-  inherited unit there takes the environment's decision off one API without touching the tier —
-  the same act as overriding it, said in a way that used to pass unread
+- GIVEN an API with a setting that was overruled before — a rule was added after it, or a promotion
+  carried it
+- WHEN its owner saves a change to another part
+- THEN the save SHALL be accepted, because only what a write moves is judged
 
-#### Scenario: A member undoes an exception an administrator granted
+#### Scenario: A save repeats a global rule
 
-- GIVEN a resource carrying an administrator's override of a globally attached unit
-- WHEN a caller who is not an administrator detaches it, changes its value, or switches it back on
-- THEN it SHALL be refused with `403`
-- AND the reason SHALL be that an exception is the administrator's to revise, and a caller who
-  could revise one could first widen it
+- GIVEN a save whose document contains a value with the effect a global rule already has here
+- WHEN it is applied
+- THEN that value SHALL NOT be stored as the API's own, so a later change of the rule reaches this API
 
-#### Scenario: A save leaves every globally attached unit where it is
+#### Scenario: An owner tries to switch a global rule off
 
-- GIVEN a resource carrying an administrator's override, and a caller who is not an administrator
-- WHEN they save a change to any other part of the document
-- THEN it SHALL be applied
-- AND the reason SHALL be that the rule is about what a save **moves**, not about what the document
-  contains: the editor sends the whole effective document back on every save, so an owner locked
-  out whenever any exception existed would be locked out of their own API
+- GIVEN a `disabled` list naming a unit that only a global rule sets, or a policy that would make a
+  global rule unable to run on the API
+- WHEN it is saved
+- THEN it SHALL be refused, because `disabled` switches off the API's own policies only
 
-#### Scenario: The editor draws an inherited unit
+#### Scenario: The editor shows an API's policy
 
-- GIVEN a policy editor showing a unit the environment defines
-- WHEN the card renders
-- THEN it SHALL be marked as the environment's
-- AND for an administrator its fields SHALL stay editable and switching it off SHALL be available,
-  because that is the exception only they may grant
-- AND for everybody else its fields SHALL be read-only and switching it off SHALL be disabled, each
-  saying that only a platform administrator can override it and that the value is readable here
-- AND remove SHALL be disabled for both, because nobody may take a global unit off one API
-- AND the workspace read SHALL name which units are the environment's, because the document alone
-  cannot say
+- GIVEN the Policies tab of a workspace
+- WHEN it renders
+- THEN the environment's global rules SHALL be listed apart from the API's own policies, each with its
+  value here, whether it applies, and what an owner may do about it
+- AND the editable document SHALL hold the API's own policies only
+- AND an own policy that a global rule decides, wholly or in part, SHALL say so on its card, naming
+  the rule and the part
+- AND no unit SHALL be closed to an owner for any other reason than a global rule
 
-#### Scenario: The raw document editor is open beside the cards
+### Requirement: Make an exception from a global rule for one API
 
-- GIVEN the advanced JSON editor, which is the same document with the card-level locks off
-- WHEN a caller who is not an administrator opens it on an API with inherited units
-- THEN it SHALL say before they type that changing those units, or naming them in `disabled`, is
-  refused on save and who can do it
-- AND the editor SHALL NOT be treated as the enforcement point, because the control plane refuses
-  the write whatever produced it
+An administrator SHALL be able to switch a global rule off, or give it another value, for one API in
+one environment, with a reason.
+
+#### Scenario: An exception is made
+
+- GIVEN an administrator on an API's Policies tab
+- WHEN they make an exception from a rule
+- THEN a reason SHALL be required, and what the exception changes SHALL be shown before it is made
+- AND the exception SHALL be stored apart from the API's own policy, so its owner can read it with its
+  reason and author and cannot change it
+- AND it SHALL NOT be promoted, copied or given to a new version of the API
+
+#### Scenario: An exception ends
+
+- GIVEN an exception
+- WHEN an administrator ends it, or its rule is deleted
+- THEN the global rule SHALL apply to the API as to every other, and the effect of ending it SHALL be
+  shown first
+
+### Requirement: Limit an operation's own settings to six units
+
+An operation SHALL carry only the settings that make sense for one operation.
 
 #### Scenario: A per-operation override is written
 
@@ -230,8 +238,6 @@ The platform SHALL preserve the configuration of disabled policies.
 - AND re-enabling it SHALL restore the same values
 - AND the reason SHALL be that an operator suppressing a rate limit during an incident wants the
   numbers back afterwards, and deleting the unit is how they get lost
-- AND a `disabled` list naming a unit the environment defines SHALL be an override of the global
-  tier and SHALL be admin-only, because the list is subtracted from the merged document
 
 #### Scenario: A disabled unit reaches the gateway
 
@@ -296,7 +302,7 @@ and the gateway — not every caller — speaks the proxy's v3 produce contract:
 for topics whose writers authenticate with OAuth (`oauth: { issuerRef, audience?, principalClaim? }`):
 the path, the method and the envelope are the proxy's contract rather than choices, the topic comes
 from the called path, and no URL is written into the unit. It applies to `rest` APIs only, and it is
-neither globally attachable nor overridable per operation. On the shared Kafka proxy's route the
+not overridable per operation. On the shared Kafka proxy's route the
 configuration build adds the topics' writers (`writers`, kafka-rest-proxy, "The shared proxy
 produces only for a topic's writers"), which nobody writes.
 
@@ -369,32 +375,28 @@ produces only for a topic's writers"), which nobody writes.
 
 The platform SHALL edit policy as units, not as a document.
 
-#### Scenario: Global policy values are inspected
+#### Scenario: Global rules are inspected
 
-- GIVEN an attached global unit whose editor is closed
-- WHEN the global policy page renders
-- THEN its current configuration SHALL be said in the same one-line summary the API workspace uses
-  for that unit, and only a unit with no summary SHALL show its document, in a disclosure, keeping
-  the list of units scannable
-- AND opening the editor SHALL show the API workspace's own form for that one unit — the same
-  number-and-period, choice and picker controls — without the add, remove and switch-off controls
-  of the whole-document editor, which the global tier does not have
+- GIVEN an environment with global rules
+- WHEN the Global policy page renders
+- THEN they SHALL be listed in order, numbered, each with its value in the one-line summary the API
+  workspace uses, whether it is on, what an owner may do, and who changed it last
+- AND a rule SHALL say which of its parts a later rule decides, how many resources have a setting it
+  overrules, and which are excused from it or cannot run it
+- AND the page SHALL say what a global rule reaches and that the later of two rules decides
+- AND a reader who may not change the rules SHALL see the controls disabled, with one sentence at the
+  top of the page saying so, rather than hidden
+
+#### Scenario: A global rule is written
+
+- GIVEN an administrator adding or editing a rule
+- WHEN its form opens
+- THEN it SHALL be the API workspace's own form for that one unit, with what an owner may do beside it
 - AND its credential and issuer pickers SHALL offer only the names an administrator registered,
-  because no one application's credential can be a whole environment's default
-- AND the draft SHALL be checked before Save — that it has the shape of the unit's default — with
-  the reason shown under the form and Save disabled until it passes, and disabled while nothing has
-  changed; everything past that stays the control plane's to refuse
+  because no one application's credential can be a whole environment's
+- AND the draft SHALL be checked before it can be sent — that it has the shape of the unit's default —
+  and everything past that stays the control plane's to refuse
 - AND an unsaved draft SHALL be guarded against navigating away, as the per-API editor is
-- AND a reader who may not change the tier SHALL see the editor controls disabled, with one sentence
-  at the top of the page saying so, rather than hidden
-
-#### Scenario: A global unit is detached
-
-- GIVEN an attached global unit
-- WHEN an administrator detaches it
-- THEN a dialog SHALL ask first, naming the unit and the environment, how many APIs stop receiving
-  it, that the ones overriding it keep their own value, and that its configuration is discarded
-- AND it SHALL NOT be a typed confirmation, because attaching again undoes it
 
 #### Scenario: The global policy screen chooses its environment
 
@@ -407,9 +409,8 @@ The platform SHALL edit policy as units, not as a document.
 
 - GIVEN a resource in an environment
 - WHEN the policy panel opens
-- THEN every effective unit SHALL be listed with **where it came from** — the resource, or the
-  environment's global tier
-- AND a globally inherited unit SHALL be shown as such, with the option to override it here
+- THEN each part of the effective policy SHALL be traceable to **where it came from** — the API, a
+  global rule or the platform
 - AND each unit SHALL be edited through a structured form rather than a free-text document
 
 #### Scenario: A unit is added
@@ -461,23 +462,19 @@ The platform SHALL edit policy as units, not as a document.
 
 #### Scenario: A unit is detached
 
-- GIVEN an attached resource-level unit
-- WHEN it is detached
-- THEN the effective value SHALL fall back to the environment's global tier where one exists
-- AND detaching SHALL not go through a typed confirmation, because the same click re-attaches it
-- AND where the unit it falls back to is one the environment defines, detaching SHALL be
-  administrator-only, because that unit is an exception rather than a value of the API's own
+- GIVEN one of an API's own policies
+- WHEN it is removed
+- THEN the global rules that apply there SHALL stay in force
+- AND removing SHALL not go through a typed confirmation, because the same click attaches it again
 
 #### Scenario: Policy is copied from another environment
 
 - GIVEN a resource live in two environments
 - WHEN `copy-from` is used
 - THEN the difference SHALL be shown before it is applied, unit by unit
-- AND the global tier SHALL never be promoted automatically, so copying it between environments is
-  an explicit, diffed act
-- AND a copied unit that would depart from what the **target** environment defines globally SHALL
-  be subject to the same administrator-only rule, because the two environments' tiers differ and a
-  unit inherited in the source arrives here as an override
+- AND global rules and exceptions SHALL NOT be copied with it
+- AND a copied unit that a global rule of the **target** environment decides SHALL be refused by the
+  same rule as any save, because the two environments' rules differ
 
 ### Requirement: Validate a policy document against the resource's kind
 
@@ -497,13 +494,44 @@ The platform SHALL validate a policy document against the resource's kind.
 - THEN it SHALL be refused, naming the bound
 - AND a per-route `validate` value above the environment's ceilings SHALL be clamped to them
 
+### Requirement: Check the declared NGINX limits of each destination
+
+The control plane SHALL check the active policy, with global rules and platform units resolved, against
+each selected gateway's HTTP front as declared in `TARGETS_FILE` before accepting a publication,
+configuration or promotion. It SHALL repeat the check on actual placements before activation.
+
+#### Scenario: An active policy exceeds the HTTP front
+
+- GIVEN a route with an explicit or default request body cap, route timeout or operation timeout
+- WHEN the requested `validate.always.maxBodyBytes` before gateway clamping exceeds
+  `client_max_body_size`, or `timeoutMs` exceeds `proxy_read_timeout` in milliseconds
+- THEN the write SHALL be refused with the environment, gateway, policy field, value, directive and limit
+- AND disabled units SHALL use the normal fallback and unselected gateways SHALL have no effect
+- AND equal values SHALL be allowed and a direct gateway SHALL impose no NGINX limits
+
+#### Scenario: A long stream is published
+
+- GIVEN SSE or WebSocket passthrough
+- WHEN an explicit `streamIdleTimeoutSec` exceeds `proxy_read_timeout`
+- THEN the same refusal SHALL apply
+- AND the editor SHALL suggest 240 seconds of idle time for a new streaming unit
+- AND a missing idle setting SHALL leave the front's own idle limit in effect
+- AND the stream lifetime and byte budget SHALL NOT be compared to idle time or request size
+- AND client upload and proxy send timeouts SHALL be displayed separately since neither is a backend response deadline
+
+#### Scenario: An existing placement changes policy
+
+- GIVEN a placed API
+- WHEN a unit edit, removal, copy or global change would leave an incompatible effective policy
+- THEN the write SHALL be refused before changing the served policy
+
 ### Requirement: Never serve a route whose policy does not validate
 
 The platform SHALL never serve a route whose policy does not validate.
 
 #### Scenario: An effective document is invalid at build time
 
-- GIVEN a route whose merged document fails validation
+- GIVEN a route whose resolved document fails validation
 - WHEN the configuration document is built
 - THEN the route SHALL be omitted and an entry added to `errors[]` naming the resource and the
   reason
@@ -532,30 +560,80 @@ The platform SHALL report the exceptions somebody has to decide about.
 - WHEN they open the governance exceptions report
 - THEN every unexpired, unrevoked TLS exception SHALL be listed with its resource, environment,
   backend, mode, reason, who created it and when it expires, ordered by expiry
+- AND every exception from a global rule SHALL be listed with its rule, resource, environment, reason,
+  who made it and when
 - AND the report SHALL be administrator-only
 
-### Requirement: Attach policy to a whole environment, and say what it affects
+### Requirement: Make any policy a global rule, and show what it changes first
 
-The platform SHALL attach policy to a whole environment, and say what it affects.
+An administrator SHALL be able to make a policy of any type a global rule of an environment, more than
+one of a type, and to edit, move, switch off and remove any of them. Every new environment SHALL start
+with a fixed rule that requires a subscription key, which is a rule like any other.
 
-#### Scenario: A global unit is written
+#### Scenario: A change is reviewed
 
-- GIVEN an administrator attaching a unit to an environment
-- WHEN it is saved
-- THEN it SHALL be refused unless the unit is globally attachable
-- AND the screen SHALL list every resource in that environment the change reaches, because a global
-  write with an unnamed blast radius is a write nobody can review
-- AND the explanation of *why* some units may not be attached SHALL be a collapsed aside, with the
-  count computed from the vocabulary and the allowlist rather than written into the sentence, so it
-  cannot go stale when either changes
+- GIVEN an administrator adding, editing, moving, switching or removing a rule or an exception
+- WHEN they ask for it
+- THEN the control plane SHALL first answer what it would do, changing nothing, and the screen SHALL
+  show it beside the button that makes the change: how many resources would run another policy, whose
+  callers could call without a credential or would need another one, where the rule cannot run, which
+  owner settings it overrules, and which rules a later one decides
+- AND a move that changes nothing any resource runs SHALL be made without asking
 
-#### Scenario: A resource overrides a global unit
+#### Scenario: A change affects callers
 
-- GIVEN a global unit and a resource that carries the same unit
-- WHEN the global policy screen renders
-- THEN the resources overriding each global unit SHALL be listed
-- AND the reason SHALL be that a global policy whose overrides are invisible is a policy nobody can
-  reason about
+- GIVEN a change that opens a resource, changes what its callers must present, or leaves a rule out
+- WHEN it is sent without `confirm`
+- THEN it SHALL be refused with `409`, `confirmable: true` and the same report
+- AND it SHALL be made with `confirm`: the decision is the administrator's, and it is made knowingly
+- AND removing the subscription-key rule SHALL name every resource that becomes open
+
+#### Scenario: A change would take a resource out of service
+
+- GIVEN a change that would leave a resource with a policy the gateway refuses
+- WHEN it is sent, with or without `confirm`
+- THEN it SHALL be refused, naming each resource and why
+
+#### Scenario: A platform credential is sent to every backend
+
+- GIVEN a global `backendAuth` rule
+- WHEN it is reviewed
+- THEN it SHALL be allowed, with a note that every backend receives the credential and that owners
+  choose their backend's address, because security and compliance are the administrator's to weigh
+
+#### Scenario: A rule names a credential
+
+- GIVEN a global rule
+- WHEN it names one application's own credential
+- THEN it SHALL be refused, because a global rule reaches every application's APIs
+- AND an exception MAY name a credential of the application that owns its API
+
+#### Scenario: An overruled setting comes back
+
+- GIVEN an API's own setting that a global rule overrules
+- WHEN the rule is removed or switched off
+- THEN the API's own setting SHALL apply again, because it was stored all along
+
+#### Scenario: Rules are copied from another environment
+
+- GIVEN global rules in two environments
+- WHEN an administrator copies one environment's into the other
+- THEN the changes SHALL be shown before they are applied
+- AND rules only the target has, and every exception, SHALL be left alone
+
+### Requirement: Convert existing global units
+
+The upgrade SHALL turn each global unit into a global rule without changing what any API runs.
+
+#### Scenario: An estate is upgraded
+
+- GIVEN environments with global units and APIs with their own copies of them
+- WHEN the database is migrated
+- THEN a copy equal in effect SHALL be dropped, so the API follows the rule from then on
+- AND a value that differs SHALL become an exception with a reason saying so
+- AND an environment without a subscription-key rule SHALL get one, with an exception for each API that
+  was open there
+- AND every conversion SHALL be logged by API, environment and unit
 
 ### Requirement: Do not lose an unsaved policy edit
 
@@ -667,7 +745,7 @@ bearer token twice and SHALL be accepted.
 #### Scenario: Basic and a bearer unit share Authorization
 
 - GIVEN `auth.basic` and either `auth.introspection` or an `auth.jwt` with no `headerName`
-- WHEN the document is validated, on any write path or with the environment's global tier merged in
+- WHEN the document is validated, on any write path or with the environment's global rules applied
 - THEN it SHALL be refused, naming both units and the `Authorization` header
 
 #### Scenario: The token has its own header
@@ -830,6 +908,7 @@ converted body can be reshaped.
   the body exceeds the inspection budget, or `select` names nothing
 - THEN the answer SHALL go as it was read, and the gateway SHALL NOT answer a failure
 - AND an edit whose target is absent SHALL change nothing
+- AND a `rename` to a name the object already has SHALL replace that member
 - AND the reason for the 2xx default SHALL be that an error body is the backend's account of a
   failure, not the contract being reshaped
 

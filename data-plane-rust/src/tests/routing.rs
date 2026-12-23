@@ -477,3 +477,52 @@ async fn a_path_parameter_is_decoded_while_the_path_is_split_before_decoding() {
     // match was on the raw path: `/pets/a/b` decoded first would be three segments and match nothing.
     assert_eq!(body, "GET /backend/pets/a%2Fb pet=a/b", "{body}");
 }
+
+/// Review 2026-12-23 §M16: a servlet container drops `;parameters` before it resolves dot segments, and other
+/// servers decode `%2f` or read `\` as a separator. Any of them would have left the published base path.
+#[tokio::test]
+async fn a_dot_segment_a_backend_could_read_is_refused_however_it_is_written() {
+    let route = route_with_operations(
+        slow_backend().await,
+        "/rest",
+        "rest",
+        json!({"timeoutMs": 5000}),
+        json!([{"id": "getPet", "method": "GET", "template": "/pets/{petId}", "schemaState": "no-schema"}]),
+    );
+    let address = gateway_at(compile(vec![route]).await).await;
+    for segment in [
+        "..;",
+        "..;a=b",
+        ".;x",
+        "%2e%2E;x",
+        "..%2fadmin",
+        "a%2F..",
+        "a%5c..%5Cb",
+        "a\\b",
+        "..%3bx",
+    ] {
+        let (status, _, body) = exchange(
+            "GET",
+            format!("http://{address}/rest/pets/{segment}"),
+            &[],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{segment}: {body}");
+        assert!(
+            body.contains("Unsupported path encoding"),
+            "{segment}: {body}"
+        );
+    }
+    // Dots and parameters that name no parent are data.
+    for segment in ["a..b", "...", "v1.2;x=1", "a%2Fb", "a%5Cb"] {
+        let (status, _, body) = exchange(
+            "GET",
+            format!("http://{address}/rest/pets/{segment}"),
+            &[],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{segment}: {body}");
+    }
+}

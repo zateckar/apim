@@ -19,6 +19,16 @@ The platform SHALL limit outbound integrations to the six listed systems and log
 - THEN it SHALL list `kafka`, `skonet`, `email`, `ldapws`, `fixme` and `leanix` as outbound
   integrations, and log search as a **read** integration
 - AND each SHALL carry its own mode and whether it is simulated
+- AND each SHALL carry as `last` the state and time of its newest exchange and how many are being retried,
+  counted only over the applications the reader belongs to unless they are an administrator, or `null`
+  where there is none
+
+#### Scenario: The exchanges of one system are read
+
+- GIVEN more than 500 newer exchanges with other systems
+- WHEN `GET /api/integration-events?integration=skonet` is served
+- THEN it SHALL return the newest 500 exchanges with that system, so that an approval still to be
+  decided is not pushed off the list by a stream of mail
 
 #### Scenario: The External systems screen is opened
 

@@ -202,9 +202,9 @@ export function credentialRefsIn(value: unknown): string[] {
  * Which routes in an environment name this credential — the question `DELETE` has to answer before
  * it agrees, and the one a rotation reports afterwards.
  *
- * The environment's global tier is read too, and reported as such. An administrator can attach
- * `auth.basic` globally, and a global unit naming a credential is exactly the case where "nothing
- * uses this" would be most confidently wrong.
+ * The environment's global rules are read too, and reported as such, with the values an exception
+ * gives one API. A global rule naming a credential is exactly the case where "nothing uses this"
+ * would be most confidently wrong.
  */
 export interface CredentialUse {
   resourceId: string | null;
@@ -257,10 +257,14 @@ export function credentialUsageIndex(db: DB, environment: string): Map<string, C
   }
 
   for (const row of db
-    .query<{ unit_key: string; value_json: string }, [string]>(
-      "SELECT unit_key, value_json FROM global_policy_entry WHERE environment = ? ORDER BY unit_key",
+    .query<{ unit_key: string; value_json: string; resource_id: string | null; name: string | null; api_version: string | null }, [string, string]>(
+      `SELECT unit_key, value_json, NULL resource_id, NULL name, NULL api_version FROM global_rule WHERE environment = ?
+       UNION ALL
+       SELECT g.unit_key, e.value_json, r.id, r.name, r.api_version FROM global_rule_exception e
+         JOIN global_rule g ON g.id = e.rule_id JOIN resource r ON r.id = e.resource_id
+        WHERE g.environment = ? AND e.value_json IS NOT NULL`,
     )
-    .all(environment)) {
+    .all(environment, environment)) {
     const found = new Set<string>();
     try {
       refsIn(JSON.parse(row.value_json), found);
@@ -269,8 +273,8 @@ export function credentialUsageIndex(db: DB, environment: string): Map<string, C
     }
     for (const ref of found) {
       record(ref, {
-        resourceId: null,
-        resourceName: `${environment.toUpperCase()} global policy`,
+        resourceId: row.resource_id,
+        resourceName: row.resource_id === null ? `${environment.toUpperCase()} global policy` : `${row.name} ${row.api_version}`,
         unitKey: row.unit_key,
       });
     }

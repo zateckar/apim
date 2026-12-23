@@ -276,6 +276,8 @@ export interface ValidationCounters {
 }
 
 export interface TelemetryReport {
+  /** Exclusive UTC minute boundary if accepting this batch drains every closed minute. */
+  completeBeforeMs?: number | null;
   droppedSeries: number;
   droppedWindows: number;
   windows: TelemetryWindow[];
@@ -289,8 +291,17 @@ export interface InstanceProcess {
   uptimeSec: number;
 }
 
-/** The poll request body (deviation D11: one bidirectional round trip, as design section 8.5 says). */
+/** A frozen page of admissions since the previous usage round, independent of chart windows. */
+export interface UsageBatch {
+  seq: number;
+  check: number;
+  lost: boolean;
+  more: boolean;
+  calls: { api: string; subscription?: string; product?: string }[];
+}
+
 export interface PollRequest {
+  usage?: UsageBatch;
   acceptsPollVersion?: number;
   acceptsQuotaGzip?: boolean;
   acceptsQuotaPatch?: boolean;
@@ -332,6 +343,8 @@ export interface PollRequest {
 }
 
 export interface PollResponse {
+  usageAck?: number;
+  usageCheck?: number;
   simulation?: { id: string; resource: string; host: string; path: string; method: string; ip: string };
   wireVersion: number;
   unchanged: boolean;

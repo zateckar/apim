@@ -48,7 +48,10 @@ pub(crate) fn sealed(document: Value) -> Value {
     members.remove("digest");
     members.remove("generatedAt");
     let body = canonical(document);
-    let digest = format!("sha256:{:x}", Sha256::digest(body.to_string().as_bytes()));
+    let digest = format!(
+        "sha256:{:x}",
+        crate::digest::sha256(body.to_string().as_bytes())
+    );
     let mut document = body;
     document["digest"] = json!(digest);
     canonical(document)
@@ -293,7 +296,7 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
         return response(
             Status::OK,
             "application/json",
-            json!({"wireVersion": 8, "delta": delta, "quotaAggregates": aggregates, "quotaAck": quota_ack})
+            json!({"wireVersion": 8, "delta": delta, "quotaAggregates": aggregates, "quotaAck": quota_ack,"usageAck":poll["usage"]["seq"],"usageCheck":7})
                 .to_string()
                 .into(),
         );
@@ -302,7 +305,7 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
         return response(
             Status::OK,
             "application/json",
-            json!({"wireVersion": 8, "unchanged": true, "quotaAggregates": aggregates, "quotaAck": quota_ack})
+            json!({"wireVersion": 8, "unchanged": true, "quotaAggregates": aggregates, "quotaAck": quota_ack,"usageAck":poll["usage"]["seq"],"usageCheck":7})
                 .to_string()
                 .into(),
         );
@@ -310,7 +313,7 @@ async fn answer(state: &Mutex<FakeState>, request: Request<Incoming>) -> Respons
     response(
         Status::OK,
         "application/json",
-        json!({"wireVersion": 8, "config": document, "quotaAggregates": aggregates, "quotaAck": quota_ack})
+        json!({"wireVersion": 8, "config": document, "quotaAggregates": aggregates, "quotaAck": quota_ack,"usageAck":poll["usage"]["seq"],"usageCheck":7})
             .to_string()
             .into(),
     )
@@ -1090,7 +1093,7 @@ impl FakeControl {
     /// Serves `bytes` at `GET /api/gateway/artifacts/<digest>`, under the digest they hash to, as the
     /// control plane serves a stored bundle. Returns that digest, which is the one a document names.
     pub(crate) fn serve_artifact(&self, bytes: &'static [u8]) -> String {
-        let digest = format!("sha256:{:x}", Sha256::digest(bytes));
+        let digest = format!("sha256:{:x}", crate::digest::sha256(bytes));
         self.state
             .lock()
             .unwrap()
@@ -1331,7 +1334,7 @@ impl TestAuthority {
     /// The anchor, dropped by the gateway on its own clock once `expires` has passed.
     pub(crate) fn anchor_until(&self, expires: time::OffsetDateTime) -> Value {
         json!({
-            "thumbprint": format!("{:X}", Sha256::digest(self.cert.der().as_ref())),
+            "thumbprint": format!("{:X}", crate::digest::sha256(self.cert.der().as_ref())),
             "notAfter": expires.format(&time::format_description::well_known::Rfc3339).unwrap(),
             "pem": self.cert.pem(),
         })
@@ -1342,7 +1345,12 @@ impl TestAuthority {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(Vec::new()).unwrap();
         params.subject_alt_names = names;
-        let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+        let cert = params
+            .signed_by(
+                &key,
+                &rcgen::Issuer::from_ca_cert_der(self.cert.der(), &self.key).unwrap(),
+            )
+            .unwrap();
         (
             vec![cert.der().clone()],
             PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der())),
@@ -1506,9 +1514,12 @@ where
     .unwrap();
     let config = match client_roots {
         Some(roots) => builder.with_client_cert_verifier(
-            WebPkiClientVerifier::builder(Arc::new(roots))
-                .build()
-                .unwrap(),
+            WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            )
+            .build()
+            .unwrap(),
         ),
         None => builder.with_no_client_auth(),
     }
@@ -1551,7 +1562,12 @@ impl TestAuthority {
         let mut params = CertificateParams::new(Vec::new()).unwrap();
         params.distinguished_name.push(DnType::CommonName, name);
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+        let cert = params
+            .signed_by(
+                &key,
+                &rcgen::Issuer::from_ca_cert_der(self.cert.der(), &self.key).unwrap(),
+            )
+            .unwrap();
         TestAuthority { cert, key }
     }
 
@@ -1562,10 +1578,15 @@ impl TestAuthority {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(Vec::new()).unwrap();
         params.distinguished_name.push(DnType::CommonName, name);
-        let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+        let cert = params
+            .signed_by(
+                &key,
+                &rcgen::Issuer::from_ca_cert_der(self.cert.der(), &self.key).unwrap(),
+            )
+            .unwrap();
         json!({
             "id": id,
-            "thumbprint": format!("{:X}", Sha256::digest(cert.der().as_ref())),
+            "thumbprint": format!("{:X}", crate::digest::sha256(cert.der().as_ref())),
             "certPem": cert.pem(),
             "keyPem": key.serialize_pem(),
             "chainPem": self.cert.pem(),

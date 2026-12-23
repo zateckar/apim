@@ -1,7 +1,10 @@
+import { registerInactivityRoutes } from "./inactivity.ts";
+import type { SessionCtx } from "../router.ts";
 import { readSource, readIndex, storeSource, type StoredText } from "../revision-source.ts";
 import { digestOf } from "../../../shared/canonical.ts";
 import {
   DISABLED_KEY,
+  disabledUnits,
   lintDocument,
   OPERATION_OVERRIDABLE,
   parseOperationUnitKey,
@@ -25,13 +28,12 @@ import { compileAndStore } from "../artifacts.ts";
 import { resourceAttention } from "../attention.ts";
 import { writeAudit } from "../audit.ts";
 import { can, capabilitiesFor } from "../auth.ts";
-import { policyFor } from "../config-build.ts";
 import { type DB, newId, nowIso } from "../db.ts";
 import { boundedFetch, readBounded } from "../egress.ts";
 import { egressScope } from "../deny-rules.ts";
 import { enqueueJob, runDueJobs } from "../jobs.ts";
 import { cancelSchedules } from "../promotion-calendar.ts";
-import { supersedeOperations } from "../withdrawal.ts";
+import { assertNothingPending, supersedeOperations } from "../withdrawal.ts";
 import { normalizeSpec, toOpenApi31 } from "../normalize.ts";
 import { reindexResource } from "../search.ts";
 import { trustedFetch } from "../trust-store.ts";
@@ -47,12 +49,16 @@ import {
   ownerInBody,
   READ,
   readJson,
+  reauthorize,
   requireUser,
   Router,
   type Ctx,
 } from "../router.ts";
-import { resourceUnits } from "../globals.ts";
-import { authorizePolicy } from "../policy-authority.ts";
+import { globalRulesFor, resourceUnits } from "../globals.ts";
+import { withoutRepeats } from "../../../shared/policy-resolve.ts";
+import { authorizePolicy, refused } from "../policy-authority.ts";
+import { policyView } from "../policy-view.ts";
+import { boundGatewayNames } from "./fleet.ts";
 import {
   assertCan,
   assertClientCertificate,
@@ -652,6 +658,93 @@ export function registerResourceRoutes(router: Router): void {
     const page = pageOf(ctx);
     const q = ctx.url.searchParams.get("q");
     const kind = ctx.url.searchParams.get("kind");
+    const workspace = ctx.url.searchParams.get("workspace");
+    if (workspace) {
+      assertCan(user, workspace, "view this workspace");
+      const section = ctx.url.searchParams.get("section");
+      const showing = ctx.url.searchParams.get("showing");
+      const kinds =
+        section === "apis"
+          ? "r.kind IN ('rest','soap') AND r.kafka_topic IS NULL"
+          : section === "a2a"
+            ? "r.kind='a2a'"
+            : section === "mcp"
+              ? "r.kind='mcp'"
+              : "1";
+      // Page family keys, then fetch only eligible versions. Grouped access also handles
+      // two products or multiple environments reaching the same resource.
+      const source = `WITH reachable AS MATERIALIZED (
+        SELECT DISTINCT pm.resource_id FROM subscription s JOIN product_member pm ON pm.product_id=s.product_id
+        WHERE s.application_id=$workspace AND s.state IN ('active','activating')
+      ), eligible AS MATERIALIZED (
+        SELECT r.id,r.application_id,r.name FROM resource r
+        WHERE ${kinds} AND (r.application_id=$workspace OR r.id IN (SELECT resource_id FROM reachable))
+      ), families AS MATERIALIZED (
+        SELECT application_id,name FROM eligible GROUP BY application_id,name
+      ), matched AS (
+        SELECT f.* FROM families f WHERE ${showing === "ours" ? "f.application_id=$workspace" : showing === "theirs" ? "f.application_id<>$workspace" : "1"}
+        ${
+          q
+            ? `AND EXISTS(SELECT 1 FROM resource r JOIN application a ON a.id=r.application_id
+          WHERE r.application_id=f.application_id AND r.name=f.name AND r.id IN (SELECT id FROM eligible)
+          AND instr(lower(r.name||' '||coalesce(r.domain,'')||' '||coalesce(r.subdomain,'')||' '||a.name||' '||r.api_version||' '||coalesce(r.description,'')),lower($q))>0)`
+            : ""
+        }
+      )`;
+      const params = { $workspace: workspace, ...(q ? { $q: q } : {}) };
+      const counts = ctx.app.db
+        .query(
+          source +
+            ` SELECT count(*) total,count(*) FILTER(WHERE application_id=$workspace) owned,
+        (SELECT count(*) FROM matched) matched FROM families`,
+        )
+        .get(params) as { total: number; owned: number; matched: number };
+      const rows = ctx.app.db
+        .query(
+          source +
+            `, selected AS MATERIALIZED (
+        SELECT * FROM matched ORDER BY name COLLATE NOCASE,name,application_id LIMIT $limit OFFSET $offset)
+        SELECT r.*, EXISTS(SELECT 1 FROM usage_activity u WHERE u.kind='api' AND u.id=r.id AND u.suspended IS NOT NULL) suspended FROM selected f JOIN eligible e USING(application_id,name) JOIN resource r ON r.id=e.id
+        ORDER BY r.name COLLATE NOCASE,r.name,r.application_id,r.api_version`,
+        )
+        .all({ ...params, $limit: page.limit, $offset: page.offset }) as Array<ResourceRow & { suspended: number }>;
+      const ids = JSON.stringify(rows.map((r) => r.id));
+      const relationships = new Map<
+        string,
+        { soldBy: string[]; products: string[]; environments: string[]; liveIn: string[] }
+      >();
+      for (const row of rows)
+        relationships.set(row.id, { soldBy: [], products: [], environments: [], liveIn: [] });
+      for (const r of ctx.app.db
+        .query(
+          `SELECT pm.resource_id,p.name,s.environment FROM product_member pm
+        JOIN product p ON p.id=pm.product_id LEFT JOIN subscription s ON s.product_id=p.id
+        AND s.application_id=? AND s.state IN ('active','activating')
+        WHERE pm.resource_id IN (SELECT value FROM json_each(?)) ORDER BY p.name,s.environment`,
+        )
+        .all(workspace, ids) as { resource_id: string; name: string; environment: string | null }[]) {
+        const entry = relationships.get(r.resource_id)!;
+        if (!entry.soldBy.includes(r.name)) entry.soldBy.push(r.name);
+        if (r.environment) {
+          if (!entry.products.includes(r.name)) entry.products.push(r.name);
+          if (!entry.environments.includes(r.environment)) entry.environments.push(r.environment);
+        }
+      }
+      for (const r of ctx.app.db
+        .query(
+          "SELECT resource_id,environment FROM release WHERE state='converged' AND resource_id IN (SELECT value FROM json_each(?)) AND NOT EXISTS (SELECT 1 FROM usage_activity u WHERE u.kind='api' AND u.id=release.resource_id AND u.suspended IS NOT NULL) ORDER BY environment",
+        )
+        .all(ids) as { resource_id: string; environment: string }[])
+        relationships.get(r.resource_id)!.liveIn.push(r.environment);
+      return json({
+        ...counts,
+        items: rows.map((r) => ({ ...resourceView(ctx, r), suspended: Boolean(r.suspended), ...relationships.get(r.id) })),
+        nextCursor: nextCursor(
+          page,
+          new Set(rows.map((r) => JSON.stringify([r.application_id, r.name]))).size,
+        ),
+      });
+    }
     const mine = ctx.url.searchParams.get("application") === "mine";
 
     let sql = "SELECT * FROM resource WHERE 1 = 1";
@@ -666,6 +759,11 @@ export function registerResourceRoutes(router: Router): void {
     }
     // Two parameters rather than one packed "application/name" (review V4-02): they compose with the
     // filters above instead of fighting them.
+    const candidate = ctx.url.searchParams.get("candidate");
+    if (candidate) {
+      sql += " AND name = ? COLLATE NOCASE";
+      args.push(candidate);
+    }
     const family = ctx.url.searchParams.get("name");
     if (family) {
       sql += " AND name = ?";
@@ -681,7 +779,10 @@ export function registerResourceRoutes(router: Router): void {
       sql += ` AND application_id IN (${placeholders})`;
       args.push(...user.applications);
     }
-    sql += " ORDER BY name, api_version LIMIT ? OFFSET ?";
+    const total = ctx.url.searchParams.get("counts") === "1"
+      ? ctx.app.db.query<{ n: number }, never[]>("SELECT count(*) n FROM (" + sql + ")").get(...(args as never[]))!.n
+      : undefined;
+    sql += " ORDER BY name, api_version, id LIMIT ? OFFSET ?";
     args.push(page.limit, page.offset);
 
     const rows = ctx.app.db.query(sql).all(...(args as never[])) as ResourceRow[];
@@ -693,7 +794,8 @@ export function registerResourceRoutes(router: Router): void {
       for (const release of ctx.app.db
         .query<{ resource_id: string; environment: string }, string[]>(
           `SELECT resource_id, environment FROM release
-            WHERE state = 'converged' AND resource_id IN (${rows.map(() => "?").join(", ")})
+            WHERE state = 'converged' AND NOT EXISTS (SELECT 1 FROM usage_activity u WHERE u.kind='api' AND u.id=release.resource_id AND u.suspended IS NOT NULL)
+              AND resource_id IN (${rows.map(() => "?").join(", ")})
             ORDER BY environment`,
         )
         .all(...rows.map((row) => row.id))) {
@@ -705,6 +807,7 @@ export function registerResourceRoutes(router: Router): void {
     }
 
     return json({
+      total,
       items: rows.map((row) => ({ ...resourceView(ctx, row), liveIn: liveIn.get(row.id) ?? [] })),
       nextCursor: nextCursor(page, rows.length),
     });
@@ -883,6 +986,11 @@ export function registerResourceRoutes(router: Router): void {
     const asked = readDocsUrl(body.docsUrl);
     const docsUrl = asked === undefined ? row.docs_url : asked;
     const icon = body.icon === undefined ? row.icon : body.icon;
+    for (const [field, value] of Object.entries({ summary, description, icon })) {
+      if (value !== null && value !== undefined && typeof value !== "string") throw badRequest(`${field}: expected text`);
+    }
+    // Shown as text beside the name: an emoji or a couple of letters.
+    if (icon && icon.length > 32) throw badRequest("icon: at most 32 characters");
     if (summary !== null && summary !== undefined && summary.length > 200) {
       throw badRequest("summary: at most 200 characters — it is a card subtitle, not the description");
     }
@@ -973,7 +1081,7 @@ export function registerResourceRoutes(router: Router): void {
     })();
   });
 
-  router.add("DELETE", "/api/resources/:id", owner("delete this resource", resourceOwner), (ctx) => {
+  function removeResource(ctx: SessionCtx) {
     const user = ctx.user;
     const row = getResource(ctx, ctx.params.id!);
 
@@ -997,6 +1105,13 @@ export function registerResourceRoutes(router: Router): void {
       detail: { name: row.name },
     });
     return new Response(null, { status: 204 });
+  }
+
+  registerInactivityRoutes(router, removeResource);
+  router.add("DELETE", "/api/resources/:id", owner("delete this resource", resourceOwner), (ctx) => {
+    if (ctx.app.db.query("SELECT 1 FROM usage_activity WHERE kind='api' AND id=? AND suspended IS NOT NULL").get(ctx.params.id!))
+      throw conflict("This API is suspended. Reactivate it or complete administrator review in Usage.");
+    return removeResource(ctx);
   });
 
   /**
@@ -1410,8 +1525,17 @@ export function registerResourceRoutes(router: Router): void {
       )
       .all(row.id);
 
+    // Of its own, because the live revision may be older than every one on this page.
+    const live = ctx.app.db
+      .query<{ environment: string; rev: number }, [string]>(
+        `SELECT rel.environment, r.rev FROM release rel JOIN revision r ON r.id = rel.revision_id
+          WHERE rel.resource_id = ? AND rel.state = 'converged'`,
+      )
+      .all(row.id);
+
     return json({
       resourceId: row.id,
+      live: Object.fromEntries(live.map((release) => [release.environment, release.rev])),
       items: rows.map((revision) => revisionListView(revision, releases)),
       nextCursor: nextCursor(page, rows.length),
     });
@@ -1695,6 +1819,7 @@ export function registerResourceRoutes(router: Router): void {
       );
     }
 
+    assertNothingPending(ctx.app.db, row.id, environment);
     try {
       ctx.app.db.run(
         `INSERT INTO route (resource_id, environment, host, base_path) VALUES (?, ?, ?, ?)
@@ -1747,7 +1872,6 @@ export function registerResourceRoutes(router: Router): void {
    */
   router.add("PUT", "/api/resources/:id/binding", owner("set the backend for this resource", resourceOwner), async (ctx) => {
     const user = ctx.user;
-    const row = getResource(ctx, ctx.params.id!);
     const body = await readJson<{
       environment?: string;
       urls?: unknown;
@@ -1760,6 +1884,11 @@ export function registerResourceRoutes(router: Router): void {
     const read = await readPool(body, egressScope(ctx.app.db, ctx.app.config, environment));
     if (!read) throw badRequest("expected a non-empty `pool` or `urls` array");
     const { pool, rule } = read;
+    // Resolving the backend's names is an `await`, so who may write and what is pending are both
+    // asked again after it, beside the write.
+    reauthorize(ctx);
+    const row = getResource(ctx, ctx.params.id!);
+    assertNothingPending(ctx.app.db, row.id, environment);
 
     let clientCertRef: string | undefined;
     if (body.clientCertRef !== undefined && body.clientCertRef !== null) {
@@ -1813,12 +1942,9 @@ export function registerResourceRoutes(router: Router): void {
 
     return json({
       environment,
-      document: policyFor(ctx.app.db, row.id, environment),
-      // Advisory, not blocking, and returned on the read rather than only after a write: a
-      // warning that appears once when somebody happens to save is a warning nobody sees.
-      warnings: lintDocument(policyFor(ctx.app.db, row.id, environment) as Record<string, unknown>, {
-        environment,
-      }),
+      // `document` runs; `units` are what this API stores. The view says what lies between the two, with
+      // the advisory warnings: one that appears only after a save is one nobody sees.
+      ...policyView(ctx.app.db, row, environment, Object.fromEntries(resourceUnits(ctx.app.db, row.id, environment))),
       units: units.map((u) => ({
         unitKey: u.unit_key,
         value: JSON.parse(u.value_json),
@@ -1848,6 +1974,7 @@ export function registerResourceRoutes(router: Router): void {
     }
     const body = await readJson<{ value?: unknown }>(ctx);
     const value = body.value;
+    assertNothingPending(ctx.app.db, row.id, environment);
 
     const unitErrors = validateUnit(unitKey, value);
     if (unitErrors.length > 0) throw badRequest(unitErrors.join("; "));
@@ -1865,24 +1992,31 @@ export function registerResourceRoutes(router: Router): void {
       }
     }
 
-    // Judged as a whole by `authorizePolicy`, the one rule every write path shares: the subscription
-    // key's requirement, the environment's units, references, and validity of the document the gateway
-    // will be given (review 2026-12-11 §P2). Only what this write moves can be refused for the owner.
-    const before = policyFor(ctx.app.db, row.id, environment) as Record<string, unknown>;
+    // Judged as a whole by `authorizePolicy`, the one rule every write path shares: the environment's
+    // global rules, references, and validity of the document the gateway will be given.
     const ownUnits = Object.fromEntries(resourceUnits(ctx.app.db, row.id, environment));
-    const refusal = authorizePolicy(ctx.app.db, { isAdmin: user.isAdmin }, {
+    const refusal = authorizePolicy(ctx.app, user, {
+      api: row,
       ownerApplicationId: row.application_id,
+      gateways: boundGatewayNames(ctx.app.db, row.id, environment),
       environment,
-      kind: row.kind,
       operations: latestOperations(ctx.app.db, row.id),
       own: { ...ownUnits, [unitKey]: value },
-      served: before,
+      before: ownUnits,
     });
-    if (refusal) throw refusal.status === 403 ? forbidden(refusal.detail) : badRequest(refusal.detail);
-    const assembled = { ...before, [unitKey]: value } as Record<string, unknown>;
+    if (refusal) throw refused(refusal);
 
+    // A value a global rule already gives the API is inherited rather than stored: a copy would stay
+    // behind when the rule changes, and read as the owner's own.
+    const inherited =
+      !disabledUnits(ownUnits).includes(unitKey) &&
+      withoutRepeats({ [unitKey]: value }, globalRulesFor(ctx.app.db, row.id, environment))[unitKey] === undefined;
     const at = nowIso();
-    ctx.app.db.run(
+    if (inherited) {
+      ctx.app.db.run("DELETE FROM policy_entry WHERE resource_id = ? AND environment = ? AND unit_key = ?", [
+        row.id, environment, unitKey,
+      ]);
+    } else ctx.app.db.run(
       `INSERT INTO policy_entry (resource_id, environment, unit_key, value_json, origin, updated_by, updated_at)
        VALUES (?, ?, ?, ?, 'local', ?, ?)
        ON CONFLICT (resource_id, environment, unit_key) DO UPDATE SET
@@ -1897,13 +2031,14 @@ export function registerResourceRoutes(router: Router): void {
       outcome: "ok",
       detail: { environment, unitKey, value },
     });
+    const view = policyView(ctx.app.db, row, environment, Object.fromEntries(resourceUnits(ctx.app.db, row.id, environment)));
     return json({
       environment,
       unitKey,
       value,
-      origin: "local",
+      origin: inherited ? "global" : "local",
       updatedAt: at,
-      warnings: lintDocument(assembled, { environment }),
+      warnings: view.warnings,
     });
   });
 
@@ -1912,25 +2047,31 @@ export function registerResourceRoutes(router: Router): void {
     const row = getResource(ctx, ctx.params.id!);
     const environment = environmentOf(ctx);
     const unitKey = ctx.params.unitKey!;
+    assertNothingPending(ctx.app.db, row.id, environment);
 
-    // Detaching is judged by the same function as a write. Taking the row away is how an API stops
-    // requiring its key, or sheds an exception an administrator granted — both an administrator's to
-    // decide (review 2026-12-11 §P2), so the refusal is the same one a write would get.
-    const before = policyFor(ctx.app.db, row.id, environment) as Record<string, unknown>;
-    const remainingOwn = Object.fromEntries(resourceUnits(ctx.app.db, row.id, environment));
+    // Detaching is judged by the same function as a write: a limit left without the key it counts by is
+    // as invalid as one attached without it. A global rule is not the API's to detach, and stays.
+    const ownUnits = Object.fromEntries(resourceUnits(ctx.app.db, row.id, environment));
+    const remainingOwn = { ...ownUnits };
     delete remainingOwn[unitKey];
-    const refusal = authorizePolicy(ctx.app.db, { isAdmin: user.isAdmin }, {
+    if (ownUnits[unitKey] === undefined && globalRulesFor(ctx.app.db, row.id, environment).some((rule) => rule.unit === unitKey)) {
+      throw conflict(
+        `${unitKey} is a global rule of ${environment.toUpperCase()}, not this API's own. An administrator switches it off here with an exception`,
+      );
+    }
+    const refusal = authorizePolicy(ctx.app, user, {
+      api: row,
       ownerApplicationId: row.application_id,
+      gateways: boundGatewayNames(ctx.app.db, row.id, environment),
       environment,
-      kind: row.kind,
       operations: latestOperations(ctx.app.db, row.id),
       own: remainingOwn,
-      served: before,
+      before: ownUnits,
     });
     if (refusal) {
-      throw refusal.status === 403
-        ? forbidden(refusal.detail)
-        : conflict(`detaching ${unitKey} would leave an invalid document: ${refusal.detail}`);
+      throw refusal.status === 400
+        ? conflict(`detaching ${unitKey} would leave an invalid document: ${refusal.detail}`)
+        : refused(refusal);
     }
 
     ctx.app.db.run(

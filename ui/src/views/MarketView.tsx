@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type Application, type MarketCard, type MarketFacets, type Meta, type User } from "../api";
-import { EmptyState, Panel, Link, Notice, Segmented, Skeleton, StatusChip, envLabel, useAsync } from "../components";
+import { ReadNotice, EmptyState, Panel, Link, Notice, Segmented, Skeleton, StatusChip, envLabel, useAsync } from "../components";
 import { catalogAccessChip, kafkaTopicApiChip, lifecycleChip, plural, unpublishedChip } from "../lib/status";
 import * as I from "../portal/icons";
 import { KindBadge, type Kind } from "../portal/components/KindBadge";
@@ -155,6 +155,9 @@ export function MarketView({
     setSort("relevance");
   };
 
+  // The resources can arrive before the domains they are filed under. Drawn as one list until then, they
+  // folded away under the reader's cursor a moment later (review 2026-12-23, round 8).
+  const grouping = browsing && !facets.data && !facets.error;
   const populated = (facets.data?.domains ?? []).filter((entry) => entry.count + entry.topics > 0);
   const unused = (facets.data?.domains ?? []).filter((entry) => entry.count + entry.topics === 0);
 
@@ -271,11 +274,11 @@ export function MarketView({
         </details>
       </Panel>
 
-      <Notice kind="error">{listing.error}</Notice>
+      <ReadNotice read={listing} />
       {facets.error && <Notice kind="warn">Filters unavailable: {facets.error}</Notice>}
       {/* Words rather than a skeleton: the count above already holds its place, and "Searching…" is
           what tells a reader the list they are looking at is not yet the answer to what they typed. */}
-      {listing.loading && items.length === 0 && <p className="catalog-loading muted">Searching…</p>}
+      {((listing.loading && items.length === 0) || (grouping && items.length > 0)) && <p className="catalog-loading muted">Searching…</p>}
 
       {!listing.loading && !listing.error && items.length === 0 && (
         <Panel className="catalog-no-results">
@@ -318,7 +321,7 @@ export function MarketView({
           </div>
         )
       ) : (
-        items.length > 0 && (
+        !grouping && items.length > 0 && (
           <div className="catalog-results-list" aria-label="Catalog results">
             {items.map((item) => <ListingCard key={item.id} item={item} onTag={setTag} publisherName={applicationName(item.applicationId)} />)}
           </div>
@@ -362,6 +365,7 @@ function DomainSection({
       ? api.get<{ items: MarketCard[]; truncated: boolean }>(`/api/catalog?domain=${encodeURIComponent(entry.value)}&sort=name&limit=${BROWSE_LIMIT}&includeKafkaProxies=true`)
       : Promise.resolve({ items: [] as MarketCard[], truncated: false }),
     [fetches, entry.value],
+    `${fetches}:${entry.value}`,
   );
   const shown = preloaded ?? listing.data?.items ?? [];
   const noun = entry.count === 1 ? "resource" : "resources";
@@ -384,7 +388,7 @@ function DomainSection({
               {entry.topics} Kafka topic{entry.topics === 1 ? "" : "s"} also filed here. <Link to="/kafka">Open Kafka</Link>
             </p>
           )}
-          <Notice kind="error">{listing.error}</Notice>
+          <ReadNotice read={listing} />
           {fetches && listing.data?.truncated && <p className="hint">Showing the first {plural(shown.length, "resource")} in this domain. Search by name to find more.</p>}
           {fetches && listing.loading ? (
             <Skeleton rows={Math.min(entry.count, 4) || 1} />

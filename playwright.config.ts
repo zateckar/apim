@@ -3,7 +3,7 @@ import { defineConfig, devices } from "@playwright/test";
 /**
  * The smoke suite, run against a **running stack**.
  *
- * There is deliberately no `webServer` block. `scripts/stack.ps1 -Up` already brings up the control
+ * There is deliberately no `webServer` block. `scripts/stack.sh` already brings up the control
  * plane, the gateways and the local upstreams together, and a second definition of "the estate"
  * inside this file would be one more thing to keep in step with `docker-compose.<plane>.yml`. So
  * the contract is the one `CLAUDE.md` states: bring the stack up, then run this.

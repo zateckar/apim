@@ -79,12 +79,12 @@ describe("the index", () => {
   test("a query is escaped and rebuilt, so FTS5 syntax can never be injected", () => {
     // Every term becomes a quoted word plus its prefix form, and nothing the user typed survives
     // as syntax (plan `[R1-18]`).
-    expect(matchExpression("pet inv")).toBe('("pet" OR pet*) AND ("inv" OR inv*)');
+    expect(matchExpression("pet inv")).toBe('("pet" OR "pet"*) AND ("inv" OR "inv"*)');
     // A quote, a column filter, a NEAR() call and a boolean are all just words. Single letters
     // get no prefix form of their own — `a*` would match most of the estate.
     expect(matchExpression('pets" OR name:x NEAR(a b)')).toBe(
-      '("pets" OR pets*) AND ("OR" OR OR*) AND ("name" OR name*) AND "x" AND ' +
-        '("NEAR" OR NEAR*) AND "a" AND "b"',
+      '("pets" OR "pets"*) AND ("OR" OR "OR"*) AND ("name" OR "name"*) AND "x" AND ' +
+        '("NEAR" OR "NEAR"*) AND "a" AND "b"',
     );
     expect(matchExpression("a")).toBe('"a"');
     expect(matchExpression("   ***   ")).toBeNull();
@@ -151,7 +151,7 @@ describe("the index", () => {
         },
       }),
     });
-    expect(row.tags.split(" ").sort()).toEqual(["agents", "lookup", "pets"]);
+    expect(row.tags.trim().split("\n").sort()).toEqual(["agents", "lookup", "pets"]);
     expect(row.operations).toContain("Pet lookup");
   });
 });
@@ -502,7 +502,7 @@ describe("the listing page", () => {
     const example = detail.example as { environment: string; text: string };
     expect(example.environment).toBe("dev");
     expect(example.text).toContain("/pets-v1/pets");
-    expect(example.text).toContain("-H 'x-api-key: $SUBSCRIPTION_KEY'");
+    expect(example.text).toContain("-H 'X-Api-Key: $SUBSCRIPTION_KEY'");
 
     // And it is the operation that can actually be pasted. `addPet` is declared first in this
     // document, and a POST with no body is exactly what blocking validation refuses — so an

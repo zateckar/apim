@@ -7,6 +7,8 @@ import { matchingDenyRule, type DenyRule } from "./egress.ts";
 import { denyRulesFor } from "./deny-rules.ts";
 import {
   CONFIG_VERSION,
+  type BackendEntry,
+  type ConfigBackend,
   type ConfigBackendTls,
   type ConfigCertificate,
   type ConfigLimits,
@@ -42,7 +44,7 @@ import {
   type Integrations,
 } from "./egress.ts";
 import { credentialVault, EMPTY_VAULT, type CredentialVault } from "./credentials.ts";
-import { effectiveDocument } from "./globals.ts";
+import { effectiveDocument, resolveApi, resourceUnits } from "./globals.ts";
 import { foreignCredentialRefs } from "./policy-authority.ts";
 import { settingsFor } from "./settings.ts";
 import { liveAnchorsFor } from "./trust-store.ts";
@@ -68,6 +70,7 @@ interface RouteRow {
   backend_json: string;
   generated_from: string | null;
   platform_role: string | null;
+  kafka_topic: string | null;
 }
 
 interface SubscriptionRow {
@@ -222,8 +225,13 @@ function soapIndexFor(model: ApiModel | null): ConfigRoute["soap"] {
  * A `backend_url` of NULL covers every backend in the binding's pool; a value covers exactly one.
  * Where several apply, the **narrowest** wins, then the one expiring soonest — an exception should
  * never be broader or longer-lived than somebody asked for.
+ *
+ * One naming a single backend travels on that pool entry. It used to become the whole route's policy,
+ * so an exception for one member switched verification off for the others too (review 2026-12-23, round
+ * 2). A pool of one keeps it on the route, where every gateway has always read it; an older gateway
+ * ignores an entry's own and verifies, which refuses that backend rather than trusting another.
  */
-function tlsFor(db: DB, resourceId: string, environment: string, now: string): ConfigBackendTls {
+function backendTlsFor(db: DB, resourceId: string, environment: string, now: string, pool: BackendEntry[]): Pick<ConfigBackend, "pool" | "tls"> {
   const rows = db
     .query<
       {
@@ -239,18 +247,25 @@ function tlsFor(db: DB, resourceId: string, environment: string, now: string): C
       `SELECT id, backend_url, mode, pin_thumbprint, reason, expires_at
          FROM tls_exception
         WHERE resource_id = ? AND environment = ? AND revoked_at IS NULL AND expires_at > ?
-        ORDER BY (backend_url IS NULL), expires_at
-        LIMIT 1`,
+        ORDER BY (backend_url IS NULL), expires_at`,
     )
     .all(resourceId, environment, now);
-  const row = rows[0];
-  if (!row) return { mode: "verify" };
-  return {
+  const policy = (row: (typeof rows)[number] | undefined): ConfigBackendTls => row === undefined ? { mode: "verify" } : {
     mode: row.mode as ConfigBackendTls["mode"],
     ...(row.pin_thumbprint ? { pinThumbprint: row.pin_thumbprint } : {}),
     expiresAt: row.expires_at,
     exceptionId: row.id,
     reason: row.reason,
+  };
+  const whole = rows.find((row) => row.backend_url === null);
+  const own = (url: string) => rows.find((row) => row.backend_url === url);
+  if (pool.length === 1) return { pool, tls: policy(own(pool[0]!.url) ?? whole) };
+  return {
+    pool: pool.map((entry) => {
+      const row = own(entry.url);
+      return row ? { ...entry, tls: policy(row) } : entry;
+    }),
+    tls: policy(whole),
   };
 }
 
@@ -258,7 +273,7 @@ function tlsFor(db: DB, resourceId: string, environment: string, now: string): C
  * The one hour in which this route's bodies are written to the access log, or `undefined` for the
  * default — which is never.
  *
- * Same shape as `tlsFor` above and for the same reason: the *instant* travels, not a flag, so the
+ * Same shape as `backendTlsFor` above and for the same reason: the *instant* travels, not a flag, so the
  * gateway closes the window on its own clock. A fleet serving its last config through a
  * control-plane outage stops capturing when the hour is up rather than when it next hears
  * otherwise, which is the property that makes a temporary window actually temporary.
@@ -396,7 +411,8 @@ function routeRowsSql(columns: "all" | "ids", targetId: boolean, resourceIds: bo
               rt.base_path,
               b.backend_json,
               r.generated_from,
-              r.platform_role`;
+              r.platform_role,
+              r.kafka_topic`;
   return `SELECT ${selected}
          FROM release rel
          JOIN resource r   ON r.id   = rel.resource_id
@@ -404,6 +420,7 @@ function routeRowsSql(columns: "all" | "ids", targetId: boolean, resourceIds: bo
          JOIN route rt     ON rt.resource_id = r.id AND rt.environment = rel.environment
          JOIN binding b    ON b.resource_id  = r.id AND b.environment  = rel.environment
         WHERE rel.environment = ? AND rel.state = 'converged'
+          AND NOT EXISTS (SELECT 1 FROM usage_activity u WHERE u.kind='api' AND u.id=r.id AND u.suspended IS NOT NULL)
           ${
             targetId
               ? `AND EXISTS (SELECT 1 FROM route_gateway rg
@@ -472,6 +489,8 @@ function operationReader() {
     const cached = seen.get(text);
     if (cached) return cached;
     const operations = JSON.parse(text) as ConfigOperation[];
+    // Descriptions belong to the catalog. Matching, validation and policy identity use the other fields.
+    for (const operation of operations) delete operation.summary;
     const size = Buffer.byteLength(text);
     if (size <= 256 * 1024) {
       if (seen.size >= 256 || bytes + size > 4 * 1024 * 1024) {
@@ -498,19 +517,25 @@ function renderRow(
     // Only a variant whose request path reads the model loads it: a REST model is tens of
     // kilobytes and the operation index it needs is already denormalized onto the revision.
     const model = row.model ? (JSON.parse(readSource(row.model)) as ApiModel) : null;
-    // `activeDocument` subtracts the units the document switches off. It happens here, once, on
-    // the way to the wire: a disabled unit never reaches a gateway, so no gateway has to know
-    // what "disabled" means.
-    const policy = activeDocument(effectiveDocument(db, row.resource_id, environment));
+    // The levels are combined here, once, on the way to the wire. No gateway knows that a rule was
+    // global, that another outranked it or that a unit is switched off: it is given what is left.
+    const operations = operationsFor(row.index_json);
+    const declared = operations.map((op) => ({ id: op.id, method: op.method, template: op.template }));
+    const { document: policy } = resolveApi(
+      db,
+      { id: row.resource_id, kind: row.kind, kafka_topic: row.kafka_topic, platform_role: row.platform_role },
+      environment,
+      { own: Object.fromEntries(resourceUnits(db, row.resource_id, environment)), operations: declared },
+    );
 
     // A route whose effective document is invalid is OMITTED rather than served. It cannot happen
     // through the API — both writes validate the effective document — but a restored backup or a
     // hand-edited database can produce it, and an API that does not answer is visible while an API
     // answering under a document nobody validated is not (plan `[R4-02]`).
-    const operations = operationsFor(row.index_json);
     const problems = validateDocument(policy as Record<string, unknown>, {
       kind: row.kind,
-      operations: operations.map((op) => ({ id: op.id, method: op.method, template: op.template })),
+      operations: declared,
+      resolved: true,
     });
     if (problems.length > 0) {
       return {
@@ -583,10 +608,9 @@ function renderRow(
       sunsetAt: row.sunset_at,
       productIds: productIdsFor(db, row.resource_id),
       backend: {
-        pool: backend.pool,
+        ...backendTlsFor(db, row.resource_id, environment, now, backend.pool),
         rule: backend.rule,
         ...(backend.clientCertRef ? { clientCertRef: backend.clientCertRef } : {}),
-        tls: tlsFor(db, row.resource_id, environment, now),
       },
       policy: {
         ...policy,
@@ -676,6 +700,7 @@ export function buildSubscriptions(db: DB, kek: Buffer, environment: string): Co
          JOIN application a ON a.id = s.application_id
          JOIN product p     ON p.id = s.product_id
         WHERE s.environment = ? AND s.state IN ('active','activating')
+          AND NOT EXISTS (SELECT 1 FROM usage_activity u WHERE u.kind='subscription' AND u.id=s.id AND u.suspended IS NOT NULL)
         ORDER BY s.id`,
     )
     .all(environment);

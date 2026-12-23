@@ -3,9 +3,13 @@ ARG CONTROL
 ARG GATEWAY
 FROM ${CONTROL} AS control
 FROM ${GATEWAY} AS gateway
-FROM oven/bun:1.4.5
-RUN apt-get update && apt-get install -y --no-install-recommends nginx openssl ca-certificates curl \
+FROM oven/bun:1.5.0 AS bun
+# As docker/lifecycle.Dockerfile: the NGINX a deployment runs.
+FROM nginx:1.30.9
+RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
+STOPSIGNAL SIGTERM
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 WORKDIR /repo
 COPY --from=control /app/ ./
 COPY --from=control /app/config.sample/ ./config/

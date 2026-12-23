@@ -7,8 +7,12 @@ import type { DB } from "./db.ts";
 import type { DenyRule } from "./egress.ts";
 import { resolveSecret } from "./egress.ts";
 
-interface CachedConfig {
+interface CachedConfig extends ProjectionStamp {
   config: GatewayConfig;
+}
+
+export interface ProjectionStamp {
+  epoch: number;
   local: number;
   builtAt: number;
   expiresAt: number;
@@ -73,11 +77,16 @@ export interface VerificationState {
   lastMismatch: string | null;
 }
 
+/** When the first of a route's TLS exceptions ends: its own, or one naming a single backend. */
+function tlsExpiry({ tls, pool }: GatewayConfig["routes"][number]["backend"]): number {
+  return Math.min(...[tls, ...pool.map((entry) => entry.tls)].map((t) => (t?.expiresAt ? Date.parse(t.expiresAt) : Infinity)));
+}
+
 function expiryOf(config: GatewayConfig): number {
   let expiresAt = Infinity;
   for (const { logBodiesUntil, backend } of config.routes) {
     if (logBodiesUntil) expiresAt = Math.min(expiresAt, Date.parse(logBodiesUntil));
-    if (backend.tls.expiresAt) expiresAt = Math.min(expiresAt, Date.parse(backend.tls.expiresAt));
+    expiresAt = Math.min(expiresAt, tlsExpiry(backend));
   }
   for (const anchor of config.trustAnchors) expiresAt = Math.min(expiresAt, Date.parse(anchor.notAfter));
   return expiresAt;
@@ -85,7 +94,7 @@ function expiryOf(config: GatewayConfig): number {
 
 /**
  * The instant a route's render stops being the answer on its own. Its only clock-dependent parts are
- * the TLS exception and the body-capture window it selected (`tlsFor`, `logBodiesUntilFor`): each is
+ * the TLS exception and the body-capture window it selected (`backendTlsFor`, `logBodiesUntilFor`): each is
  * chosen among rows live *now*, so the render holds until the chosen one ends, and a row that ends
  * sooner was not chosen and changes nothing. Rows created, edited or revoked mark the resource.
  */
@@ -94,8 +103,7 @@ function routeExpiry(render: RouteRender): number {
   let expiresAt = Infinity;
   const { logBodiesUntil, backend } = render.route;
   if (logBodiesUntil) expiresAt = Math.min(expiresAt, Date.parse(logBodiesUntil));
-  if (backend.tls.expiresAt) expiresAt = Math.min(expiresAt, Date.parse(backend.tls.expiresAt));
-  return expiresAt;
+  return Math.min(expiresAt, tlsExpiry(backend));
 }
 
 function deepFreeze<T>(value: T): T {
@@ -167,9 +175,23 @@ export class GatewayConfigCache {
     return this.lookup(environment, undefined, at);
   }
 
-  private lookup(environment: string, targetId: string | undefined, at: Date): GatewayConfig {
+  stamp(environment: string, targetId?: string): ProjectionStamp {
+    const {epoch,local,builtAt,expiresAt,fileSecrets} = this.entries.get(JSON.stringify([environment,targetId ?? null]))!;
+    return {epoch,local,builtAt,expiresAt,fileSecrets};
+  }
+
+  /** Only a private publication cache may inspect tentative rows. It is never a serving cache. */
+  static publication(db:DB,kek:Buffer,input:BuildInput,verify:VerifyMode) {
+    const cache=new GatewayConfigCache(db,kek,input,{verify:verify==="always"?"always":"off"});
+    return (environment:string,targetId?:string)=>{
+      if(!db.inTransaction)throw Error("Publication requires a write transaction");
+      return cache.lookup(environment,targetId,new Date(),true);
+    };
+  }
+
+  private lookup(environment: string, targetId: string | undefined, at: Date,tentative=false): GatewayConfig {
     // Never use or populate the shared cache with the possible view of an uncommitted write.
-    if (this.db.inTransaction) return buildConfig(this.db, this.kek, environment, this.input, targetId, at);
+    if (this.db.inTransaction && !tentative) return buildConfig(this.db, this.kek, environment, this.input, targetId, at);
     return this.db.transaction(() => {
       // On a miss, the epoch, the marks and all of the document's inputs must come from the same
       // SQLite snapshot.
@@ -216,7 +238,7 @@ export class GatewayConfigCache {
       );
       config = this.verified(config, environment, targetId, at, secretForRef);
       this.entries.delete(key);
-      this.entries.set(key, { config, local, builtAt: now, expiresAt: expiryOf(config), fileSecrets });
+      this.entries.set(key, { config, epoch, local, builtAt: now, expiresAt: expiryOf(config), fileSecrets });
       if (this.entries.size > MAX_CACHED_TARGETS) this.entries.delete(this.entries.keys().next().value!);
       return config;
     })();

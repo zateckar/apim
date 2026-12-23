@@ -83,7 +83,7 @@ The platform SHALL run smoke tests against an existing stack.
 - WHEN the suite runs
 - THEN it SHALL point at `E2E_BASE_URL`, defaulting to `http://localhost:8080`
 - AND it SHALL NOT start a server of its own
-- AND the reason SHALL be that `scripts/stack.ps1` already defines the estate
+- AND the reason SHALL be that `scripts/stack.sh` already defines the estate
 
 #### Scenario: The browser is not installed
 
@@ -245,6 +245,10 @@ The platform SHALL verify shared layouts at desktop, tablet and phone widths.
 - THEN each SHALL render without page-level horizontal overflow at 390px, 820px and 1440px, in light and dark themes
 - AND the suite SHALL check that mobile navigation closes with Escape and restores focus
 - AND Telemetry SHALL be checked against the shell's selected environment
+- AND each environment-scoped route SHALL be checked for exactly one screen selector
+- AND the proxy workspace checks SHALL cover placement in loading, error, recovery and published states, keyboard reasons and return to the shell
+- AND checks SHALL cover the version heading, first-stage publication action, single proxy creation entry and gateway Health Status destination
+- AND workspace checks SHALL verify gateway-specific addresses, absence of a header URL, named icon actions and copying a Kafka URL without its method (D17, D18)
 - AND workspace panel checks SHALL use accessible tab roles and selected state
 
 #### Scenario: Invalid form drafts are tested without writing to the estate
@@ -253,3 +257,12 @@ The platform SHALL verify shared layouts at desktop, tablet and phone widths.
 - WHEN the browser smoke suite exercises forms
 - THEN it SHALL verify duplicate API names, numeric version formats, contextual resource types, taxonomy dependency resets, invalid product names and numeric gateway overrides
 - AND it SHALL edit and abandon drafts without publishing, creating or saving objects
+
+### Requirement: Exercise inactivity on disposable data
+
+The Usage browser check SHALL use an isolated control plane and generated fixtures.
+
+#### Scenario: The Usage journey runs
+
+- WHEN the built portal opens Usage
+- THEN the journey SHALL check subscription drill-down, deletion confirmation gating, owner recovery and narrow-screen layout without mutating a shared stack

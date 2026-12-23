@@ -192,6 +192,7 @@ function useHeld(environment: string, applicationId?: string) {
           )
         : Promise.resolve({ items: [] as SecretRow[] }),
     [environment, applicationId],
+    `${environment}:${applicationId}`,
   );
   const certificates = useAsync(
     () =>
@@ -199,6 +200,7 @@ function useHeld(environment: string, applicationId?: string) {
         `/api/certificates?environment=${encodeURIComponent(environment)}`,
       ),
     [environment],
+    environment,
   );
   const mine = <T extends { applicationId: string }>(rows: T[]) =>
     applicationId ? rows.filter((row) => row.applicationId === applicationId) : rows;
@@ -208,8 +210,12 @@ function useHeld(environment: string, applicationId?: string) {
     // Not loading once either read has failed: the failure is the answer, and a skeleton under it
     // said the list was still coming (app-certificates, "unread certificate list from an empty one").
     loading: !error && (!secrets.data || !certificates.data),
+    // Both answers are held, whether or not the last refresh of them failed. Without both, a row
+    // is missing and the list is not the list (review 2026-12-23 §H8).
+    read: secrets.data !== null && certificates.data !== null,
     error,
     certificates: mine(certificates.data?.items ?? []),
+    secretNames: mine(secrets.data?.items ?? []).map((row) => row.name),
     // Certificates first and soonest-to-expire first within them: an expired one is an outage on
     // every request through its binding, and nothing else on this platform warns about it.
     items: [
@@ -250,12 +256,12 @@ export function CredentialsView({ session: s }: { session: Session }) {
         </Notice>
       )}
       <Panel
-        title={held.loading || held.error ? `Credentials in ${envLabel(s.environment)}` : `${held.items.length} in ${envLabel(s.environment)}`}
+        title={!held.read ? `Credentials in ${envLabel(s.environment)}` : `${held.items.length} in ${envLabel(s.environment)}`}
         // "Never shown again" is the upload dialog's to say, where a secret is typed (ui-review D5).
         // Only once something is held: when nothing is, the empty state's "Add a credential" is
         // the same act, and the two sat side by side (ui-review D6).
         actions={
-          held.loading || held.error || held.items.length > 0 ? (
+          !held.read || held.items.length > 0 ? (
             <button className="btn primary" onClick={() => setAdding(true)}>
               <I.Plus /> Add
             </button>
@@ -263,7 +269,7 @@ export function CredentialsView({ session: s }: { session: Session }) {
         }
       >
         <Notice kind="error">{held.error}</Notice>
-        {held.error ? null : held.loading ? (
+        {held.error && !held.read ? null : held.loading ? (
           <Skeleton rows={3} />
         ) : held.items.length === 0 ? (
           <EmptyState
@@ -295,7 +301,7 @@ export function CredentialsView({ session: s }: { session: Session }) {
       {adding && (
         <AddCredential
           session={s}
-          taken={held.items.map((row) => row.name)}
+          taken={{ secrets: held.secretNames, certificates: held.certificates.map((row) => row.name) }}
           close={() => setAdding(false)}
           onDone={() => {
             setAdding(false);
@@ -336,7 +342,7 @@ export function CertificateList({ environment, user }: { environment: string; us
         hint="Each application uploads its own on its Credentials screen."
       >
         <Notice kind="error">{held.error}</Notice>
-        {held.error ? null : held.loading ? (
+        {held.error && !held.read ? null : held.loading ? (
           <Skeleton rows={4} />
         ) : held.items.length === 0 ? (
           <EmptyState
@@ -499,7 +505,8 @@ function AddCredential({
   onDone,
 }: {
   session: Session;
-  taken: string[];
+  /** Apart, as the server keeps them: a certificate and a password may share a name. */
+  taken: { secrets: string[]; certificates: string[] };
   close: () => void;
   onDone: () => void;
 }) {
@@ -517,7 +524,7 @@ function AddCredential({
 
   // Checked here as well as on the server, because the conflict the server returns arrives after
   // the dialog has closed on its way to a credential that was never created.
-  const clash = taken.includes(name.trim().toLowerCase());
+  const clash = (isCertificate ? taken.certificates : taken.secrets).includes(name.trim().toLowerCase());
   const nameProblem = !name
     ? null
     : clash

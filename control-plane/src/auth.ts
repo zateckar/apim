@@ -1,6 +1,7 @@
 import type { CpConfig } from "./config.ts";
 import type { DB } from "./db.ts";
-import { newId, nowIso } from "./db.ts";
+import { nowIso } from "./db.ts";
+import { hashToken, mintSessionToken } from "./crypto.ts";
 import { DEV_USERS, userFor, type Provider } from "./principals.ts";
 
 /**
@@ -46,13 +47,24 @@ export interface NewSession {
   claimsRefreshedAt?: string | null;
 }
 
+/**
+ * The stored id of the session a cookie carries (review 2026-12-23 §H5). The row used to be keyed by
+ * the cookie's own value, which the session lists return — so reading somebody's sessions was signing
+ * in as them, a copy of the database was every live session, and `HttpOnly` protected nothing. The id
+ * is a digest: it names a session for listing and revoking, and it does not open one.
+ */
+export function sessionIdFor(token: string | null | undefined): string | null {
+  return token ? hashToken(token) : null;
+}
+
 export function createSession(
   db: DB,
   user: User,
   policy: SessionPolicy,
   options: NewSession,
-): string {
-  const id = newId("ses");
+): { id: string; token: string } {
+  const token = mintSessionToken();
+  const id = hashToken(token);
   const now = new Date();
   db.run(
     `INSERT INTO session
@@ -72,7 +84,7 @@ export function createSession(
       now.toISOString(),
     ],
   );
-  return id;
+  return { id, token };
 }
 
 export interface SessionRow {
@@ -211,14 +223,20 @@ export function parseCookies(header: string | null): Record<string, string> {
   for (const part of header.split(";")) {
     const eq = part.indexOf("=");
     if (eq === -1) continue;
-    out[part.slice(0, eq).trim()] = decodeURIComponent(part.slice(eq + 1).trim());
+    // A cookie this portal did not write can hold a stray `%`. It is ignored, not a 500 on every
+    // route the browser visits, public ones included (review 2026-12-23 §M2).
+    try {
+      out[part.slice(0, eq).trim()] = decodeURIComponent(part.slice(eq + 1).trim());
+    } catch {
+      continue;
+    }
   }
   return out;
 }
 
-export function sessionCookie(id: string, publicUrl: string): string {
+export function sessionCookie(token: string, publicUrl: string): string {
   const secure = publicUrl.startsWith("https://") ? "; Secure" : "";
-  return `${SESSION_COOKIE}=${id}; Path=/; HttpOnly; SameSite=Lax${secure}`;
+  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax${secure}`;
 }
 
 export function clearedCookie(): string {

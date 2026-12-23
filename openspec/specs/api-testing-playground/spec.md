@@ -125,7 +125,11 @@ The platform SHALL keep the subscription key on the server.
 
 - GIVEN caller-supplied headers
 - WHEN they are applied
-- THEN hop-by-hop headers, and any header a caller must not forge, SHALL be dropped
+- THEN hop-by-hop headers, and any header a caller must not forge, SHALL be dropped, among them
+  `Forwarded`, `X-Forwarded-*` and `X-Real-IP`: the gateway may trust the portal's address, and a forged
+  one would pass an IP allowlist
+- AND a path parameter that makes a segment `.` or `..` SHALL be refused with `400`, because it would
+  address another route with this API's key
 - AND every dropped header SHALL be **named** in the response rather than silently removed
 - AND `Host` SHALL be set from the route rather than from the request, because the route's host is
   what selects the route on the gateway
@@ -200,6 +204,17 @@ The platform SHALL bound what may be sent, read and stored.
 - WHEN the next is attempted
 - THEN it SHALL be refused
 - AND the limit SHALL be understood as protecting the control plane, not the consumer's quota
+- AND the console SHALL state the wait the refusal carries in `retryAfterSec`, not a number taken from
+  its sentence
+
+#### Scenario: The form moves on while a call runs
+
+- GIVEN a call that has not answered
+- WHEN another operation, the agent card or a call from the history is chosen
+- THEN the answer SHALL NOT be shown under the new choice, and SHALL still be in the history
+- AND a call loaded from the history SHALL keep its own parameters, headers and body when it belongs to
+  another operation, with a query parameter that was switched off still off, and its key and gateway
+  where this environment has them
 
 ### Requirement: Keep a per-resource history the caller can clear
 
@@ -213,6 +228,8 @@ The platform SHALL keep a per-resource history the caller can clear.
   duration and a bounded preview of the request body and the response
 - AND the stored copy SHALL be bounded by `PLAYGROUND_HISTORY_BODY_BYTES`, which bounds what is
   **stored** and not what was sent
+- AND a call whose body was stored only in part SHALL NOT be offered for loading, and the reason SHALL
+  be shown beside it
 
 #### Scenario: History is pruned
 

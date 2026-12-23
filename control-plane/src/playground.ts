@@ -94,6 +94,15 @@ const BLOCKED_HEADERS = new Set([
   "trailer",
   "proxy-authenticate",
   "proxy-authorization",
+  // Who is calling, as a proxy would state it. The gateway believes these from an address it trusts,
+  // which the portal's may be, so forwarding a caller's own would let the console pass an IP allowlist
+  // it is not on (review 2026-12-23, playground).
+  "forwarded",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-port",
+  "x-forwarded-proto",
+  "x-real-ip",
 ]);
 
 const A2A_CARD_OPERATION = "__agent_card__";
@@ -234,6 +243,11 @@ function renderTemplate(template: string, params: Record<string, string>): strin
       `this operation's path needs ${missing.map((name) => `"${name}"`).join(", ")}; ` +
         "fill the path parameter(s) before sending",
     );
+  }
+  // `.` and `..` are not escaped by percent-encoding and every URL parser resolves them, so the call —
+  // carrying this API's key — would go to another route of the gateway (review 2026-12-23, playground).
+  if (rendered.split("/").some((segment) => segment === "." || segment === "..")) {
+    throw badRequest('a path parameter cannot make a path segment "." or ".."');
   }
   return rendered.startsWith("/") ? rendered : `/${rendered}`;
 }

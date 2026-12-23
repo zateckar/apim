@@ -1,4 +1,4 @@
-use crate::{Body, BoxError, Charge, full};
+use crate::{Body, BoxError, Charge, UploadEnd, full};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::{
@@ -241,8 +241,7 @@ pub struct EventBody {
     remaining: u64,
     terminal: Option<Arc<OnceLock<&'static str>>>,
     _slots: Slots,
-    _flight: Charge,
-    _route_flight: Option<Charge>,
+    _flight: UploadEnd,
 }
 
 impl EventBody {
@@ -252,8 +251,7 @@ impl EventBody {
         access: watch::Receiver<Access>,
         subscription: Option<String>,
         slots: Slots,
-        flight: Charge,
-        route_flight: Option<Charge>,
+        flight: UploadEnd,
     ) -> Self {
         let idle = rule.stream_idle_timeout_sec.map(Duration::from_secs);
         Self {
@@ -267,7 +265,6 @@ impl EventBody {
             terminal: None,
             _slots: slots,
             _flight: flight,
-            _route_flight: route_flight,
         }
     }
 
@@ -593,24 +590,32 @@ impl Tunnel {
         // The backend is open: the idle timer is touched, then what the client held is sent, in order.
         activity.send_replace(Instant::now());
         let (mut backend_tx, backend_rx) = backend.split();
-        for message in held {
-            if !matches!(
-                timeout(Duration::from_secs(10), backend_tx.send(message)).await,
-                Ok(Ok(()))
-            ) {
-                close_client(&mut client_tx, CloseCode::Normal, "backend").await;
-                return TunnelSummary {
-                    reason: Close::Backend.reason(),
-                    bytes_in: bytes_in.load(Relaxed),
-                    bytes_out: 0,
-                };
+        // Beside the limits below and not before them: a backend that took each message slowly kept a revoked
+        // subscription's socket open for as long as that lasted (review 2026-12-23, round 4).
+        let from_client = async {
+            for message in held {
+                if !matches!(
+                    timeout(Duration::from_secs(10), backend_tx.send(message)).await,
+                    Ok(Ok(()))
+                ) {
+                    return Close::Backend;
+                }
             }
-        }
+            forward(
+                client_rx,
+                &mut backend_tx,
+                &remaining,
+                &activity,
+                &bytes_in,
+                Close::Client,
+            )
+            .await
+        };
         let reason = tokio::select! {
             reason = closed(access, subscription) => reason,
             _ = &mut lifetime => Close::Lifetime,
             _ = idle_since(idle, rule.stream_idle_timeout_sec) => Close::Idle,
-            reason = forward(client_rx, &mut backend_tx, &remaining, &activity, &bytes_in, Close::Client) => reason,
+            reason = from_client => reason,
             reason = forward(backend_rx, &mut client_tx, &remaining, &activity, &bytes_out, Close::Backend) => reason,
         };
         let summary = TunnelSummary {

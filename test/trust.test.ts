@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { X509Certificate } from "node:crypto";
 import { decrypt } from "../control-plane/src/crypto.ts";
 import { parseCertificate, thumbprintOf } from "../control-plane/src/certificates.ts";
-import { makeCp, poll, publishApi, serveCp, startBackend, type TestCp } from "./helpers.ts";
+import { addGlobalRule, makeCp, poll, publishApi, serveCp, startBackend, type TestCp } from "./helpers.ts";
 import { generateCertificate } from "./x509.ts";
 
 /**
@@ -586,10 +586,7 @@ describe("the governance report", () => {
           days: 5,
         },
       });
-      await cp.call("PUT", "/api/policy/global/units/timeoutMs?environment=dev", {
-        cookie: alice,
-        body: { value: 20000 },
-      });
+      await addGlobalRule(cp, "timeoutMs", 20000);
 
       // A member may read both screens and may not read the directory, so the control plane has to
       // send the name — the browser has nowhere to resolve `alice` from.
@@ -601,7 +598,7 @@ describe("the governance report", () => {
       const policy = await (
         await cp.call("GET", "/api/policy/global?environment=dev", { cookie: api.pavel })
       ).json();
-      const unit = policy.units.find((row: { unitKey: string }) => row.unitKey === "timeoutMs");
+      const unit = policy.rules.find((row: { unit: string }) => row.unit === "timeoutMs");
       expect(unit.updatedByName).toBe(exceptions.items[0]!.createdByName);
     } finally {
       backend.stop();

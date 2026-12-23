@@ -96,6 +96,12 @@ The platform SHALL receive approval decisions through an endpoint.
 - WHEN a decision is submitted
 - THEN it SHALL be refused with `409` saying the request is not awaiting a decision
 
+#### Scenario: The consumer withdraws the request first
+
+- GIVEN a request nobody has decided
+- WHEN its consumer cancels it
+- THEN the approval event SHALL become `cancelled` in the same transaction and leave the pending list
+
 #### Scenario: A decision names an event that is not an approval
 
 - GIVEN an id that is not a SkoNET approval request

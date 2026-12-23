@@ -1,0 +1,891 @@
+{
+  "result": {
+    "run": "ae664d28-e563-46f1-8659-b64707e654e5",
+    "seconds": 3600,
+    "attempts": 1512000,
+    "origins": 1464737,
+    "quota": 147123,
+    "statuses": {
+      "200": 1458342,
+      "400": 6397,
+      "401": 40866,
+      "502": 6395
+    },
+    "telemetry": 1512001,
+    "edits": 54,
+    "dashboardMs": [
+      432,
+      2573
+    ],
+    "confirmedMs": [
+      3595,
+      13348
+    ],
+    "polls": 3560,
+    "slowestMs": 4806,
+    "stream": {
+      "event": "stream-complete",
+      "at": "2026-12-19T12:46:48.275Z",
+      "ticks": 120,
+      "served": 48746,
+      "drained": 34977
+    },
+    "peakKiB": 3099244,
+    "core": 317976576,
+    "metrics": 604524544,
+    "clients": [
+      {
+        "id": "epsilon",
+        "attempts": 72000,
+        "late": 0,
+        "covered": 14999,
+        "readMs": [
+          33.128,
+          36.758,
+          181.019
+        ],
+        "validatedMs": [
+          34.297,
+          36.758,
+          187.403
+        ]
+      },
+      {
+        "id": "B",
+        "attempts": 720000,
+        "late": 46,
+        "covered": 14999,
+        "readMs": [
+          0.42,
+          0.66,
+          1.464
+        ],
+        "validatedMs": [
+          0.483,
+          0.732,
+          1.569
+        ],
+        "bulkMs": [
+          2,
+          2.732,
+          5.098
+        ]
+      },
+      {
+        "id": "A",
+        "attempts": 720000,
+        "late": 73,
+        "covered": 14999,
+        "readMs": [
+          0.42,
+          0.616,
+          1.275
+        ],
+        "validatedMs": [
+          0.467,
+          0.683,
+          1.366
+        ],
+        "bulkMs": [
+          1.932,
+          2.928,
+          5.856
+        ]
+      }
+    ]
+  },
+  "accounting": {
+    "event": "accounting",
+    "at": "2026-12-19T13:27:13.833Z",
+    "attempts": 1512000,
+    "origins": {
+      "A": 697494,
+      "B": 697494,
+      "epsilon": 69749
+    },
+    "expectedQuota": 147123,
+    "telemetry": 1512001,
+    "quota": 147123,
+    "core": 317976576,
+    "wal": 10823272,
+    "metrics": 604524544,
+    "metricsWal": 90277472,
+    "rss": 1540186112,
+    "peakKiB": 3099244
+  },
+  "restore": {
+    "pending": {
+      "operations": {
+        "n": 0
+      },
+      "outbox": {
+        "n": 7
+      },
+      "revocations": {
+        "n": 0
+      },
+      "schedules": {
+        "n": 0
+      },
+      "tokens": {
+        "n": 3
+      }
+    },
+    "verified": 270000,
+    "revisions": 45000,
+    "schema": 40,
+    "elapsedMs": 6444,
+    "admission": false,
+    "reconcile": [
+      "revocations after snapshot",
+      "external effects",
+      "pending schedules",
+      "gateway tokens"
+    ]
+  },
+  "observations": [
+    {
+      "elapsed": 6,
+      "round": 1,
+      "dashboardMs": 432,
+      "confirmedMs": 5194,
+      "telemetry": 0,
+      "quota": 1,
+      "core": 317452288,
+      "wal": 873472,
+      "metrics": 4096,
+      "metricsWal": 57712
+    },
+    {
+      "elapsed": 69,
+      "round": 2,
+      "dashboardMs": 448,
+      "confirmedMs": 3595,
+      "telemetry": 5062,
+      "quota": 2495,
+      "core": 317693952,
+      "wal": 4803952,
+      "metrics": 4096,
+      "metricsWal": 2319592
+    },
+    {
+      "elapsed": 134,
+      "round": 3,
+      "dashboardMs": 484,
+      "confirmedMs": 4203,
+      "telemetry": 30262,
+      "quota": 5314,
+      "core": 317947904,
+      "wal": 9265912,
+      "metrics": 10186752,
+      "metricsWal": 10600792
+    },
+    {
+      "elapsed": 197,
+      "round": 4,
+      "dashboardMs": 528,
+      "confirmedMs": 3773,
+      "telemetry": 55462,
+      "quota": 7808,
+      "core": 317956096,
+      "wal": 9995152,
+      "metrics": 18972672,
+      "metricsWal": 10728512
+    },
+    {
+      "elapsed": 262,
+      "round": 5,
+      "dashboardMs": 584,
+      "confirmedMs": 4263,
+      "telemetry": 105862,
+      "quota": 10545,
+      "core": 317956096,
+      "wal": 9995152,
+      "metrics": 40054784,
+      "metricsWal": 15450032
+    },
+    {
+      "elapsed": 326,
+      "round": 6,
+      "dashboardMs": 693,
+      "confirmedMs": 3851,
+      "telemetry": 131062,
+      "quota": 13121,
+      "core": 317956096,
+      "wal": 9995152,
+      "metrics": 50044928,
+      "metricsWal": 16047432
+    },
+    {
+      "elapsed": 390,
+      "round": 7,
+      "dashboardMs": 709,
+      "confirmedMs": 3872,
+      "telemetry": 156262,
+      "quota": 15571,
+      "core": 317956096,
+      "wal": 9995152,
+      "metrics": 61906944,
+      "metricsWal": 19269272
+    },
+    {
+      "elapsed": 454,
+      "round": 8,
+      "dashboardMs": 775,
+      "confirmedMs": 3932,
+      "telemetry": 181462,
+      "quota": 18391,
+      "core": 317956096,
+      "wal": 9995152,
+      "metrics": 72081408,
+      "metricsWal": 19541192
+    },
+    {
+      "elapsed": 518,
+      "round": 9,
+      "dashboardMs": 797,
+      "confirmedMs": 3956,
+      "telemetry": 206662,
+      "quota": 20883,
+      "core": 317956096,
+      "wal": 9995152,
+      "metrics": 81223680,
+      "metricsWal": 20365192
+    },
+    {
+      "elapsed": 582,
+      "round": 10,
+      "dashboardMs": 849,
+      "confirmedMs": 4005,
+      "telemetry": 231862,
+      "quota": 23622,
+      "core": 317956096,
+      "wal": 9995152,
+      "metrics": 91439104,
+      "metricsWal": 22260392
+    },
+    {
+      "elapsed": 648,
+      "round": 11,
+      "dashboardMs": 881,
+      "confirmedMs": 6638,
+      "telemetry": 257062,
+      "quota": 26199,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 101724160,
+      "metricsWal": 23838352
+    },
+    {
+      "elapsed": 713,
+      "round": 12,
+      "dashboardMs": 919,
+      "confirmedMs": 4095,
+      "telemetry": 282262,
+      "quota": 28978,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 112001024,
+      "metricsWal": 25370992
+    },
+    {
+      "elapsed": 777,
+      "round": 13,
+      "dashboardMs": 920,
+      "confirmedMs": 4100,
+      "telemetry": 307462,
+      "quota": 31512,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 121446400,
+      "metricsWal": 25861272
+    },
+    {
+      "elapsed": 841,
+      "round": 14,
+      "dashboardMs": 929,
+      "confirmedMs": 4091,
+      "telemetry": 332662,
+      "quota": 33963,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 130023424,
+      "metricsWal": 26289752
+    },
+    {
+      "elapsed": 905,
+      "round": 15,
+      "dashboardMs": 931,
+      "confirmedMs": 4085,
+      "telemetry": 357862,
+      "quota": 36782,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 139546624,
+      "metricsWal": 28543392
+    },
+    {
+      "elapsed": 970,
+      "round": 16,
+      "dashboardMs": 928,
+      "confirmedMs": 4611,
+      "telemetry": 383062,
+      "quota": 39275,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 151080960,
+      "metricsWal": 33858192
+    },
+    {
+      "elapsed": 1034,
+      "round": 17,
+      "dashboardMs": 914,
+      "confirmedMs": 4067,
+      "telemetry": 408262,
+      "quota": 42095,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 161169408,
+      "metricsWal": 33858192
+    },
+    {
+      "elapsed": 1223,
+      "round": 18,
+      "dashboardMs": 987,
+      "confirmedMs": 4658,
+      "telemetry": 509063,
+      "quota": 49813,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 193986560,
+      "metricsWal": 34303152
+    },
+    {
+      "elapsed": 1292,
+      "round": 19,
+      "dashboardMs": 1103,
+      "confirmedMs": 8503,
+      "telemetry": 534263,
+      "quota": 52366,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 204267520,
+      "metricsWal": 38316032
+    },
+    {
+      "elapsed": 1356,
+      "round": 20,
+      "dashboardMs": 930,
+      "confirmedMs": 4084,
+      "telemetry": 559463,
+      "quota": 55227,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 215937024,
+      "metricsWal": 44009872
+    },
+    {
+      "elapsed": 1420,
+      "round": 21,
+      "dashboardMs": 940,
+      "confirmedMs": 4109,
+      "telemetry": 584663,
+      "quota": 57699,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 223858688,
+      "metricsWal": 44009872
+    },
+    {
+      "elapsed": 1484,
+      "round": 22,
+      "dashboardMs": 948,
+      "confirmedMs": 4114,
+      "telemetry": 609863,
+      "quota": 60498,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 233779200,
+      "metricsWal": 44009872
+    },
+    {
+      "elapsed": 1549,
+      "round": 23,
+      "dashboardMs": 980,
+      "confirmedMs": 4672,
+      "telemetry": 635063,
+      "quota": 63013,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 243286016,
+      "metricsWal": 44009872
+    },
+    {
+      "elapsed": 1613,
+      "round": 24,
+      "dashboardMs": 921,
+      "confirmedMs": 4083,
+      "telemetry": 660263,
+      "quota": 65766,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 253468672,
+      "metricsWal": 45414792
+    },
+    {
+      "elapsed": 1678,
+      "round": 25,
+      "dashboardMs": 933,
+      "confirmedMs": 4616,
+      "telemetry": 685463,
+      "quota": 68321,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 264404992,
+      "metricsWal": 47474792
+    },
+    {
+      "elapsed": 1742,
+      "round": 26,
+      "dashboardMs": 1010,
+      "confirmedMs": 4185,
+      "telemetry": 710663,
+      "quota": 70778,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 274550784,
+      "metricsWal": 48414152
+    },
+    {
+      "elapsed": 1807,
+      "round": 27,
+      "dashboardMs": 956,
+      "confirmedMs": 4645,
+      "telemetry": 735863,
+      "quota": 73642,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 283504640,
+      "metricsWal": 51075672
+    },
+    {
+      "elapsed": 1871,
+      "round": 28,
+      "dashboardMs": 919,
+      "confirmedMs": 4080,
+      "telemetry": 761063,
+      "quota": 76131,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 293400576,
+      "metricsWal": 51075672
+    },
+    {
+      "elapsed": 1938,
+      "round": 29,
+      "dashboardMs": 936,
+      "confirmedMs": 6702,
+      "telemetry": 786263,
+      "quota": 78928,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 305586176,
+      "metricsWal": 53609472
+    },
+    {
+      "elapsed": 2002,
+      "round": 30,
+      "dashboardMs": 932,
+      "confirmedMs": 4102,
+      "telemetry": 814518,
+      "quota": 81416,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 317448192,
+      "metricsWal": 54503512
+    },
+    {
+      "elapsed": 2066,
+      "round": 31,
+      "dashboardMs": 930,
+      "confirmedMs": 4097,
+      "telemetry": 861863,
+      "quota": 84283,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 338296832,
+      "metricsWal": 57630592
+    },
+    {
+      "elapsed": 2130,
+      "round": 32,
+      "dashboardMs": 946,
+      "confirmedMs": 4125,
+      "telemetry": 887063,
+      "quota": 86758,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 348643328,
+      "metricsWal": 57684152
+    },
+    {
+      "elapsed": 2195,
+      "round": 33,
+      "dashboardMs": 936,
+      "confirmedMs": 4629,
+      "telemetry": 912263,
+      "quota": 89534,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 360329216,
+      "metricsWal": 61429232
+    },
+    {
+      "elapsed": 2260,
+      "round": 34,
+      "dashboardMs": 942,
+      "confirmedMs": 4626,
+      "telemetry": 937463,
+      "quota": 92072,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 368545792,
+      "metricsWal": 61429232
+    },
+    {
+      "elapsed": 2324,
+      "round": 35,
+      "dashboardMs": 922,
+      "confirmedMs": 4084,
+      "telemetry": 962675,
+      "quota": 94826,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 378757120,
+      "metricsWal": 61643472
+    },
+    {
+      "elapsed": 2388,
+      "round": 36,
+      "dashboardMs": 923,
+      "confirmedMs": 4082,
+      "telemetry": 987875,
+      "quota": 97379,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 386744320,
+      "metricsWal": 61643472
+    },
+    {
+      "elapsed": 2452,
+      "round": 37,
+      "dashboardMs": 934,
+      "confirmedMs": 4098,
+      "telemetry": 1013075,
+      "quota": 99828,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 395395072,
+      "metricsWal": 65689312
+    },
+    {
+      "elapsed": 2517,
+      "round": 38,
+      "dashboardMs": 924,
+      "confirmedMs": 4603,
+      "telemetry": 1038275,
+      "quota": 102651,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 406204416,
+      "metricsWal": 66266112
+    },
+    {
+      "elapsed": 2583,
+      "round": 39,
+      "dashboardMs": 931,
+      "confirmedMs": 6177,
+      "telemetry": 1063475,
+      "quota": 105145,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 415178752,
+      "metricsWal": 66266112
+    },
+    {
+      "elapsed": 2647,
+      "round": 40,
+      "dashboardMs": 943,
+      "confirmedMs": 4107,
+      "telemetry": 1088676,
+      "quota": 108007,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 424980480,
+      "metricsWal": 66266112
+    },
+    {
+      "elapsed": 2712,
+      "round": 41,
+      "dashboardMs": 931,
+      "confirmedMs": 4090,
+      "telemetry": 1113876,
+      "quota": 110454,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 433319936,
+      "metricsWal": 66266112
+    },
+    {
+      "elapsed": 2776,
+      "round": 42,
+      "dashboardMs": 963,
+      "confirmedMs": 4236,
+      "telemetry": 1141918,
+      "quota": 113298,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 444862464,
+      "metricsWal": 66266112
+    },
+    {
+      "elapsed": 2850,
+      "round": 43,
+      "dashboardMs": 2573,
+      "confirmedMs": 13348,
+      "telemetry": 1189473,
+      "quota": 115929,
+      "core": 317972480,
+      "wal": 9995152,
+      "metrics": 464863232,
+      "metricsWal": 73175352
+    },
+    {
+      "elapsed": 2915,
+      "round": 44,
+      "dashboardMs": 1019,
+      "confirmedMs": 4731,
+      "telemetry": 1214676,
+      "quota": 118939,
+      "core": 317976576,
+      "wal": 9995152,
+      "metrics": 476585984,
+      "metricsWal": 73731552
+    },
+    {
+      "elapsed": 2979,
+      "round": 45,
+      "dashboardMs": 914,
+      "confirmedMs": 4610,
+      "telemetry": 1239875,
+      "quota": 121490,
+      "core": 317976576,
+      "wal": 9995152,
+      "metrics": 488226816,
+      "metricsWal": 75148832
+    },
+    {
+      "elapsed": 3044,
+      "round": 46,
+      "dashboardMs": 908,
+      "confirmedMs": 4067,
+      "telemetry": 1265076,
+      "quota": 124231,
+      "core": 317976576,
+      "wal": 9995152,
+      "metrics": 498380800,
+      "metricsWal": 75148832
+    },
+    {
+      "elapsed": 3108,
+      "round": 47,
+      "dashboardMs": 983,
+      "confirmedMs": 4148,
+      "telemetry": 1290276,
+      "quota": 126810,
+      "core": 317976576,
+      "wal": 9995152,
+      "metrics": 509100032,
+      "metricsWal": 75742112
+    },
+    {
+      "elapsed": 3172,
+      "round": 48,
+      "dashboardMs": 915,
+      "confirmedMs": 4089,
+      "telemetry": 1315476,
+      "quota": 129259,
+      "core": 317976576,
+      "wal": 9995152,
+      "metrics": 519831552,
+      "metricsWal": 76450752
+    },
+    {
+      "elapsed": 3239,
+      "round": 49,
+      "dashboardMs": 935,
+      "confirmedMs": 6713,
+      "telemetry": 1340676,
+      "quota": 132119,
+      "core": 317976576,
+      "wal": 9995152,
+      "metrics": 531525632,
+      "metricsWal": 80274112
+    },
+    {
+      "elapsed": 3304,
+      "round": 50,
+      "dashboardMs": 921,
+      "confirmedMs": 4604,
+      "telemetry": 1365876,
+      "quota": 134994,
+      "core": 317976576,
+      "wal": 9995152,
+      "metrics": 543821824,
+      "metricsWal": 86820792
+    },
+    {
+      "elapsed": 3368,
+      "round": 51,
+      "dashboardMs": 944,
+      "confirmedMs": 4105,
+      "telemetry": 1391075,
+      "quota": 137431,
+      "core": 317976576,
+      "wal": 9995152,
+      "metrics": 554008576,
+      "metricsWal": 86820792
+    },
+    {
+      "elapsed": 3433,
+      "round": 52,
+      "dashboardMs": 941,
+      "confirmedMs": 4729,
+      "telemetry": 1416275,
+      "quota": 139883,
+      "core": 317976576,
+      "wal": 9995152,
+      "metrics": 562229248,
+      "metricsWal": 86820792
+    },
+    {
+      "elapsed": 3497,
+      "round": 53,
+      "dashboardMs": 955,
+      "confirmedMs": 4221,
+      "telemetry": 1444748,
+      "quota": 142729,
+      "core": 317976576,
+      "wal": 10823272,
+      "metrics": 574738432,
+      "metricsWal": 86820792
+    },
+    {
+      "elapsed": 3562,
+      "round": 54,
+      "dashboardMs": 937,
+      "confirmedMs": 4624,
+      "telemetry": 1475574,
+      "quota": 145211,
+      "core": 317976576,
+      "wal": 10823272,
+      "metrics": 587526144,
+      "metricsWal": 90277472
+    }
+  ],
+  "followup": {
+    "run": "65aafb61-da47-4fc3-9133-a36b1cdf744c",
+    "seconds": 300,
+    "attempts": 126000,
+    "origins": 122059,
+    "quota": 12262,
+    "statuses": {
+      "200": 121525,
+      "400": 534,
+      "401": 3407,
+      "502": 534
+    },
+    "telemetry": 126001,
+    "edits": 3,
+    "dashboardMs": [
+      399,
+      570
+    ],
+    "confirmedMs": [
+      3559,
+      6678
+    ],
+    "polls": 334,
+    "slowestMs": 4385,
+    "stream": {
+      "event": "stream-complete",
+      "at": "2026-12-19T13:35:21.428Z",
+      "ticks": 120,
+      "served": 48743,
+      "drained": 40315
+    },
+    "peakKiB": 3153832,
+    "core": 317960192,
+    "metrics": 46010368,
+    "clients": [
+      {
+        "id": "B",
+        "attempts": 60000,
+        "late": 0,
+        "covered": 14999,
+        "readMs": [
+          0.342,
+          0.555,
+          0.933
+        ],
+        "validatedMs": [
+          0.406,
+          0.616,
+          1
+        ],
+        "bulkMs": [
+          1.741,
+          2.297,
+          3.138
+        ]
+      },
+      {
+        "id": "A",
+        "attempts": 60000,
+        "late": 0,
+        "covered": 14999,
+        "readMs": [
+          0.354,
+          0.555,
+          0.812
+        ],
+        "validatedMs": [
+          0.392,
+          0.637,
+          0.901
+        ],
+        "bulkMs": [
+          1.682,
+          2.378,
+          3.732
+        ]
+      },
+      {
+        "id": "epsilon",
+        "attempts": 6000,
+        "late": 0,
+        "covered": 5785,
+        "readMs": [
+          33.128,
+          35.506,
+          39.397
+        ],
+        "validatedMs": [
+          33.128,
+          35.506,
+          38.055
+        ]
+      }
+    ]
+  }
+}

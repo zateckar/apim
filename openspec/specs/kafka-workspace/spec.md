@@ -376,6 +376,19 @@ The platform SHALL list versions and stages alongside each topic.
 - AND the page head SHALL offer Refresh, *Subscribe to Topic* and *Create Topic*
 - AND a topic's state SHALL be shown only when it is not `ready`
 
+#### Scenario: An administrator sees the broker's other topics
+
+- GIVEN a stage with a real broker, holding topics no row of the portal's stands for
+- WHEN an administrator opens the Kafka Topics section
+- THEN those topics SHALL be listed below the application's, with their stage, partitions and
+  replicas and Kafka's own marked, whichever application is selected
+- AND the list SHALL offer no way to change, delete or take over any of them
+- AND a topic whose creation was refused because the name was taken SHALL be listed, and one whose
+  deletion the broker has not confirmed SHALL NOT, because it is still the portal's
+- AND a stage whose broker does not answer SHALL say so instead of looking empty
+- AND `GET /api/kafka/unowned` SHALL answer `403` to anybody else, because such a topic belongs to no
+  application, and the section SHALL NOT be drawn for them (owner decision 2026-12-23)
+
 #### Scenario: The list cannot be read
 
 - GIVEN the topics or the grants cannot be read
@@ -617,6 +630,10 @@ The platform SHALL delete a topic only when nothing is consuming it or producing
 - AND a `topic.delete` event SHALL be queued in the same transaction, so a real broker drops the
   topic and the ACLs left on it — the portal's own topic only; a name the broker held before the
   portal's create is not the portal's to drop (see "The broker is real where a stage names one")
+- AND on a real broker the topic SHALL be listed as `deleting`, not `deleted`, until that event is
+  delivered, so the portal never says a topic is gone while the broker may still hold it
+- AND deleting it again SHALL change nothing and queue no second event, because by then the name may
+  belong to somebody else
 - AND the control SHALL sit behind the typed confirmation and name the stage
 
 ### Requirement: The broker is real where a stage names one
@@ -657,8 +674,13 @@ The platform SHALL use the configured broker for each connected stage.
 - AND `topic.delete` SHALL delete the topic, a topic already gone being success, and then every ACL
   left on it and on its grants' consumer groups, and the subject in the registry, ONLY when the row's
   `broker_claim` is `ours` — Kafka keeps a deleted topic's ACLs, and the next topic of that name would
-  inherit them. A row whose claim is `none`, `sent` or `refused` SHALL leave the broker's topic, its
+  inherit them. A row whose claim is `none` or `refused` SHALL leave the broker's topic, its
   ACLs and its subject untouched, because that name may be someone else's (review 2026-12-11 §K1)
+- AND a deleted row whose claim is still `sent` SHALL be settled by asking the broker (owner decision
+  2026-12-23): a topic carrying the size settings every portal create sends — `retention.bytes` above
+  zero and `segment.bytes` half of it — SHALL be claimed as `ours` and deleted; a topic without them
+  SHALL be left alone with the reason in the event's result; and with no topic there the event SHALL
+  retry for 60 seconds, because the lost create may still arrive, and then finish
 - AND after a successful broker deletion or confirmed absence the worker SHALL record that result
   on the delete event before registry or ACL work. Retrying cleanup SHALL NOT issue another topic
   delete. A completed subject deletion SHALL likewise be remembered before ACL cleanup.

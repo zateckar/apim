@@ -34,13 +34,26 @@ export interface ParsedCertificate {
 
 export class CertificateError extends Error {}
 
-const PEM_BLOCK = /-----BEGIN ([A-Z0-9 ]+)-----[\s\S]*?-----END \1-----/g;
+/** A leaf with a long chain is well under this; a certificate is 1–2 KiB of PEM. */
+export const MAX_CERTIFICATE_PEM_BYTES = 128 * 1024;
 
-/** Every PEM block of a given label, in order. Anything else in the file is ignored. */
+/**
+ * Every PEM block of a given label, in order. Anything else in the file is ignored.
+ *
+ * Read with `indexOf` and never backwards. This was one lazy expression over the whole input, which
+ * searched to the end again from every `BEGIN` that had no `END`: 1 MiB of those held the control
+ * plane's one thread for ten seconds (review 2026-12-23 §H6).
+ */
 export function pemBlocks(input: string, label: string): string[] {
+  const begin = `-----BEGIN ${label}-----`;
+  const end = `-----END ${label}-----`;
   const out: string[] = [];
-  for (const match of input.matchAll(PEM_BLOCK)) {
-    if (match[1] === label) out.push(match[0]);
+  for (let from = input.indexOf(begin); from !== -1; ) {
+    const close = input.indexOf(end, from + begin.length);
+    // No END from here means none from any later BEGIN either.
+    if (close === -1) break;
+    out.push(input.slice(from, close + end.length));
+    from = input.indexOf(begin, close + end.length);
   }
   return out;
 }
@@ -55,6 +68,11 @@ export function parseCertificate(input: {
   keyPem: string;
   now?: number;
 }): ParsedCertificate {
+  for (const field of ["certPem", "chainPem", "keyPem"] as const) {
+    if (Buffer.byteLength(input[field] ?? "", "utf8") > MAX_CERTIFICATE_PEM_BYTES) {
+      throw new CertificateError(`${field}: larger than ${MAX_CERTIFICATE_PEM_BYTES} bytes, which is no certificate, chain or key`);
+    }
+  }
   const certificates = pemBlocks(input.certPem, "CERTIFICATE");
   if (certificates.length === 0) {
     throw new CertificateError(

@@ -11,6 +11,7 @@ import {
   type AuditRow,
 } from "../audit.ts";
 import { gatewayUrlsFor } from "../config.ts";
+import { nginxFor } from "../nginx.ts";
 import type { DB } from "../db.ts";
 import { displayNames } from "../principals.ts";
 import { admin, badRequest, json, notFound, READ, Router, type Ctx } from "../router.ts";
@@ -51,7 +52,7 @@ export function registerAdminRoutes(router: Router): void {
           ? replicas
           : publicUrl
             ? [{ label: environment, url: publicUrl }]
-            : replicas,
+            : [],
         /**
          * The gateways an API can be published on here — the localities, not the replicas. Named
          * separately from `gateways` above, which is the playground's list of places to send a
@@ -59,6 +60,7 @@ export function registerAdminRoutes(router: Router): void {
          */
         localities: gatewaysIn(ctx.app.db, environment).map((t) => ({
           name: t.name,
+          nginx: nginxFor(ctx.app.config, environment, t.name),
           label: t.label,
           addresses: gatewayAddresses(t),
           paused: Boolean(t.paused),
@@ -185,14 +187,20 @@ function textParam(params: URLSearchParams, name: string, max: number): string |
 
 /**
  * A bound as an ISO-8601 instant. A bare date is that whole day in UTC, so the range a person types
- * (1 to 31 December) takes in the last day, and `to` runs to the final millisecond of its day.
+ * (1 to 31 December) takes in the last day, and `to` runs to the final millisecond of its day. A time
+ * without an offset is UTC as well: ECMAScript reads it in the server's own zone, which nobody asked for.
  */
 function instantOf(raw: string, field: "from" | "to"): string {
   const day = /^\d{4}-\d{2}-\d{2}$/.test(raw);
-  const start = Date.parse(day ? `${raw}T00:00:00.000Z` : raw);
+  const zoned = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw);
+  const start = Date.parse(day ? `${raw}T00:00:00.000Z` : zoned ? raw : `${raw}Z`);
   const bound = field === "to" && day ? start + 86_400_000 - 1 : start;
   const date = new Date(bound);
-  if (Number.isNaN(date.getTime())) {
+  // 30 February is read as 2 March, which is another range than the one asked for.
+  const written = /^\d{4}-\d{2}-\d{2}/.exec(raw)?.[0];
+  const midnight = written ? new Date(`${written}T00:00:00.000Z`) : null;
+  const real = !midnight || (!Number.isNaN(midnight.getTime()) && midnight.toISOString().startsWith(written!));
+  if (Number.isNaN(date.getTime()) || !real) {
     throw badRequest(`${field}: expected an ISO-8601 date or timestamp, for example 2026-12-01`);
   }
   return date.toISOString();

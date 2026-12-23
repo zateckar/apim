@@ -88,7 +88,8 @@ export function indexRowFor(input: ResourceIndexInput): IndexRow {
     title: model?.title ?? input.name,
     summary: input.summary ?? "",
     description: input.description ?? model?.description ?? "",
-    tags: [...new Set(tags)].join(" "),
+    // One a line, each line ended, so a tag of two words is read back as the one tag it is.
+    tags: [...new Set(tags)].map((tag) => `${tag}\n`).join(""),
     operations: words.join(" "),
   };
 }
@@ -115,8 +116,8 @@ function insertProjection(db: DB, resourceId: string): void {
     [resourceId],
   );
   db.run(
-    `INSERT OR REPLACE INTO resource_fts (rowid, resource_id, name, title, summary, description, tags, operations)
-     VALUES ((SELECT docid FROM resource_search_key WHERE resource_id=?), ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT OR REPLACE INTO resource_fts (rowid, resource_id, indexed_name, title, summary, description, indexed_tags, operations, name, tags)
+     VALUES ((SELECT docid FROM resource_search_key WHERE resource_id=?), ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       resourceId,
       index.resourceId,
@@ -126,6 +127,8 @@ function insertProjection(db: DB, resourceId: string): void {
       index.description,
       index.tags,
       index.operations,
+      index.name,
+      index.tags,
     ],
   );
 }
@@ -143,7 +146,7 @@ export function reindexAll(db: DB): number {
 /**
  * A user's words as an FTS5 MATCH expression, with none of their punctuation surviving.
  *
- * `pet inv` becomes `("pet" OR pet*) AND ("inv" OR inv*)`: every term must appear, but each may
+ * `pet inv` becomes `("pet" OR "pet"*) AND ("inv" OR "inv"*)`: every term must appear, but each may
  * match as a whole word or as a prefix, so search-as-you-type finds `inventory` from `inv`. The
  * quoting is what makes injection impossible — inside a double-quoted FTS5 string the only
  * special character is `"`, which is doubled.
@@ -158,8 +161,8 @@ export function matchExpression(query: string): string | null {
   return terms
     .map((term) => {
       const quoted = `"${term.replace(/"/g, '""')}"`;
-      // The prefix form is unquoted by necessity, so it is built from the sanitised term only.
-      return term.length >= 2 ? `(${quoted} OR ${term}*)` : quoted;
+      // Quoted in the prefix form too: bare, a search for OR or NOT was read as the operator.
+      return term.length >= 2 ? `(${quoted} OR ${quoted}*)` : quoted;
     })
     .join(" AND ");
 }

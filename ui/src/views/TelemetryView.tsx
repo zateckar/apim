@@ -11,6 +11,7 @@ import {
   type ValidationCounters,
 } from "../api";
 import {
+  ReadNotice,
   Panel,
   EmptyState,
   Link,
@@ -21,6 +22,8 @@ import {
   StatusChip,
   envLabel,
   useAsync,
+  type Async,
+  RefreshButton,
 } from "../components";
 import { formatClock, formatDuration } from "../lib/datetime";
 import { instanceChip, plural, telemetryOutcomeChip } from "../lib/status";
@@ -195,9 +198,8 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
             onChange={setSince}
             options={WINDOWS.map((entry) => ({ value: entry.value, label: entry.label }))}
           />
-          <button
-            type="button"
-            className="btn sm"
+          <RefreshButton
+            label="Refresh telemetry"
             onClick={() => {
               summary.reload();
               resources.reload();
@@ -205,13 +207,11 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
               instances.reload();
               health.reload();
             }}
-          >
-            Refresh
-          </button>
+          />
         </div>
       </header>
 
-      <Notice kind="error">{summary.error}</Notice>
+      <ReadNotice read={summary} />
 
       <Panel title={`${envLabel(environment)} · last ${windowLabel}`} className="telemetry-overview">
         {!summary.data ? (
@@ -222,7 +222,7 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
             detail={`No gateway in ${envLabel(environment)} reported a request in the last ${windowLabel}.`}
             action={
               since === "1440" ? (
-                <button type="button" className="btn sm" onClick={summary.reload}>Refresh</button>
+                <RefreshButton label="Refresh summary" onClick={summary.reload} />
               ) : (
                 <button type="button" className="btn sm" onClick={() => setSince("1440")}>Show the last 24 hours</button>
               )
@@ -232,9 +232,9 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
           <>
             <Totals totals={summary.data.totals} />
             <p className="hint">
-              Error rate {(summary.data.totals.errorRate * 100).toFixed(1)}%. A refusal by the
-              gateway never reached a backend; a failure upstream is a 4xx or 5xx the backend
-              produced. They are never added together. Served includes cache hits, streams that ran
+              Error rate {(summary.data.totals.errorRate * 100).toFixed(1)}%. A refusal is
+              an answer the gateway wrote itself, including when a backend timed out or could not be
+              reached; a failure upstream is a 4xx or 5xx the backend produced. They are never added together. Served includes cache hits, streams that ran
               to completion and JSON-RPC errors — the server answered, even if it said no.
             </p>
             <StackedBars
@@ -254,7 +254,7 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
             </div>
             {summary.data.outcomes.length > 0 && (
               <>
-                <h4>How requests ended</h4>
+                <h3>How requests ended</h3>
                 <div className="row wrap">
                   {summary.data.outcomes.map((outcome) => (
                     <StatusChip key={outcome.outcome} chip={telemetryOutcomeChip(outcome.outcome, outcome.count)} />
@@ -264,8 +264,7 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
             )}
             {summary.data.truncated && (
               <Notice kind="warn">
-                This window holds more rows than one query scans, so these figures cover part of it.
-                Choose a shorter window for a complete count.
+                Telemetry is incomplete. Counts and percentiles reflect only the available reports.
               </Notice>
             )}
           </>
@@ -273,7 +272,7 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
       </Panel>
 
       {!(quiet && resources.data?.items.length === 0) && <Panel title="By resource">
-        <Notice kind="error">{resources.error}</Notice>
+        <ReadNotice read={resources} />
         {!resources.data ? (
           !resources.error && <Skeleton rows={3} />
         ) : (
@@ -316,7 +315,7 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
       </Panel>}
 
       {!(quiet && consumers.data?.items.length === 0) && <Panel title="By consumer">
-        <Notice kind="error">{consumers.error}</Notice>
+        <ReadNotice read={consumers} />
         {!consumers.data ? (
           !consumers.error && <Skeleton rows={3} />
         ) : (
@@ -356,7 +355,7 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
         title="By replica"
         hint="Rate limits are counted per replica, so how evenly traffic is spread across them decides the effective ceiling."
       >
-        <Notice kind="error">{instances.error}</Notice>
+        <ReadNotice read={instances} />
         {!instances.data ? (
           !instances.error && <Skeleton rows={3} />
         ) : (
@@ -462,7 +461,7 @@ function ValidationHealth({
   health,
 }: {
   environment: string;
-  health: { data: FleetHealth | null; error: string | null };
+  health: Async<FleetHealth>;
 }) {
   const totals: ValidationCounters = {
     rejected: 0,
@@ -487,7 +486,7 @@ function ValidationHealth({
       title="Validation at the gateways"
       hint="Summed across the replicas in this environment since each one last reported — recent activity, not the window above."
     >
-      <Notice kind="error">{health.error}</Notice>
+      <ReadNotice read={health} />
       {!health.data ? (
         !health.error && <Skeleton rows={2} />
       ) : reporting === 0 ? (

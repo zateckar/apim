@@ -129,11 +129,14 @@ The platform SHALL poll bidirectionally, in a single round trip.
 - WHEN the response names `acceptedWindows`
 - THEN the instance SHALL clear those windows and no others — and of those, only the ones that had
   already closed on its **own** clock when the report was read
-- AND a window still open then SHALL be kept and sent again, whole, until it is cleared
+- AND a window still open then, or closed and not yet named, SHALL be kept and sent again, whole, until
+  it is cleared
 - AND the reason SHALL be that the control plane accepts a window by its clock while the instance
   files requests by its own: a window still open here went on counting through the round trip, and
   clearing it lost that tail — or, on a clock running behind, let the next request re-create it from
   zero, a report that *replaces* the full count (`formal/Formal/Counters.lean`)
+- AND the control plane SHALL name a closed window only when every series reported for it is stored, so
+  a report cut down to its size limit is not acknowledged for series that arrive later
 
 #### Scenario: Validation counters are acknowledged
 
@@ -157,6 +160,9 @@ Control-plane downtime SHALL never be a traffic outage.
 - AND a cache file written before a setting existed SHALL have that setting filled from the build's
   default on reload, so an upgraded binary starting into an outage does not read a key that is not
   there and get `undefined` where the block is supposed to be complete
+- AND a cache file whose document speaks another wire version SHALL be reported and left unused, and
+  the instance SHALL keep polling, so the document this build can read still reaches it
+  (review 2026-12-23 §H1)
 
 #### Scenario: A replica refused for its wire version is treated as cut off
 
@@ -634,6 +640,8 @@ The platform SHALL rate limit per instance, and say so.
   operation's own limit)
 - AND the counter SHALL be per instance, uncoordinated, unpersisted and unreported, so an instance
   enforces correctly on its first request after boot
+- AND a clock set back across one window boundary SHALL keep the window already reached, so it hands
+  out no second allowance, while a larger correction SHALL start a new window
 - AND the fleet ceiling SHALL therefore be `calls × instances`, which the portal states rather than
   hides
 
@@ -646,6 +654,25 @@ The platform SHALL rate limit per instance, and say so.
 - AND a window still open SHALL never be swept, however long its `periodSec` is: sweeping on a flat
   hour deleted the counter of any limit longer than an hour mid-window, so a daily limit handed the
   subscription a fresh allowance every hour and was enforced at roughly 24× what it said
+
+### Requirement: Apply several limits at once
+
+A route or an operation SHALL accept one `rateLimit` and one `quota`, or a list of either.
+
+#### Scenario: A route carries two limits
+
+- GIVEN a list of limits, no two of them with the same scope and period
+- WHEN a request arrives
+- THEN every limit SHALL be counted on its own, and the request SHALL be refused by the first that is
+  spent, asked from the shortest period to the longest
+- AND every quota SHALL be asked before any is counted, so a request refused by one spends none
+- AND the limit headers SHALL describe the limit closest to being spent
+
+#### Scenario: A list cannot be applied
+
+- GIVEN an empty list, or two limits with the same scope and period
+- WHEN the document is applied
+- THEN the route SHALL be refused like any other policy that does not compile
 
 ### Requirement: Meter quota across the fleet, drifting permissive
 
@@ -1002,7 +1029,11 @@ The platform SHALL bound every allocation.
 - GIVEN a request admitted to the upstream concurrency gate
 - WHEN the backend sends headers but the ordinary HTTP response is still being delivered
 - THEN its route and instance slots SHALL stay occupied until the body ends, fails, or is cancelled
-- AND a response with no body or a fully read body SHALL release its slots immediately
+- AND a response with no body or a fully read body SHALL release its slots immediately, unless its
+  request body is still being uploaded: the upload SHALL then hold the slots, and SHALL be ended once
+  the route's timeout has passed since the response ended (review 2026-12-23 §M19)
+- AND an origin connection that accepts no request byte for 240 seconds, the longest route timeout, SHALL
+  be closed, which ends an upload whose origin has stopped reading and releases its slots
 - AND an admitted SSE body SHALL use the stream registry for the rest of its lifetime
 
 #### Scenario: An upgraded WebSocket cannot deliver messages fast enough
@@ -1041,8 +1072,40 @@ The platform SHALL bound every allocation.
 - GIVEN `requireHeader`/`requireQuery` patterns and JSON Schema or XSD `pattern` facets, all of them
   supplied by owners
 - WHEN the gateway compiles them for matching
-- THEN the compiled expressions SHALL be held in one cache with a fixed entry cap that evicts the
-  least recently used, so a stream of new patterns costs recompilation rather than heap
+- THEN each SHALL be compiled once, with the configuration that carries it, and released with that
+  configuration, so no request compiles a pattern and a replaced document leaves none behind
+
+#### Scenario: A value is held to its declared type
+
+- GIVEN a JSON Schema `format` or an XSD built-in type, bound or enumeration
+- WHEN a value is checked against it
+- THEN a date, time or offset that does not exist SHALL be refused, not only one that is written wrongly
+- AND XSD bounds and enumerations SHALL compare values: decimals and integers exactly, dates and times as
+  instants (one without a zone read as UTC), and digits counted without the zeros that change nothing
+- AND booleans and hexadecimal values SHALL be compared as values too, so `1` is `true`
+- AND a restriction SHALL narrow what it restricts: a value SHALL match a pattern of each derivation step,
+  a list SHALL keep its items and be counted in them, a union SHALL keep its members, and the facets of a
+  `simpleContent` restriction SHALL hold for the element's text (review 2026-12-23, round 6)
+- AND a leap second SHALL be taken only at the end of a UTC day
+- AND a document nested too deep for its schema to be judged SHALL be refused, also under a `not`
+- AND text beside the payload in a SOAP Envelope or Body SHALL be refused
+
+#### Scenario: A pattern could backtrack without end
+
+- GIVEN a JSON Schema or XSD `pattern`, or a `requireHeader`/`requireQuery` pattern, whose nested,
+  overlapping or merely repeated repetition could match a text in very many ways
+- WHEN the gateway matches it against a caller's text
+- THEN the time SHALL be bounded by the size of the pattern multiplied by the length of the text
+- AND an XSD value SHALL be held to its length facets before any pattern is run
+- AND a text longer than 4096 bytes SHALL match no pattern
+- AND a pattern that cannot be evaluated in that bound (lookaround, a backreference, or a repetition
+  that expands too far) SHALL match nothing, so the value is refused and the rest of the document
+  still activates (review 2026-12-23 §H2)
+- AND a pattern that is valid only without the `u` flag SHALL be read without it, not refused with the
+  document that carries it, and one that needs that only for a backslash without meaning, such as `\-`,
+  SHALL be read with the flag and without that backslash
+- AND the control plane SHALL refuse a pattern that cannot be bounded when it is written, counting a repetition as often as
+  it can repeat, so nobody publishes a contract that refuses every value
 
 #### Scenario: A compressed response is measured
 
@@ -1106,6 +1169,7 @@ The platform SHALL count what happened, in bounded series.
 - AND `telemetryMaxSeries` SHALL bound the series held across every window not yet acknowledged, not
   each window alone; a series past it folds into the overflow series and counts toward `droppedSeries`
 - AND an outcome SHALL distinguish served, refused by the gateway, and failed upstream
+- AND the report SHALL supply `completeBeforeMs` at the start of the open UTC minute only when accepting the submitted series would drain every closed minute, including all parts of split windows
 - AND the `telemetry` setting SHALL be able to switch counting off for a gateway, which blanks the
   Telemetry view for it and hands the response body through rather than pulling it through a
   counter
@@ -1242,6 +1306,8 @@ whose change is a typed confirmation and a named audit entry (see `gateway-setti
 - AND that line SHALL carry `schema` (`request`, or `response` for a 502 the backend's reply failed),
   the resource, API version, environment, operation, subscription and application, and `errors`
   holding at most five issues, with `truncated` true when there were more
+- AND neither that line nor the request line's `error` SHALL quote a value of the document: they name the
+  place, the rule and what it asks, and only the caller's answer repeats what the caller sent
 - AND a sampled observation that did not reject the request SHALL NOT write this line, so a
   validation line always names a request that was refused
 
@@ -1289,12 +1355,15 @@ The platform SHALL never write a credential into a line.
 - WHEN the line is built
 - THEN the value SHALL be replaced by a marker and the parameter name SHALL remain
 - AND the parameter name SHALL be matched whole and case-insensitively, so `sort_key` is not a key
+- AND every name that is a credential in a captured body SHALL be one here, with or without `-` and `_`
 
 #### Scenario: A captured body contains a credential
 
 - GIVEN a body being captured under an open window
 - WHEN it is written down
-- THEN the values of credential-shaped JSON members SHALL be replaced by a marker
+- THEN the values of credential-shaped JSON members, form fields, XML elements and XML attributes
+  SHALL be replaced by a marker
+- AND a name SHALL be recognised whatever its case and with or without `-` and `_`
 - AND the scan SHALL work on a fragment, because the body is already truncated and a parser refuses
   a fragment
 - AND it SHALL over-match rather than under-match, which is the correct direction for this
@@ -1551,3 +1620,62 @@ The server SHALL send bounded absolute updates only when a live replica offers b
 - AND the gateway SHALL merge absolute counts by maximum within each window, retaining unreported local usage and withholding the receipt on incomplete installation
 - AND a client without patch support SHALL continue to use full snapshots or legacy arrays
 - AND the server SHALL retain at most 32 transitions and 4 MiB of decoded history per cached environment
+
+### Requirement: Accelerate acknowledged quota backlogs
+
+An acknowledged backlog SHALL use the existing 250 ms confirmation delay. Gauges SHALL include queued report rows, pending usage evidence, held telemetry series and the configured ceiling. Managed estate replicas SHALL stop new admissions after 120 seconds without confirmation. Replacement SHALL wait for observed NGINX drain and local readiness.
+
+#### Scenario: Accelerate acknowledged quota backlogs
+
+- WHEN a successful report acknowledgement leaves queued quota counters
+- THEN the gateway SHALL schedule a short bounded follow-up poll and preserve sequence retry semantics
+
+#### Scenario: An HTTP replica still owns a stream during replacement
+
+- WHEN the managed estate launcher observes the replica excluded from NGINX
+- THEN it SHALL keep the running process alive until private health shows zero active requests and streams and a subsequent control-plane observation of the same process reports no queued quota, pending dedicated evidence on capable replicas or held telemetry
+- AND for older replicas without report gauges it SHALL wait at least one full minute after idle and warn that backlog verification is unavailable
+- AND on timeout or a failed check it SHALL leave the replica drained and abort the replacement
+
+#### Scenario: Estate containers check their own readiness
+
+- WHEN the local estate overrides the default control-plane port or enables direct gateway TLS
+- THEN its container probes SHALL use the actual loopback listeners and the TLS probe SHALL verify the endpoint using the estate CA
+
+### Requirement: Use the existing configuration document for reversible inactivity suspension
+
+The control plane SHALL continue to decide effective membership without a gateway inactivity timer.
+
+#### Scenario: The replica polls after an inactivity decision
+
+- WHEN an API or subscription has been suspended
+- THEN the document SHALL omit the affected routes or subscription respectively, and the gateway SHALL apply normal missing-route or unknown-key handling
+- AND after restoration only otherwise eligible routes and unexpired keys SHALL return
+
+### Requirement: Carry dedicated usage on authenticated polls
+
+A replica SHALL keep bounded coalesced usage independently of telemetry. Each poll SHALL carry a sequenced usage batch until the same sequence is acknowledged on a valid reply. The gateway SHALL journal pending admissions beside the configuration cache for process restarts and signal loss on overflow, journal authentication failure or storage failure. Neither a request nor a poll SHALL wait for the journal's disk, and an orderly shutdown SHALL give the journal a bounded time to be written.
+
+#### Scenario: An oversized usage report is rejected
+
+- WHEN the control plane rejects a usage report for exceeding the size limit
+- THEN the gateway SHALL retry with a smaller page
+
+#### Scenario: Renewing a stream and checking for idle subjects
+
+- WHEN the gateway receives a usage check generation
+- THEN a subsequent complete round SHALL include calls pending at that boundary and renew active exchanges
+- AND a renewed exchange SHALL be journalled in every round it is renewed in, so a restart before the acknowledgement keeps its use
+- AND calls made while awaiting acknowledgement SHALL remain pending
+- AND a control plane without usage acknowledgements SHALL NOT clear pending evidence
+
+### Requirement: Protect client keepalive reuse during managed edge reloads
+
+The managed TLS edge SHALL configure a one-second minimum client keepalive timeout on NGINX 1.27.4 or newer and keep upstream retries disabled.
+
+#### Scenario: A replica leaves the active upstreams
+
+- WHEN NGINX gracefully replaces the workers
+- THEN the public listener SHALL allow recent keepalive sockets a grace period for reuse
+- AND the independent membership probe SHALL check the new generation on a fresh connection
+- AND the launcher SHALL continue to wait for active work and reports before stopping the gateway

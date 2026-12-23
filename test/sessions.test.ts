@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { policyOf, sessionsOf, sessionUser } from "../control-plane/src/auth.ts";
+import { policyOf, sessionIdFor, sessionsOf, sessionUser } from "../control-plane/src/auth.ts";
 import { pruneOldRows } from "../control-plane/src/telemetry.ts";
 import { makeCp, ORIGIN, type TestCp } from "./helpers.ts";
 
@@ -12,7 +12,7 @@ import { makeCp, ORIGIN, type TestCp } from "./helpers.ts";
  */
 
 function sessionRowOf(cp: TestCp, cookie: string) {
-  const id = cookie.split("=")[1]!;
+  const id = sessionIdFor(cookie.split("=")[1]!)!;
   return cp.app.db
     .query<
       {

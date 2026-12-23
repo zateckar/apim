@@ -83,5 +83,18 @@ export function bySeverity(rows: AttentionRow[]): Array<{ severity: AttentionSev
     .filter((group) => group.rows.length > 0);
 }
 
+/**
+ * Rows that say the same thing about different objects, together, in the order the first of each
+ * arrived. Only an identical sentence about the same stage: anything that names its object differs.
+ */
+export function sameSentence(rows: AttentionRow[]): AttentionRow[][] {
+  const groups = new Map<string, AttentionRow[]>();
+  for (const row of rows) {
+    const key = JSON.stringify([row.code, row.environment, row.detail]);
+    groups.set(key, [...(groups.get(key) ?? []), row]);
+  }
+  return [...groups.values()];
+}
+
 export { ATTENTION_CODES };
 export type { AttentionCode, AttentionRow, AttentionSeverity };

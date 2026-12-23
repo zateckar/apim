@@ -1,11 +1,14 @@
-FROM rust:1.100.1-bookworm AS build
+FROM rust:1.100.1-trixie AS build
 
 WORKDIR /src
 COPY data-plane-rust/Cargo.toml data-plane-rust/Cargo.lock ./
 COPY data-plane-rust/src ./src
+# Five per cent less CPU for each request in the mixed-load runs (reports/gateway-capacity.md,
+# 2026-12-23). Only here: with it every test build would link for a minute longer.
+ENV CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 RUN cargo build --locked --release
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \

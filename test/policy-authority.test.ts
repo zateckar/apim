@@ -32,27 +32,16 @@ afterEach(() => {
 const KEY_HEADER = { in: "header" as const, name: "X-Api-Key" };
 const RATE_LIMIT = { calls: 5, periodSec: 60, per: "instance", by: "subscription", scope: "route", emitHeaders: true };
 
-async function setGlobal(cookie: string, unitKey: string, value: unknown, environment: string) {
-  return cp.call("PUT", `/api/policy/global/units/${encodeURIComponent(unitKey)}?environment=${environment}`, {
-    cookie,
-    body: { value },
-  });
-}
-
 describe("§P3: a promotion judges the policy the gateway will serve", () => {
   test("a local rate limit that the environment's subscription key satisfies is accepted by every path", async () => {
-    const alice = await cp.login("alice");
-    // The key is an environment-wide unit in DEV and TEST: an owner's API carries only its own rate limit.
-    expect((await setGlobal(alice, "auth.subscriptionKey", KEY_HEADER, "dev")).status).toBe(200);
-    expect((await setGlobal(alice, "auth.subscriptionKey", KEY_HEADER, "test")).status).toBe(200);
-
+    // The key is a global rule in DEV and TEST: an owner's API carries only its own rate limit.
     // Path 1: the per-unit writer, as the owner. A rate limit counts by subscription, and the subscription
     // key it counts against comes from the environment; refused before §P3 only when a plan looked at rows.
     const api = await publishApi(cp, {
       backendUrl: backend.url,
       basePath: "/agree",
       subscribe: false,
-      policy: { rateLimit: RATE_LIMIT },
+      policy: { "auth.subscriptionKey": KEY_HEADER, rateLimit: RATE_LIMIT },
     });
     expect(api.resourceId).toBeTruthy();
 
@@ -81,7 +70,7 @@ describe("§P3: a promotion judges the policy the gateway will serve", () => {
 });
 
 describe("§P2: the requirement for a subscription key is an administrator's, on every path", () => {
-  test("an owner may not switch the key off by listing it in disabled, and an administrator may", async () => {
+  test("an owner may not switch the key off by listing it in disabled, and an administrator is sent to an exception", async () => {
     const api = await publishApi(cp, {
       backendUrl: backend.url,
       basePath: "/key-off",
@@ -93,7 +82,7 @@ describe("§P2: the requirement for a subscription key is an administrator's, on
       body: { value: ["auth.subscriptionKey"] },
     });
     expect(off.status).toBe(403);
-    expect((await off.json()).detail).toContain("only an administrator can change whether this API requires");
+    expect((await off.json()).detail).toContain("An administrator switches a global rule off for one API with an exception");
 
     // The gateway would be given the route with no key: the owner's refusal is the only thing keeping it so.
     const served = buildConfig(cp.app.db, cp.app.kek, "dev", cp.app.config).routes.find(
@@ -106,10 +95,11 @@ describe("§P2: the requirement for a subscription key is an administrator's, on
       cookie: alice,
       body: { value: ["auth.subscriptionKey"] },
     });
-    expect(adminOff.status).toBe(200);
+    expect(adminOff.status).toBe(409);
+    expect((await adminOff.json()).detail).toContain("with an exception");
   });
 
-  test("an owner may not delete the key unit, and the refusal is the same one a write gets", async () => {
+  test("an owner may not delete the key unit, because the API has none of its own", async () => {
     const api = await publishApi(cp, {
       backendUrl: backend.url,
       basePath: "/key-delete",
@@ -121,8 +111,8 @@ describe("§P2: the requirement for a subscription key is an administrator's, on
       `/api/resources/${api.resourceId}/policy/units/${encodeURIComponent("auth.subscriptionKey")}`,
       { cookie: api.pavel },
     );
-    expect(del.status).toBe(403);
-    expect((await del.json()).detail).toContain("only an administrator can change whether this API requires");
+    expect(del.status).toBe(409);
+    expect((await del.json()).detail).toContain("global rule");
   });
 
   test("an owner's unit write that changes the key is refused, and an unrelated one is not", async () => {
@@ -182,8 +172,20 @@ describe("§K8: a name that is an object's own property resolves to nothing in t
       backendUrl: backend.url,
       basePath: "/k8-issuer",
       subscribe: false,
-      policy: { "auth.jwt": { issuerRef: "constructor" } },
     });
+    // Refused where it is written, now that a write is held to the integrations file; so the row is
+    // put there directly, as one written before that rule would be.
+    const refused = await cp.call("PUT", `/api/resources/${api.resourceId}/policy/units/auth.jwt`, {
+      cookie: api.pavel,
+      body: { value: { issuerRef: "constructor" } },
+    });
+    expect(refused.status).toBe(400);
+    expect((await refused.json()).detail).toContain('no token issuer "constructor"');
+    cp.app.db.run(
+      `INSERT INTO policy_entry (resource_id, environment, unit_key, value_json, origin, updated_by, updated_at)
+       VALUES (?, 'dev', 'auth.jwt', '{"issuerRef":"constructor"}', 'local', 'test', '2026-01-01T00:00:00.000Z')`,
+      [api.resourceId],
+    );
     const built = buildConfig(cp.app.db, cp.app.kek, "dev", cp.app.config);
     expect(Object.keys(built.references.issuers)).not.toContain("constructor");
     const error = built.errors.find((e) => e.resourceId === api.resourceId);

@@ -1,5 +1,5 @@
 import { api, type EnvironmentsView, type FleetHealth, type Meta, type User } from "../api";
-import { Digest, EmptyState, envLabel, Link, Notice, Panel, Skeleton, StatusChip, useAsync } from "../components";
+import { ReadNotice, Digest, EmptyState, envLabel, Link, Notice, Panel, Skeleton, StatusChip, useAsync } from "../components";
 import { gatewaySyncChip, PAUSED_CHIP, plural, tlsHandshakeSummary } from "../lib/status";
 import { ReplicaTable } from "./GatewayParts";
 
@@ -24,6 +24,7 @@ function Fleet({ environment }: { environment: string }) {
   const health = useAsync(
     () => api.get<FleetHealth>(`/api/targets/${environment}/health`),
     [environment],
+    environment,
   );
   const fleet = health.data;
 
@@ -51,7 +52,7 @@ function Fleet({ environment }: { environment: string }) {
         )
       }
     >
-      <Notice kind="error">{health.error}</Notice>
+      <ReadNotice read={health} />
       {!fleet && !health.error && <Skeleton rows={3} />}
       {fleet && (
         <>
@@ -88,11 +89,11 @@ function GatewaySection({
   const direct = instances.some((instance) => tlsHandshakeSummary(instance.process?.tlsHandshakes) !== null);
   return (
     <section className="workspace-section">
-      <h4>
+      <h3>
         {/* The page for this gateway is where its replicas are minted and its settings are read. */}
         <Link to={`/gateways/${environment}/${gateway.name}`}>{gateway.name}</Link>
         {gateway.label ? ` · ${gateway.label}` : ""}
-      </h4>
+      </h3>
       <div className="row wrap">
         <StatusChip chip={gatewaySyncChip(gateway)} />
         {gateway.paused && <StatusChip chip={PAUSED_CHIP} />}
@@ -207,7 +208,7 @@ export function GatewayView(_props: { meta: Meta; user: User }) {
         </div>
       </header>
 
-      <Notice kind="error">{environments.error}</Notice>
+      <ReadNotice read={environments} />
       {environments.loading && !environments.data && <Skeleton rows={3} />}
       {items.map((item) =>
         item.hasTarget ? (

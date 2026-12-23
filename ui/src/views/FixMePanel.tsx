@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { Session } from "../App";
 import { api } from "../api";
 import {
+  ReadNotice,
   EmptyState,
   Link,
   Modal,
@@ -57,7 +58,7 @@ export function FixMePanel({ session: s }: { session: Session }) {
     () =>
       application
         ? api.get<{ items: FixMeEvent[] }>(
-            `/api/integration-events?applicationId=${encodeURIComponent(application)}`,
+            `/api/integration-events?integration=fixme&applicationId=${encodeURIComponent(application)}`,
           )
         : Promise.resolve({ items: [] as FixMeEvent[] }),
     [application],
@@ -142,9 +143,9 @@ export function FixMePanel({ session: s }: { session: Session }) {
         </Modal>
       )}
       <Notice kind="error">{run.error}</Notice>
-      <Notice kind="error">{runs.error}</Notice>
+      <ReadNotice read={runs} />
 
-      <h4>Earlier runs for {name}</h4>
+      <h3>Earlier runs for {name}</h3>
       {runs.loading && !runs.data ? (
         <Skeleton rows={2} />
       ) : items.length === 0 ? (

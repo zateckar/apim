@@ -71,6 +71,22 @@ class FakeRestProxy {
       }
       return Response.json({ topic_name: body.topic_name }, { status: 201 });
     }
+    if (path === `${base}/topics`)
+      return Response.json({
+        data: [...this.topics].map(([topic_name, t]) => ({
+          topic_name,
+          partitions_count: t.partitions,
+          replication_factor: t.replication,
+          is_internal: topic_name.startsWith("__"),
+        })),
+      });
+    const config = new RegExp(`^${base}/topics/([^/]+)/configs/([^/]+)$`).exec(path);
+    if (config && req.method === "GET") {
+      const t = this.topics.get(config[1]!);
+      if (!t) return Response.json({ error_code: 40403, message: "This server does not host this topic-partition." }, { status: 404 });
+      const defaults: Record<string, string> = { "retention.bytes": "-1", "segment.bytes": "1073741824" };
+      return Response.json({ name: config[2], value: t.configs[config[2]!] ?? defaults[config[2]!] ?? null });
+    }
     const topic = new RegExp(`^${base}/topics/([^/]+)(/configs:alter)?$`).exec(path);
     if (topic) {
       const name = topic[1]!;
@@ -892,6 +908,129 @@ describe("a broker topic is adopted only when this portal created it", () => {
     expect(eventOf(id).state).toBe("delivered");
     expect(broker.topics.has(FOREIGN)).toBe(true);
     expect(broker.acls).toHaveLength(1);
+  });
+
+  /** A topic whose create was sent and never answered, then deleted by its owner before any retry. */
+  const lostThenDeleted = async (cookie: string, afterCreate?: (name: string) => void) => {
+    const { id, name } = await createTopic(cookie);
+    broker.loseNextCreate = true;
+    await runKafkaBroker(cp.app);
+    afterCreate?.(name);
+    expect((await cp.call("DELETE", `/api/kafka/topics/${id}`, { cookie })).status).toBe(200);
+    return { id, name };
+  };
+  const deletionOf = (id: string) =>
+    cp.app.db
+      .query<{ state: string; result_json: string }, [string]>(
+        "SELECT state, result_json FROM integration_event WHERE subject=? AND kind='topic.delete'",
+      )
+      .get(id)!;
+  const retryNow = async () => {
+    cp.app.db.run("UPDATE integration_event SET next_attempt_at=NULL");
+    await runKafkaBroker(cp.app);
+  };
+  const listed = async (cookie: string, name: string) =>
+    ((await (await cp.call("GET", `/api/kafka/topics?name=${name}`, { cookie })).json()) as { items: Array<{ state: string; canEdit: boolean }> })
+      .items[0]!;
+
+  test("an administrator is shown the broker's topics nobody owns, and nobody else is", async () => {
+    const [alice, pavel] = [await cp.login("alice"), await cp.login("pavel")];
+    const unowned = async () =>
+      (await (await cp.call("GET", "/api/kafka/unowned", { cookie: alice })).json()) as {
+        stages: Array<{ environment: string; error: string | null }>;
+        items: Array<{ environment: string; name: string; partitions: number; internal: boolean }>;
+      };
+    const { id, name } = await createTopic(pavel);
+    await runKafkaBroker(cp.app);
+    broker.topics.set("made-by-hand", { partitions: 3, replication: 1, configs: {} });
+    broker.topics.set("__consumer_offsets", { partitions: 50, replication: 1, configs: {} });
+    expect((await unowned()).items).toMatchObject([
+      { environment: "test", name: "__consumer_offsets", partitions: 50, internal: true },
+      { environment: "test", name: "made-by-hand", partitions: 3, internal: false },
+    ]);
+    expect((await cp.call("GET", "/api/kafka/unowned", { cookie: pavel })).status).toBe(403);
+
+    // The portal's own while its deletion is on the way; a stranger's once somebody made it again.
+    broker.failDelete = true;
+    expect((await cp.call("DELETE", `/api/kafka/topics/${id}`, { cookie: pavel })).status).toBe(200);
+    await runKafkaBroker(cp.app);
+    expect((await unowned()).items.map((t) => t.name)).not.toContain(name);
+    broker.failDelete = false;
+    cp.app.db.run("UPDATE integration_event SET next_attempt_at = '2000-01-01T00:00:00.000Z' WHERE subject = ?", [id]);
+    await runKafkaBroker(cp.app);
+    broker.topics.set(name, { partitions: 1, replication: 1, configs: {} });
+    expect((await unowned()).items.map((t) => t.name)).toContain(name);
+
+    // A broker that does not answer is said to have not answered, not to hold nothing.
+    broker.stop();
+    const down = await unowned();
+    expect(down.items).toEqual([]);
+    expect(down.stages).toMatchObject([{ environment: "test", error: expect.stringContaining("did not answer") }]);
+  });
+
+  test("a topic whose create was never answered goes with its row", async () => {
+    const pavel = await cp.login("pavel");
+    const { id, name } = await lostThenDeleted(pavel);
+    expect(broker.topics.has(name)).toBe(true);
+    // The broker still holds it, and the list says so.
+    expect(await listed(pavel, name)).toMatchObject({ state: "deleting", canEdit: false });
+    await retryNow();
+    expect(broker.topics.has(name)).toBe(false);
+    expect(deletionOf(id).state).toBe("delivered");
+    expect(JSON.parse(deletionOf(id).result_json)).toMatchObject({ existed: true });
+    expect((await listed(pavel, name)).state).toBe("deleted");
+  });
+
+  test("a topic made by hand after the portal's create failed is left alone", async () => {
+    const pavel = await cp.login("pavel");
+    const theirs = { partitions: 8, replication: 1, configs: { "retention.bytes": "262144000" } };
+    const { id, name } = await lostThenDeleted(pavel, (made) => broker.topics.set(made, structuredClone(theirs)));
+    await retryNow();
+    expect(broker.topics.get(name)).toEqual(theirs);
+    expect(deletionOf(id).state).toBe("delivered");
+    expect(JSON.parse(deletionOf(id).result_json).skipped).toContain("somebody else made it");
+  });
+
+  test("an unanswered create that lands after the delete looked is still removed", async () => {
+    const pavel = await cp.login("pavel");
+    let late: ReturnType<FakeRestProxy["topics"]["get"]>;
+    const { id, name } = await lostThenDeleted(pavel, (made) => {
+      late = broker.topics.get(made);
+      broker.topics.delete(made);
+    });
+    await retryNow();
+    expect(deletionOf(id).state).toBe("retrying");
+    broker.topics.set(name, late!);
+    await retryNow();
+    expect(broker.topics.has(name)).toBe(false);
+    expect(deletionOf(id).state).toBe("delivered");
+  });
+
+  test("an unanswered create that never lands stops being asked about after a minute", async () => {
+    const pavel = await cp.login("pavel");
+    const { id } = await lostThenDeleted(pavel, (made) => broker.topics.delete(made));
+    await retryNow();
+    expect(deletionOf(id).state).toBe("retrying");
+    cp.app.db.run("UPDATE integration_event SET payload_json=json_set(payload_json,'$.absentSince',?) WHERE subject=? AND kind='topic.delete'", [
+      new Date(Date.now() - 61_000).toISOString(),
+      id,
+    ]);
+    await retryNow();
+    expect(deletionOf(id).state).toBe("delivered");
+    expect(JSON.parse(deletionOf(id).result_json)).toMatchObject({ existed: false });
+  });
+
+  test("deleting a topic twice asks the broker once, so a new topic of that name survives", async () => {
+    const pavel = await cp.login("pavel");
+    const { id, name } = await createTopic(pavel);
+    await runKafkaBroker(cp.app);
+    const remove = () => cp.call("DELETE", `/api/kafka/topics/${id}`, { cookie: pavel });
+    expect((await remove()).status).toBe(200);
+    await runKafkaBroker(cp.app);
+    broker.topics.set(name, { partitions: 1, replication: 1, configs: {} });
+    expect((await remove()).status).toBe(200);
+    await retryNow();
+    expect(broker.topics.has(name)).toBe(true);
   });
 
   test("a create whose answer was lost is finished by its retry, which adopts the topic it made", async () => {

@@ -72,7 +72,31 @@ The platform SHALL keep screen state attached to its context.
 - GIVEN a result for one application, resource, filter or time range
 - WHEN a scoped query changes
 - THEN its previous result SHALL NOT be presented as the new query's result while loading
-- AND a refresh within the same scope MAY retain the existing result until it completes
+- AND a refresh within the same scope SHALL retain the existing result until it completes
+
+#### Scenario: A refresh fails
+
+- GIVEN a result on screen
+- WHEN a refresh of it, within the same scope, fails
+- THEN the last result SHALL stay on screen, with the error above it, a statement that what is shown
+  is the last answer, when that answer was made where the data carries it, and a way to try again
+- AND a read that has never answered SHALL show the error and a way to try again, and SHALL NOT show
+  an empty state
+- AND a `403`, a `404` or a `410` SHALL clear the result, because it is an answer about the object
+- AND a write that depends on the current state SHALL stay disabled where it was disabled on an error
+
+#### Scenario: The portal cannot start
+
+- GIVEN the read of the caller, the estate or the applications fails
+- WHEN the portal opens
+- THEN it SHALL name the failure and offer to try again and, to a signed-in caller, to sign out
+
+#### Scenario: Something other than the control plane answers
+
+- GIVEN a refused response whose body is not a problem document
+- WHEN any of the portal's clients reads it
+- THEN the message SHALL carry the status in words and SHALL NOT print markup
+- AND a refusal that means the session has ended SHALL open the sign-in screen, whichever client met it
 
 #### Scenario: How this works is opened
 
@@ -322,7 +346,7 @@ The platform SHALL group the sidebar by what a person is doing.
   own record (Dashboard · Mail · Activity), then these groups in order:
   **API** (APIs · MCP Servers · A2A Agents · Products · Subscriptions · Approvals · Credentials),
   **Kafka** (Kafka Topics · Kafka REST Proxy),
-  **Global** (Catalog · Health Status · How this works)
+  **Global** (Catalog · Health Status · Usage · How this works)
 - AND **Admin** — the predecessor's heading — (External systems · Gateways · Gateway settings · Applications · People ·
   Telemetry · Global policy · Trust · Audit) SHALL be shown only to an administrator
 - AND there SHALL be no catch-all group: an "Other" group was where a screen went when nobody had
@@ -335,6 +359,7 @@ The platform SHALL group the sidebar by what a person is doing.
   administrator's — a member meets each system where it matters to them, not as a list of transports
 - AND no two entries SHALL share an icon, because an icon that stands for two screens tells a reader
   scanning the sidebar nothing
+- AND the entry for the page on screen SHALL be scrolled fully into view inside the menu
 - AND every entry SHALL be derived from the route table's own `nav` grouping, with no second list
   of labels beside it; each entry SHALL declare its meaningful outline icon in that same metadata — a screen leaves the navigation by losing its `nav` and in no other way
 - AND every screen the table marks admin-only SHALL be in the Administration group and every screen
@@ -374,6 +399,19 @@ The platform SHALL keep the four context indicators in the top bar.
 - AND each change SHALL say what happened in words — *Published*, *Settings changed*, *Promoted* —
   rather than the operation's `kind`, with its environment, when, its state and any error
 - AND the API it changed SHALL link to that API's workspace wherever the API still exists
+
+#### Scenario: A change that is not applied is given up
+
+- GIVEN a change that is `queued`, `retrying` or `blocked`, on Activity, the dashboard or a
+  resource's History
+- WHEN its row renders
+- THEN it SHALL offer **Cancel change…**, and a change in any other state SHALL NOT
+- AND pressing it SHALL ask first, naming the change and its environment and saying that later changes
+  to that environment built on it and promotions waiting for it are cancelled too, and that what is
+  serving now stays
+- AND confirming SHALL call `POST /api/operations/:id/cancel` and read the list again, also when it is
+  refused, because a refusal means the change was applied or cancelled in the meantime
+- AND a cancelled change SHALL read *Cancelled*, not *Replaced*, with who cancelled it
 
 #### Scenario: The topbar renders
 
@@ -421,28 +459,40 @@ The platform SHALL keep the four context indicators in the top bar.
 - THEN the portal SHALL use available defaults and allow application selection, theme changes and notifications without persistence
 - AND failure to access browser storage SHALL NOT prevent sign-out
 
-### Requirement: Offer the environment switcher on every screen that has one
+### Requirement: Provide exactly one environment selector per environment-scoped screen
 
-The platform SHALL offer the environment switcher on every screen that has one.
+The portal SHALL render exactly one selector for the environment of an environment-scoped screen.
+The shell owns the selection, chain, availability, unsaved-edit guard and accessible interaction.
+A workspace may host that same selector in its own header. Row links that open another object
+and fields that set a form value or filter do not select the screen environment.
 
 #### Scenario: The page head renders
 
 - GIVEN a route marked `environmentScoped` in the route table and the promotion chain
 - WHEN the page head renders
-- THEN a labelled segmented control SHALL offer every environment in chain order, with the current
-  one marked active
+- THEN the shell SHALL place one labelled segmented selector in the page head by default
+- AND it SHALL offer every environment in chain order, marking the current one active when in the chain
 - AND changing it SHALL change what the screen below shows, without navigating
 - AND the active environment SHALL be exposed as pressed to assistive technology
 - AND an environment the object on screen is not in SHALL be disabled rather than hidden, with the
   reason written as a line under the control while that option is pointed at or focused — tied to
   it by `aria-describedby` and announced politely — and not only as a tooltip, which a keyboard and
   a touch screen never see
+- AND a disabled option with keyboard focus SHALL retain its own reason even when the pointer rests on another option
 - AND the reason SHALL NOT stand under the control the rest of the time: a standing "Not in TEST
   yet — promote it…" said what the disabled option already showed (ui-review D4)
-- AND every environment switcher in the portal — the shell's and any a screen draws for itself —
-  SHALL be the same control and SHALL write environments the same way (`DEV`, `TEST`, `PROD`)
+- AND every placement SHALL use the same environment names (DEV, TEST, PROD) and selection semantics
 - AND pages that show all environments, an object's fixed environment, or no environmental data
   SHALL omit the shell switcher, rather than offer a control that does not change the page
+
+#### Scenario: A workspace hosts the selector (D16)
+
+- GIVEN a workspace with a usable local position for the environment selector
+- WHEN that position is mounted
+- THEN the shell SHALL render its one selector there instead of in the page head
+- AND during initial loading, a failed read, an unavailable publication or recovery outside the chain, the selector SHALL remain in the page head
+- AND a change of position SHALL preserve the selected environment, stage availability, keyboard access, disabled reasons and leave guard
+- AND returning to a screen without a local position SHALL restore its default placement
 
 #### Scenario: A publishing screen is open
 

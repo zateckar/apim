@@ -1,0 +1,32 @@
+{
+  "_comment": "TARGETS_FILE for a deployment: one entry per environment and gateway name. publicUrl is the address callers use, through the ingress, and the portal can change it later. gatewayUrls are the replicas the playground may call from the control plane's own network. config.nginx declares limits that differ from config/ingress/nginx.conf.template, whose values are the defaults. README.md, The two mounted files.",
+  "targets": [
+    {
+      "environment": "dev",
+      "adapter": "standalone",
+      "name": "main",
+      "enforce": true,
+      "paused": false,
+      "publicUrl": "https://api-dev.example.com",
+      "config": { "gatewayUrls": [{ "label": "dev-1", "url": "http://gateway:8081" }] }
+    },
+    {
+      "environment": "test",
+      "adapter": "standalone",
+      "name": "main",
+      "enforce": true,
+      "paused": false,
+      "publicUrl": "https://api-test.example.com",
+      "config": { "gatewayUrls": [] }
+    },
+    {
+      "environment": "prod",
+      "adapter": "standalone",
+      "name": "main",
+      "enforce": true,
+      "paused": false,
+      "publicUrl": "https://api.example.com",
+      "config": { "gatewayUrls": [] }
+    }
+  ]
+}

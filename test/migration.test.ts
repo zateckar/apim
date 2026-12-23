@@ -37,6 +37,20 @@ function counts(db: Database): Record<string, number> {
   return out;
 }
 
+/** The captured v1 database as it stood after `version`, by running each step up to it. */
+function upgradedTo(path: string, version: number): Database {
+  copyFileSync(FIXTURE, path);
+  const db = new Database(path);
+  for (const step of MIGRATIONS.slice(1, version)) {
+    db.exec(`PRAGMA foreign_keys = ${step.foreignKeysOff ? "OFF" : "ON"}`);
+    db.transaction(() => {
+      db.exec(readFileSync(join("control-plane/migrations", step.file), "utf8"));
+      db.run("INSERT INTO schema_version VALUES (?, ?)", [step.version, new Date().toISOString()]);
+    })();
+  }
+  return db;
+}
+
 describe("migrations", () => {
   test("upgrades a seeded v1 database with every child row intact", () => {
     expect(existsSync(FIXTURE)).toBe(true);
@@ -52,7 +66,9 @@ describe("migrations", () => {
 
     const db = openDb(path);
     try {
-      expect(counts(db)).toEqual(beforeCounts);
+      // All but one policy row: its copy of the key is the environment's rule now (schema-045).
+      expect(counts(db)).toEqual({ ...beforeCounts, policy_entry: beforeCounts.policy_entry! - 1 });
+      expect(db.query("SELECT 1 FROM policy_entry WHERE unit_key = 'auth.subscriptionKey'").all()).toEqual([]);
 
       const versions = db
         .query("SELECT version FROM schema_version ORDER BY version")
@@ -92,7 +108,7 @@ describe("migrations", () => {
       expect(db.query("SELECT id FROM application WHERE id LIKE 'team_%'").all()).toEqual([]);
 
       // v3 adds tables and columns but rebuilds nothing, so every v2 row is still where it was.
-      for (const table of ["artifact", "global_policy_entry", "certificate", "tls_exception", "usage_counter"]) {
+      for (const table of ["artifact", "certificate", "tls_exception", "usage_counter"]) {
         expect(db.query(`SELECT COUNT(*) AS n FROM ${table}`).get()).toEqual({ n: 0 });
       }
       const resourceColumns = (db.query("PRAGMA table_info(resource)").all() as Array<{ name: string }>)
@@ -146,8 +162,7 @@ describe("migrations", () => {
   test("schema-023 drops the retired settings and validate keys, and nothing else", () => {
     const dir = mkdtempSync(join(tmpdir(), "apim-migrate-"));
     const path = join(dir, "v1.sqlite");
-    copyFileSync(FIXTURE, path);
-    const db = openDb(path);
+    const db = upgradedTo(path, 22);
     try {
       const resourceId = (db.query("SELECT id FROM resource LIMIT 1").get() as { id: string }).id;
       const at = "2026-12-09T00:00:00.000Z";
@@ -373,16 +388,8 @@ describe("migrations", () => {
       const dir = mkdtempSync(join(tmpdir(), "apim-boundary-"));
       const path = join(dir, "snapshot.sqlite");
       try {
-        copyFileSync(FIXTURE, path);
-        const snapshot = new Database(path);
+        const snapshot = upgradedTo(path, boundary.version);
         try {
-          for (const step of MIGRATIONS.slice(1, boundary.version)) {
-            snapshot.exec(`PRAGMA foreign_keys = ${step.foreignKeysOff ? "OFF" : "ON"}`);
-            snapshot.transaction(() => {
-              snapshot.exec(readFileSync(join("control-plane/migrations", step.file), "utf8"));
-              snapshot.run("INSERT INTO schema_version VALUES (?, ?)", [step.version, new Date().toISOString()]);
-            })();
-          }
           if (boundary.version === 33) {
             snapshot.exec(`
               INSERT INTO kafka_topic(id,application_id,environment,name,created_at)

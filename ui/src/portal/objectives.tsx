@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api } from "../api";
-import { envLabel, Field, Modal, Notice, Skeleton, useAction, useAsync } from "../components";
+import { ReadNotice, envLabel, Field, Modal, Notice, Skeleton, useAction, useAsync } from "../components";
 import { formatDateTime, formatDuration } from "../lib/datetime";
 
 import type { Objective } from "../../../shared/objectives";
@@ -57,7 +57,7 @@ function Objectives({ environment }: { environment: string }) {
       </Field>
       <button className="btn" disabled={read.loading}>Check readiness</button>
     </form>
-    <Notice kind="error">{read.error}</Notice>
+    <ReadNotice read={read} />
     {read.loading && <Skeleton rows={3} />}
     {data && <>
       <Notice kind={data.upgrade.ready ? "ok" : "warn"}>
@@ -129,7 +129,8 @@ function Reconciliation() {
     <h3>Missing integration requests across all stages · {report.data?.items.length ?? "Unknown"}</h3>
     <p>Checks local requests against the outbox. Remote delivery is unverified.
       Restoring a missing request leaves approvals pending.</p>
-    <Notice kind="error">{report.error ?? repair.error}</Notice>
+    <Notice kind="error">{report.error}</Notice>
+    <Notice kind="error">{repair.error}</Notice>
     <Notice kind="ok">{repair.message}</Notice>
     {report.data && <p>Checked {formatDateTime(report.data.at)}{report.data.truncated && " · First 50 shown"}</p>}
     <button className="btn sm" disabled={report.loading} onClick={report.reload}>Check outbox again</button>

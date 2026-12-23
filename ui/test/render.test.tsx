@@ -197,7 +197,7 @@ describe("the wizards", () => {
     expect(html).toContain("Next: Define");
     expect(html).toMatch(/<button type="submit" class="btn primary" disabled=""/);
     // And the reason is a sentence on the screen rather than a title attribute on the dead button.
-    expect(html).toContain("Still needed: 2–61 lowercase letters");
+    expect(html).toContain("Still needed: Name: 2–61 lowercase letters");
     // Everything past the first step is out of reach until the step before it is answered, and it is
     // disabled rather than hidden — so the shape of what is being asked is visible from screen one.
     expect(html.match(/class="step [^"]*"[^>]*disabled=""/g) ?? []).toHaveLength(2);

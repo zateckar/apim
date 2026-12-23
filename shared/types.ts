@@ -128,6 +128,8 @@ export const INTEGRATION_EVENT_STATES = [
   "awaiting-decision",
   "approved",
   "rejected",
+  // The consumer withdrew the request before the publisher decided (review 2026-12-23).
+  "cancelled",
 ] as const;
 export type IntegrationEventState = (typeof INTEGRATION_EVENT_STATES)[number];
 

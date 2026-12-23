@@ -1,391 +1,456 @@
 import { readSource, type StoredText } from "../revision-source.ts";
-import {
-  activeDocument,
-  DISABLED_KEY,
-  disabledUnits,
-  GLOBAL_UNITS,
-  isConsumerUnit,
-  isGloballyAttachable,
-  lintDocument,
-  UNIT_CATALOGUE,
-  validateDocument,
-  validateUnit,
-} from "../../../shared/policy.ts";
+import { AUTH_UNITS, lintDocument, POLICY_UNITS, validateDocument } from "../../../shared/policy.ts";
+import { canBeStricter } from "../../../shared/policy-effects.ts";
+import { defaultOwnerMay, OWNER_MAY, resolvePolicy, type OwnerMay } from "../../../shared/policy-resolve.ts";
+import type { AffectedApi, RuleImpact } from "../../../shared/global-rules.ts";
 import { writeAudit } from "../audit.ts";
 import { can } from "../auth.ts";
-import { policyFor } from "../config-build.ts";
-import { nowIso } from "../db.ts";
+import { newId, nowIso } from "../db.ts";
 import { displayNames } from "../principals.ts";
-import { namesPlatformRef } from "../operations.ts";
+import { globalValueErrors, newlySkipped } from "../policy-authority.ts";
+import { consumerView, policyView } from "../policy-view.ts";
 import {
-  effectiveWithOrigin,
-  globalDocument,
-  globalUnits,
+  exceptionsIn,
+  isOpen,
+  policyFacts,
+  resolveEnvironment,
   resourcesInEnvironment,
   resourceUnits,
-  VALIDATION_DOWNGRADED,
+  storedRules,
+  unitTitle,
+  writeException,
+  writeRules,
+  type ResolvedApi,
+  type RuleException,
+  type StoredRule,
 } from "../globals.ts";
-import { latestOperations } from "./resources.ts";
-import {
-  admin,
-  badRequest,
-  conflict,
-  forbidden,
-  json,
-  READ,
-  readJson,
-  Router,
-  type Ctx,
-} from "../router.ts";
-import { assertEnvironment, environmentOf, getResource } from "./common.ts";
+import { boundGatewayNames } from "./fleet.ts";
+import { nginxErrors } from "../nginx.ts";
+import { admin, badRequest, conflict, HttpError, json, notFound, READ, readJson, Router, type Ctx } from "../router.ts";
+import { assertEnvironment, environmentOf, getResource, resourceOwner } from "./common.ts";
 
 /**
- * The global policy tier (goal G2, deviation D18) and the governance reads that go with it.
+ * Global rules and the governance reads that go with them (api-policy-controls).
  *
- * The design has no environment-wide tier at all, so this is an addition rather than a
- * reinterpretation, and it is built to be the **weaker** side of every conflict:
+ * A global rule outranks every API's own policy in its environment, so every write here answers the
+ * same question first: what would it change, for which API. `changeRules` resolves the whole
+ * environment as it is and as it would be, and everything it reports is the difference between the two.
  *
- *  - a resource's own unit always wins. Whole units, never field-wise — half a `rateLimit` is not a
- *    `rateLimit` anybody wrote;
- *  - only an allowlisted set of units may be attached globally, so a unit added to the vocabulary
- *    later is not globally attachable until somebody decides it should be;
- *  - it is **admin-only**, because it changes every API in an environment at once;
- *  - it is **never promoted**. Copying dev's globals to prod is an explicit, diffed act, because
- *    the two environments differ in exactly the ways a global policy is used to express;
- *  - and the API's own policy screen names the origin of every unit. Otherwise "why is this API
- *    rate limited" stops being answerable from the API's own page, which is the failure mode that
- *    makes estate-wide policy hated wherever it exists.
+ *  - a change that would take an API out of service — its document would be refused — is refused;
+ *  - one that changes who can call an API, or that cannot run on some, needs `confirm: true` from
+ *    somebody who has seen the list. The security decision is the administrator's, and it is made
+ *    knowingly rather than prevented;
+ *  - `dryRun: true` answers with the list and writes nothing.
  *
- * A global write is validated against **every affected resource's effective document**, not against
- * itself. A global `rateLimit` is invalid if any API in that environment would end up with a rate
- * limit and no subscription key — and the refusal names the API, because "it is invalid somewhere"
- * is not actionable.
+ * Rules are never promoted. Copying them between environments is an explicit act of its own, because
+ * the two environments differ in exactly the ways a global rule is used to express.
  */
 
-// Each global-tier route below declares `admin(...)` where it is registered rather than calling
-// `requireAdmin` in the handler — the rule a reviewer reads off the route table, not off the body.
+const WHO = admin("global rules are admin-only: they change every API in the environment at once");
 
-/**
- * Whether this global document leaves every resource in the environment valid. Returns the first
- * few failures with the resource named, because a global write that says only "invalid" leaves an
- * admin to guess which of forty APIs it broke.
- */
-function conflictsFor(
-  ctx: Ctx,
-  environment: string,
-  globals: Map<string, unknown>,
-): Array<{ resourceId: string; resourceName: string; errors: string[] }> {
-  const out: Array<{ resourceId: string; resourceName: string; errors: string[] }> = [];
-  for (const resource of resourcesInEnvironment(ctx.app.db, environment)) {
-    const own = resourceUnits(ctx.app.db, resource.id, environment);
-    const merged: Record<string, unknown> = {};
-    for (const [unit, value] of globals) {
-      if (isGloballyAttachable(unit)) merged[unit] = value;
-    }
-    for (const [unit, value] of own) merged[unit] = value;
-    const errors = validateDocument(merged, {
-      kind: resource.kind,
-      operations: latestOperations(ctx.app.db, resource.id),
-    });
-    if (errors.length > 0) {
-      out.push({
-        resourceId: resource.id,
-        resourceName: `${resource.name} ${resource.api_version}`,
-        errors,
-      });
-    }
-  }
-  return out;
+interface Confirmation {
+  dryRun?: boolean;
+  confirm?: boolean;
 }
 
+const nameOf = (api: { name: string; api_version: string }) => `${api.name} ${api.api_version}`;
+const affected = (api: ResolvedApi): AffectedApi => ({ resourceId: api.id, resourceName: nameOf(api) });
+const authentication = (api: ResolvedApi) => {
+  const document = api.policy.document as Record<string, unknown>;
+  return JSON.stringify(AUTH_UNITS.map((unit) => document[unit] ?? null));
+};
+
+function impactOf(
+  ctx: Ctx,
+  environment: string,
+  was: ResolvedApi[],
+  now: ResolvedApi[],
+  rules: StoredRule[],
+): RuleImpact {
+  const before = new Map(was.map((api) => [api.id, api]));
+  const unitOf = new Map([...storedRules(ctx.app.db, environment), ...rules].map((rule) => [rule.id, rule.unit]));
+  const impact: RuleImpact = {
+    apis: now.length, changed: 0, conflicts: [], callers: [], skipped: [], overruled: [], shadowed: [], notes: [], needsConfirmation: false,
+  };
+  const problems = (api: ResolvedApi) =>
+    validateDocument(api.policy.document as Record<string, unknown>, { kind: api.kind, resolved: true });
+  for (const api of now) {
+    const previous = before.get(api.id)!;
+    for (const entry of newlySkipped(api.policy, previous.policy)) {
+      impact.skipped.push({ ...affected(api), unit: entry.unit, reason: entry.reason });
+    }
+    const known = new Set(previous.policy.overruled.map((entry) => JSON.stringify([entry.unit, entry.target])));
+    for (const entry of api.policy.overruled) {
+      if (known.has(JSON.stringify([entry.unit, entry.target]))) continue;
+      impact.overruled.push({ ...affected(api), unit: entry.unit, label: entry.label, ruleUnit: entry.ruleUnit, why: entry.why });
+    }
+    if (JSON.stringify(previous.policy.document) === JSON.stringify(api.policy.document)) continue;
+    impact.changed++;
+    const { document } = api.policy;
+    if (authentication(previous) !== authentication(api)) {
+      impact.callers.push({ ...affected(api), how: isOpen(document as Record<string, unknown>) ? "open" : "changed" });
+    }
+    const standing = new Set(problems(previous));
+    const errors = problems(api).filter((problem) => !standing.has(problem));
+    if (errors.length === 0) {
+      errors.push(...nginxErrors(ctx.app.config, environment, boundGatewayNames(ctx.app.db, api.id, environment), api.kind, document));
+    }
+    if (errors.length > 0) impact.conflicts.push({ ...affected(api), errors });
+  }
+  // Between the rules themselves, whatever any API adds.
+  const alone = (list: StoredRule[]) => resolvePolicy({ global: list.filter((rule) => rule.enabled), own: {} }).shadowed;
+  const stood = new Set(alone(storedRules(ctx.app.db, environment)).map((entry) => JSON.stringify([entry.rule, entry.label, entry.by])));
+  for (const entry of alone(rules)) {
+    if (stood.has(JSON.stringify([entry.rule, entry.label, entry.by]))) continue;
+    impact.shadowed.push({ unit: unitOf.get(entry.rule)!, label: entry.label, by: entry.by === null ? null : unitOf.get(entry.by)! });
+  }
+  impact.needsConfirmation = impact.callers.length > 0 || impact.skipped.length > 0;
+  return impact;
+}
+
+const list = (entries: AffectedApi[]) =>
+  [...new Set(entries.map((entry) => entry.resourceName))].slice(0, 5).join(", ") +
+  (new Set(entries.map((entry) => entry.resourceId)).size > 5 ? " and more" : "");
+
+/** Judges a change to an environment's rules or exceptions, and makes it when it may be made. */
+function changeRules(
+  ctx: Ctx,
+  environment: string,
+  asked: Confirmation,
+  next: { rules: StoredRule[]; exceptions?: Map<string, RuleException[]>; notes?: string[] },
+  write: () => void,
+  audit: { action: string; detail: Record<string, unknown> },
+  answer: () => Record<string, unknown> = () => ({}),
+): Response {
+  const { db } = ctx.app;
+  const current = exceptionsIn(db, environment);
+  const impact = impactOf(
+    ctx,
+    environment,
+    resolveEnvironment(db, environment, storedRules(db, environment), current),
+    resolveEnvironment(db, environment, next.rules, next.exceptions ?? current),
+    next.rules,
+  );
+  impact.notes = next.notes ?? [];
+  if (asked.dryRun) return json({ environment, impact, applied: false });
+  if (impact.conflicts.length > 0) {
+    const first = impact.conflicts[0]!;
+    throw new HttpError(
+      409,
+      "Conflict",
+      `This would leave ${impact.conflicts.length} API(s) with a policy the gateway refuses, starting with ` +
+        `${first.resourceName}: ${first.errors.join("; ")}`,
+      { impact },
+    );
+  }
+  if (impact.needsConfirmation && asked.confirm !== true) {
+    const open = impact.callers.filter((entry) => entry.how === "open");
+    const changed = impact.callers.filter((entry) => entry.how === "changed");
+    throw new HttpError(
+      409,
+      "Conflict",
+      [
+        open.length > 0 ? `${open.length} API(s) could be called without any credential: ${list(open)}` : null,
+        changed.length > 0 ? `${changed.length} API(s) would ask their callers for something else: ${list(changed)}` : null,
+        impact.skipped.length > 0 ? `a rule cannot run on ${list(impact.skipped)}: ${impact.skipped[0]!.reason}` : null,
+      ].filter(Boolean).join(". ") + ". Confirm to go ahead",
+      { impact, confirmable: true },
+    );
+  }
+  db.transaction(() => {
+    write();
+    writeAudit(db, {
+      actor: ctx.user!.id,
+      action: audit.action,
+      subject: `environment:${environment}`,
+      outcome: "ok",
+      detail: { environment, ...audit.detail },
+    });
+  })();
+  return json({ environment, impact, applied: true, ...answer() });
+}
+
+/** What a rule costs or risks that the list of APIs does not show. The decision stays the administrator's. */
+function notesFor(unit: string): string[] {
+  if (unit === "backendAuth") {
+    return [
+      "Every backend in this environment will receive this credential, and an API's owner chooses its backend's address.",
+    ];
+  }
+  if (unit === "rewrite" || unit === "kafkaProduce") {
+    return ["This rule writes the path that reaches the backend, so it suits only APIs whose backends share that path."];
+  }
+  return [];
+}
+
+function readRule(ctx: Ctx, unit: string, body: { value?: unknown; ownerMay?: unknown }, was?: StoredRule): Pick<StoredRule, "value" | "ownerMay"> {
+  const value = body.value === undefined ? was?.value : body.value;
+  const errors = globalValueErrors(ctx.app, { unit, value });
+  if (errors.length > 0) throw badRequest(errors.join("; "));
+  const ownerMay = body.ownerMay === undefined ? (was?.ownerMay ?? defaultOwnerMay(unit)) : body.ownerMay;
+  if (!OWNER_MAY.includes(ownerMay as OwnerMay)) throw badRequest(`ownerMay: ${OWNER_MAY.join(", ")}`);
+  if (ownerMay === "stricter" && !canBeStricter(unit)) {
+    throw badRequest(`ownerMay: no value of ${unit} is stricter than another, so it is fixed or may be replaced`);
+  }
+  return { value, ownerMay: ownerMay as OwnerMay };
+}
+
+function ruleOf(ctx: Ctx): { environment: string; rules: StoredRule[]; rule: StoredRule } {
+  const row = ctx.app.db
+    .query<{ environment: string }, [string]>("SELECT environment FROM global_rule WHERE id = ?")
+    .get(ctx.params.ruleId!);
+  if (!row) throw notFound("This global rule no longer exists");
+  const rules = storedRules(ctx.app.db, row.environment);
+  return { environment: row.environment, rules, rule: rules.find((entry) => entry.id === ctx.params.ruleId)! };
+}
+
+const flags = (ctx: Ctx): Confirmation => ({
+  dryRun: ctx.url.searchParams.get("dryRun") === "1",
+  confirm: ctx.url.searchParams.get("confirm") === "1",
+});
+
 export function registerPolicyRoutes(router: Router): void {
-  // ---------------------------------------------------------------- the global tier
+  // ---------------------------------------------------------------- global rules
 
   router.add("GET", "/api/policy/global", READ, (ctx) => {
+    const { db } = ctx.app;
     const environment = environmentOf(ctx);
-    const rows = ctx.app.db
-      .query<
-        { unit_key: string; value_json: string; updated_by: string; updated_at: string },
-        [string]
-      >(
-        `SELECT unit_key, value_json, updated_by, updated_at
-           FROM global_policy_entry WHERE environment = ? ORDER BY unit_key`,
-      )
-      .all(environment);
-
-    const affected = resourcesInEnvironment(ctx.app.db, environment);
+    const rules = storedRules(db, environment);
+    const exceptions = [...exceptionsIn(db, environment).values()].flat();
+    const facts = policyFacts(db, environment);
+    const apis = new Map(resourcesInEnvironment(db, environment).map((api) => [api.id, nameOf(api)]));
+    const nameFor = (id: string) => {
+      const known = apis.get(id);
+      if (known) return known;
+      const row = db.query<{ name: string; api_version: string }, [string]>("SELECT name, api_version FROM resource WHERE id = ?").get(id);
+      return row ? nameOf(row) : id;
+    };
     // Resolved here because a member may read this screen and may not read the directory, so the
-    // browser has no way to turn `updated_by` into a person (`[P2-03]`, as the audit log does).
-    const names = displayNames(ctx.app.db, rows.map((row) => row.updated_by));
+    // browser has no way to turn an id into a person (`[P2-03]`, as the audit log does).
+    const names = displayNames(db, [...rules.map((rule) => rule.updatedBy), ...exceptions.map((entry) => entry.createdBy)]);
+    const alone = resolvePolicy({ global: rules.filter((rule) => rule.enabled), own: {} });
     return json({
       environment,
-      document: globalDocument(ctx.app.db, environment),
-      units: rows.map((row) => ({
-        unitKey: row.unit_key,
-        value: JSON.parse(row.value_json),
-        updatedBy: row.updated_by,
-        updatedByName: names.get(row.updated_by) ?? row.updated_by,
-        updatedAt: row.updated_at,
-        // How many APIs currently override this unit, which is the number that says whether the
-        // global value is doing anything.
-        overriddenBy: overrideCount(ctx, environment, row.unit_key),
+      rules: rules.map((rule) => ({
+        id: rule.id,
+        unit: rule.unit,
+        value: rule.value,
+        ownerMay: rule.ownerMay,
+        enabled: rule.enabled,
+        updatedByName: names.get(rule.updatedBy) ?? rule.updatedBy,
+        updatedAt: rule.updatedAt,
+        // Whether the rule does what it says: what it holds down, and where it does not reach.
+        overrules: [...facts.values()].filter((entry) => entry.overruled.has(rule.id)).length,
+        skipped: [...facts].flatMap(([id, entry]) =>
+          entry.skipped.filter((skip) => skip.rule === rule.id).map((skip) => ({ resourceId: id, resourceName: nameFor(id), reason: skip.reason })),
+        ),
+        shadowed: alone.shadowed
+          .filter((entry) => entry.rule === rule.id)
+          .map((entry) => ({ label: entry.label, by: rules.find((other) => other.id === entry.by)?.unit ?? null })),
+        exceptions: exceptions
+          .filter((entry) => entry.rule === rule.id)
+          .map((entry) => ({
+            resourceId: entry.resourceId,
+            resourceName: nameFor(entry.resourceId),
+            kind: entry.kind,
+            value: entry.value,
+            reason: entry.reason,
+            createdByName: names.get(entry.createdBy) ?? entry.createdBy,
+            createdAt: entry.createdAt,
+          })),
       })),
-      // The blast radius, stated on the screen that edits it.
-      affectedResources: affected.length,
-      attachable: UNIT_CATALOGUE.filter((unit) => unit.global).map((unit) => unit.key),
-      warnings: lintDocument(globalDocument(ctx.app.db, environment) as Record<string, unknown>, {
-        environment,
-      }),
+      affectedResources: apis.size,
+      types: POLICY_UNITS.map((unit) => ({ unit, canBeStricter: canBeStricter(unit), ownerMay: defaultOwnerMay(unit) })),
+      warnings: lintDocument(alone.document as Record<string, unknown>, { environment }),
       canEdit: ctx.user?.isAdmin === true,
     });
   });
 
-  router.add(
-    "PUT",
-    "/api/policy/global/units/:unitKey",
-    admin("the global policy tier is admin-only: it changes every API in the environment at once"),
-    async (ctx) => {
-      const user = ctx.user;
-      const environment = environmentOf(ctx);
-      const unitKey = ctx.params.unitKey!;
-      if (!isGloballyAttachable(unitKey)) {
-        throw badRequest(
-          `"${unitKey}" may not be attached globally (globally attachable: ${GLOBAL_UNITS.join(", ")}). ` +
-            "A unit is not globally attachable until somebody decides it should be, because an " +
-            "environment-wide default is a different decision from a per-API one",
-        );
-      }
-
-      const body = await readJson<{ value?: unknown }>(ctx);
-      const unitErrors = validateUnit(unitKey, body.value);
-      if (unitErrors.length > 0) throw badRequest(unitErrors.join("; "));
-      // Not even here: a global unit reaches every API in the environment, and the portal's own key is
-      // presented only on the APIs the portal generates (kafka-rest-proxy).
-      if (namesPlatformRef(body.value)) {
-        throw forbidden(`${unitKey}: a "platform:" reference is the portal's own credential and only the portal writes one`);
-      }
-
-      const globals = globalUnits(ctx.app.db,environment);
-      globals.set(unitKey, body.value);
-      const conflicts = conflictsFor(ctx, environment, globals);
-      if (conflicts.length > 0) {
-        const first = conflicts[0]!;
-        throw conflict(
-          `attaching ${unitKey} globally would leave ${conflicts.length} API(s) with an invalid ` +
-            `effective policy, starting with ${first.resourceName}: ${first.errors.join("; ")}`,
-        );
-      }
-
-      const at = nowIso();
-      ctx.app.db.run(
-        `INSERT INTO global_policy_entry (environment, unit_key, value_json, updated_by, updated_at)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT (environment, unit_key) DO UPDATE SET
-         value_json = excluded.value_json, updated_by = excluded.updated_by,
-         updated_at = excluded.updated_at`,
-        [environment, unitKey, JSON.stringify(body.value), user.id, at],
-      );
-      writeAudit(ctx.app.db, {
-        actor: user.id,
-        action: "global-policy.set",
-        subject: `environment:${environment}`,
-        outcome: "ok",
-        detail: { environment, unitKey, value: body.value },
-      });
-      return json({
-        environment,
-        unitKey,
-        value: body.value,
-        updatedAt: at,
-        affectedResources: resourcesInEnvironment(ctx.app.db, environment).length,
-        overriddenBy: overrideCount(ctx, environment, unitKey),
-      });
-    },
-  );
-
-  router.add("DELETE", "/api/policy/global/units/:unitKey", admin("the global policy tier is admin-only"), (ctx) => {
-    const user = ctx.user;
+  router.add("POST", "/api/policy/global/rules", WHO, async (ctx) => {
     const environment = environmentOf(ctx);
-    const unitKey = ctx.params.unitKey!;
+    const body = await readJson<Confirmation & { unit?: string; value?: unknown; ownerMay?: unknown; enabled?: boolean }>(ctx);
+    const unit = body.unit ?? "";
+    if (!POLICY_UNITS.includes(unit as never)) throw badRequest(`unit: unknown policy "${unit}" (known: ${POLICY_UNITS.join(", ")})`);
+    const rule: StoredRule = {
+      id: newId("rule"), unit, ...readRule(ctx, unit, body), enabled: body.enabled !== false, updatedBy: ctx.user.id, updatedAt: nowIso(),
+    };
+    // At the end, where it wins over every rule already there. The administrator moves it if it should not.
+    const rules = [...storedRules(ctx.app.db, environment), rule];
+    return changeRules(
+      ctx, environment, body, { rules, notes: notesFor(unit) },
+      () => writeRules(ctx.app.db, environment, rules),
+      { action: "global-rule.add", detail: { rule: rule.id, unit, value: rule.value, ownerMay: rule.ownerMay } },
+      () => ({ rule }),
+    );
+  });
 
-    // Detaching can invalidate too: an API relying on a global `auth.subscriptionKey` to satisfy
-    // its own `rateLimit` loses it here, and finding that out at the next poll would be worse.
-    const globals = new Map([...globalUnits(ctx.app.db,environment)].filter(([key]) => key !== unitKey));
-    const conflicts = conflictsFor(ctx, environment, globals);
-    if (conflicts.length > 0) {
-      const first = conflicts[0]!;
-      throw conflict(
-        `detaching ${unitKey} would leave ${conflicts.length} API(s) with an invalid effective ` +
-          `policy, starting with ${first.resourceName}: ${first.errors.join("; ")}`,
-      );
+  router.add("PUT", "/api/policy/global/rules/:ruleId", WHO, async (ctx) => {
+    const body = await readJson<Confirmation & { value?: unknown; ownerMay?: unknown; enabled?: boolean }>(ctx);
+    const { environment, rules, rule } = ruleOf(ctx);
+    const next: StoredRule = {
+      ...rule, ...readRule(ctx, rule.unit, body, rule), enabled: body.enabled ?? rule.enabled, updatedBy: ctx.user.id, updatedAt: nowIso(),
+    };
+    const after = rules.map((entry) => (entry === rule ? next : entry));
+    return changeRules(
+      ctx, environment, body, { rules: after, notes: notesFor(rule.unit) },
+      () => writeRules(ctx.app.db, environment, after),
+      {
+        action: "global-rule.set",
+        detail: { rule: rule.id, unit: rule.unit, value: next.value, ownerMay: next.ownerMay, enabled: next.enabled },
+      },
+      () => ({ rule: next }),
+    );
+  });
+
+  router.add("DELETE", "/api/policy/global/rules/:ruleId", WHO, (ctx) => {
+    const { environment, rules, rule } = ruleOf(ctx);
+    const after = rules.filter((entry) => entry !== rule);
+    return changeRules(
+      ctx, environment, flags(ctx), { rules: after },
+      () => writeRules(ctx.app.db, environment, after),
+      { action: "global-rule.delete", detail: { rule: rule.id, unit: rule.unit, value: rule.value } },
+    );
+  });
+
+  /** The order decides which of two rules wins where they touch the same thing: the later one. */
+  router.add("POST", "/api/policy/global/order", WHO, async (ctx) => {
+    const environment = environmentOf(ctx);
+    const body = await readJson<Confirmation & { rules?: string[] }>(ctx);
+    const rules = storedRules(ctx.app.db, environment);
+    const ids = Array.isArray(body.rules) ? body.rules : [];
+    const after = ids.flatMap((id) => rules.find((rule) => rule.id === id) ?? []);
+    if (after.length !== rules.length || new Set(ids).size !== rules.length) {
+      throw conflict("The global rules have changed. Refresh and order them again");
     }
-
-    ctx.app.db.run("DELETE FROM global_policy_entry WHERE environment = ? AND unit_key = ?", [
-      environment,
-      unitKey,
-    ]);
-    writeAudit(ctx.app.db, {
-      actor: user.id,
-      action: "global-policy.delete",
-      subject: `environment:${environment}`,
-      outcome: "ok",
-      detail: { environment, unitKey },
-    });
-    return new Response(null, { status: 204 });
+    return changeRules(
+      ctx, environment, body, { rules: after },
+      () => writeRules(ctx.app.db, environment, after),
+      { action: "global-rule.order", detail: { order: after.map((rule) => rule.unit) } },
+    );
   });
 
   /**
-   * Copy one environment's global tier to another. The global tier is never promoted with a
-   * revision — the two environments differ in exactly the ways a global policy expresses — so
-   * moving it is this: explicit, diffed, and refused if it would break an API in the destination.
+   * One rule, one API: switched off or given another value, with a reason. Kept apart from the API's
+   * own policy, so its owner cannot edit it and a promotion cannot carry it.
    */
-  router.add("POST", "/api/policy/global/copy-from", admin("the global policy tier is admin-only"), async (ctx) => {
-    const user = ctx.user;
+  router.add("PUT", "/api/policy/global/rules/:ruleId/exceptions/:id", WHO, async (ctx) => {
+    const body = await readJson<Confirmation & { kind?: string; value?: unknown; reason?: string }>(ctx);
+    const { environment, rules, rule } = ruleOf(ctx);
+    const resource = getResource(ctx, ctx.params.id!);
+    if (body.kind !== "off" && body.kind !== "value") throw badRequest('kind: "off" or "value"');
+    const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+    if (!reason || reason.length > 500) throw badRequest("reason: say why this API is different, in up to 500 characters");
+    if (body.kind === "value") {
+      const errors = globalValueErrors(ctx.app, { unit: rule.unit, value: body.value }, resource.application_id);
+      if (errors.length > 0) throw badRequest(errors.join("; "));
+    }
+    const entry: RuleException = {
+      rule: rule.id, resourceId: resource.id, kind: body.kind, ...(body.kind === "value" ? { value: body.value } : {}),
+      reason, createdBy: ctx.user.id, createdAt: nowIso(),
+    };
+    const exceptions = exceptionsIn(ctx.app.db, environment);
+    exceptions.set(resource.id, [...(exceptions.get(resource.id) ?? []).filter((other) => other.rule !== rule.id), entry]);
+    return changeRules(
+      ctx, environment, body, { rules, exceptions },
+      () => writeException(ctx.app.db, entry),
+      { action: "global-rule.exception", detail: { rule: rule.id, unit: rule.unit, resource: resource.id, kind: entry.kind, value: entry.value, reason } },
+    );
+  });
+
+  router.add("DELETE", "/api/policy/global/rules/:ruleId/exceptions/:id", WHO, (ctx) => {
+    const { environment, rules, rule } = ruleOf(ctx);
+    const resourceId = ctx.params.id!;
+    const exceptions = exceptionsIn(ctx.app.db, environment);
+    const held = exceptions.get(resourceId) ?? [];
+    if (!held.some((entry) => entry.rule === rule.id)) throw notFound("This API has no exception from that rule");
+    exceptions.set(resourceId, held.filter((entry) => entry.rule !== rule.id));
+    return changeRules(
+      ctx, environment, flags(ctx), { rules, exceptions },
+      () => ctx.app.db.run("DELETE FROM global_rule_exception WHERE rule_id = ? AND resource_id = ?", [rule.id, resourceId]),
+      { action: "global-rule.exception-end", detail: { rule: rule.id, unit: rule.unit, resource: resourceId } },
+    );
+  });
+
+  /**
+   * One environment's rules in another. The first rule of a type there replaces the first of that type
+   * here, the second the second, and what is left over is added at the end. A rule only this environment
+   * has is left alone, and so are the exceptions: a copy is not a synchronisation, and silently deleting
+   * somebody's PROD-only rule would be the worse default.
+   */
+  router.add("POST", "/api/policy/global/copy-from", WHO, async (ctx) => {
     const environment = environmentOf(ctx);
-    const body = await readJson<{ from?: string; dryRun?: boolean }>(ctx);
+    const body = await readJson<Confirmation & { from?: string }>(ctx);
     const from = assertEnvironment(ctx.app.config, body.from ?? "");
     if (from === environment) throw badRequest("from: must be a different environment");
-
-    const source = globalUnits(ctx.app.db,from);
-    const target = globalUnits(ctx.app.db,environment);
-    const changes: Array<{ unitKey: string; before: unknown; after: unknown }> = [];
-    for (const [unitKey, after] of source) {
-      const before = target.get(unitKey);
-      if (JSON.stringify(before) !== JSON.stringify(after)) changes.push({ unitKey, before, after });
+    const after = [...storedRules(ctx.app.db, environment)];
+    const used = new Set<string>();
+    const changes: Array<{ unit: string; before: unknown; after: unknown }> = [];
+    for (const source of storedRules(ctx.app.db, from)) {
+      const at = after.findIndex((rule) => rule.unit === source.unit && !used.has(rule.id));
+      const here = after[at];
+      const same = here && JSON.stringify([here.value, here.ownerMay, here.enabled]) === JSON.stringify([source.value, source.ownerMay, source.enabled]);
+      const rule = same ? here : { ...source, id: here?.id ?? newId("rule"), updatedBy: ctx.user.id, updatedAt: nowIso() };
+      used.add(rule.id);
+      if (same) continue;
+      changes.push({ unit: source.unit, before: here?.value, after: source.value });
+      if (here) after[at] = rule;
+      else after.push(rule);
     }
-    // Units the destination has and the source does not are left alone: this is a copy, not a
-    // synchronisation, and silently deleting somebody's prod-only global would be the worse default.
-    const conflicts = conflictsFor(ctx, environment, new Map([...target, ...source]));
-
-    if (body.dryRun !== false && conflicts.length === 0 && changes.length === 0) {
-      return json({ environment, from, changes, conflicts, applied: false });
-    }
-    if (conflicts.length > 0) {
-      const first = conflicts[0]!;
-      throw conflict(
-        `copying ${from}'s global policy into ${environment} would leave ${conflicts.length} ` +
-          `API(s) invalid, starting with ${first.resourceName}: ${first.errors.join("; ")}`,
-      );
-    }
-    if (body.dryRun !== false) {
-      return json({ environment, from, changes, conflicts, applied: false });
-    }
-
-    const at = nowIso();
-    const apply = ctx.app.db.transaction(() => {
-      for (const change of changes) {
-        ctx.app.db.run(
-          `INSERT INTO global_policy_entry (environment, unit_key, value_json, updated_by, updated_at)
-           VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT (environment, unit_key) DO UPDATE SET
-             value_json = excluded.value_json, updated_by = excluded.updated_by,
-             updated_at = excluded.updated_at`,
-          [environment, change.unitKey, JSON.stringify(change.after), user.id, at],
-        );
-      }
-    });
-    apply();
-    writeAudit(ctx.app.db, {
-      actor: user.id,
-      action: "global-policy.copy-from",
-      subject: `environment:${environment}`,
-      outcome: "ok",
-      detail: { from, units: changes.map((c) => c.unitKey) },
-    });
-    return json({ environment, from, changes, conflicts: [], applied: true });
+    const response = changeRules(
+      ctx, environment, body, { rules: after },
+      () => writeRules(ctx.app.db, environment, after),
+      { action: "global-rule.copy", detail: { from, units: changes.map((change) => change.unit) } },
+    );
+    return json({ ...((await response.json()) as object), from, changes });
   });
 
-  // ---------------------------------------------------------------- effective policy, per resource
+  // ---------------------------------------------------------------- one API's policy
 
-  /**
-   * The document that will actually be served, with the origin of every unit. The whole reason the
-   * global tier is tolerable: an API's own page answers "why is this API rate limited".
-   */
   router.add("GET", "/api/resources/:id/policy/effective", READ, (ctx) => {
     const row = getResource(ctx, ctx.params.id!);
     const environment = environmentOf(ctx);
-    const units = effectiveWithOrigin(ctx.app.db, row.id, environment);
-    const stored = policyFor(ctx.app.db, row.id, environment);
-    // `document` is what the gateway will be served, which is the question this endpoint exists to
-    // answer, so a unit the API has switched off is not in it. `disabled` says which those are,
-    // because "off" and "never configured" look identical from the document alone and are not the
-    // same fact about a route.
-    const document = activeDocument(stored as Record<string, unknown>);
-    const all = {
-      document,
-      disabled: disabledUnits(stored as Record<string, unknown>),
-      units: units.filter((unit) => unit.unitKey !== DISABLED_KEY),
-      // What an owner may do about a global unit: override it on this API, and nothing else.
-      globalUnits: units.filter((unit) => unit.origin === "global").map((unit) => unit.unitKey),
-    };
-    if (can(ctx.user, row.application_id)) {
-      return json({ environment, ...all, warnings: lintDocument(document, { environment }) });
-    }
-    // Anybody may ask what calling this API takes — the subscribe wizard, the listing and the
-    // subscription page all do — but only the owner may see how it is wired: the rest of the
-    // document names credentials, certificates, header rules and upstream behaviour
-    // (api-edit-properties, "A per-environment detail is hidden from a non-owner"). The lint is the
-    // owner's to act on, so it goes with them.
-    return json({
-      environment,
-      document: Object.fromEntries(Object.entries(all.document).filter(([key]) => isConsumerUnit(key))),
-      disabled: all.disabled.filter(isConsumerUnit),
-      units: all.units.filter((unit) => isConsumerUnit(unit.unitKey)),
-      globalUnits: all.globalUnits.filter(isConsumerUnit),
-      warnings: [],
-      redacted: true,
-    });
+    const view = policyView(ctx.app.db, row, environment, Object.fromEntries(resourceUnits(ctx.app.db, row.id, environment)));
+    return json({ environment, ...(can(ctx.user, row.application_id) ? view : consumerView(view)) });
   });
 
   // ---------------------------------------------------------------- validation governance
 
   /**
-   * Every route in the estate that is not validating at the default, with the reason its owner
-   * gave. The list design section 5.1 asks for: a downgrade is allowed, and being on this list is
-   * the price.
+   * Every API in the estate that is not validating at the default, with the reason its owner gave. The
+   * list design section 5.1 asks for: a downgrade is allowed, and being on this list is the price. It
+   * lists what runs, so an API a global rule keeps blocking is not on it, and one a global rule
+   * downgrades is.
    */
   router.add("GET", "/api/validation/downgrades", READ, (ctx) => {
-    const environment = ctx.url.searchParams.get("environment");
-    const rows = ctx.app.db
-      .query<
-        {
-          resource_id: string;
-          resource_name: string;
-          api_version: string;
-          kind: string;
-          environment: string;
-          value_json: string;
-          updated_by: string;
-          updated_at: string;
-        },
-        string[]
-      >(
-        `SELECT p.resource_id, r.name AS resource_name, r.api_version, r.kind, p.environment,
-                p.value_json, p.updated_by, p.updated_at
-           FROM policy_entry p JOIN resource r ON r.id = p.resource_id
-          WHERE ${VALIDATION_DOWNGRADED}${environment !== null ? " AND p.environment = ?" : ""}
-          ORDER BY r.name, p.environment`,
-      )
-      .all(...(environment !== null ? [environment] : []));
-
-    const items = [];
-    const names = displayNames(ctx.app.db, rows.map((row) => row.updated_by));
-    for (const row of rows) {
-      const unit = JSON.parse(row.value_json) as { request: string; response?: string; downgradeReason?: string };
-      items.push({
-        resourceId: row.resource_id,
-        resourceName: `${row.resource_name} ${row.api_version}`,
-        kind: row.kind,
-        environment: row.environment,
-        request: unit.request,
-        response: unit.response ?? "disabled",
-        downgradeReason: unit.downgradeReason ?? null,
-        updatedBy: row.updated_by,
-        updatedByName: names.get(row.updated_by) ?? row.updated_by,
-        updatedAt: row.updated_at,
+    const { db } = ctx.app;
+    const asked = ctx.url.searchParams.get("environment");
+    const items = (asked === null ? ctx.app.config.promotionChain : [asked]).flatMap((environment) => {
+      const facts = policyFacts(db, environment);
+      const rules = new Map(storedRules(db, environment).map((rule) => [rule.id, rule]));
+      return resourcesInEnvironment(db, environment).flatMap((resource) => {
+        const { downgraded } = facts.get(resource.id) ?? {};
+        if (!downgraded) return [];
+        const own = db
+          .query<{ updated_by: string; updated_at: string }, [string, string]>(
+            "SELECT updated_by, updated_at FROM policy_entry WHERE resource_id = ? AND environment = ? AND unit_key = 'validate'",
+          )
+          .get(resource.id, environment);
+        const rule = downgraded.rule === null ? undefined : rules.get(downgraded.rule);
+        return [{
+          resourceId: resource.id,
+          resourceName: nameOf(resource),
+          kind: resource.kind,
+          environment,
+          request: downgraded.request,
+          response: downgraded.response ?? "disabled",
+          downgradeReason: downgraded.reason ?? null,
+          global: rule !== undefined,
+          updatedBy: rule?.updatedBy ?? own?.updated_by ?? "",
+          updatedAt: rule?.updatedAt ?? own?.updated_at ?? "",
+        }];
       });
-    }
-
+    });
+    const names = displayNames(db, items.map((item) => item.updatedBy));
     // Operations that cannot be validated at all, whatever the state — an unsupported schema
     // keyword or a WSDL construct outside the implemented subset. Different from a downgrade
     // somebody chose, and listed separately for that reason (plan `[R1-14]`, `[R1-15]`).
@@ -424,16 +489,6 @@ export function registerPolicyRoutes(router: Router): void {
           }));
       });
 
-    return json({ items, unvalidatable });
+    return json({ items: items.map((item) => ({ ...item, updatedByName: names.get(item.updatedBy) ?? item.updatedBy })), unvalidatable });
   });
-}
-
-/** How many APIs in this environment attach the same unit themselves, and so ignore the global. */
-function overrideCount(ctx: Ctx, environment: string, unitKey: string): number {
-  const row = ctx.app.db
-    .query<{ n: number }, [string, string]>(
-      "SELECT COUNT(*) AS n FROM policy_entry WHERE environment = ? AND unit_key = ?",
-    )
-    .get(environment, unitKey);
-  return row?.n ?? 0;
 }

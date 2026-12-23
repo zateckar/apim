@@ -4,7 +4,6 @@
 //! plane's half is test/migrated-policies.test.ts.
 
 use super::*;
-use sha2::{Digest, Sha256};
 
 /// Compiles `routes` with `subscriptions` through a real control poll, as `compile` does without them.
 async fn compile_with(routes: Vec<Value>, subscriptions: Value) -> Snapshot {
@@ -121,7 +120,7 @@ async fn a_template_may_not_read_a_stripped_credential_or_a_framing_header() {
 #[tokio::test]
 async fn a_subscription_key_is_read_from_a_bearer_authorization_header() {
     let backend = echo_backend().await;
-    let hash = |key: &str| format!("sha256:{:x}", Sha256::digest(key.as_bytes()));
+    let hash = |key: &str| format!("sha256:{:x}", crate::digest::sha256(key.as_bytes()));
     let mut route = route_with_policy(
         backend,
         "/llm",

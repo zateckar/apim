@@ -62,12 +62,12 @@ describe("portal review follow-up", () => {
   test("the dashboard has one retry action and names the full resource population", () => {
     const dashboard = source("portal/dashboard.tsx");
     expect(dashboard).not.toContain("Try again");
-    expect(dashboard).toContain('label="Published resources"');
+    expect(dashboard).toContain('label="Resources"');
     expect(dashboard).toContain('title="Traffic by resource"');
   });
-  test("a missing gateway has no introduction claiming it is serving", () => {
+  test("gateway health navigation requires a resolved gateway", () => {
     const view = source("views/GatewayDetailView.tsx");
-    expect(view).toMatch(/\{row && \([\s\S]*?<header className="page">/);
+    expect(view).toMatch(/\{row && \([\s\S]*?<PageActions>/);
   });
   test("the repair trigger describes both parts of the operation", () => {
     expect(source("views/FixMePanel.tsx")).toContain("Diagnose and repair ${name} in ${envLabel(environment)}`");

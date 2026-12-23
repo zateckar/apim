@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { resetLoginRate } from "../control-plane/src/auth-local.ts";
-import { applicationIdForGroup, mapGroupsToApplications } from "../control-plane/src/auth-oidc.ts";
-import { localByUsername, principalById } from "../control-plane/src/principals.ts";
+import { applicationIdForGroup, applyClaims, mapGroupsToApplications } from "../control-plane/src/auth-oidc.ts";
+import { localByUsername, principalById, type PrincipalRow } from "../control-plane/src/principals.ts";
 import { makeCp, type TestCp } from "./helpers.ts";
 
 /**
@@ -662,6 +662,42 @@ describe("applications", () => {
             .query<{ source_group: string }, []>("SELECT source_group FROM application WHERE id='eai'")
             .get()!.source_group,
         ).toBe("EAI");
+      } finally {
+        cp.close();
+      }
+    });
+
+    test("a manual application of the group's name is adopted whatever its id, and it is audited", () => {
+      const cp = world();
+      try {
+        // The id an administrator's form gives; its name is what the group carries. Provisioning a second
+        // "Billing" would break the unique name, and the sign-in with it.
+        cp.app.db.run("INSERT INTO application (id, name, source_group) VALUES ('application_x1', 'Billing', NULL)");
+        const clara = cp.app.db.query<PrincipalRow, []>("SELECT * FROM principal WHERE username = 'clara'").get()!;
+        const identity = { username: "clara", email: null, displayName: "Clara", isAdmin: false, groups: ["/apim/billing"] };
+        expect(applyClaims(cp.app, clara, identity as never).unmapped).toEqual([]);
+        expect(cp.app.db.query("SELECT id, source_group FROM application WHERE lower(name) = 'billing'").all()).toEqual([
+          { id: "application_x1", source_group: "/apim/billing" },
+        ]);
+        expect(
+          cp.app.db.query("SELECT 1 FROM membership WHERE user_id = ? AND application_id = 'application_x1'").get(clara.id),
+        ).not.toBeNull();
+        const audits = () =>
+          cp.app.db
+            .query<{ n: number }, []>(
+              "SELECT COUNT(*) AS n FROM audit WHERE action = 'application.update' AND subject = 'application:application_x1'",
+            )
+            .get()!.n;
+        expect(audits()).toBe(1);
+        // A claims refresh finds it bound and records nothing new.
+        applyClaims(cp.app, clara, identity as never);
+        expect(audits()).toBe(1);
+
+        // Another group of the same name does not get it, nor a second application of that name.
+        expect(mapGroupsToApplications(cp.app.db, ["/other/Billing"])).toEqual({
+          applicationIds: [],
+          unmapped: ["/other/Billing"],
+        });
       } finally {
         cp.close();
       }

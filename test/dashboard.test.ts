@@ -7,7 +7,7 @@ import {
   type AttentionRow,
 } from "../shared/attention.ts";
 import { bucketIndex, emptyBuckets, windowStartOf, type TelemetryReport } from "../shared/telemetry.ts";
-import { makeCp, poll, publishApi, startBackend, type TestCp } from "./helpers.ts";
+import { addGlobalRule, makeCp, poll, publishApi, startBackend, type TestCp } from "./helpers.ts";
 import { runDueJobs } from "../control-plane/src/jobs.ts";
 
 /**
@@ -561,14 +561,9 @@ describe("an API that serves traffic without a control somebody would expect", (
     expect(open.environment).toBe("dev");
     expect(find(dash, "no-concurrency-ceiling")!.severity).toBe("info");
 
-    // A unit attached to the environment's global tier counts: the effective document is what the
+    // A global rule counts: the effective document is what the
     // gateway runs.
-    const alice = await cp.login("alice");
-    const attached = await cp.call("PUT", "/api/policy/global/units/concurrency?environment=dev", {
-      cookie: alice,
-      body: { value: { maxInFlight: 100, per: "instance" } },
-    });
-    expect(attached.ok).toBe(true);
+    await addGlobalRule(cp, "concurrency", { maxInFlight: 100, per: "instance" });
     expect(codes(await dashboard(api.pavel, "?environment=dev"))).not.toContain("no-concurrency-ceiling");
   });
 

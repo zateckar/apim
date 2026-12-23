@@ -303,18 +303,15 @@ describe("the per-unit policy merge (design section 6.3)", () => {
     await prepareEnvironment(cp, api.pavel, api.resourceId, "test", "/promo", BACKEND);
 
     const result = await promote(cp, api.pavel, api.resourceId, "test");
-    expect(result.plan.plan.policy.create.map((e: { unit: string }) => e.unit).sort()).toEqual([
-      "auth.subscriptionKey",
-      "timeoutMs",
-    ]);
-    expect(result.release.seededUnits.sort()).toEqual(["auth.subscriptionKey", "timeoutMs"]);
+    expect(result.plan.plan.policy.create.map((e: { unit: string }) => e.unit).sort()).toEqual(["timeoutMs"]);
+    expect(result.release.seededUnits).toEqual(["timeoutMs"]);
 
     const policy = await (
       await cp.call("GET", `/api/resources/${api.resourceId}/policy?environment=test`, {
         cookie: api.pavel,
       })
     ).json();
-    const seeded = policy.units.find((u: { unitKey: string }) => u.unitKey === "auth.subscriptionKey");
+    const seeded = policy.units.find((u: { unitKey: string }) => u.unitKey === "timeoutMs");
     expect(seeded.origin).toBe("seeded");
     expect(seeded.seededFromEnv).toBe("dev");
 
@@ -552,6 +549,9 @@ describe("copy-from and divergence (design section 6.3, 6.4)", () => {
   test("divergence classifies pending, local additions, drift and aligned", async () => {
     const api = await published();
     await prepareEnvironment(cp, api.pavel, api.resourceId, "test", "/promo", BACKEND);
+    for (const [unit, value] of [["cors", { origins: ["https://a.example"] }], ["auth.mtls", { allowedIssuers: ["CN=Partner CA"] }]] as const) {
+      expect((await cp.call("PUT", `/api/resources/${api.resourceId}/policy/units/${unit}`, { cookie: api.pavel, body: { value } })).status).toBe(200);
+    }
     await promote(cp, api.pavel, api.resourceId, "test");
     await cp.call("PUT", `/api/resources/${api.resourceId}/policy/units/timeoutMs?environment=test`, {
       cookie: api.pavel,
@@ -577,10 +577,12 @@ describe("copy-from and divergence (design section 6.3, 6.4)", () => {
     );
     expect(byUnit.timeoutMs).toBe("value-drift");
     expect(byUnit.rewrite).toBe("local-addition");
-    expect(byUnit["auth.subscriptionKey"]).toBe("aligned");
+    expect(byUnit.cors).toBe("aligned");
+    // The key is each environment's own rule, so it is not something the API's stages can differ in.
+    expect(byUnit["auth.subscriptionKey"]).toBeUndefined();
 
     // An auth unit present upstream and absent here is the case worth a warning.
-    const pendingAuth = prod.units.find((u: { unit: string }) => u.unit === "auth.subscriptionKey");
+    const pendingAuth = prod.units.find((u: { unit: string }) => u.unit === "auth.mtls");
     expect(pendingAuth.category).toBe("pending");
     expect(pendingAuth.warning).toContain("less protected");
     const reader = await cp.call("GET", `/api/resources/${api.resourceId}/divergence`, {
@@ -627,7 +629,7 @@ describe("what a promotion changes, before it is confirmed (api-versioning-and-s
     firstPromotion: boolean;
     rev: { current: number | null; after: number };
     definition: { comparable: boolean; operations: Array<{ operationId: string; change: string }> };
-    policy: { added: Array<{ unit: string; title: string }>; removed: unknown[]; changed: Array<{ unit: string; title: string }> };
+    policy: { added: Array<{ unit: string; title: string }>; removed: unknown[]; changed: Array<{ unit: string; title: string }>; overruled?: unknown[] };
     routing: { host: { current: string | null; after: string }; backend: { enteredBelow: boolean; current: string[] | null } };
     differs: boolean;
   };
@@ -652,7 +654,7 @@ describe("what a promotion changes, before it is confirmed (api-versioning-and-s
     expect(body.definition.comparable).toBe(true);
     expect(body.definition.operations.length).toBeGreaterThan(0);
     expect(body.definition.operations.every((op) => op.change === "added")).toBe(true);
-    expect(body.policy.added.map((u) => u.unit).sort()).toEqual(["auth.subscriptionKey", "timeoutMs"]);
+    expect(body.policy.added.map((u) => u.unit).sort()).toEqual(["timeoutMs"]);
     expect(body.policy.added.find((u) => u.unit === "timeoutMs")!.title).toBe("Timeout");
     expect(body.routing.host.current).toBeNull();
     expect(body.routing.backend.enteredBelow).toBe(true);
@@ -713,7 +715,7 @@ describe("what a promotion changes, before it is confirmed (api-versioning-and-s
     const body = (await (await preview(api.pavel, api.resourceId, "test")).json()) as Preview;
     expect(body.firstPromotion).toBe(false);
     expect(body.definition.operations).toEqual([]);
-    expect(body.policy).toEqual({ added: [], removed: [], changed: [] });
+    expect(body.policy).toEqual({ added: [], removed: [], changed: [], overruled: [] });
     expect(body.routing.host.current).toBe(body.routing.host.after);
     expect(body.differs).toBe(false);
     expect(body.routing.backend.current).toContain(BACKEND);

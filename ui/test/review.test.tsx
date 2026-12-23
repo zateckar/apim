@@ -78,7 +78,7 @@ describe("the workspace's Logs and History", () => {
   });
 
   test("History does not link each change to the page it is already on", () => {
-    expect(source("portal/apis.tsx")).toMatch(/<OperationList items=\{operations\} linked=\{false\} \/>/);
+    expect(source("portal/apis.tsx")).toMatch(/<OperationList items=\{operations\} linked=\{false\} onChanged=\{reloadOperations\} \/>/);
     const html = renderToStaticMarkup(
       <OperationList
         linked={false}
@@ -113,6 +113,7 @@ describe("a member's own person page", () => {
       session: { user: me.user, me, reload: () => {} } as any,
       operations: [],
       operationsLoading: false,
+      reloadOperations: () => {},
       tick: 0,
     }) as any;
     // By its own address, so the shell titles it "Your account" with no trail back to People, a

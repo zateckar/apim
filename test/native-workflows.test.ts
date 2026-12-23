@@ -224,7 +224,8 @@ describe("native application workflows", () => {
     const editor = await (await call("GET", resource + "/editor?environment=dev", "pavel")).json();
     expect(editor.settings.policy.timeoutMs).toBe(7000);
     expect(editor.settings.backend.pool[0].url).toContain(":9000");
-    expect(editor.settings.policy["auth.subscriptionKey"]).toBeDefined();
+    expect(editor.settings.policy["auth.subscriptionKey"]).toBeUndefined();
+    expect(editor.policy.document["auth.subscriptionKey"]).toBeDefined();
   });
 
   test("publish is atomic, idempotent and completes only after both gateways acknowledge", async () => {
@@ -380,7 +381,7 @@ describe("native application workflows", () => {
     };
     const corsIn = (environment: string) =>
       JSON.parse(unitsIn(environment).find((u) => u.unit_key === "cors")?.value_json ?? "null");
-    /** The policy tab's save: the whole effective document, with `cors` changed. */
+    /** The policy tab's save: the API's own policy, with `cors` changed. */
     const configureCors = async (environment: string, origin: string) => {
       const editor = await (
         await call("GET", `/api/resources/${op.resourceId}/editor?environment=${environment}`, "pavel")
@@ -404,6 +405,7 @@ describe("native application workflows", () => {
     };
 
     // Nothing of its own there yet: what arrives is the source's, and says so.
+    await configureCors("dev", "https://first.example");
     await promote("first", { backendUrl: "http://127.0.0.1:9998" });
     expect(unitsIn("test").length).toBeGreaterThan(0);
     for (const unit of unitsIn("test")) expect([unit.origin, unit.seeded_from_env]).toEqual(["seeded", "dev"]);

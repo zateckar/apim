@@ -170,6 +170,12 @@ export function registerUserRoutes(router: Router): void {
     const password = body.password ?? "";
     assertPasswordAcceptable(ctx.app.config, password, { username, email });
 
+    // Before the insert and with nothing awaited between: two requests for one name both pass a check
+    // made before the hash, and the second one's index error was a 500.
+    const passwordHash = await hashPassword(password);
+    if (localByUsername(ctx.app.db, username)) {
+      throw conflict(`a local account called "${username}" already exists`);
+    }
     const row = createPrincipal(ctx.app.db, {
       provider: "local",
       subject: username,
@@ -177,7 +183,7 @@ export function registerUserRoutes(router: Router): void {
       displayName: (body.displayName ?? "").trim() || username,
       email,
       role,
-      passwordHash: await hashPassword(password),
+      passwordHash,
       // Always: the password was chosen by somebody who is not the person who will use it, and it
       // travelled through a form and a request body to get here.
       mustChange: true,

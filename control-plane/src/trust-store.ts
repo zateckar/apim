@@ -1,5 +1,5 @@
 import { X509Certificate } from "node:crypto";
-import { rootCertificates } from "node:tls";
+import { getCACertificates } from "node:tls";
 import type { ConfigTrustAnchor } from "../../shared/config-doc.ts";
 import { CertificateError, pemBlocks, thumbprintOf } from "./certificates.ts";
 import type { DB } from "./db.ts";
@@ -22,6 +22,16 @@ import type { DB } from "./db.ts";
  * An anchor holds no secret — it is the public certificate of an issuer — which is what lets it
  * travel inline in the config document and sit in the fail-static cache unencrypted `[P2-10]`.
  */
+
+/**
+ * The roots a fetch with no `ca` of its own trusts, which every bundle here starts from: the list
+ * built into Bun, and with `NODE_USE_SYSTEM_CA=1` — the image sets it — the operating system's store
+ * too, where an operator installs a company root. `tls.rootCertificates` is the built-in list alone,
+ * so registering one anchor used to drop the system's.
+ */
+function publicRoots(): readonly string[] {
+  return getCACertificates("default");
+}
 
 /** A CA certificate is 1–2 KiB. This is generous, and it bounds the config document. */
 export const MAX_ANCHOR_PEM_BYTES = 16 * 1024;
@@ -173,7 +183,7 @@ export function liveAnchorsFor(db: DB, environment: string, now = new Date()): C
 export function caBundleFor(db: DB, environment: string, now = new Date()): string | null {
   const anchors = liveAnchorsFor(db, environment, now);
   if (anchors.length === 0) return null;
-  return [...rootCertificates, ...anchors.map((anchor) => anchor.pem.trim())].join("\n");
+  return [...publicRoots(), ...anchors.map((anchor) => anchor.pem.trim())].join("\n");
 }
 
 /**
@@ -219,7 +229,7 @@ export function controlPlaneCaBundle(db: DB, now = Date.now()): string | null {
     earliest = Math.min(earliest, Date.parse(row.not_after));
   }
 
-  const bundle = pems.length === 0 ? null : [...rootCertificates, ...pems].join("\n");
+  const bundle = pems.length === 0 ? null : [...publicRoots(), ...pems].join("\n");
   BUNDLE_CACHE.set(db, { bundle, expiresAt: Math.min(now + BUNDLE_TTL_MS, earliest) });
   return bundle;
 }

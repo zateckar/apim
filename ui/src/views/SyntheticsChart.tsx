@@ -80,6 +80,13 @@ function bucketTooltip(bucket: SyntheticsBucket): string {
   return bucket.status === "down" ? `${base} — ${bucket.down}/${bucket.total} checks failed` : base;
 }
 
+/** The line as a sentence, for a reader who cannot see it (review 2026-12-23 §M27). */
+export function chartSummary(buckets: SyntheticsBucket[]): string {
+  const measured = buckets.map((bucket) => bucket.avgDurationMs).filter((v): v is number => v !== null);
+  if (measured.length === 0) return "Response time: nothing was measured.";
+  return `Response time: lowest ${Math.min(...measured)} ms, highest ${Math.max(...measured)} ms, latest ${measured.at(-1)} ms.`;
+}
+
 export function SyntheticsChart({
   monitorId,
   buckets,
@@ -131,7 +138,7 @@ export function SyntheticsChart({
           ))}
         </div>
         <div className="synth-chart-plot">
-          <svg viewBox={`0 0 ${CHART_W} ${CHART_H}`} preserveAspectRatio="none" className="synth-chart-svg">
+          <svg viewBox={`0 0 ${CHART_W} ${CHART_H}`} preserveAspectRatio="none" className="synth-chart-svg" role="img" aria-label={chartSummary(buckets)}>
             {yTicks.map((value) => (
               <line
                 key={value}

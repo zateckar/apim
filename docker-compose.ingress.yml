@@ -1,0 +1,53 @@
+# The TLS ingress: NGINX in front of the portal and the gateway, the one public way in (README.md,
+# "Exposure"). Pass it with the file of whichever plane runs on this host, or with both:
+#
+#   docker compose -f docker-compose.control-plane.yml -f docker-compose.data-plane.yml \
+#     -f docker-compose.ingress.yml up -d
+#
+# A plane that is not on this host answers 502 under its name.
+name: apim
+
+services:
+  ingress:
+    # The latest stable NGINX, pinned exactly (test/pins.test.ts). Alpine's OpenSSL has X25519MLKEM768.
+    image: nginx:1.30.9-alpine
+    restart: unless-stopped
+    ports:
+      - "${INGRESS_BIND_ADDRESS:-0.0.0.0}:${INGRESS_PORT:-443}:443"
+    environment:
+      INGRESS_PORTAL_HOST: ${INGRESS_PORTAL_HOST:?required. The name users open the portal under, as in PUBLIC_URL}
+      INGRESS_GATEWAY_HOST: ${INGRESS_GATEWAY_HOST:?required. The name callers reach the gateway under, as in its publicUrl}
+      INGRESS_PORTAL: ${INGRESS_PORTAL:-control-plane:8080}
+      INGRESS_GATEWAY: ${INGRESS_GATEWAY:-gateway:8081}
+      NGINX_ENVSUBST_OUTPUT_DIR: /etc/nginx
+      NGINX_ENVSUBST_FILTER: ^INGRESS_
+    volumes:
+      - ./config/ingress/nginx.conf.template:/etc/nginx/templates/nginx.conf.template:ro
+      # tls.crt (the chain, leaf first) and tls.key, for both names. `docker compose exec ingress nginx -s
+      # reload` picks up a renewed pair.
+      - ${INGRESS_TLS_DIR:-./.secrets/ingress}:/etc/nginx/tls:ro
+    networks:
+      apim:
+        # Fixed, so the gateway can trust the forwarded headers of this container and no other: set
+        # TRUSTED_PROXY_CIDRS=172.30.250.2/32 in .env.
+        ipv4_address: 172.30.250.2
+    # NGINX stalls whole HTTP/2 connections when it waits for a CPU (data-plane-rust/README.md).
+    cpu_shares: 4096
+    ulimits:
+      nofile:
+        soft: 32768
+        hard: 32768
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+networks:
+  apim:
+    ipam:
+      config:
+        - subnet: 172.30.250.0/24
+          # Every other container's address comes from here, so none takes the ingress's.
+          ip_range: 172.30.250.128/25

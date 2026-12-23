@@ -1,5 +1,7 @@
-import {chunks,MAX_DOCUMENT_BYTES,PART_BYTES} from "../config-chunks.ts";
+import {project,projectionSummary} from "../projections.ts";
+import {MAX_DOCUMENT_BYTES,PART_BYTES} from "../config-chunks.ts";
 import { writeAudit } from "../audit.ts";
+import { nginxFor } from "../nginx.ts";
 import { hashToken, mintInstanceToken } from "../crypto.ts";
 import { newId, nowIso, type DB } from "../db.ts";
 import { assertEnvironment } from "./common.ts";
@@ -345,9 +347,11 @@ function gatewayView(ctx: Ctx, target: TargetRow) {
     publicUrl: target.public_url,
     intranetUrl: target.intranet_url,
     addresses: gatewayAddresses(target),
+    nginx: nginxFor(ctx.app.config, target.environment, target.name),
     enforce: Boolean(target.enforce),
     paused: Boolean(target.paused),
-    replicas: instances.length,
+    // Not the ones an administrator took away: "1 of 2 answering" for a gateway that is complete.
+    replicas: instances.filter((i) => !i.revoked).length,
     liveReplicas: live.length,
     maxReplicas: ctx.app.config.maxInstancesPerTarget,
     /** How many APIs are published on it — what makes removing one a decision rather than a click. */
@@ -374,7 +378,7 @@ export function registerFleetRoutes(router: Router): void {
           // that, so the answer is the pessimistic one rather than the first row's.
           enforce: gateways.length > 0 && gateways.every((t) => Boolean(t.enforce)),
           paused: gateways.some((t) => Boolean(t.paused)),
-          instances: mine.length,
+          instances: mine.filter((i) => !i.revoked).length,
           liveInstances: live.length,
           maxInstances: ctx.app.config.maxInstancesPerTarget,
           // The proxy in front of the replicas — the only gateway address a consumer is given.
@@ -383,6 +387,7 @@ export function registerFleetRoutes(router: Router): void {
           /** Every gateway an API in this environment can be published on. */
           gateways: gateways.map((t) => ({
             name: t.name,
+            nginx: nginxFor(ctx.app.config, environment, t.name),
             label: t.label,
             addresses: gatewayAddresses(t),
             paused: Boolean(t.paused),
@@ -550,23 +555,19 @@ export function registerFleetRoutes(router: Router): void {
   });
 
   // Explicit preflight so an ordinary fleet listing never builds every environment.
-  router.add("GET", "/api/gateways/:environment/:name/capacity", admin("gateway management is admin-only"), (ctx) => {
+  router.add("GET", "/api/gateways/:environment/:name/capacity", admin("gateway management is admin-only"), async (ctx) => {
     const target=gatewayIn(ctx,ctx.params.environment!,ctx.params.name!);
-    const config=ctx.app.gatewayConfig.forTarget(target.environment,target.id);
-    const {manifest}=chunks(config);
-    const assets=new Map(config.routes.flatMap(route=>route.artifacts.map(a=>[a.digest,a.sizeBytes] as const)));
-    const artifactBytes=[...assets.values()].reduce((total,bytes)=>total+bytes,0);
+    const {summary,capacity}=await project(ctx,{environment:target.environment,targetId:target.id,kind:"capacity"});
     const active = instancesFor(ctx, target.environment).filter(instance =>
       instance.targetId === target.id && !instance.revoked);
     const legacy = active.filter(instance => instance.process?.acceptsChunks !== true);
     const quotaLegacy = active.filter(instance => instance.process?.acceptsQuotaGzip !== true);
     return json({
-      digest:config.digest, documentBytes:manifest.bytes, maxDocumentBytes:MAX_DOCUMENT_BYTES,
-      artifactBytes, partBytes:PART_BYTES, parts:manifest.hashes.length, legacyOrUnknown:legacy.map(instance=>instance.name),
+      digest:summary.digest, ...capacity!, maxDocumentBytes:MAX_DOCUMENT_BYTES,
+      partBytes:PART_BYTES, legacyOrUnknown:legacy.map(instance=>instance.name),
       quotaLegacyOrUnknown: quotaLegacy.map(instance => instance.name),
       quotaEntryLimit: ctx.app.config.maxQuotaEntries,
-      withinLimit:manifest.bytes<=MAX_DOCUMENT_BYTES,
-      requiresUpgrade:manifest.bytes>=128*1024*1024 && legacy.length>0,
+      requiresUpgrade:capacity!.documentBytes>=128*1024*1024 && legacy.length>0,
     });
   });
 
@@ -594,7 +595,10 @@ export function registerFleetRoutes(router: Router): void {
         : readPublicUrl(body.intranetUrl, "intranetUrl");
     const label =
       body.label === undefined ? target.label : (String(body.label ?? "").trim() || null);
-    const paused = body.paused === undefined ? Boolean(target.paused) : Boolean(body.paused);
+    if (body.paused !== undefined && typeof body.paused !== "boolean") {
+      throw badRequest("paused: use true or false");
+    }
+    const paused = body.paused ?? Boolean(target.paused);
     ctx.app.db.transaction(() => {
       ctx.app.db.run(
         `UPDATE target SET public_url = ?, intranet_url = ?, label = ?, paused = ? WHERE id = ?`,
@@ -639,6 +643,8 @@ export function registerFleetRoutes(router: Router): void {
       );
     }
     ctx.app.db.transaction(() => {
+      if(ctx.app.db.query("SELECT 1 FROM usage_hold WHERE target_id=?").get(target.id))
+        throw conflict("Review lost usage evidence in Usage before removing this gateway.");
       ctx.app.db.run("DELETE FROM target WHERE id = ?", [target.id]);
       writeAudit(ctx.app.db, {
         actor: user.id,
@@ -652,9 +658,15 @@ export function registerFleetRoutes(router: Router): void {
   });
 
   /** What the demo and the UI wait on: every live instance reports the current digest. */
-  router.add("GET", "/api/targets/:environment/health", READ, (ctx) => {
+  router.add("GET", "/api/targets/:environment/health", READ, async (ctx) => {
     const environment = ctx.params.environment!;
     targetFor(ctx, environment);
+    if(ctx.app.projections){
+      for(const row of gatewaysIn(ctx.app.db,environment)){
+        await project(ctx,{environment,targetId:row.id,kind:"summary"});
+      }
+      await project(ctx,{environment,kind:"summary"});
+    }
     return json(healthFor(ctx, environment)!);
   });
 }
@@ -677,7 +689,6 @@ export function healthFor(ctx: Ctx, environment: string) {
   // The environment-wide document: every route it serves anywhere. It is what the admin config
   // projection shows and what `routes` counts. Both it and each gateway's own come from the shared
   // cache — the dashboard asks this of every environment on every refresh.
-  const config = ctx.app.gatewayConfig.forEnvironment(environment);
   const instances = instancesFor(ctx, environment);
   const live = instances.filter((i) => !i.stale && !i.revoked);
   // Every replica that has not been revoked is still part of this gateway, whether or not it is
@@ -689,21 +700,22 @@ export function healthFor(ctx: Ctx, environment: string) {
   const gateways = targets.map((row) => {
     // Its own document even when it is the only gateway: a gateway-scope setting makes that differ
     // from the environment-wide one, and its replicas would read `behind` forever.
-    const own = ctx.app.gatewayConfig.forTarget(environment, row.id);
+    const own = projectionSummary(ctx.app,environment,row.id);
     const mine = instances.filter((i) => i.targetId === row.id);
     const mineExpected = mine.filter((i) => !i.revoked);
     // A replica is behind when it is stale, on another digest, or serving the digest with a block:
     // the block is what keeps a partial snapshot from counting as the change having reached it.
     const mineBehind = mineExpected.filter(
-      (i) => i.stale || i.configDigest !== own.digest || i.activationBlocked !== null,
+      (i) => !own || i.stale || i.configDigest !== own.digest || i.activationBlocked !== null,
     );
     return {
       name: row.name,
       label: row.label,
       addresses: gatewayAddresses(row),
       paused: Boolean(row.paused),
-      configDigest: own.digest,
-      routes: own.routes.length,
+      projectionPending: !own,
+      configDigest: own?.digest ?? null,
+      routes: own?.routes ?? 0,
       replicas: mine.length,
       liveReplicas: mine.filter((i) => !i.stale && !i.revoked).length,
       expectedReplicas: mineExpected.length,
@@ -714,6 +726,7 @@ export function healthFor(ctx: Ctx, environment: string) {
       behind: mineBehind.map((i) => i.name),
     };
   });
+  const config = projectionSummary(ctx.app,environment);
   const behindInstances = gateways.reduce((n, g) => n + g.behindReplicas, 0);
 
   return {
@@ -723,13 +736,14 @@ export function healthFor(ctx: Ctx, environment: string) {
     publicUrl: target.public_url,
     enforce: targets.every((t) => Boolean(t.enforce)),
     paused: targets.some((t) => Boolean(t.paused)),
-    configDigest: config.digest,
-    routes: config.routes.length,
-    subscriptions: config.subscriptions.length,
-    trustAnchors: config.trustAnchors.length,
-    configErrors: config.errors.length,
-    /** Which routes, and why — the fleet screen's "what is this environment not serving". */
-    errors: config.errors,
+    projectionPending: !config || gateways.some(g=>g.projectionPending),
+    generatedAt: config?.generatedAt ?? null,
+    configDigest: config?.digest ?? null,
+    routes: config?.routes ?? 0,
+    subscriptions: config?.subscriptions ?? 0,
+    trustAnchors: config?.trustAnchors ?? 0,
+    configErrors: config?.errors.length ?? 0,
+    errors: config?.errors ?? [],
     instances,
     liveInstances: live.length,
     /** Replicas that are expected to be serving: everything not revoked. */
@@ -739,7 +753,7 @@ export function healthFor(ctx: Ctx, environment: string) {
     // An instance reports the digest it has *activated*, so this becomes true one poll after the
     // config changed. That lag is design section 8.7's intent, not a defect. A gateway with no
     // replicas at all cannot be in sync, so neither is the environment holding it.
-    inSync: expected.length > 0 && behindInstances === 0 && gateways.every((g) => g.inSync),
+    inSync: !!config && expected.length > 0 && behindInstances === 0 && gateways.every((g) => g.inSync),
     /** Per locality, because that is where a disagreement actually lives. */
     gateways,
     staleAfterSec: ctx.app.config.instanceStaleAfterSec,

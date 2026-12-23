@@ -1,3 +1,5 @@
+import { readWindow } from "../control-plane/src/api/telemetry.ts";
+import { writeSeries } from "../control-plane/src/telemetry.ts";
 import { pruneRevisions } from "../control-plane/src/retention.ts";
 import { afterEach, beforeEach, test, expect } from "bun:test";
 import { join } from "node:path";
@@ -164,22 +166,55 @@ test("an unusable metrics volume leaves the core writable and marks evidence par
   }
 });
 
-test("application ownership is applied before the telemetry ceiling", async () => {
+test("dashboard totals and application ownership survive more than 200,000 telemetry rows", async () => {
   const { resourceId, pavel } = await publishApi(cp, { backendUrl: "https://example.com" });
   const { db, telemetry } = cp.app;
   telemetry.separate(join(cp.dir, "scoped.sqlite"), [cp.app.config.dbPath]);
   try {
     const metrics = metricsDb(db);
     const now = new Date().toISOString();
-    metrics.run(
-      "INSERT INTO telemetry_rollup VALUES('dev','i','old',?,?,'s','ok',200,3,1,1,1,1,'[]','[]',0,0)",
-      [now, resourceId],
-    );
-    metrics.run(
-      `WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<200001)
-      INSERT INTO telemetry_rollup SELECT 'dev','i','run',?,'unrelated',CAST(i AS TEXT),'ok',200,1,1,1,1,1,'[]','[]',0,0 FROM seq`,
-      [now],
-    );
+    const sample = {
+      environment: "dev",
+      instanceId: "i",
+      runId: "run",
+      windowStart: now,
+      resourceId,
+      subscriptionId: "s",
+      outcome: "ok",
+      status: 200,
+      count: 3,
+      durationMsSum: 1,
+      durationMsMax: 1,
+      bytesIn: 1,
+      bytesOut: 1,
+      buckets: [],
+      gatewayBuckets: [],
+      backendMsSum: 0,
+      backendCount: 0,
+    };
+    writeSeries(metrics, [sample]);
+    for (let offset = 0; offset <= 200000; offset += 5000) {
+      writeSeries(
+        metrics,
+        Array.from({ length: offset === 200000 ? 1 : 5000 }, (_, i) => ({
+          ...sample,
+          resourceId: "unrelated",
+          subscriptionId: String(offset + i),
+          count: 1,
+        })),
+      );
+    }
+    const broadScope = [resourceId, ...Array.from({ length: 128 }, (_, i) => "absent-" + i)];
+    const broadRows = readWindow(metrics, "dev", now, undefined, broadScope);
+    expect(broadRows.map((row) => row.resource_id)).toEqual([resourceId]);
+    const cookie = await cp.login("alice");
+    const admin = await cp.call("GET", "/api/dashboard?environment=dev&sinceMin=60", { cookie });
+    expect(admin.status).toBe(200);
+    expect((await admin.json()).owner.traffic).toMatchObject({
+      requests: 200004, truncated: false, previous: { requests: 0 },
+    });
+    const report = await cp.call("GET", "/api/telemetry/summary?environment=dev&sinceMin=60", { cookie });
+    expect(await report.json()).toMatchObject({ truncated: false, totals: { requests: 200004 } });
     const reply = await cp.call("GET", "/api/dashboard?environment=dev&sinceMin=60", { cookie: pavel });
     expect(reply.status).toBe(200);
     const body = await reply.json();

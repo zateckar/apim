@@ -261,6 +261,14 @@ and the promotion preview all compute it with one function (`mergePromotedPolicy
 - THEN it SHALL be listed under **create** again, because no record of the deletion is kept
 - AND the preview SHALL list it as added, so the publisher sees it before confirming
 
+#### Scenario: The destination has a stricter NGINX limit
+
+- GIVEN the merged policy with destination-local units preserved
+- WHEN planning a release against its bound gateways or all destination gateways if unbound
+- THEN an incompatible policy SHALL produce an `invalid-merge` blocker as defined in api-policy-controls
+- AND confirmation, immediate and scheduled promotion SHALL enforce the destination limits
+- AND a failed recheck during activation SHALL leave the prior release and placements intact
+
 #### Scenario: The merge would be invalid
 
 - GIVEN a merged document that fails validation for the resource's kind
@@ -269,21 +277,29 @@ and the promotion preview all compute it with one function (`mergePromotedPolicy
 
 #### Scenario: The plan judges the document the gateway will be given
 
-- GIVEN a carried unit that is valid only with a unit the destination stage supplies globally — a
-  rate limit counted by a subscription key the environment's global policy attaches
+- GIVEN a carried unit that is valid only with one the destination stage sets by a global rule — a
+  rate limit counted by a subscription key
 - WHEN the plan is computed
-- THEN the merged document SHALL be the destination's effective document: its global units under the
-  carried ones, with the platform's units laid over them, as a configuration build assembles it
-- AND the plan SHALL NOT be blocked for a rule the gateway will satisfy from the global tier
+- THEN the judged document SHALL be the destination's effective document: the carried units resolved
+  under its global rules and the platform's units, as a configuration build assembles it
+- AND the plan SHALL NOT be blocked for a rule the gateway will satisfy from a global rule
 - AND the reason SHALL be that a plan which judged only the rows refused a release the gateway would
   serve, and the refusal named nothing the publisher could change (review 2026-12-11 §P3)
+
+#### Scenario: A global rule of the destination decides a carried unit
+
+- GIVEN a carried unit that a global rule of the destination outranks
+- WHEN the promotion is previewed and confirmed
+- THEN the destination's rule SHALL apply there and the promotion SHALL NOT be blocked
+- AND the carried unit SHALL be stored and listed in the preview with the rule that decides it
+- AND the source stage's global rules and exceptions SHALL NOT be carried
 
 #### Scenario: The merged document has no authentication
 
 - GIVEN a merged document with no `auth.subscriptionKey` in its effective form
 - WHEN the plan is computed
 - THEN a warning SHALL say this route is open to anyone who can reach the gateway
-- AND a key the destination supplies globally SHALL count as present, so no warning is raised for it
+- AND a key a global rule of the destination supplies SHALL count as present, so no warning is raised for it
 - AND it SHALL be a warning, not a blocker, because an intentionally public route is a real case
 
 ### Requirement: Confirm a promotion against the plan that was shown
@@ -344,7 +360,7 @@ A publisher SHALL preview a completed change's operational settings and confirm 
 #### Scenario: An owner confirms the preview
 
 - WHEN a completed operation is submitted to `POST /api/operations/:id/restore` with `preview: true`
-- THEN the server SHALL show differences for historical timeout, concurrency and circuit breaker units outside the global tier
+- THEN the server SHALL show differences for the API's own historical timeout, concurrency and circuit breaker units
 - AND the action SHALL keep current backend, gateways, revision, certificates, authentication and access decisions
 - AND confirmation SHALL require the reviewed digest, If-Match, an idempotency key and current ownership
 - AND normal configuration checks SHALL apply before enqueueing an audited configure operation
@@ -353,6 +369,13 @@ A publisher SHALL preview a completed change's operational settings and confirm 
 ### Requirement: Roll back by releasing an earlier revision again
 
 The platform SHALL roll back by releasing an earlier revision again.
+
+#### Scenario: The live revision is not on the page being read
+
+- GIVEN more newer revisions than one page of the list holds
+- WHEN `GET /api/resources/:id/revisions` is served
+- THEN `live` SHALL name the number of the revision live in each environment
+- AND the rollback SHALL name that revision, and SHALL say that nothing is live only where nothing is
 
 #### Scenario: A rollback is planned
 
@@ -404,6 +427,13 @@ The platform SHALL never let an earlier release overtake one that reached the fl
 - AND in particular a superseded or withdrawn release SHALL NOT be converged again, and none of the
   three SHALL become `stale`, because the promotion gate would then read a revision that reached the
   fleet as one that never did
+
+#### Scenario: A scheduled promotion meets a passing failure
+
+- GIVEN a scheduled promotion that is due
+- WHEN it fails for a reason that may pass, such as a name that does not resolve, an unavailable host, or a conflict with another operation that is still on its way
+- THEN it SHALL stay pending and be tried again until its grace period ends
+- AND only a refusal that would be repeated SHALL close it as refused
 
 #### Scenario: A withdrawal overtakes an operation or a scheduled promotion
 
@@ -476,6 +506,14 @@ The platform SHALL show what a promotion changes before it is confirmed.
 - WHEN the preview is read
 - THEN the definition SHALL be the structural diff of the two normalized models: operations added,
   removed and changed, each marked breaking when a rule fires
+- AND a request that takes more than before, such as a `number` where it took an `integer`, SHALL be a
+  change that is not breaking, and one that now lists the values it takes SHALL be breaking
+- AND a response that can no longer be one of its former types SHALL NOT be breaking, and a request that
+  takes fewer `oneOf` or `anyOf` alternatives than before, or now has to fit one of them, SHALL be
+- AND an alternative left in a response SHALL be breaking when it says less than each former alternative
+  that is gone, and one added to a response SHALL be reported and SHALL NOT be breaking, as for a value
+  added to its enum
+- AND a document whose paths were only reordered SHALL have no change, also where operations have no id
 - AND a target whose revision was pruned SHALL be reported as not comparable with the reason, never as
   "no change"
 

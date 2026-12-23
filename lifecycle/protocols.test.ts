@@ -143,6 +143,18 @@ describe("Server-sent events", () => {
   let api: RestApi;
   let key: Key;
 
+  test("an SSE idle policy longer than the NGINX read timeout is refused before publication", async () => {
+    if (!world.fronts.dev) return;
+    const reply = await world.publisher.request("POST", "/api/publish", {
+      name: "idle-events", kind: "rest", applicationId: PUBLISHER_APP, apiVersion: "v1",
+      domain: DOMAIN, subdomain: SUBDOMAIN, environment: "dev", backendUrl: petstore.url,
+      spec: SAMPLE_OPENAPI("idle-events", { "/events": { get: op("events") } }),
+      policy: { passthrough: { sse: true, streamIdleTimeoutSec: 600 } },
+    }, { "idempotency-key": "idle-events" });
+    expect(reply.status).toBe(400);
+    expect(reply.body.detail).toContain("proxy_read_timeout (250 s)");
+  });
+
   test("an SSE operation streams each event as it is produced", async () => {
     api = await publish(world, {
       name: "events",

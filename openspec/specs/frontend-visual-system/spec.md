@@ -41,6 +41,8 @@ The platform SHALL distinguish unread data from an empty result.
 - WHEN an inventory, count or limit renders
 - THEN it SHALL NOT claim absence or zero on the strength of that missing data
 - AND changing a scoped query SHALL hide the previous scope's result while preserving ordinary refresh behavior within the same scope
+- AND a failed refresh SHALL be handled as in portal-shell-navigation, "A refresh fails"
+- AND the controls that narrow a list SHALL stay on screen while a search of it runs
 
 ### Requirement: Define colour once, as tokens, in two schemes
 
@@ -99,6 +101,7 @@ The platform SHALL keep the branded sidebar and its geometry.
 - AND the selected navigation entry SHALL use a mint fill and dark-green text; every navigation label SHALL have a meaningful outline icon declared in the route table
 - AND the application picker and environment switcher SHALL use compact rounded controls with a
   clearly marked selection
+- AND the published Kafka proxy workspace SHALL retain the predecessor's chevron shape for the same selector, with a distinct active state and a visible focus outline
 
 #### Scenario: An application card is rendered
 
@@ -372,6 +375,7 @@ The platform SHALL use one button hierarchy, with red reserved.
   is not a `.btn`", because the facets, the status chips and the fold headers are buttons that carry
   their own chrome, and a `:not()` list of everything to be spared goes silently wrong as screens
   are added
+- AND an icon button SHALL be spared it, because the padding leaves no room for the icon
 - AND it SHALL NOT restore emphasis with the chrome: a bare `button` was the accent-filled primary
   in the older vocabulary, and a form carrying six of those would contradict the one-primary rule
   above, so the base is neutral and a screen promotes its dominant action explicitly
@@ -425,8 +429,8 @@ The platform SHALL use one form-field shape and one editor.
 
 - GIVEN an API definition or a policy document
 - WHEN it renders
-- THEN it SHALL use CodeMirror with a light theme and a fixed configuration, bordered and
-  monospaced, so schema editing looks the same on every screen that offers it
+- THEN it SHALL use the one shared editor component, CodeMirror in the portal's current theme with a
+  fixed configuration, bordered and monospaced, so schema editing looks the same on every screen that offers it
 
 ### Requirement: Make a modal deliberate and wide
 
@@ -450,6 +454,16 @@ The platform SHALL draw icons inline.
 - WHEN it renders
 - THEN it SHALL be an inline SVG from the portal's own icon module, taking `currentColor`
 - AND no icon font SHALL be loaded
+
+#### Scenario: A familiar action has an unambiguous target (D18)
+
+- GIVEN a clipboard copy, read-only refresh, dialog or comparison close, gateway edit or revision download
+- WHEN the action appears beside its target
+- THEN the control SHALL show just its familiar inline icon, with a descriptive accessible name,
+  a matching tooltip and visible keyboard focus
+- AND copying SHALL report success and failure accessibly and leave the value selectable on failure
+- AND ambiguous alternatives such as copying a whole curl command beside a URL, or actions with
+  consequences such as rotating credentials, SHALL retain visible wording
 
 ### Requirement: Respect a reduced-motion preference
 
@@ -504,6 +518,10 @@ The platform SHALL keep all screens compact and readable in both themes.
 - AND commonly used field labels, workspace tabs and table values SHALL be at least 14px, with secondary metadata at least 12px in the shared page chrome
 - AND unread mail SHALL use a subtle background, a leading dot and stronger subject text instead of a saturated row fill
 - AND uptime charts SHALL use neutral surfaces with theme-aware axes, lines and status marks
+- AND small text SHALL have a contrast of at least 4.5:1 with its surface in both themes
+- AND headings SHALL descend without a gap: the shell's title is the `h1`, a panel's title an `h2` and
+  a heading inside a panel an `h3`
+- AND an icon inside a search field SHALL be placed by one rule for every screen
 - AND numeric table columns SHALL retain right alignment in both screen vocabularies
 
 #### Scenario: A page offers choices and actions

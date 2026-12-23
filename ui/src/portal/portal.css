@@ -162,7 +162,7 @@
   justify-content: space-between;
   gap: 16px;
 }
-.native-portal .card-head h3 {
+.native-portal .card-head :is(h2, h3) {
   margin: 0;
   font-size: 16px;
 }
@@ -370,7 +370,7 @@
    somebody writes one of these four words. `:not([class])` is the bare button — the Save on a
    legacy form — and it is the one that had no other way to be recognised. */
 .native-portal button.ghost:not(.btn),
-.native-portal button.danger:not(.btn),
+.native-portal button.danger:not(.btn, .icon-btn),
 .native-legacy button.small:not(.btn),
 .native-legacy button:not([class]) {
   display: inline-flex;
@@ -394,17 +394,26 @@
   border-color: var(--fg-faint);
 }
 .native-portal button.ghost:not(.btn):disabled,
-.native-portal button.danger:not(.btn):disabled,
+.native-portal button.danger:not(.btn, .icon-btn):disabled,
 .native-legacy button.small:not(.btn):disabled,
 .native-legacy button:not([class]):disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
-/* `danger` was the one legacy variant that carried meaning rather than weight, so it keeps it. */
-.native-portal button.danger:not(.btn) {
+/* An icon button is not a legacy button: these rules gave its padding, border and fill to the bin and
+   the revoke marks, which squeezed the icon out of a 30 px box (review 2026-12-23 §M23). */
+.native-portal .icon-btn.danger {
+  background: none;
   color: var(--err);
 }
-.native-portal button.danger:not(.btn):hover {
+.native-portal .icon-btn.danger:hover {
+  background: var(--err-soft);
+}
+/* `danger` was the one legacy variant that carried meaning rather than weight, so it keeps it. */
+.native-portal button.danger:not(.btn, .icon-btn) {
+  color: var(--err);
+}
+.native-portal button.danger:not(.btn, .icon-btn):hover {
   background: var(--err-soft);
   border-color: var(--err);
 }
@@ -515,4 +524,11 @@
   border: 0;
   padding: 0;
   margin: 18px 0;
+}
+
+/* A sub-heading is as large as the text it heads unless its own rule says otherwise. These were all
+   `h4`, whose browser default is exactly that, until the heading levels were put in order. No
+   specificity, so every rule above still wins. */
+:where(.native-portal h3) {
+  font-size: 1em;
 }

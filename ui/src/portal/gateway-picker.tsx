@@ -1,6 +1,8 @@
+import { useId } from "react";
 import { type Locality } from "../api";
 import { CopyButton, Link, StatusChip, envLabel } from "../components";
 import { localityChip } from "../lib/status";
+import { nginxSummary } from "../lib/nginx";
 
 /**
  * Which of an environment's gateways an API answers on, and what it answers at on each.
@@ -23,6 +25,7 @@ export function GatewayPicker({
   admin = false,
   selected,
   path,
+  kafkaTopic,
   environment,
   onChange,
   disabled,
@@ -32,10 +35,13 @@ export function GatewayPicker({
   selected: string[];
   /** The base path the API answers at, appended to each address so the line is callable. */
   path: string;
+  /** A proxy publishes a topic operation, so its URL includes the topic on every network. */
+  kafkaTopic?: string | null;
   environment: string;
   onChange: (next: string[]) => void;
   disabled?: boolean;
 }) {
+  const group = useId();
   if (localities.length === 0) {
     return (
       <p className="muted">
@@ -46,28 +52,22 @@ export function GatewayPicker({
       </p>
     );
   }
-  // Each line is what a consumer will call, so each line can be copied — selecting a URL out of a
-  // label that also toggles a checkbox was the only way to take one away before.
-  const addresses = (locality: Locality) =>
-    locality.addresses.length === 0 ? (
-      <li className="muted small">No published address yet</li>
-    ) : (
-      locality.addresses.map((address) => (
-        <li key={address.url} className="copy-row">
-          <span className="chip">
-            {address.network === "intranet" ? "Intranet" : "Internet"}
-          </span>
-          <code>
-            {address.url}
-            {path}
-          </code>
-          <CopyButton
-            value={`${address.url}${path}`}
-            what={`the ${address.network === "intranet" ? "intranet" : "internet"} address on ${locality.name}`}
-          />
+  const addresses = (locality: Locality) => {
+    if (!locality.addresses.length || (kafkaTopic && !path)) {
+      return <li className="muted small">No published address yet</li>;
+    }
+    return locality.addresses.map(({ network, url }) => {
+      const base = url.replace(/\/+$/, "") + path;
+      const target = kafkaTopic ? `${base.replace(/\/+$/, "")}/topics/${kafkaTopic}` : base;
+      return (
+        <li key={network + url} className="copy-row">
+          <span className="chip">{network === "intranet" ? "Intranet" : "Internet"}</span>
+          <code>{kafkaTopic && <strong>POST </strong>}{target}</code>
+          <CopyButton value={target} what={`the ${network} address on ${locality.name}`} />
         </li>
-      ))
-    );
+      );
+    });
+  };
 
   // With one gateway there is no choice to make, so a checkbox would be one that cannot be
   // unticked. The addresses are the point either way, so they are all that is drawn.
@@ -80,6 +80,7 @@ export function GatewayPicker({
           {only.label ? ` · ${only.label}` : ""} — the only gateway {envLabel(environment)} has.
         </p>
         <ul className="url-list">{addresses(only)}</ul>
+        {only.nginx !== undefined && <p className="muted small">{nginxSummary(only.nginx)}</p>}
       </div>
     );
   }
@@ -96,8 +97,9 @@ export function GatewayPicker({
         // The last one standing cannot be unticked; the reason is on the line below the list.
         const locked = on && selected.length === 1;
         return (
-          <label key={locality.name} className={on ? "pick-option on" : "pick-option"}>
+          <div key={locality.name} className={on ? "pick-option on" : "pick-option"}>
             <input
+              id={group + locality.name}
               type="checkbox"
               checked={on}
               disabled={disabled || locked}
@@ -109,16 +111,17 @@ export function GatewayPicker({
                 )
               }
             />
-            <span className="pick-option-body">
-              <span>
+            <div className="pick-option-body">
+              <label htmlFor={group + locality.name}>
                 <strong>{locality.name}</strong>
                 {locality.label ? <span className="muted"> · {locality.label}</span> : null}
                 {" "}
                 <StatusChip chip={localityChip(locality)} />
-              </span>
+              </label>
               <ul className="url-list">{addresses(locality)}</ul>
-            </span>
-          </label>
+              {locality.nginx !== undefined && <p className="muted small">{nginxSummary(locality.nginx)}</p>}
+            </div>
+          </div>
         );
       })}
       <p className="hint">

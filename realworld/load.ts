@@ -4,7 +4,8 @@
  *
  *   RW_GATEWAY_URL=https://localhost/dev RW_RPS=150 RW_DURATION_SEC=600 bun realworld/load.ts [--churn]
  *
- * RW_GATEWAY_URL may name several addresses, comma-separated; each request takes one at random.
+ * RW_GATEWAY_URL may name several addresses, comma-separated; each request takes one at random, or the first
+ * for the share of them RW_FIRST_SHARE says (0.9: large bodies to a second host are paid for by the gigabyte).
  * RW_DURATION_SEC=0 runs until SIGTERM. RW_LOG=<file> then gets one JSON line every RW_WINDOW_SEC (300)
  * with that window's counts, failures and changes; the file is rotated once at 20 MB.
  *
@@ -34,6 +35,7 @@ import { runChurn, type Flux } from "./churn.ts";
 
 const GATEWAYS = (process.env.RW_GATEWAY_URL ?? "https://localhost/dev").split(",");
 const GATEWAY = GATEWAYS[0]!;
+const FIRST_SHARE = Number(process.env.RW_FIRST_SHARE ?? 0);
 const ENVIRONMENT = process.env.RW_LOAD_ENV ?? "dev";
 const RPS = Number(process.env.RW_RPS ?? 100);
 const DURATION = Number(process.env.RW_DURATION_SEC ?? 120);
@@ -131,7 +133,7 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
   const stat = statOf(profile.name);
   stat.count++;
   const started = performance.now();
-  const gateway = GATEWAYS[Math.floor(Math.random() * GATEWAYS.length)]!;
+  const gateway = Math.random() < FIRST_SHARE ? GATEWAY : GATEWAYS[Math.floor(Math.random() * GATEWAYS.length)]!;
   try {
     const response = await fetch(`${gateway}${api.basePath}${call.path}`, {
       method: call.method,

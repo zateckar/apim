@@ -205,20 +205,27 @@ mint() { # environment name
   chown 1000 ".secrets/$2"; chmod 600 ".secrets/$2"
 }
 
+# Podman does not replace a container whose network another one shares: the origin's TLS front goes first then.
+up() { # compose arguments
+  docker compose "$@" up -d --wait && return
+  docker compose "$@" rm -sf rw-origin-a-tls
+  docker compose "$@" up -d --wait
+}
+
 case ${1:-} in
 portal)
   settings
   docker compose "${files[@]}" pull -q
   docker compose "${files[@]}" up -d --wait control-plane
   for name in dev-1 ${RW_MINT:-}; do mint "${name%%-*}" "$name"; done
-  docker compose "${files[@]}" up -d --wait
+  up "${files[@]}"
   docker compose "${files[@]}" ps --format '{{.Service}} {{.Image}} {{.Status}}' ;;
 gateways)
   : "${GATEWAY_CP_URL:?the address of the portal}" "${RW_GATEWAYS:?the gateways of this host}"
   printf 'APIM_VERSION=%s\nGATEWAY_CP_URL=%s\nTOKIO_WORKER_THREADS=%s\n' "${APIM_VERSION:-main}" "$GATEWAY_CP_URL" "${TOKIO_WORKER_THREADS:-2}" >.env
   gateways
   docker compose -f "$lab/gateways.yml" --project-directory . pull -q
-  docker compose -f "$lab/gateways.yml" --project-directory . up -d --wait
+  up -f "$lab/gateways.yml" --project-directory .
   docker compose -f "$lab/gateways.yml" --project-directory . ps --format '{{.Service}} {{.Image}} {{.Status}}' ;;
 compose) shift; docker compose "${files[@]}" "$@" ;;
 run)

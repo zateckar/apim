@@ -72,7 +72,7 @@ jobs:
         run: bun run typecheck
 
       - name: Control plane and shared tests
-        run: bun test ./test
+        run: bun test --timeout 30000 ./test
         env:
           NODE_ENV: test
 

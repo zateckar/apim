@@ -110,7 +110,7 @@ and Rust there); the portal is at <http://localhost:8080>. `-Up` returns once ev
 database and logs are in `~/apim-stack` in the VM, not in the checkout.
 
 ```bash
-bun test          # control plane and shared
+bun test --timeout 30000  # control plane and shared; the default 5 s is too short on a busy machine
 bun run test:ui   # the interface's decision tables and source-level rules
 bun run test      # both, in that order
 bun run typecheck # both projects

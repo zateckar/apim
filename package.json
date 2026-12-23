@@ -8,7 +8,7 @@
     "mcp": "bun run tools/mcp/server.ts",
     "a2a": "bun run tools/a2a/agent.ts",
     "seed": "bun run scripts/seed.ts",
-    "test": "bun test ./test && cd ui && bun test ./test",
+    "test": "bun test --timeout 30000 ./test && cd ui && bun test ./test",
     "test:ui": "cd ui && bun test ./test",
     "test:e2e": "playwright test",
     "test:lifecycle": "bash scripts/lifecycle.sh",

@@ -20,6 +20,15 @@ Conventions, enforced by [`test/changelog.test.ts`](test/changelog.test.ts):
   bullet arrives as its brackets. This preamble is not an entry, so it may use whatever it likes.
 - Newest version first.
 
+## 1.5.1 - 23.12.2026
+
+The gateway image has a new name. Change it wherever you name the image yourself.
+
+### Changed
+
+- The gateway image is called `data-plane`. It was `data-plane-rust`, which gets no more versions.
+- Each version's notes are also on its GitHub release page, with the same text as here.
+
 ## 1.5.0 - 23.12.2026
 
 Global rules an administrator can enforce, relax or except one resource from, and stricter checks on

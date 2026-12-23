@@ -135,6 +135,8 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
     const candidates = state.apis.filter((a) => a.profile === profile && !a.gone && a.productId && predicate(a));
     return candidates[Math.floor(Math.random() * candidates.length)];
   };
+  /** The APIs this churn, or one before it, published. */
+  const added = () => state.apis.filter((a) => a.index === -1 && !a.gone);
   const gw = (api: EstateApi, path: string, environment = "dev", headers: Record<string, string> = {}) =>
     call(`${environment === "dev" ? devGateway() : `${GATEWAY_BASE}/${environment}`}${api.basePath}${path}`, {
       headers: { [KEY_HEADER]: keyOf(api, environment), "x-rw-id": `churn-${Date.now()}-${Math.random()}`, ...headers },
@@ -230,6 +232,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       }
     },
     async publish() {
+      if (added().length >= 20) return { apiMs: 0, skipped: true };
       const profile = PROFILES.find((p) => p.name === ["rest-plain", "rest-plain", "rest-validate", "rest-breaker-pool"][n % 4])!;
       const product = state.products.find((p) => state.keys[p.id]?.dev && state.apis.some((a) => !a.gone && a.productId === p.id && a.profile === profile.name));
       if (!product) return { apiMs: 0, skipped: true };
@@ -286,6 +289,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       return { api: api.name, apiMs: Date.now() - t0 - propagationMs - subscribeMs, propagationMs: propagationMs + subscribeMs };
     },
     async version() {
+      if (added().length >= 20) return { apiMs: 0, skipped: true };
       // Not a v2, and not a v1 that already has one: the control plane refuses a second v2 (409).
       const versioned = new Set(state.apis.filter((a) => a.name.endsWith("-v2")).map((a) => a.name.slice(0, -3)));
       const api = pick("rest-plain", (a) => !a.name.endsWith("-v2") && !versioned.has(a.name));
@@ -349,9 +353,10 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       }
     },
     async retire() {
-      // Down to a few: `publish` and `version` add what this takes away.
+      // What `publish` and `version` added, of any kind, so an endless run keeps its size; else down to a few.
+      const extra = added();
       const live = state.apis.filter((a) => a.profile === "rest-plain" && !a.gone && a.productId);
-      const api = live.length > 5 ? pick(n % 3 ? "rest-plain" : "rest-validate", (a) => a.index === -1) ?? pick("rest-plain") : undefined;
+      const api = extra[Math.floor(Math.random() * extra.length)] ?? (live.length > 5 ? pick("rest-plain") : undefined);
       if (!api) return { apiMs: 0, skipped: true };
       api.gone = true;
       refresh();

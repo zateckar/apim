@@ -227,6 +227,16 @@ GATEWAY_CP_URL=https://portal.example.com DP_NAME=prod-1 docker compose -f docke
 name that does not resolve on this host would look like a network fault rather than a missing
 setting.
 
+When a company authority signed the portal's certificate, both images need its root: the gateway to poll the
+portal, the control plane for the playground. Append the root to a copy of a system bundle and mount it over
+theirs with one more compose file:
+
+```yaml
+services:
+  gateway:            # and the same for control-plane
+    volumes: ["/etc/apim-ca.crt:/etc/ssl/certs/ca-certificates.crt:ro"]
+```
+
 ### Before production
 
 - [ ] `APIM_VERSION` names a release or `sha-<commit>`, not `main`.
@@ -624,6 +634,10 @@ successfully applied a configuration: it is listening and it can serve nothing. 
 lost contact with the portal but is still serving its last-good document reports a digest and is a
 *working* gateway — a control-plane outage is not a traffic outage, and the health answer must not
 say otherwise.
+
+A gateway that restarts asks the portal first, so that a revoked one never serves what it saved. When the
+portal cannot be reached it starts from its own disk after at most ten seconds, and `/readyz` answers 503
+until then. Restart gateways one at a time during an outage.
 
 A gateway that has downloaded a configuration and **refused to activate it** — because it references
 a compiled validator it cannot fetch, or because its settings name a ceiling this container's

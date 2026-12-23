@@ -234,6 +234,14 @@ what this capability owns is that the check happens before the first request rat
 - AND the reason SHALL be that a policy pointing at a missing secret would otherwise fail at the
   first request instead
 
+#### Scenario: An issuer or token provider is registered at an address the gateway refuses
+
+- GIVEN a `jwksUrl`, `introspectionUrl` or `tokenUrl` that is not `https`, or that carries a user name
+- WHEN the control plane starts
+- THEN startup SHALL fail naming the entry, because a gateway refuses every route that uses it and withdraws
+  its readiness
+- AND `http` to a loopback address SHALL be accepted
+
 #### Scenario: An older integrations file omits the ceilings
 
 - GIVEN the file has no `xml`, `validationCeilings` or `tlsExceptionMaxDays`

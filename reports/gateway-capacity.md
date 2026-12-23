@@ -46,6 +46,39 @@ Two things for whoever repeats this. The operator's limits (`validationCeilings.
 `xml.maxBytes` in `INTEGRATIONS_FILE`) have to be raised for the 40 MiB messages. The driver has to
 reconnect after a GOAWAY and send a `REFUSED_STREAM` again, as RFC 9113 asks of clients.
 
+## 2026-12-23: small mixed traffic, versions 1.5.2 and 1.5.3
+
+The run above moves 500 KB bodies. This one asks how many *requests* the same four vCPUs take: the real-world
+estate (`realworld/`), 1,000 APIs of 39 kinds (REST, SOAP, SSE, NDJSON, MCP, GraphQL; keys, JWT, Basic, mTLS
+origins; validation, caching, quotas, rate limits, retries, failover, backends that are slow or down), most bodies
+a few KB. Every answer is checked against what its request must produce. NGINX and the gateway shared CPUs 0-3.
+
+| Offered | Version | Result | Gateway + NGINX |
+|---|---|---|---|
+| 1,000/s | 1.5.2 | 55,002 of 55,002 | 0.46 vCPU |
+| 4,000/s | 1.5.2 | 180,011 of 180,011 | 2.4 vCPU |
+| 5,000/s | 1.5.3 | 180,000 of 180,000 | 2.5 vCPU |
+| 5,500/s | 1.5.2 | 1,363 refused at the ceiling of 2,048 open requests | full |
+| 6,000/s | 1.5.3 | 2,898 refused at the same ceiling | 3.4 vCPU |
+| 1,000/s, 170 KB bodies validated both ways | 1.5.2 | no loss | 1.1 vCPU |
+
+These are runs of 36 to 60 seconds. Above 5,000/s the test origin, one Bun process, was itself full, so 6,000/s is
+the limit of this set-up and not proved to be the gateway's.
+
+| Change | Effect on gateway CPU for each request, at 4,000/s |
+|---|---|
+| The log writer waits 5 ms for more lines instead of waking for each; the line is a list instead of a JSON map; trace ids from a block of random bytes | 331 to 285 µs, 12 to 14 % (three runs). Shipped in 1.5.3 |
+| mimalloc on top of that | 263 µs, and three times the memory with large bodies. Not taken |
+| jemalloc on top of that | 268 µs. Not taken |
+| `maxConcurrentRequests` 6,000 instead of 2,048 at 6,000/s | Worse: 3,812 failed and 12,359 never sent. Requests queued for a full origin instead of being refused |
+
+The last row also showed open requests stopping at exactly 4,096. Each held a slot in the access log's queue from
+its arrival, streams for their whole life, so past that number every new request waited 100 ms and went unlogged.
+Since 1.5.3 only finished lines take a slot.
+
+About half of the gateway's CPU is the kernel's (sockets), 15 % the allocator and 7 % its own code, with no single
+hot spot left.
+
 ## How the 2026-12-06 limits were measured
 
 Measured 2026-12-06 in a WSL lab (Docker, 20 CPUs, 15 GB). The gateway was pinned to four cores

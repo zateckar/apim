@@ -29,18 +29,15 @@ async fn closing_the_access_log_writes_the_lines_still_queued() {
     let dir = scratch_dir("close");
     let path = dir.join("close.log");
     let (log, task) = crate::access_log::Log::spawn(Some(path.clone())).unwrap();
-    let sender = log.sender();
-    sender
-        .send(crate::access_log::Line {
-            value: json!({"requestId": "r1", "status": 200}),
-            max_bytes: 134_217_728,
-            keep: 5,
-        })
-        .await
-        .unwrap();
+    let queue = log.reserve().await.unwrap();
+    queue.send(crate::access_log::Line {
+        value: crate::access_log::Record::Other(json!({"requestId": "r1", "status": 200})),
+        max_bytes: 134_217_728,
+        keep: 5,
+    });
 
     // The line is queued, and then the last sender goes: the log task drains the queue and ends.
-    drop(sender);
+    drop(queue);
     drop(log);
     task.await.unwrap();
     assert_eq!(

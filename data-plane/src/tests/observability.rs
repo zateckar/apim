@@ -157,7 +157,7 @@ async fn a_failed_rotation_is_reported_and_the_lines_are_still_written() {
     for n in 0..20 {
         let permit = log.reserve().await.unwrap();
         permit.send(crate::access_log::Line {
-            value: json!({"n": n, "filler": "x".repeat(64)}),
+            value: crate::access_log::Record::Other(json!({"n": n, "filler": "x".repeat(64)})),
             max_bytes: 512,
             keep: 1,
         });
@@ -180,7 +180,7 @@ async fn keep_zero_renames_the_live_file_to_one_generation_and_does_not_truncate
     for n in 0..20 {
         let permit = log.reserve().await.unwrap();
         permit.send(crate::access_log::Line {
-            value: json!({"n": n, "filler": "x".repeat(64)}),
+            value: crate::access_log::Record::Other(json!({"n": n, "filler": "x".repeat(64)})),
             max_bytes: 512,
             keep: 0,
         });

@@ -1217,12 +1217,12 @@ impl Gateway {
         observed.trace(request.headers());
         if settings.is_none_or(|settings| settings.access_log)
             && let Some(log) = &self.log
-            && let Some(permit) = log.reserve().await
+            && let Some(queue) = log.reserve().await
         {
             let ip = peer.client_ip(request.headers(), &self.trusted_proxies);
             observed.enable_log(
                 log,
-                permit,
+                queue,
                 &request,
                 LogIdentity {
                     request: &id,

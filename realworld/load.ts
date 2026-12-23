@@ -28,7 +28,7 @@ import { appendFileSync, existsSync, readFileSync, renameSync, statSync, writeFi
 import { credentials } from "./creds.ts";
 import { loadState, PKI, type EstateApi, type State } from "./estate.ts";
 import { Histogram } from "./client.ts";
-import { KEY_HEADER, PROFILES, type Call, type Credentials, type Profile } from "./profiles.ts";
+import { KEY_HEADER, ORIGIN_PEERS, PROFILES, type Call, type Credentials, type Profile } from "./profiles.ts";
 import { runChurn, type Flux } from "./churn.ts";
 
 const GATEWAYS = (process.env.RW_GATEWAY_URL ?? "https://localhost/dev").split(",");
@@ -39,7 +39,8 @@ const DURATION = Number(process.env.RW_DURATION_SEC ?? 120);
 const LOG = process.env.RW_LOG;
 const WINDOW = Number(process.env.RW_WINDOW_SEC ?? 300) * 1000;
 const MAX_IN_FLIGHT = Number(process.env.RW_MAX_IN_FLIGHT ?? 600);
-const ORIGIN_AUDIT = process.env.RW_ORIGIN_AUDIT_URL ?? "http://rw-origin-a:19083";
+/** Every host's origins: a write went to the ones beside the gateway that took it. */
+const ORIGIN_AUDITS = [process.env.RW_ORIGIN_AUDIT_URL ?? "http://rw-origin-a:19083", ...ORIGIN_PEERS.map((peer) => `${peer}/a`)];
 const CA = process.env.RW_CA_FILE ? readFileSync(process.env.RW_CA_FILE, "utf8") : undefined;
 const RUN = process.env.RW_RUN_ID ?? `L${Date.now().toString(36)}`;
 const REPORT = process.env.RW_REPORT ?? `.data/rw-load-${RUN}.json`;
@@ -142,8 +143,8 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
     const problem = check(call, response, text, units);
     if (!problem) {
       stat.pass++;
-      // The first gateway's writes only: another one's may go to an origin of its own host.
-      if (call.auditOnce && gateway === GATEWAY && audits.length < 2000) audits.push({ id, api: api.name });
+      // Without RW_ORIGIN_PEERS the first gateway's writes only: another one's may go to an origin of its own host.
+      if (call.auditOnce && (ORIGIN_PEERS.length || gateway === GATEWAY) && audits.length < 2000) audits.push({ id, api: api.name });
     } else if (flux.inFlux(api.id) && response.status < 500) {
       stat.flux++;
     } else {
@@ -161,21 +162,27 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
 async function auditWrites(limit = 400) {
   // RW_ORIGIN_AUDIT_URL=off: a driver across the internet cannot reach the origin's loopback
   // listener; the run on the VM is the one that audits.
-  if (ORIGIN_AUDIT === "off") return { checked: 0, wrong: [] as string[] };
+  if (ORIGIN_AUDITS[0] === "off") return { checked: 0, wrong: [] as string[] };
   const sample = audits.splice(0).slice(0, limit);
   const wrong: string[] = [];
   for (const { id, api } of sample) {
-    const response = await fetch(`${ORIGIN_AUDIT}/__audit?id=${encodeURIComponent(id)}`);
-    const entry = (await response.json()) as { count: number };
-    if (entry.count !== 1) wrong.push(`${api} id=${id}: delivered ${entry.count} times`);
+    let count = 0;
+    for (const origin of ORIGIN_AUDITS) {
+      const response = await fetch(`${origin}/__audit?id=${encodeURIComponent(id)}`, { // @ts-ignore Bun's fetch extension
+        tls: CA ? { ca: CA } : undefined });
+      count += ((await response.json()) as { count: number }).count;
+    }
+    if (count !== 1) wrong.push(`${api} id=${id}: delivered ${count} times`);
   }
   return { checked: sample.length, wrong };
 }
 
 function targets(state: State) {
   const byName = new Map(PROFILES.map((p) => [p.name, p]));
+  // RW_ONLY: a comma list of profiles, to load one kind of traffic by itself.
+  const only = process.env.RW_ONLY?.split(",");
   return state.apis
-    .filter((a) => !a.gone && a.released[ENVIRONMENT] && a.productId && state.keys[a.productId]?.[ENVIRONMENT])
+    .filter((a) => (!only || only.includes(a.profile)) && !a.gone && a.released[ENVIRONMENT] && a.productId && state.keys[a.productId]?.[ENVIRONMENT])
     .map((api) => ({ api, profile: byName.get(api.profile)!, key: () => state.keys[api.productId!]![ENVIRONMENT]!.primaryKey }));
 }
 

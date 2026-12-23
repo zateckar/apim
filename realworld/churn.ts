@@ -30,7 +30,7 @@ import { readFileSync } from "node:fs";
 import { Client, Histogram } from "./client.ts";
 import { admin, context, ENVIRONMENTS, person, publishOne, release, saveState, setUnits, subscribeOne, type EstateApi, type State } from "./estate.ts";
 import { SOAP_NS } from "./origin.ts";
-import { DOMAINS, KEY_HEADER, ORIGIN_A, ORIGIN_B, PROFILES, PUBLISHER_APP, restSpec, soapRequest, wsdl, type Credentials } from "./profiles.ts";
+import { DOMAINS, KEY_HEADER, ORIGIN_A, ORIGIN_B, ORIGIN_PEERS, PROFILES, PUBLISHER_APP, restSpec, soapRequest, wsdl, type Credentials } from "./profiles.ts";
 
 const GATEWAYS = (process.env.RW_GATEWAY_URL ?? "https://localhost/dev").split(",");
 const GATEWAY = GATEWAYS[0]!;
@@ -251,7 +251,9 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       if (!api) return { apiMs: 0, skipped: true };
       const t0 = Date.now();
       const [down, name] = ++n % 2 ? [ORIGIN_A, "rw-origin-a"] : [ORIGIN_B, "rw-origin-b"];
-      await (await call(`${down}/__outage?sec=20`)).arrayBuffer();
+      for (const origin of [down, ...ORIGIN_PEERS.map((peer) => `${peer}/${name.slice(-1)}`)]) {
+        await (await call(`${origin}/__outage?sec=20`)).arrayBuffer();
+      }
       const apiMs = Date.now() - t0;
       const propagationMs = await propagated(`${api.name} without ${name}`, () => speak(api), (r) => r.status === 200 && r.headers.get("x-rw-origin") !== name, 8);
       await Bun.sleep(Math.max(0, 20_000 - (Date.now() - t0)));

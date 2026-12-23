@@ -1,6 +1,6 @@
 use crate::{
     Body, BoxError, Charge, ContentEncoding,
-    access_log::{self, Excerpt, Line},
+    access_log::{self, Excerpt, Fields, Line, Queue, Record},
     body_admission::Budget,
     telemetry::{self, Telemetry},
 };
@@ -24,7 +24,6 @@ use std::{
     time::{Duration, Instant},
 };
 use time::OffsetDateTime;
-use tokio::sync::mpsc;
 
 #[derive(Default)]
 pub struct RouteLog {
@@ -143,12 +142,10 @@ impl Transport {
 }
 
 struct LogContext {
-    permit: mpsc::OwnedPermit<Line>,
-    /// The same queue, for the lines a request writes besides its own (`validation.failed`).
-    sender: mpsc::Sender<Line>,
+    queue: Arc<Queue>,
     errors: Arc<AtomicUsize>,
     environment: String,
-    values: Value,
+    values: Fields,
     max_bytes: usize,
     keep: usize,
 }
@@ -184,6 +181,24 @@ pub(crate) fn joined_header(headers: &HeaderMap, name: &str) -> Option<Vec<u8>> 
     Some(joined)
 }
 
+/// The bytes of one trace id and one span id, from a block each thread reads at a time: a system call for every
+/// request showed in the profile (reports/gateway-capacity.md, 2026-12-23).
+fn random_ids() -> Option<[u8; 24]> {
+    const IDS: usize = 170;
+    thread_local! {
+        static BLOCK: std::cell::RefCell<(usize, [u8; 24 * IDS])> = const { std::cell::RefCell::new((IDS, [0; 24 * IDS])) };
+    }
+    BLOCK.with_borrow_mut(|(used, block)| {
+        if *used == IDS {
+            SystemRandom::new().fill(block).ok()?;
+            *used = 0;
+        }
+        let ids = block[*used * 24..][..24].try_into().ok();
+        *used += 1;
+        ids
+    })
+}
+
 impl Trace {
     fn new(headers: &HeaderMap) -> Option<Self> {
         let incoming = joined_header(headers, "traceparent")
@@ -209,14 +224,13 @@ impl Trace {
                     && fields.next().is_none())
                 .then(|| (id.to_owned(), Some(parent.to_owned()), flags.to_owned()))
             });
-        let rng = SystemRandom::new();
-        let mut bytes = [0; 24];
-        rng.fill(&mut bytes).ok()?;
+        let bytes = random_ids()?;
         let encode = |bytes: &[u8]| {
-            use std::fmt::Write as _;
+            const DIGITS: &[u8; 16] = b"0123456789abcdef";
             let mut text = String::with_capacity(bytes.len() * 2);
             for byte in bytes {
-                write!(text, "{byte:02x}").unwrap();
+                text.push(DIGITS[usize::from(byte >> 4)] as char);
+                text.push(DIGITS[usize::from(byte & 15)] as char);
             }
             text
         };
@@ -311,7 +325,7 @@ impl Exchange {
     pub fn enable_log(
         &mut self,
         log: &access_log::Log,
-        permit: mpsc::OwnedPermit<Line>,
+        queue: Arc<Queue>,
         request: &hyper::Request<Incoming>,
         id: LogIdentity<'_>,
         limits: (usize, usize),
@@ -321,21 +335,27 @@ impl Exchange {
                 (Some(t.id.clone()), Some(t.span.clone()), t.parent.clone())
             });
         let uri = request.uri();
-        let mut values = json!({
-            "requestId": id.request.to_str().ok(), "traceId": trace_id,
-            "spanId": span_id, "parentSpanId": parent_span_id,
-            "environment": id.environment, "gateway": id.gateway, "instance": id.instance,
-            "method": request.method().as_str(), "path": uri.path(), "query": access_log::redact_query(uri.query(), None),
-            "host": request.headers().get(header::HOST).and_then(|host| host.to_str().ok()), "clientIp": id.client,
-        });
+        let host = request.headers().get(header::HOST);
+        let mut values = Fields::new();
+        values.set("requestId", id.request.to_str().ok());
+        values.set("traceId", trace_id);
+        values.set("spanId", span_id);
+        values.set("parentSpanId", parent_span_id);
+        values.set("environment", id.environment);
+        values.set("gateway", id.gateway);
+        values.set("instance", id.instance);
+        values.set("method", request.method().as_str());
+        values.set("path", uri.path());
+        values.set("query", access_log::redact_query(uri.query(), None));
+        values.set("host", host.and_then(|host| host.to_str().ok()));
+        values.set("clientIp", json!(id.client));
         // Only a request the gateway terminated TLS for carries the key-exchange group; a line
         // without the field came in clear, through a front that terminated TLS, or through NGINX.
         if let Some(tls) = request.extensions().get::<crate::edge_tls::DirectTls>() {
-            values["tls"] = json!({"kxGroup": tls.0});
+            values.set("tls", json!({"kxGroup": tls.0}));
         }
         self.log = Some(LogContext {
-            permit,
-            sender: log.sender(),
+            queue,
             errors: log.errors.clone(),
             environment: id.environment.to_owned(),
             values,
@@ -491,7 +511,8 @@ impl Exchange {
         if let Some(log) = self.log.as_mut()
             && key.is_some()
         {
-            log.values["query"] = json!(access_log::redact_query(uri.query(), key));
+            log.values
+                .set("query", access_log::redact_query(uri.query(), key));
         }
     }
 
@@ -635,7 +656,7 @@ impl Exchange {
         let route = self.route.as_deref();
         let value = json!({
             "ts": telemetry::timestamp(OffsetDateTime::now_utc()), "event": "validation.failed",
-            "requestId": log.values["requestId"].clone(), "mode": "blocking", "outcome": "rejected",
+            "requestId": log.values.get("requestId"), "mode": "blocking", "outcome": "rejected",
             "schema": detail.schema, "resourceId": route.map(|route| &route.id),
             "resourceName": route.and_then(|route| route.name.as_deref()),
             "apiVersion": route.and_then(|route| route.version.as_deref()),
@@ -645,11 +666,11 @@ impl Exchange {
             "applicationId": self.application, "errors": detail.issues, "truncated": detail.truncated,
         });
         let line = Line {
-            value,
+            value: Record::Other(value),
             max_bytes: log.max_bytes,
             keep: log.keep,
         };
-        if log.sender.try_send(line).is_err() {
+        if !log.queue.try_send(line) {
             log.errors.fetch_add(1, Relaxed);
         }
     }
@@ -725,7 +746,7 @@ impl Exchange {
             .map_or(0, |input| input.bytes.load(Relaxed))
             .saturating_add(stream_input);
         if let Some(mut log) = self.log.take() {
-            let values = log.values.as_object_mut().expect("log object");
+            let values = &mut log.values;
             // Why the request failed, in words. Only for a failed request: a retry that succeeded
             // must not leave the first attempt's error on a 200 line.
             let failed = self.status.is_server_error()
@@ -738,25 +759,39 @@ impl Exchange {
                         .or_else(|| self.failure.map(str::to_owned))
                 })
                 .flatten();
-            let extra = json!({ "ts": telemetry::timestamp(at), "status": self.status.as_u16(), "backendStatus": backend_status,
-                "outcome": outcome, "resourceId": route.map(|route| &route.id), "resourceName": route.and_then(|route| route.name.as_deref()),
-                "apiVersion": route.and_then(|route| route.version.as_deref()), "rev": route.and_then(|route| route.rev),
-                "operationId": self.operation, "subscriptionId": (!self.subscription.is_empty()).then_some(&self.subscription), "applicationId": self.application,
-                "durationMs": ms(self.duration), "backendMs": backend.map(ms), "note": self.note(outcome, error),
-                "error": reason,
-            });
-            if let Value::Object(extra) = extra {
-                values.extend(extra);
-            }
+            values.set("ts", telemetry::timestamp(at));
+            values.set("status", self.status.as_u16());
+            values.set("backendStatus", backend_status);
+            values.set("outcome", outcome);
+            values.set("resourceId", route.map(|route| route.id.as_str()));
+            values.set(
+                "resourceName",
+                route.and_then(|route| route.name.as_deref()),
+            );
+            values.set(
+                "apiVersion",
+                route.and_then(|route| route.version.as_deref()),
+            );
+            values.set("rev", route.and_then(|route| route.rev));
+            values.set("operationId", self.operation.as_deref());
+            values.set(
+                "subscriptionId",
+                (!self.subscription.is_empty()).then_some(self.subscription.as_str()),
+            );
+            values.set("applicationId", self.application.as_deref());
+            values.set("durationMs", ms(self.duration));
+            values.set("backendMs", backend.map(ms));
+            values.set("note", self.note(outcome, error));
+            values.set("error", reason);
             // A WebSocket session's closure reason under the key `closeReason`, the key a stream line carries,
             // beside `note`, which holds the same reason.
             if let Some(reason) = self.stream_note {
-                values.insert("closeReason".into(), json!(reason));
+                values.set("closeReason", reason);
             }
             if let Some(excerpt) = self.input.as_ref().and_then(|body| body.excerpt.get()) {
                 let (body, truncated) = excerpt.lock().unwrap().logged();
-                values.insert("requestBody".into(), json!(body));
-                values.insert("requestBodyTruncated".into(), json!(truncated));
+                values.set("requestBody", body);
+                values.set("requestBodyTruncated", truncated);
             }
             // A 5xx the gateway wrote carries its reason here whatever the capture window says: the
             // reason is the gateway's own sentence, not the caller's data (data-plane-gateway).
@@ -765,15 +800,15 @@ impl Exchange {
                 .then(|| self.transport.as_ref().or(self.gateway.as_ref()))
                 .flatten()
             {
-                values.insert("responseBody".into(), json!(sentence));
-                values.insert("responseBodyTruncated".into(), json!(false));
+                values.set("responseBody", sentence.as_str());
+                values.set("responseBodyTruncated", false);
             } else if let Some(excerpt) = excerpt {
                 let (body, truncated) = excerpt.logged();
-                values.insert("responseBody".into(), json!(body));
-                values.insert("responseBodyTruncated".into(), json!(truncated));
+                values.set("responseBody", body);
+                values.set("responseBodyTruncated", truncated);
             }
-            log.permit.send(Line {
-                value: log.values,
+            log.queue.send(Line {
+                value: Record::Request(log.values),
                 max_bytes: log.max_bytes,
                 keep: log.keep,
             });

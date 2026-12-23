@@ -1,4 +1,5 @@
 use crate::wire::MAX_LOGGED_BODY_BYTES;
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 use std::{
     fs::{self, File, OpenOptions},
@@ -9,34 +10,103 @@ use std::{
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
 };
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
+/// Finished lines that may wait for the sink. An open request holds none of it: a slot kept from its arrival
+/// made this a second ceiling on streams, and past it each request waited and went unlogged
+/// (reports/gateway-capacity.md, 2026-12-23).
 const LOG_QUEUE: usize = 4096;
 const FILE_BUFFER: usize = 64 << 10;
 const FULL_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+/// How long the writer lets lines gather after it has caught up. Woken for every line, it cost each request two
+/// thread switches and a write of its own (reports/gateway-capacity.md, 2026-12-23).
+const GATHER: std::time::Duration = std::time::Duration::from_millis(5);
+
+pub struct Queue {
+    sender: mpsc::UnboundedSender<(Line, Option<OwnedSemaphorePermit>)>,
+    room: Arc<Semaphore>,
+}
+
+impl Queue {
+    /// The line of a request that `Log::reserve` admitted. It is never dropped, so a sink that stalled since can
+    /// hold as many lines above `LOG_QUEUE` as there were requests open.
+    pub fn send(&self, line: Line) {
+        let room = self.room.clone().try_acquire_owned().ok();
+        let _ = self.sender.send((line, room));
+    }
+
+    /// A line a request writes besides its own (`validation.failed`). False when the queue is full.
+    pub fn try_send(&self, line: Line) -> bool {
+        self.room
+            .clone()
+            .try_acquire_owned()
+            .is_ok_and(|room| self.sender.send((line, Some(room))).is_ok())
+    }
+}
 
 pub struct Log {
-    sender: mpsc::Sender<Line>,
+    queue: Arc<Queue>,
     pub lines: Arc<AtomicUsize>,
     pub errors: Arc<AtomicUsize>,
 }
 
 pub struct Line {
-    pub value: Value,
+    pub value: Record,
     pub max_bytes: usize,
     pub keep: usize,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum Record {
+    Request(Fields),
+    Other(Value),
+}
+
+/// The members of a request's line in the order they were set. A JSON map here allocated and hashed some thirty
+/// names for every request.
+pub struct Fields(Vec<(&'static str, Value)>);
+
+impl Fields {
+    pub fn new() -> Self {
+        Self(Vec::with_capacity(40))
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        self.0
+            .iter()
+            .find_map(|(key, value)| (*key == name).then_some(value))
+    }
+
+    pub fn set(&mut self, name: &'static str, value: impl Into<Value>) {
+        let value = value.into();
+        match self.0.iter_mut().find(|(key, _)| *key == name) {
+            Some((_, held)) => *held = value,
+            None => self.0.push((name, value)),
+        }
+    }
+}
+
+impl Serialize for Fields {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(name, value)| (name, value)))
+    }
 }
 
 impl Log {
     pub fn spawn(path: Option<PathBuf>) -> io::Result<(Self, tokio::task::JoinHandle<()>)> {
         let mut output = Output::new(path)?;
-        let (sender, mut receiver) = mpsc::channel::<Line>(LOG_QUEUE);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let queue = Arc::new(Queue {
+            sender,
+            room: Arc::new(Semaphore::new(LOG_QUEUE)),
+        });
         let lines = Arc::new(AtomicUsize::new(0));
         let errors = Arc::new(AtomicUsize::new(0));
         let written = lines.clone();
         let failed = errors.clone();
         let task = tokio::task::spawn_blocking(move || {
-            while let Some(mut line) = receiver.blocking_recv() {
+            while let Some((mut line, mut _room)) = receiver.blocking_recv() {
                 let mut processed = 0;
                 let mut batch = 0;
                 loop {
@@ -54,7 +124,7 @@ impl Log {
                         break;
                     }
                     match receiver.try_recv() {
-                        Ok(next) => line = next,
+                        Ok(next) => (line, _room) = next,
                         Err(_) => break,
                     }
                 }
@@ -64,11 +134,14 @@ impl Log {
                     }
                     Err(error) => record_error(&failed, error),
                 }
+                if processed < 128 {
+                    std::thread::sleep(GATHER);
+                }
             }
         });
         Ok((
             Self {
-                sender,
+                queue,
                 lines,
                 errors,
             },
@@ -76,31 +149,19 @@ impl Log {
         ))
     }
 
-    /// A second way into the queue, for lines a request writes besides its own: the
-    /// `validation.failed` records (`exchange::Exchange::observe`). Those are sent without
-    /// waiting, and a full queue counts them as sink errors rather than delaying the request.
-    pub fn sender(&self) -> mpsc::Sender<Line> {
-        self.sender.clone()
-    }
-
-    /// Reserves a queue slot for one line. A stalled sink (a full disk, a blocked stdout pipe)
+    /// Admits one request to the log. A stalled sink (a full disk, a blocked stdout pipe)
     /// must not park every request ahead of the instance concurrency limit, so a full queue waits
-    /// briefly and then drops the line, counting it as a sink error.
-    pub async fn reserve(&self) -> Option<mpsc::OwnedPermit<Line>> {
-        match self.sender.clone().try_reserve_owned() {
-            Ok(permit) => Some(permit),
-            Err(mpsc::error::TrySendError::Closed(_)) => None,
-            Err(mpsc::error::TrySendError::Full(sender)) => {
-                match tokio::time::timeout(FULL_QUEUE_WAIT, sender.reserve_owned()).await {
-                    Ok(Ok(permit)) => Some(permit),
-                    Ok(Err(_)) => None,
-                    Err(_) => {
-                        self.errors.fetch_add(1, Relaxed);
-                        None
-                    }
-                }
-            }
+    /// briefly and then the request goes unlogged, counted as a sink error.
+    pub async fn reserve(&self) -> Option<Arc<Queue>> {
+        if self.queue.room.available_permits() == 0
+            && tokio::time::timeout(FULL_QUEUE_WAIT, self.queue.room.acquire())
+                .await
+                .is_err()
+        {
+            self.errors.fetch_add(1, Relaxed);
+            return None;
         }
+        Some(self.queue.clone())
     }
 }
 
@@ -654,7 +715,7 @@ mod tests {
         let mut write = |text: &str| {
             let value = serde_json::json!(text);
             let line = Line {
-                value,
+                value: Record::Other(value),
                 max_bytes: 8,
                 keep: 3,
             };

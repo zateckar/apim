@@ -213,6 +213,12 @@ forwarded headers of that one container. When you add it to a deployment that al
 once first (volumes stay). NGINX answers nothing under any other name, and `/healthz` and `/readyz` of the
 gateway answer 404 through it. After renewing the certificate, run `nginx -s reload` in the container.
 
+Podman runs the same files with `docker-compose` v2 on its socket (`systemctl enable --now podman.socket`,
+`DOCKER_HOST=unix:///run/podman/podman.sock`). The network needs netavark with aardvark-dns, not the older CNI
+plugins. Netavark before 1.5 (Ubuntu 24.04 and Debian 12 have 1.4) publishes on `0.0.0.0` without ever forwarding
+it: set `INGRESS_BIND_ADDRESS` to the host's own address there. For a start after a reboot, enable
+`podman-restart.service` and see that it covers `restart: unless-stopped` on your version.
+
 `bash scripts/smoke-compose.sh` starts exactly this from the published images with a throwaway certificate,
 publishes an API, calls it through the ingress and removes everything. CI runs it on every image pair.
 

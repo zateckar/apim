@@ -1289,6 +1289,15 @@ whose change is a typed confirmation and a named audit entry (see `gateway-setti
   than not logged, because "a call arrived and was rejected" is the compliance question more often
   than "a call succeeded"
 
+#### Scenario: Many requests are open at once
+
+- GIVEN any number of requests, streams and WebSocket sessions open within the configured ceilings
+- WHEN another request arrives
+- THEN it SHALL be logged and SHALL NOT wait for one of them to finish, because an open request takes no room in
+  the queue of lines that wait to be written
+- AND only a sink that has stopped taking lines SHALL make a request wait, for at most 100 ms, and then go
+  unlogged and counted in `accessLog.errors`
+
 #### Scenario: A refusal names its outcome in the note
 
 - GIVEN a request the gateway refused itself, whatever the refusal

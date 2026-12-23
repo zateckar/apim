@@ -20,6 +20,22 @@ Conventions, enforced by [`test/changelog.test.ts`](test/changelog.test.ts):
   bullet arrives as its brackets. This preamble is not an entry, so it may use whatever it likes.
 - Newest version first.
 
+## 1.5.3 - 23.12.2026
+
+Fixes and savings from load-testing 1.5.2. Update both.
+
+### Changed
+
+- A gateway uses about 12 % less CPU for each request.
+- The portal refuses to start when `INTEGRATIONS_FILE` gives an identity or token provider an address that is not
+  `https`. The gateways refused every API that used one, and reported themselves as not ready.
+
+### Fixed
+
+- More than 4,096 open requests and streams on one gateway no longer delay every further request by 100 ms and
+  leave it out of the access log.
+- The ingress works under Podman as well as Docker.
+
 ## 1.5.2 - 23.12.2026
 
 Fixes from a line-by-line review of the control plane and the gateway. Update both.

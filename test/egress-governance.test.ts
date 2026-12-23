@@ -424,6 +424,27 @@ describe("the retired allowlist", () => {
   });
 });
 
+describe("an issuer's and a token provider's addresses at startup", () => {
+  const at = (url: string) => () => validateIntegrations({
+    issuers: { one: { issuer: "https://idp.example/", jwksUrl: url, algorithms: ["ES256"], audienceDefault: ["api://a"] } },
+    tokenProviders: { two: { tokenUrl: url, grant: "client_credentials", credentialRef: "c" } },
+    sharedSecrets: { c: { value: "id:secret" } },
+  } as unknown as Integrations, "INTEGRATIONS_FILE");
+
+  test("one the gateway would refuse stops the start, named", () => {
+    for (const url of ["http://idp.example/keys", "https://user@idp.example/keys", "http://localhost/keys", "keys"]) {
+      expect(at(url)).toThrow("issuers.one.jwksUrl");
+      expect(at(url)).toThrow("tokenProviders.two.tokenUrl");
+    }
+  });
+
+  test("https, and http to a loopback address, are accepted", () => {
+    for (const url of ["https://idp.example/keys", "http://127.0.0.1:9000/keys", "http://[::1]:9000/keys"]) {
+      expect(at(url)).not.toThrow();
+    }
+  });
+});
+
 describe("an SA-Key-Lite key is base64 at startup", () => {
   // The key is decoded before it signs, so a plain-text key would sign with bytes nobody chose. Refused
   // when the integrations are read, naming the variable, as the other wrong values are.

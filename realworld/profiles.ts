@@ -16,6 +16,8 @@ import { faultFor, fraction, issue, latencyFor, SOAP_NS } from "./origin.ts";
 
 export const ORIGIN_A = process.env.RW_ORIGIN_A ?? "http://rw-origin-a:19083";
 export const ORIGIN_B = process.env.RW_ORIGIN_B ?? "http://rw-origin-b:19083";
+/** Where a second host's origins of the same names are reached, as `<peer>/a` and `<peer>/b`. */
+export const ORIGIN_PEERS = (process.env.RW_ORIGIN_PEERS ?? "").split(",").filter(Boolean);
 export const ORIGIN_A_TLS = process.env.RW_ORIGIN_A_TLS ?? "https://rw-origin-a:8443";
 /** A port nothing listens on, on a host that exists: a connect failure, not a DNS one. */
 export const ORIGIN_DEAD = process.env.RW_ORIGIN_DEAD ?? "http://rw-origin-a:19099";

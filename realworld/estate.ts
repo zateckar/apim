@@ -319,12 +319,15 @@ async function subscribe(state: State, environment = ENVIRONMENTS[0]!) {
 }
 
 export async function subscribeOne(publisher: Client, consumer: Client, productId: string, environment: string) {
-  const subscription = await consumer.post<{ id: string; state: string }>("/api/subscriptions", {
+  const mine = async () => (await consumer.get<{ items: Array<{ id: string; state: string }> }>(`/api/subscriptions?product=${productId}&application=${CONSUMER_APP}&environment=${environment}`)).items;
+  // A run that died while it waited left its request behind.
+  const subscription = (await conflictOk(() => consumer.post<{ id: string; state: string }>("/api/subscriptions", {
     productId,
     applicationId: CONSUMER_APP,
     environment,
     purpose: "Real-world estate consumer",
-  });
+  }))) ?? (await mine()).find((s) => ["pending", "approved", "active", "applying", "waiting-for-gateways"].includes(s.state));
+  if (!subscription) throw new Error(`no subscription to ${productId} in ${environment}, and none can be requested`);
   if (subscription.state === "pending") {
     const event = await waitFor("the subscription's approval request", async () => {
       const events = await publisher.get<{ items: Array<{ id: string; integration: string; subject: string; state: string }> }>("/api/integration-events");
@@ -333,8 +336,7 @@ export async function subscribeOne(publisher: Client, consumer: Client, productI
     await publisher.post(`/api/integration-events/${event.id}/decision`, { decision: "approved" });
   }
   await waitFor("the subscription to become active", async () => {
-    const list = await consumer.get<{ items: Array<{ id: string; state: string }> }>(`/api/subscriptions?product=${productId}&application=${CONSUMER_APP}&environment=${environment}`);
-    return list.items.find((s) => s.id === subscription.id)?.state === "active";
+    return (await mine()).find((s) => s.id === subscription.id)?.state === "active";
   }, { timeoutMs: 120_000 });
   const keys = await consumer.post<{ primaryKey: string; secondaryKey: string }>(`/api/subscriptions/${subscription.id}/reveal`);
   return { subscriptionId: subscription.id, ...keys };

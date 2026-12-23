@@ -139,7 +139,7 @@ async fn the_log_rotates_by_renaming_so_a_tailing_reader_finishes_the_file_it_is
     for n in 0..60 {
         let permit = log.reserve().await.unwrap();
         permit.send(crate::access_log::Line {
-            value: json!({"n": n, "filler": "x".repeat(64)}),
+            value: crate::access_log::Record::Other(json!({"n": n, "filler": "x".repeat(64)})),
             max_bytes: 512,
             keep: 2,
         });
@@ -190,12 +190,35 @@ async fn a_directory_that_does_not_exist_yet_is_created_rather_than_losing_the_l
     let (log, _drain) = crate::access_log::Log::spawn(Some(path.clone())).unwrap();
     let permit = log.reserve().await.unwrap();
     permit.send(crate::access_log::Line {
-        value: json!({"hello": "world"}),
+        value: crate::access_log::Record::Other(json!({"hello": "world"})),
         max_bytes: 1 << 20,
         keep: 5,
     });
     let written = lines_once(&path, 1).await;
     assert_eq!(written[0]["hello"], "world");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every open stream held a slot in the queue, so with 4,096 of them open each new request waited 100 ms and
+/// went unlogged (reports/gateway-capacity.md, 2026-12-23).
+#[tokio::test]
+async fn open_requests_take_no_room_from_the_lines_that_wait_to_be_written() {
+    let dir = scratch_path("open-requests");
+    let path = dir.join("access.log");
+    let (log, _drain) = crate::access_log::Log::spawn(Some(path.clone())).unwrap();
+    let mut open = Vec::new();
+    for _ in 0..5000 {
+        open.push(log.reserve().await.unwrap());
+    }
+    for queue in open {
+        queue.send(crate::access_log::Line {
+            value: crate::access_log::Record::Other(json!({"n": 1})),
+            max_bytes: 128 << 20,
+            keep: 1,
+        });
+    }
+    eventually(async || log.lines.load(std::sync::atomic::Ordering::Relaxed) == 5000).await;
+    assert_eq!(log.errors.load(std::sync::atomic::Ordering::Relaxed), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

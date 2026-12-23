@@ -18,9 +18,9 @@ http {
   keepalive_requests 10000;
   keepalive_min_timeout 1s;
 
-  # Docker's own resolver. With `resolve`, a container recreated on another address is found again without
-  # a reload, and NGINX starts before the others do.
-  resolver 127.0.0.11 valid=5s ipv6=off;
+  # The container network's own resolver, which Docker and podman have at different addresses. With `resolve`, a
+  # container recreated on another address is found again without a reload, and NGINX starts before the others do.
+  resolver ${NGINX_LOCAL_RESOLVERS} valid=5s ipv6=off;
   upstream gateway { zone gateway 128k; server ${INGRESS_GATEWAY} resolve; keepalive 128; keepalive_timeout 5s; }
   upstream portal  { zone portal 128k;  server ${INGRESS_PORTAL} resolve;  keepalive 32; }
 

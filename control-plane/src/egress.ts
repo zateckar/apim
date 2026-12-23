@@ -185,7 +185,20 @@ export function validateIntegrations(integrations: Integrations, path: string): 
     }
   };
 
+  // The gateway's own rule (data-plane/src/bearer.rs, `endpoint`). It refuses a route that names such an address,
+  // and is not ready while it serves a document with one: a mistake in this file took a whole gateway out.
+  const provider = (raw: unknown, where: string) => {
+    let url: URL | null = null;
+    try { url = new URL(String(raw)); } catch { /* Reported below. */ }
+    const loopback = url !== null && /^(?:127\.\d+\.\d+\.\d+|\[::1\])$/.test(url.hostname);
+    if (!url || url.username || url.password || !(url.protocol === "https:" || (url.protocol === "http:" && loopback))) {
+      errors.push(`${where}: expected an https URL without a user name (http only to a loopback address)`);
+    }
+  };
+
   for (const [name, issuer] of Object.entries(integrations.issuers ?? {})) {
+    if (issuer.jwksUrl) provider(issuer.jwksUrl, `issuers.${name}.jwksUrl`);
+    if (issuer.introspectionUrl) provider(issuer.introspectionUrl, `issuers.${name}.introspectionUrl`);
     if (typeof issuer.issuer !== "string" || issuer.issuer.length === 0) {
       errors.push(`issuers.${name}.issuer: expected the iss value tokens carry`);
     }
@@ -203,14 +216,12 @@ export function validateIntegrations(integrations: Integrations, path: string): 
     }
     secret(issuer.credentialRef, `issuers.${name}`);
   }
-  for (const [name, provider] of Object.entries(integrations.tokenProviders ?? {})) {
-    if (typeof provider.tokenUrl !== "string") {
-      errors.push(`tokenProviders.${name}.tokenUrl: expected a URL`);
-    }
-    if (provider.grant !== "client_credentials") {
+  for (const [name, registered] of Object.entries(integrations.tokenProviders ?? {})) {
+    provider(registered.tokenUrl, `tokenProviders.${name}.tokenUrl`);
+    if (registered.grant !== "client_credentials") {
       errors.push(`tokenProviders.${name}.grant: only "client_credentials" is implemented`);
     }
-    secret(provider.credentialRef, `tokenProviders.${name}`);
+    secret(registered.credentialRef, `tokenProviders.${name}`);
   }
   for (const [name, scheme] of Object.entries(integrations.hmacSchemes ?? {})) {
     secret(scheme.appIdRef, `hmacSchemes.${name}.appIdRef`);

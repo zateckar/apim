@@ -40,7 +40,7 @@ leaf() {
 }
 
 leaf origin "$origin_host" serverAuth "DNS:$origin_host,DNS:rw-origin,DNS:rw-origin-a,DNS:rw-origin-b,DNS:localhost,IP:127.0.0.1"
-leaf gateway "$gateway_host" serverAuth "DNS:$gateway_host,DNS:localhost,IP:127.0.0.1"
+leaf gateway "${gateway_host%%,*}" serverAuth "DNS:$gateway_host,DNS:localhost,IP:127.0.0.1"
 # What the gateway presents to a backend that asks (backend mTLS, uploaded through the API).
 leaf backend-client "apim-gateway-client" clientAuth
 # A consumer's certificate for auth.mtls at the gateway's own TLS ingress.

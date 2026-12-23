@@ -32,6 +32,8 @@ export interface Totals {
   ok: number;
   gatewayRejections: number;
   upstreamErrors: number;
+  /** Folded past a gateway's series cap, which keeps the count and loses how each one ended. */
+  unclassified: number;
   bytesIn: number;
   bytesOut: number;
   durationMsSum: number;
@@ -49,6 +51,7 @@ export function emptyTotals(): Totals {
     ok: 0,
     gatewayRejections: 0,
     upstreamErrors: 0,
+    unclassified: 0,
     bytesIn: 0,
     bytesOut: 0,
     durationMsSum: 0,
@@ -61,12 +64,15 @@ export function emptyTotals(): Totals {
 }
 
 export function classify(outcome: string) {
+  // Not an outcome: the gateway's overflow series holds served, refused and failed requests alike.
+  // Counted with the failures, an estate past the cap read as an outage (review 2026-12-23, slice 11).
+  if (outcome === "overflow") return "unclassified";
   return SERVED.has(outcome) ? "ok" : REJECTION_SET.has(outcome) ? "gatewayRejections" : "upstreamErrors";
 }
 
 export function fold(into: Totals, row: Row): Totals {
   into.requests += row.count;
-  // Three buckets, and every outcome lands in exactly one. `served` is wider than the literal `ok`
+  // Every outcome lands in exactly one bucket. `served` is wider than the literal `ok`
   // outcome: a cache hit, a completed stream and a JSON-RPC error are all requests that got an
   // answer, and the detail survives in the outcome breakdown either way.
   into[classify(row.outcome)] += row.count;
@@ -89,6 +95,13 @@ function meanMs(sum: number, n: number) {
   return n === 0 ? null : roundMs(Number((sum / n).toPrecision(12)));
 }
 
+/** The share of the requests whose outcome is known that nobody was served; null when none is known. */
+export function errorRate(totals: Totals) {
+  const known = totals.requests - totals.unclassified;
+  if (known === 0) return totals.requests === 0 ? 0 : null;
+  return 1 - totals.ok / known;
+}
+
 /** Percentiles are interpolated inside a bucket, so they are labelled approximate everywhere. */
 export function summarise(totals: Totals) {
   /**
@@ -103,7 +116,8 @@ export function summarise(totals: Totals) {
     ok: totals.ok,
     gatewayRejections: totals.gatewayRejections,
     upstreamErrors: totals.upstreamErrors,
-    errorRate: totals.requests === 0 ? 0 : 1 - totals.ok / totals.requests,
+    unclassified: totals.unclassified,
+    errorRate: errorRate(totals),
     bytesIn: totals.bytesIn,
     bytesOut: totals.bytesOut,
     // `roundMs`, not `Math.round`: an estate whose gateway answers in 0.34 ms reported an average

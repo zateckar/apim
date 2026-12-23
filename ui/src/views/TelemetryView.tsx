@@ -121,6 +121,12 @@ function Totals({ totals }: { totals: TelemetryTotals }) {
         <span className="value upstream">{totals.upstreamErrors.toLocaleString()}</span>
         <span className="label">Failed upstream</span>
       </div>
+      {totals.unclassified > 0 && (
+        <div className="stat">
+          <span className="value">{totals.unclassified.toLocaleString()}</span>
+          <span className="label">Outcome not recorded</span>
+        </div>
+      )}
       <div className="stat">
         <span className="value">{ms(totals.p50Ms)}</span>
         <span className="label">p50 (approx.)</span>
@@ -232,7 +238,10 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
           <>
             <Totals totals={summary.data.totals} />
             <p className="hint">
-              Error rate {(summary.data.totals.errorRate * 100).toFixed(1)}%. A refusal is
+              Error rate{" "}
+              {summary.data.totals.errorRate === null
+                ? "unknown"
+                : `${(summary.data.totals.errorRate * 100).toFixed(1)}%`}. A refusal is
               an answer the gateway wrote itself, including when a backend timed out or could not be
               reached; a failure upstream is a 4xx or 5xx the backend produced. They are never added together. Served includes cache hits, streams that ran
               to completion and JSON-RPC errors — the server answered, even if it said no.

@@ -1,3 +1,4 @@
+import { idList, textField } from "../errors.ts";
 import { readBackendPool } from "../../../shared/backend.ts";
 import { writeAudit } from "../audit.ts";
 import { CertificateError, daysUntil, parseCertificate } from "../certificates.ts";
@@ -463,7 +464,7 @@ export function registerTrustRoutes(router: Router): void {
   /** Parse only. Nothing is stored, so an admin can see what they are about to trust. */
   router.add("POST", "/api/trust/anchors/preview", admin("the trust store is admin-only (design section 5.4)"), async (ctx) => {
     const body = await readJson<{ pem?: string }>(ctx, 64 * 1024);
-    const parsed = parseAnchorOrRefuse(body.pem ?? "");
+    const parsed = parseAnchorOrRefuse(textField(body.pem, "pem"));
     return json({
       subject: parsed.subject,
       issuer: parsed.issuer,
@@ -482,7 +483,7 @@ export function registerTrustRoutes(router: Router): void {
     const body = await readJson<{ environment?: string; name?: string; pem?: string }>(ctx, 64 * 1024);
     const environment = assertEnvironment(ctx.app.config, body.environment ?? environmentOf(ctx));
     const name = assertName(body.name);
-    const parsed = parseAnchorOrRefuse(body.pem ?? "");
+    const parsed = parseAnchorOrRefuse(textField(body.pem, "pem"));
     assertAnchorRoom(ctx, environment);
 
     const id = newId("anch");
@@ -587,7 +588,7 @@ export function registerTrustRoutes(router: Router): void {
     const from = assertEnvironment(ctx.app.config, body.fromEnvironment ?? "");
     const to = assertEnvironment(ctx.app.config, body.environment ?? "");
     if (from === to) throw badRequest("fromEnvironment and environment must differ");
-    const ids = body.ids ?? [];
+    const ids = [...new Set(idList(body.ids, "ids"))];
     if (ids.length === 0) {
       throw badRequest("ids: name the anchors to copy — this is a copy, not a synchronisation");
     }
@@ -768,7 +769,7 @@ export function registerTrustRoutes(router: Router): void {
       throw badRequest(`mode: expected one of ${MODES.join(", ")}`);
     }
     if (mode === "pin") {
-      const thumbprint = (body.pinThumbprint ?? "").replace(/:/g, "").toUpperCase();
+      const thumbprint = textField(body.pinThumbprint, "pinThumbprint").replace(/:/g, "").toUpperCase();
       if (!/^[0-9A-F]{64}$/.test(thumbprint)) {
         throw badRequest("pinThumbprint: expected a sha256 thumbprint as 64 hex characters");
       }
@@ -779,7 +780,7 @@ export function registerTrustRoutes(router: Router): void {
 
     // A reason long enough to be one. This row is what an auditor reads six months later, and
     // "temp" tells them nothing.
-    const reason = (body.reason ?? "").trim();
+    const reason = textField(body.reason, "reason");
     if (reason.length < 20) {
       throw badRequest(
         "reason: required, and at least 20 characters. It is what the governance report shows " +

@@ -10,6 +10,7 @@ import { checkEgress, readCapped } from "./egress.ts";
 import { denyRulesFor } from "./deny-rules.ts";
 import { badRequest, conflict, forbidden, notFound, type App } from "./router.ts";
 import { trustedFetch } from "./trust-store.ts";
+import { inDoubleQuotes } from "../../shared/shell.ts";
 
 /**
  * The playground (G1, design section 14's `POST /api/playground`).
@@ -107,7 +108,26 @@ const BLOCKED_HEADERS = new Set([
 
 const A2A_CARD_OPERATION = "__agent_card__";
 
+/** The parts of a send that are read as lists and text, which the body's declared type only claims. */
+function assertRequestShape(request: PlaygroundRequest): void {
+  const text = (value: unknown) => value === undefined || value === null || typeof value === "string";
+  for (const field of ["query", "headers"] as const) {
+    const list: unknown = request[field] ?? [];
+    const fits = (entry: { name?: unknown; value?: unknown } | null) =>
+      typeof entry === "object" && entry !== null && text(entry.name) && text(entry.value);
+    if (!Array.isArray(list) || !list.every(fits)) {
+      throw badRequest(`${field}: expected a list of { name, value }, both text`);
+    }
+  }
+  if (!text(request.body)) throw badRequest("body: expected text");
+  const params: unknown = request.pathParams ?? {};
+  if (typeof params !== "object" || !Object.values(params as object).every(text)) {
+    throw badRequest("pathParams: expected each value as text");
+  }
+}
+
 export function composeCall(app: App, user: User, request: PlaygroundRequest): ComposedCall {
+  assertRequestShape(request);
   const resourceId = request.resourceId ?? "";
   const environment = request.environment ?? "";
   assertEnvironment(app.config, environment);
@@ -126,15 +146,16 @@ export function composeCall(app: App, user: User, request: PlaygroundRequest): C
   // implementation on the wrong tier, so it is refused with the line that does work (§2).
   const passthrough = route.policy.passthrough;
   if (passthrough?.websocket || passthrough?.sse) {
-    const path = `${gateway.url}${route.basePath}`;
+    const path = inDoubleQuotes(`${gateway.url}${route.basePath}`);
+    const header = inDoubleQuotes(route.policy["auth.subscriptionKey"]?.name ?? "X-Api-Key");
     throw conflict(
       `${resource.name} ${resource.api_version} is a streaming route, and the console cannot hold ` +
         "a stream open. Use the command below instead",
       {
         streaming: passthrough.websocket ? "websocket" : "sse",
         command: passthrough.websocket
-          ? `websocat "${path.replace(/^http/, "ws")}" -H "X-Api-Key: $KEY"`
-          : `curl -N "${path}" -H "X-Api-Key: $KEY"`,
+          ? `websocat "${path.replace(/^http/, "ws")}" -H "${header}: $KEY"`
+          : `curl -N "${path}" -H "${header}: $KEY"`,
       },
     );
   }

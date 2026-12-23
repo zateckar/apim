@@ -69,6 +69,7 @@ export function parseCertificate(input: {
   now?: number;
 }): ParsedCertificate {
   for (const field of ["certPem", "chainPem", "keyPem"] as const) {
+    if (typeof (input[field] ?? "") !== "string") throw new CertificateError(`${field}: expected PEM text`);
     if (Buffer.byteLength(input[field] ?? "", "utf8") > MAX_CERTIFICATE_PEM_BYTES) {
       throw new CertificateError(`${field}: larger than ${MAX_CERTIFICATE_PEM_BYTES} bytes, which is no certificate, chain or key`);
     }
@@ -134,7 +135,9 @@ export function parseCertificate(input: {
     } catch (err) {
       throw new CertificateError(`chainPem[${index}]: could not be parsed (${(err as Error).message})`);
     }
-    if (!previous.checkIssued(next)) {
+    // `checkIssued` compares names. A renewed CA keeps its name and has another key, so the signature is
+    // checked too.
+    if (!previous.checkIssued(next) || !previous.verify(next.publicKey)) {
       throw new CertificateError(
         `chainPem[${index}] (${next.subject}) did not issue ${previous.subject}: the chain must be ` +
           "ordered leaf-first, each certificate issued by the next",

@@ -1,3 +1,4 @@
+import { textField } from "../errors.ts";
 import { readSource, type StoredText } from "../revision-source.ts";
 /**
  * An MCP server generated from a REST API (mcp-from-rest).
@@ -127,8 +128,8 @@ export function registerGeneratedMcpRoutes(router: Router): void {
       if (!API_VERSION_PATTERN.test(apiVersion)) {
         throw badRequest("apiVersion: use v followed by a positive integer, for example v1 or v2");
       }
-      const domain = body.domain === undefined ? rest.domain : body.domain?.trim() || null;
-      const subdomain = body.subdomain === undefined ? rest.subdomain : body.subdomain?.trim() || null;
+      const domain = body.domain === undefined ? rest.domain : textField(body.domain, "domain") || null;
+      const subdomain = body.subdomain === undefined ? rest.subdomain : textField(body.subdomain, "subdomain") || null;
       if (!domain) {
         throw badRequest("domain: required, because a published API's address starts with its domain");
       }

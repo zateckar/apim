@@ -231,6 +231,11 @@ export function registerKafkaProxyRoutes(router: Router) {
         { generated: true },
       );
     }
+    // The stage before the first is none of Kafka's: the API chain has DEV there, which holds no release of it.
+    if (index === 0)
+      throw conflict(
+        `The shared Kafka proxy exists but has no release in ${environment.toUpperCase()}, the first stage. Restore that release first.`,
+      );
     const previous = currentSnapshot(ctx, row.id, ctx.app.config.kafka.environments[index - 1]!);
     return promoteResource(ctx, row, {
       environment,

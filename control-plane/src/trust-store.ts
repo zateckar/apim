@@ -248,6 +248,10 @@ export function trustedFetch(db: DB): typeof fetch {
   return ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
     const bundle = controlPlaneCaBundle(db);
     if (!bundle) return fetch(input, init);
-    return fetch(input, { ...init, tls: { ca: bundle } } as RequestInit);
+    // Added to the caller's own settings: `boundedFetch` dials the address it judged and names the host
+    // in `tls.serverName`, and without that name every import failed once a CA was registered
+    // (review 2026-12-23, slice 6).
+    const tls = { ...(init as { tls?: object } | undefined)?.tls, ca: bundle };
+    return fetch(input, { ...init, tls } as RequestInit);
   }) as typeof fetch;
 }

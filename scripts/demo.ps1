@@ -162,17 +162,15 @@ function New-Subscription {
   throw "the $Environment subscription $($asked.id) did not become active within 60s"
 }
 
-# This stack's own replicas on the current configuration. Not the environment's `inSync`: that also
-# asks about gateways an administrator added and never started, and about every other API there.
+# This stack's own replicas on the current configuration, by its own gateway's `inSync`. Not the
+# environment's: that also asks about gateways an administrator added and never started. The replicas
+# themselves are an administrator's to read, and the publisher runs this.
 function Wait-Fleet {
   param([string] $Environment, [int] $TimeoutSec = 30)
   $deadline = (Get-Date).AddSeconds($TimeoutSec)
   while ((Get-Date) -lt $deadline) {
     $health = Api GET "/api/targets/$Environment/health"
-    $wanted = ($health.gateways | Where-Object name -EQ "local").configDigest
-    $replicas = @($health.instances | Where-Object { $_.gateway -eq "local" -and -not $_.revoked })
-    $behind = @($replicas | Where-Object { $_.stale -or $_.configDigest -ne $wanted })
-    if ($wanted -and $replicas.Count -gt 0 -and $behind.Count -eq 0) { return $health }
+    if (($health.gateways | Where-Object name -EQ "local").inSync) { return $health }
     Start-Sleep -Milliseconds 400
   }
   throw "the $Environment fleet did not converge within ${TimeoutSec}s"

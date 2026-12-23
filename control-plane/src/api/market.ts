@@ -11,6 +11,7 @@ import { DOMAINS, findDomain } from "../../../shared/domains.ts";
 import { publishedUrlsFor } from "./fleet.ts";
 import { openWindowsOf } from "../quota.ts";
 import { effectiveDocument } from "../globals.ts";
+import { inDoubleQuotes, shellWord } from "../../../shared/shell.ts";
 
 /**
  * The Catalog (goal G6, plan section 11.2) — a marketplace over APIs, MCP servers and A2A agents.
@@ -645,15 +646,17 @@ function exampleFor(
   const route = routes.find((entry) => live.includes(entry.environment)) ?? routes[0];
   if (!route) return null;
   const host = route.host === "*" ? "<gateway-host>" : route.host;
-  const base = `https://${host}${route.base_path === "/" ? "" : route.base_path}`;
+  // Double quotes throughout, as on the subscription page: the reader sets SUBSCRIPTION_KEY and the shell
+  // puts it in, which inside single quotes it never did.
+  const base = inDoubleQuotes(`https://${host}${route.base_path === "/" ? "" : route.base_path}`);
 
   const key = effectiveDocument(ctx.app.db, row.id, route.environment)["auth.subscriptionKey"] ?? null;
   const auth = key
     ? key.in === "header"
-      ? `-H '${key.name}: ${key.scheme ? `${key.scheme} ` : ""}$SUBSCRIPTION_KEY'`
+      ? `-H "${inDoubleQuotes(`${key.name}: ${key.scheme ? `${key.scheme} ` : ""}`)}$SUBSCRIPTION_KEY"`
       : ""
     : "";
-  const query = key && key.in === "query" ? `?${key.name}=$SUBSCRIPTION_KEY` : "";
+  const query = key && key.in === "query" ? `?${inDoubleQuotes(key.name)}=$SUBSCRIPTION_KEY` : "";
 
   if (row.kind === "mcp") {
     const tool = model?.mcp?.tools[0];
@@ -663,7 +666,7 @@ function exampleFor(
     return {
       environment: route.environment,
       language: "bash",
-      text: `curl -X POST '${base}${query}' ${auth} -H 'content-type: application/json' \\\n  -d '${JSON.stringify(body)}'`.trim(),
+      text: `curl -X POST "${base}${query}" ${auth} -H 'content-type: application/json' \\\n  -d ${shellWord(JSON.stringify(body))}`.trim(),
     };
   }
   if (row.kind === "a2a") {
@@ -678,15 +681,15 @@ function exampleFor(
       language: "bash",
       text:
         `# The agent card, rewritten to this gateway:\n` +
-        `curl '${base}/.well-known/agent-card.json'\n\n` +
-        `curl -X POST '${base}${query}' ${auth} -H 'content-type: application/json' \\\n  -d '${JSON.stringify(body)}'`.trim(),
+        `curl "${base}/.well-known/agent-card.json"\n\n` +
+        `curl -X POST "${base}${query}" ${auth} -H 'content-type: application/json' \\\n  -d ${shellWord(JSON.stringify(body))}`.trim(),
     };
   }
   if (row.kind === "soap") {
     return {
       environment: route.environment,
       language: "bash",
-      text: `curl -X POST '${base}${query}' ${auth} -H 'content-type: text/xml; charset=utf-8' \\\n  --data-binary @request.xml`.trim(),
+      text: `curl -X POST "${base}${query}" ${auth} -H 'content-type: text/xml; charset=utf-8' \\\n  --data-binary @request.xml`.trim(),
     };
   }
   /*
@@ -707,7 +710,7 @@ function exampleFor(
     return {
       environment: route.environment,
       language: "bash",
-      text: `curl '${base}/${query}' ${auth}`.trim(),
+      text: `curl "${base}/${query}" ${auth}`.trim(),
     };
   }
 
@@ -717,15 +720,16 @@ function exampleFor(
   // literal `{petId}` looks copy-pasteable and 404s.
   if (templated(first)) lines.push(`# Substitute the path parameters in braces:`);
   const body = first.requestBody;
+  const url = `"${base}${inDoubleQuotes(first.path)}${query}"`;
   if (body) {
     lines.push(
-      `curl -X ${method} '${base}${first.path}${query}' ${auth} -H 'content-type: application/json' \\`.trim(),
+      `curl -X ${method} ${url} ${auth} -H 'content-type: application/json' \\`.trim(),
     );
     // No invented body: the schema is on the Operations tab, and a made-up one that failed
     // validation would be worse than an honest placeholder.
-    lines.push(`  -d @${first.operationId}.json   # the ${body.required ? "required" : "optional"} request body`);
+    lines.push(`  -d ${shellWord(`@${first.operationId}.json`)}   # the ${body.required ? "required" : "optional"} request body`);
   } else {
-    lines.push(`curl -X ${method} '${base}${first.path}${query}' ${auth}`.trim());
+    lines.push(`curl -X ${method} ${url} ${auth}`.trim());
   }
   return { environment: route.environment, language: "bash", text: lines.join("\n") };
 }

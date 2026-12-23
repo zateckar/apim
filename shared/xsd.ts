@@ -142,6 +142,14 @@ class XsdCompiler {
   private readonly attributeNodes = new Map<string, { node: XmlNode; source: SchemaSource }>();
   private readonly inProgress = new Set<string>();
   private inline = 0;
+  /**
+   * What an element's or attribute's type still has to be compiled for. A reference needs only the
+   * type's name, so it waits here; a derivation needs the base's content and compiles it on the spot.
+   * Compiled where it was named instead, a base whose own content held the derived type was still in
+   * progress when the derived one asked for it, and lost its whole content model without a word: which
+   * order the document listed them in decided it (review 2026-12-23, slice 5).
+   */
+  private readonly deferred: Array<() => void> = [];
 
   constructor(schemaNodes: XmlNode[]) {
     for (const node of schemaNodes) {
@@ -218,6 +226,7 @@ class XsdCompiler {
     for (const [qname] of this.globalElementNodes) this.globalElement(qname);
     // Named types nobody references are compiled too: a WSDL may point at one from a message part.
     for (const [qname] of this.namedTypeNodes) this.namedType(qname);
+    for (let next = this.deferred.pop(); next; next = this.deferred.pop()) next();
     return this.bundle;
   }
 
@@ -229,8 +238,7 @@ class XsdCompiler {
     // Registered before its type is compiled, so a self-referential element terminates.
     const decl: XsdElementDecl = { qname, typeRef: ANY_TYPE, nillable: false };
     this.bundle.elements[qname] = decl;
-    const compiled = this.elementDecl(entry.node, entry.source, qname);
-    Object.assign(decl, compiled);
+    Object.assign(decl, this.elementDecl(entry.node, entry.source, qname));
     return decl;
   }
 
@@ -239,7 +247,8 @@ class XsdCompiler {
     if (qname.startsWith(`{${XSD_NS}}`)) return qname; // a built-in needs no compilation
     const entry = this.namedTypeNodes.get(qname);
     if (!entry) throw new XsdUnsupported("type", qname, "is referenced but not declared");
-    if (this.inProgress.has(qname)) return qname; // recursive type: the placeholder is enough
+    // Only a derivation, a list or a union gets here while its type is being compiled, and none may be of itself.
+    if (this.inProgress.has(qname)) throw new XsdUnsupported("type", qname, "is derived from itself");
     this.inProgress.add(qname);
     try {
       this.bundle.types[qname] =
@@ -265,11 +274,20 @@ class XsdCompiler {
     const declared = node.attributes.type;
     if (declared) {
       const qname = resolveQName(node, declared);
-      if (!qname.startsWith(`{${XSD_NS}}`)) this.namedType(qname);
+      if (!qname.startsWith(`{${XSD_NS}}`)) {
+        if (!this.namedTypeNodes.has(qname)) throw new XsdUnsupported("type", qname, "is referenced but not declared");
+        this.deferred.push(() => this.namedType(qname));
+      }
       return qname;
     }
     const inlineComplex = childrenNamed(node, XSD_NS, "complexType")[0];
-    if (inlineComplex) return this.inlineType(inlineComplex, source, where);
+    if (inlineComplex) {
+      const ref = `#${++this.inline}`;
+      this.deferred.push(() => {
+        this.bundle.types[ref] = this.complexType(inlineComplex, source, where);
+      });
+      return ref;
+    }
     const inlineSimple = childrenNamed(node, XSD_NS, "simpleType")[0];
     if (inlineSimple) return this.inlineType(inlineSimple, source, where);
     return ANY_TYPE;
@@ -365,13 +383,13 @@ class XsdCompiler {
           patterns.push(safePattern(value, where));
           break;
         case "length":
-          facets.length = Number(value);
+          facets.length = facetCount(facet, where);
           break;
         case "minLength":
-          facets.minLength = Number(value);
+          facets.minLength = facetCount(facet, where);
           break;
         case "maxLength":
-          facets.maxLength = Number(value);
+          facets.maxLength = facetCount(facet, where);
           break;
         case "minInclusive":
           facets.minInclusive = value;
@@ -386,10 +404,10 @@ class XsdCompiler {
           facets.maxExclusive = value;
           break;
         case "totalDigits":
-          facets.totalDigits = Number(value);
+          facets.totalDigits = facetCount(facet, where);
           break;
         case "fractionDigits":
-          facets.fractionDigits = Number(value);
+          facets.fractionDigits = facetCount(facet, where);
           break;
         case "whiteSpace":
           facets.whiteSpace = value as XsdFacets["whiteSpace"];
@@ -666,6 +684,13 @@ class XsdCompiler {
   }
 }
 
+/** A facet that counts something. Anything else became `null` in the artifact, and the limit was gone. */
+function facetCount(facet: XmlNode, where: string): number {
+  const value = (facet.attributes.value ?? "").trim();
+  if (!/^\+?\d{1,9}$/.test(value)) throw new XsdUnsupported(facet.local, where, `"${value}" is not a whole number`);
+  return Number(value);
+}
+
 function particleCount(particle: XsdParticle | null): number {
   if (!particle) return 0;
   return "items" in particle ? particle.items.reduce((sum, item) => sum + particleCount(item), 1) : 1;
@@ -739,6 +764,10 @@ export function xsdPatternToJs(pattern: string, where: string): string {
     } else if (ch === "^" || ch === "$") {
       // Literal in XSD; anchors in JS.
       out += "\\" + ch;
+      continue;
+    } else if (ch === "." && !inClass) {
+      // JavaScript's also leaves out U+2028 and U+2029.
+      out += "[^\\n\\r]";
       continue;
     }
     out += ch;

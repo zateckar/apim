@@ -496,6 +496,11 @@ authentication, per-route concurrency and static header API keys for backends.
 - **AND** a route whose own ceiling is also full SHALL be named as the route, because that is the statement about its backend, not about the gateway
 - **AND** the instance's ceiling SHALL be checked before the operation is resolved, the credential is read or the body is inspected, so a request at saturation is 503 even where an inbound check would answer 404 or 401 first (recorded hardening: the proxy gate runs after the inbound checks)
 
+#### Scenario: A route with a CORS policy answers a request without an Origin
+
+- WHEN any response of a route with a CORS policy is sent
+- THEN it SHALL carry `Vary: Origin`, so a shared cache does not give one origin another's answer
+
 ### Requirement: Enforce subscription keys
 
 The gateway SHALL check header and query subscription keys against the current snapshot before sending an
@@ -710,7 +715,8 @@ namespace SHALL agree with the published binding version.
 
 - **WHEN** the prefix ends before the envelope's root start tag
 - **THEN** the gateway SHALL answer HTTP 400 `the SOAP envelope was rejected: no SOAP Envelope found in the scanned prefix`
-- **AND** when the prefix has a root but no body child, it SHALL answer HTTP 400 `no operation element was found in the first <N> bytes of the envelope`, the two sentences the scanner and operation step give (`shared/xml.ts`, `scanEnvelope`)
+- **AND** when the prefix has a root but no body child, it SHALL answer HTTP 400 `no operation element was found in the first <N> bytes of the envelope`, the two sentences the scanner and operation step give
+- **AND** the operation SHALL be the first child of the envelope's first `Body`; an element anywhere else, in a second `Body` included, SHALL NOT be taken for it
 
 #### Scenario: A WebSocket backend authenticated with OAuth
 
@@ -740,6 +746,11 @@ namespace SHALL agree with the published binding version.
 - **AND** a `fixed` value SHALL be compared as a value of its type, with that type's whitespace, and an empty element that has one SHALL stand for it
 - **AND** the facets of a union SHALL be checked on the value as the member it matched reads it, and a `Name`, `NCName` or `NMTOKEN` SHALL allow the letters of XML 1.0 in any script
 - **AND** XML whitespace, including that between the items of a list, SHALL be space, tab, carriage return and line feed only, and an `INF`, `+INF` or `-INF` numeric value SHALL compare as an infinity against its bounds while a NaN SHALL fail any present bound
+
+#### Scenario: An envelope has something after its Body
+
+- WHEN the Body is empty and an element that follows it has a child
+- THEN the child SHALL NOT be taken as the operation, and the envelope SHALL be refused as one without one
 
 ### Requirement: Observe supported warning-mode schemas
 
@@ -1100,6 +1111,19 @@ Routes in one active snapshot SHALL share a JWKS cache by registered issuer.
 
 - **WHEN** a `POST` with a non-identity `Content-Encoding` reaches a SOAP, MCP or A2A route
 - **THEN** the gateway SHALL answer `400` with "Unsupported request content encoding", because the envelope or JSON-RPC document must be read as the backend will read it, and it cannot read a compressed one without a second decoder on the path
+
+#### Scenario: A publish changes nothing about an identity provider
+
+- GIVEN cached signing keys, introspection verdicts and backend access tokens
+- WHEN a new configuration is activated in which their issuer or provider is unchanged
+- THEN those a route of the serving configuration uses SHALL be kept, so a publish does not send every token
+  back to the identity provider, and so SHALL a request for one that is still in flight
+- AND one whose issuer or provider changed, or that no route used, SHALL be dropped
+
+#### Scenario: The caller that started an identity-provider request goes away
+
+- WHEN a key-set or backend-token request is in flight and the client it was made for disconnects
+- THEN the request SHALL finish and its answer SHALL serve the callers waiting for it
 
 ### Requirement: Refuse at load the shapes the control plane refuses at write
 

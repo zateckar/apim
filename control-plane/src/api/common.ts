@@ -220,7 +220,7 @@ export function pageOf(ctx: Ctx, cursor=ctx.url.searchParams.get("cursor")): Pag
   let offset = 0;
   if (cursor) {
     offset = Number(Buffer.from(cursor, "base64url").toString("utf8"));
-    if (!Number.isInteger(offset) || offset < 0) throw badRequest("cursor: not a valid cursor");
+    if (!Number.isSafeInteger(offset) || offset < 0) throw badRequest("cursor: not a valid cursor");
   }
   return { limit, offset };
 }

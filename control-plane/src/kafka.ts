@@ -1,3 +1,4 @@
+import { assertText, idList, textField } from "./errors.ts";
 import { randomBytes } from "node:crypto";
 import {
   Router,
@@ -576,8 +577,8 @@ export function registerKafkaRoutes(router: Router) {
 
     // A topic is a catalog item like any other, so it is classified like any other; and the name is
     // built from the classification, so the domain is required before there is a name at all.
-    const domain = body.domain?.trim() || null;
-    const subdomain = body.subdomain?.trim() || null;
+    const domain = textField(body.domain, "domain") || null;
+    const subdomain = textField(body.subdomain, "subdomain") || null;
     if (!domain) throw badRequest("domain: required — every catalog item belongs to a domain");
     const problem = domainError(domain, subdomain);
     if (problem) throw badRequest(problem);
@@ -596,10 +597,10 @@ export function registerKafkaRoutes(router: Router) {
       name = body.name;
       if (!TOPIC_NAME_PATTERN.test(name))
         throw badRequest("topic name: 2–101 letters, numbers, dots, underscores or hyphens");
-      displayName = body.displayName?.trim() || name;
+      displayName = textField(body.displayName, "displayName") || name;
     } else {
-      displayName = body.displayName?.trim() ?? "";
-      const version = (body.version ?? "v1").trim().toLowerCase();
+      displayName = textField(body.displayName, "displayName");
+      const version = (textField(body.version, "version") || "v1").toLowerCase();
       const nameProblem = displayNameError(displayName) ?? versionError(version);
       if (nameProblem) throw badRequest(nameProblem);
       name = buildTopicName({ domain, subdomain, application: application.name, displayName, version });
@@ -627,8 +628,10 @@ export function registerKafkaRoutes(router: Router) {
     // The capacity read is an await: the caller may have lost this application while it waited, and
     // the row below is written on the decision made before the wait (review 2026-12-11 §K3).
     reauthorize(ctx);
+    assertText(body.wikiLink, "wikiLink");
     const wikiProblem = wikiLinkError(body.wikiLink);
     if (wikiProblem) throw badRequest(wikiProblem);
+    assertText(body.description, "description");
     const description = body.description ?? "";
     if (description.length > 20_000) throw badRequest("description: at most 20 000 characters");
 
@@ -675,7 +678,7 @@ export function registerKafkaRoutes(router: Router) {
           retentionDays,
           minInsync,
           hasSchema ? 1 : 0,
-          body.wikiLink?.trim() || null,
+          textField(body.wikiLink, "wikiLink") || null,
           retentionBytes,
         ],
       );
@@ -730,8 +733,8 @@ export function registerKafkaRoutes(router: Router) {
       // The name carries the domain, so moving the topic would leave a name that says the wrong
       // thing on every consumer's configuration. A differently classified topic is a new topic.
       if (
-        (body.domain !== undefined && (body.domain.trim() || null) !== t.domain) ||
-        (body.subdomain !== undefined && (body.subdomain?.trim() || null) !== t.subdomain)
+        (body.domain !== undefined && (textField(body.domain, "domain") || null) !== t.domain) ||
+        (body.subdomain !== undefined && (textField(body.subdomain, "subdomain") || null) !== t.subdomain)
       )
         throw badRequest("domain: fixed when the topic is created — its name carries it");
       const retentionDays =
@@ -768,14 +771,16 @@ export function registerKafkaRoutes(router: Router) {
           after - before,
         );
       }
-      const displayName = body.displayName === undefined ? t.display_name : body.displayName.trim();
+      const displayName = body.displayName === undefined ? t.display_name : textField(body.displayName, "displayName");
       if (body.displayName !== undefined) {
         const problem = displayNameError(displayName ?? "");
         if (problem) throw badRequest(problem);
       }
+      assertText(body.wikiLink, "wikiLink");
       const wikiProblem = body.wikiLink === undefined ? null : wikiLinkError(body.wikiLink);
       if (wikiProblem) throw badRequest(wikiProblem);
-      if (body.description !== undefined && body.description.length > 20_000)
+      assertText(body.description, "description");
+      if (body.description && body.description.length > 20_000)
         throw badRequest("description: at most 20 000 characters");
       const next = readContract(ctx.app.db, t, body);
       const definitionChanged =
@@ -874,7 +879,7 @@ export function registerKafkaRoutes(router: Router) {
           retentionDays,
           minInsync,
           displayName,
-          body.wikiLink === undefined ? t.wiki_link : body.wikiLink?.trim() || null,
+          body.wikiLink === undefined ? t.wiki_link : textField(body.wikiLink, "wikiLink") || null,
           next.schema_type,
           next.schema_json,
           next.schema_text,
@@ -1097,14 +1102,14 @@ export function registerKafkaRoutes(router: Router) {
     const t = topic(ctx),
       u = ctx.user;
     if (t.state !== "ready") throw conflict("topic is not ready");
-    const purpose = body.purpose?.trim() ?? "";
+    const purpose = textField(body.purpose, "purpose");
     if (purpose.length < 3 || purpose.length > 500) throw badRequest("purpose: 3–500 characters");
     const authType = body.authType ?? "";
     if (!(TOPIC_AUTH_TYPES as readonly string[]).includes(authType)) throw badRequest("authType: mtls or oauth");
-    const principal = (body.principal ?? "").trim();
+    const principal = textField(body.principal, "principal");
     const principalProblem = principalError(authType, principal);
     if (principalProblem) throw badRequest(principalProblem);
-    const operations = [...new Set(body.operations ?? [])];
+    const operations = [...new Set(idList(body.operations, "operations"))];
     if (operations.length === 0 || operations.some((op) => !(TOPIC_OPERATIONS as readonly string[]).includes(op)))
       throw badRequest(`operations: one or more of ${TOPIC_OPERATIONS.join(", ")}`);
     const held = ctx.app.db

@@ -179,8 +179,15 @@ export function normalizeWsdl(raw: string, limits?: Partial<XmlLimits>): { model
   }
 
   const operations: ApiOperation[] = [];
+  const names = new Set<string>();
   for (const operation of childrenNamed(binding, WSDL_NS, "operation")) {
     const name = required(operation, "name", "binding/operation");
+    // An operation is known by its name everywhere after this, so of two the second would take the first's
+    // schema, statistics and policy (review 2026-12-23, slice 2).
+    if (names.has(name)) {
+      throw badRequest(`the binding declares operation ${name} twice; an overloaded operation is not supported`);
+    }
+    names.add(name);
     const soapOperation = childNamed(operation, chosen.soapNs, "operation");
     const style = soapOperation ? (attr(soapOperation, "style") ?? bindingStyle) : bindingStyle;
     if (style !== "document") {

@@ -32,8 +32,9 @@ export function ipv4ToInt(ip: string): number | null {
   if (parts.length !== 4) return null;
   let value = 0;
   for (const part of parts) {
-    const n = Number(part);
-    if (part === "" || !Number.isInteger(n) || n < 0 || n > 255) return null;
+    // Digits only: `Number` also reads `1e1` and `0x7f`, and `1.0.0.1e1` is a name to a resolver.
+    const n = /^\d{1,3}$/.test(part) ? Number(part) : 256;
+    if (n > 255) return null;
     value = value * 256 + n;
   }
   return value >>> 0;
@@ -41,7 +42,8 @@ export function ipv4ToInt(ip: string): number | null {
 
 export function ipInCidr(ip: string, cidr: string): boolean {
   const [network, bitsRaw] = cidr.split("/");
-  const bits = Number(bitsRaw ?? "32");
+  // `10.0.0.0/` names no prefix length, and `Number("")` is 0: a range that holds every address.
+  const bits = bitsRaw === "" ? NaN : Number(bitsRaw ?? "32");
   // The address is canonicalised and the CIDR is not: a rule is written by an operator, who writes
   // `10.89.1.0/24`, while the address arrives from a socket in whatever form the listener reports.
   const ipInt = ipv4ToInt(canonicalIp(ip));
@@ -112,10 +114,19 @@ export function ipv6ToBytes(ip: string): Uint8Array | null {
   return bytes;
 }
 
-/** `::ffff:a.b.c.d` in either spelling, as its dotted IPv4 — an ordinary IPv4 host, not an IPv6 one. */
+/**
+ * The IPv4 host an IPv6 address only wraps, dotted: `::ffff:a.b.c.d` in either spelling, NAT64's
+ * `64:ff9b::a.b.c.d` (RFC 6052), SIIT's `::ffff:0:a.b.c.d`, and the retired `::a.b.c.d`. A translator delivers the second to the
+ * IPv4 address in it, so `64:ff9b::10.0.0.1` was a way past a denied `10.0.0.0/8` (review 2026-12-23,
+ * slice 5). `::` and `::1` are IPv6 addresses of their own.
+ */
 export function mappedIpv4(bytes: Uint8Array): string | null {
-  for (let i = 0; i < 10; i++) if (bytes[i] !== 0) return null;
-  if (bytes[10] !== 0xff || bytes[11] !== 0xff) return null;
+  const zero = (from: number, to: number) => bytes.slice(from, to).every((byte) => byte === 0);
+  const mapped = zero(0, 10) && bytes[10] === 0xff && bytes[11] === 0xff;
+  const nat64 = bytes[0] === 0 && bytes[1] === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b && zero(4, 12);
+  const translated = zero(0, 8) && bytes[8] === 0xff && bytes[9] === 0xff && zero(10, 12);
+  const compatible = zero(0, 12) && !(zero(12, 15) && bytes[15]! <= 1);
+  if (!mapped && !nat64 && !translated && !compatible) return null;
   return `${bytes[12]}.${bytes[13]}.${bytes[14]}.${bytes[15]}`;
 }
 

@@ -206,6 +206,8 @@ The platform SHALL open Health Status to everybody, and gate only the error text
 - AND the gate SHALL be on the server as well: `GET /api/targets/:environment/instances`, which lists
   each replica with its process report, SHALL be an administrator's read, as `/api/telemetry/instances`
   is. A member keeps the counts `/api/environments` carries
+- AND `GET /api/targets/:environment/health` SHALL give a member the same counts and each gateway's sync
+  state, with no replicas, no gateway digests and no names of the replicas that are behind
 - AND the replicas SHALL be listed under the gateway they belong to, each gateway a section of its
   environment's panel with its sync state, whether it is paused, its routes and its digest, because a
   disagreement between replicas lives in one gateway rather than in the environment
@@ -500,6 +502,15 @@ fleet at run time, and among the global rules it read as one of them
   as a floor rather than as a measurement
 - AND where a figure is computed over only the requests that carried a backend duration, the count
   it was computed over SHALL be stated rather than the series total
+
+#### Scenario: A gateway folded series past its cap
+
+- GIVEN traffic a gateway reported in its overflow series
+- WHEN totals are read
+- THEN it SHALL count as requests and as `unclassified`, and SHALL NOT count as served, refused or failed
+- AND the error rate SHALL be the share of the requests whose outcome is known, and SHALL be unknown rather
+  than zero when there are requests and no outcome of any is known
+- AND the screen SHALL give their number as a figure of its own
 
 ### Requirement: Diagnose and repair a deployment from Health Status
 

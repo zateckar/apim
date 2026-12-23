@@ -441,6 +441,12 @@ The platform SHALL show a consumer what they need before subscribing.
 - AND the control plane's own example SHALL be shown only when no environment has a published
   address, saying that the host has to be substituted
 
+#### Scenario: The calling example is copied into a shell
+
+- WHEN the catalogue, a subscription page or the playground shows a `curl` command
+- THEN every value in it SHALL be quoted so that the shell passes it unchanged
+- AND a placeholder variable for the key SHALL stand where the shell expands it
+
 ### Requirement: Reassign an API's owning application
 
 The platform SHALL reassign an API's owning application.
@@ -456,6 +462,13 @@ The platform SHALL reassign an API's owning application.
 - AND a transfer SHALL wait for unapplied publish, configure and promote operations on every version to settle or be withdrawn, so the former publisher cannot apply a change afterwards
 - AND everything the resource owns — its products' membership, its certificates' usability — SHALL
   be re-evaluated against the new owner
+
+#### Scenario: Something attached would stay with the old owner
+
+- GIVEN an API that presents a client certificate which is not the new owner's, or one of a REST API and
+  the MCP server generated from it
+- WHEN its owner is changed
+- THEN the change SHALL be refused, naming the certificate or the server and what to remove first
 
 ### Requirement: Delete only what the caller owns, and say what is attached
 

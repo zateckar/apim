@@ -16,8 +16,8 @@ export function registerDashboardRoutes(router: Router): void {
     // one application is a membership question, decided here rather than declared, because it is
     // an optional query parameter rather than the route's own resource.
     if (applicationId) {
-      if (!user.isAdmin && !user.applications.includes(applicationId)) throw forbidden("Select an application you belong to");
       if (!ctx.app.db.query("SELECT id FROM application WHERE id = ?").get(applicationId)) throw notFound("No such application");
+      if (!user.isAdmin && !user.applications.includes(applicationId)) throw forbidden("Select an application you belong to");
     }
     const chain = ctx.app.config.promotionChain;
 

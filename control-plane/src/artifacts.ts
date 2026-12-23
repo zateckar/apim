@@ -298,7 +298,9 @@ export function compileMissingArtifacts(db: DB, limit = 50, maxBytes = DEFAULT_A
       if (digest) compiled++;
       else empty++;
     } catch (err) {
-      db.run("UPDATE revision SET artifact_digest = '', index_json = '[]' WHERE id = ?", [row.id]);
+      // Not retried, and nothing else about it changed: with its index emptied too, a revision that was
+      // live answered 404 for every operation from then on (review 2026-12-23, slice 2).
+      db.run("UPDATE revision SET artifact_digest = '' WHERE id = ?", [row.id]);
       failures.push(`${row.id}: ${(err as Error).message}`);
     }
   }

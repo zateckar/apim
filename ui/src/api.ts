@@ -400,7 +400,10 @@ export interface TelemetryTotals {
   ok: number;
   gatewayRejections: number;
   upstreamErrors: number;
-  errorRate: number;
+  /** Requests a gateway counted without their outcome, past its cap on series. */
+  unclassified: number;
+  /** Over the requests whose outcome is known; null when there are requests and none is. */
+  errorRate: number | null;
   bytesIn: number;
   bytesOut: number;
   avgMs: number | null;
@@ -981,7 +984,8 @@ export interface DashboardTraffic {
   ok: number;
   gatewayRejections: number;
   upstreamErrors: number;
-  errorRate: number;
+  unclassified: number;
+  errorRate: number | null;
   bytesIn: number;
   bytesOut: number;
   avgMs: number | null;
@@ -1064,7 +1068,7 @@ export interface Dashboard {
       ok: number;
       gatewayRejections: number;
       upstreamErrors: number;
-      errorRate: number;
+      errorRate: number | null;
       p95Ms: number | null;
     }>;
     attention: AttentionRow[];

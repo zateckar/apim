@@ -1,10 +1,30 @@
 import { Database } from "bun:sqlite";
-import { existsSync, statSync, chmodSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, statSync, chmodSync, copyFileSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { verifyRevisions } from "./revision-source.ts";
 import { verifyBackupKey, verifyContents } from "./crypto.ts";
 import { backupDatabase, migrate, MIGRATIONS } from "./db.ts";
+
+// Twice the longest a scheduled backup may run (`backup-schedule.ts`): anything older is nobody's.
+const ABANDONED_MS = 2 * 60 * 60_000;
+
+/**
+ * What an interrupted backup left: a whole copy of the database, which no rotation counts. Called by the
+ * backup's own process, so a volume that stopped answering holds that up and not the control plane.
+ */
+export function sweepScratch(directory: string, now = Date.now()) {
+  let names: string[];
+  try { names = readdirSync(directory); } catch { return; }
+  for (const name of names) {
+    if (!/^(?:\.apim-(?:backup|replica)|apim-restore)-[A-Za-z0-9]{6}$/.test(name)) continue;
+    const path = join(directory, name);
+    try {
+      const stat = lstatSync(path);
+      if (stat.isDirectory() && now - stat.mtimeMs > ABANDONED_MS) rmSync(path, { recursive: true, force: true });
+    } catch { /* Gone already, or not ours to remove. The backup itself reports a volume that fails. */ }
+  }
+}
 
 // Run only against a self-contained snapshot. Never boot workers or dispatch a recovered outbox.
 export function inspectRecovery(snapshot:string,key:string) {
@@ -62,6 +82,7 @@ export function replicateBackup(snapshot: string, key: string, destination: stri
 
 export function verifiedBackup(source: string, key: string, destination: string, replica?: string) {
   mkdirSync(dirname(destination), { recursive: true });
+  for (const place of new Set([dirname(destination), ...(replica ? [dirname(replica)] : []), tmpdir()])) sweepScratch(place);
   const dir = mkdtempSync(join(dirname(destination), ".apim-backup-"));
   try {
     const snapshot = join(dir, "copy.sqlite");

@@ -607,3 +607,10 @@ Revision creation, regeneration and correction SHALL commit the contract, compil
 - WHEN a write fails after the definition has been compiled
 - THEN the prior revision list, definitions, search results and artifacts SHALL remain intact
 - AND retrying with the original correction precondition SHALL be possible if no concurrent decision has intervened
+
+#### Scenario: The content of a revision has been pruned
+
+- GIVEN a revision of which retention kept only the record
+- WHEN its definition is asked for, or a new version is started from it
+- THEN the answer SHALL be `409` naming the revision and the day it was pruned
+- AND uploading the same definition again SHALL store it as a new revision rather than report no change

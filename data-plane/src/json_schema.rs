@@ -1003,34 +1003,26 @@ fn real_time(value: &str) -> bool {
 }
 
 fn ipv6(value: &str) -> bool {
-    if value.is_empty()
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
-    {
-        return false;
+    value.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
+#[cfg(test)]
+#[test]
+fn an_ipv6_address_is_written_whole() {
+    for good in ["::", "::1", "1:2:3:4:5:6:7:8", "1::8", "::ffff:10.0.0.1"] {
+        assert!(ipv6(good), "{good}");
     }
-    let mut halves = value.split("::");
-    let head = halves.next().unwrap_or_default();
-    let tail = halves.next();
-    if halves.next().is_some() {
-        return false;
+    for bad in [
+        "",
+        ":1:2:3:4:5:6:7:8",
+        ":::",
+        "1:::2",
+        "1:2:3:4:5:6:7:8::",
+        "1:2:3",
+        "fe80::1%eth0",
+    ] {
+        assert!(!ipv6(bad), "{bad}");
     }
-    let parts: Vec<_> = head
-        .split(':')
-        .chain(tail.unwrap_or_default().split(':'))
-        .filter(|part| !part.is_empty())
-        .collect();
-    if tail.is_none() && parts.len() != 8 && !parts.iter().any(|part| part.contains('.')) {
-        return false;
-    }
-    parts.iter().all(|part| {
-        if part.contains('.') {
-            part.parse::<Ipv4Addr>().is_ok()
-        } else {
-            part.len() <= 4 && part.bytes().all(|b| b.is_ascii_hexdigit())
-        }
-    })
 }
 
 #[cfg(test)]

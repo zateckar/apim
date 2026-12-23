@@ -153,7 +153,7 @@ enum ReadError {
     Budget,
 }
 
-/// Bodies at least this large are validated with `block_in_place`: a 40 MiB XSD check takes tens of
+/// Bodies at least this large are parsed with `block_in_place`: a 40 MiB XSD check takes tens of
 /// milliseconds, during which the worker's other tasks, including HTTP/2 connection drivers whose
 /// streams all wait on them, move to another worker instead of stalling.
 const BLOCKING_CHECK: usize = 1 << 20;
@@ -161,19 +161,24 @@ const BLOCKING_CHECK: usize = 1 << 20;
 /// other tasks and to charge just ahead of, large enough that the per-read cost is negligible.
 const DECODE_BLOCK: usize = 64 << 10;
 
+fn parse_aside<T>(size: usize, work: impl FnOnce() -> T) -> T {
+    if size >= BLOCKING_CHECK
+        && tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        })
+    {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
+    }
+}
+
 fn check_body(
     validator: &validation::Validation,
     bytes: &[u8],
     optimized: bool,
 ) -> Result<(), &'static str> {
-    if bytes.len() >= BLOCKING_CHECK
-        && tokio::runtime::Handle::current().runtime_flavor()
-            == tokio::runtime::RuntimeFlavor::MultiThread
-    {
-        tokio::task::block_in_place(|| validator.check(bytes, optimized))
-    } else {
-        validator.check(bytes, optimized)
-    }
+    parse_aside(bytes.len(), || validator.check(bytes, optimized))
 }
 
 /// Whether a backend could read a dot segment in this one path segment. Servers differ in what they undo
@@ -339,10 +344,27 @@ async fn read_soap_operation(
     cap: usize,
 ) -> Result<(Bytes, String), SoapFault> {
     let mut saved = BytesMut::new();
-    // Whether the prefix read so far holds the envelope's root: The scanner refuses a prefix without one, in its
-    // own words, before it looks for a body child (shared/xml.ts, `scanEnvelope`).
+    // Whether the prefix read so far holds the envelope's root: the scanner refuses a prefix without one, in its
+    // own words, before it looks for a body child.
     let mut started = false;
-    while let Some(frame) = body.frame().await {
+    // The length at which the prefix is looked at again. Each look reads all of it, so a body sent a byte at a
+    // time was read thousands of times over (review 2026-12-23, slice 8).
+    let mut due = 0;
+    loop {
+        let Some(frame) = body.frame().await else {
+            if saved.is_empty() {
+                break;
+            }
+            // What arrived since the last look has not been looked at.
+            let inspect = &saved[..saved.len().min(max_prefix)];
+            if let Some(element) =
+                soap_element(inspect, version, depth, elements).map_err(SoapFault::Envelope)?
+            {
+                return Ok((saved.freeze(), element));
+            }
+            started = envelope_started(inspect);
+            break;
+        };
         let data = frame
             .map_err(|_| SoapFault::Read(ReadError::Peer))?
             .into_data()
@@ -360,6 +382,10 @@ async fn read_soap_operation(
         } else {
             data.as_ref()
         };
+        if buffer.len() < due.min(max_prefix) {
+            continue;
+        }
+        due = buffer.len() + 256;
         let inspect = &buffer[..buffer.len().min(max_prefix)];
         if let Some(element) =
             soap_element(inspect, version, depth, elements).map_err(SoapFault::Envelope)?
@@ -714,7 +740,7 @@ struct Gateway {
     trusted_proxies: Vec<ipnet::IpNet>,
     unix_ingress: bool,
     cert_headers: CertificateHeaders,
-    identity: IdentityTransport,
+    identity: Arc<IdentityTransport>,
     counters: Arc<subscription_limits::Counters>,
     streams: Arc<AtomicUsize>,
     stream_access: watch::Sender<streaming::Access>,
@@ -1619,10 +1645,28 @@ impl Gateway {
                     );
                 }
                 let body_deadline = Instant::now() + Duration::from_secs(240);
-                let Some(charge) = self
+                // A body of unknown length is charged as it arrives: the whole route limit, held until the
+                // backend answered, let a few hundred small chunked calls take all of the budget (review
+                // 2026-12-23, slice 8). A large one is too, once it has its share, as on a REST route below.
+                let on_arrival = charged_on_arrival(length);
+                let commitment = match length.filter(|_| on_arrival) {
+                    Some(declared) => {
+                        let Some(claim) = self
+                            .bytes
+                            .commit_large(declared, budget, body_admission::Priority::Request)
+                            .await
+                        else {
+                            self.bytes.reject(body_admission::Reservation::Request);
+                            return body_budget_shed(&errors, observed);
+                        };
+                        Some(claim)
+                    }
+                    None => None,
+                };
+                let Some(mut charge) = self
                     .bytes
                     .admit(
-                        length.unwrap_or(rules.cap),
+                        length.filter(|_| !on_arrival).unwrap_or(0),
                         budget,
                         body_admission::Priority::Request,
                     )
@@ -1631,12 +1675,26 @@ impl Gateway {
                     self.bytes.reject(body_admission::Reservation::Request);
                     return body_budget_shed(&errors, observed);
                 };
-                let body = match tokio::time::timeout_at(
-                    body_deadline,
-                    collect(original, rules.cap, optimized),
-                )
-                .await
-                {
+                let collected = if !on_arrival {
+                    tokio::time::timeout_at(body_deadline, collect(original, rules.cap, optimized))
+                        .await
+                } else {
+                    tokio::time::timeout_at(
+                        body_deadline,
+                        collect_charged(
+                            original,
+                            rules.cap,
+                            Bytes::new(),
+                            &self.bytes,
+                            &mut charge,
+                            budget,
+                            body_admission::Reservation::Request,
+                        ),
+                    )
+                    .await
+                };
+                drop(commitment);
+                let body = match collected {
                     Ok(Ok(bytes)) => bytes,
                     Ok(Err(ReadError::Size)) => {
                         return errors.problem(
@@ -1644,7 +1702,8 @@ impl Gateway {
                             &too_large_while_streaming(rules.cap, rules.cap_owner),
                         );
                     }
-                    Ok(Err(ReadError::Peer | ReadError::Budget)) => {
+                    Ok(Err(ReadError::Budget)) => return body_budget_shed(&errors, observed),
+                    Ok(Err(ReadError::Peer)) => {
                         return errors.rpc(
                             Status::BAD_REQUEST,
                             -32700,

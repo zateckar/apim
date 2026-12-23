@@ -1298,8 +1298,8 @@ fn text<'a, 'input>(node: Node<'a, 'input>) -> Cow<'a, str> {
 
 // XML whitespace is exactly space, tab, carriage return and line feed. `char::is_whitespace` also
 // accepts Unicode spaces, which XSD does not treat as whitespace.
-fn xml_trim(value: &str) -> &str {
-    value.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n') || c == '\u{feff}')
+pub(crate) fn xml_trim(value: &str) -> &str {
+    value.trim_matches([' ', '\t', '\r', '\n'])
 }
 
 /// The items of a list. A no-break space is part of an item, not a break between two.
@@ -1744,6 +1744,7 @@ mod tests {
     fn xml_whitespace_is_space_tab_carriage_return_and_line_feed_only() {
         assert_eq!(xml_trim(" \t\r\n x \n"), "x");
         assert_eq!(xml_trim("\u{a0}x\u{2003}"), "\u{a0}x\u{2003}");
+        assert_eq!(xml_trim("\u{feff}x"), "\u{feff}x");
         assert_eq!(
             white_space("\u{a0}a\tb\u{a0}", Whitespace::Collapse),
             "\u{a0}a b\u{a0}"

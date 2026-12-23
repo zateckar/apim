@@ -59,6 +59,11 @@ authenticates me with" depend on what kind of thing it was.
   certificate ends up under the wrong application
 - AND environment-wide authorities, TLS exceptions and governance SHALL remain on Trust
 
+#### Scenario: A chain does not belong to the certificate
+
+- WHEN an uploaded chain names the certificate's issuer but its key did not sign the certificate
+- THEN the upload SHALL be refused
+
 ### Requirement: Distinguish an unread certificate list from an empty one
 
 The platform SHALL distinguish an unread certificate list from an empty one.

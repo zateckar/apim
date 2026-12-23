@@ -20,6 +20,34 @@ Conventions, enforced by [`test/changelog.test.ts`](test/changelog.test.ts):
   bullet arrives as its brackets. This preamble is not an entry, so it may use whatever it likes.
 - Newest version first.
 
+## 1.5.2 - 23.12.2026
+
+Fixes from a line-by-line review of the control plane and the gateway. Update both.
+
+### Changed
+
+- An API that presents its owner's client certificate, or has a generated MCP server, says so when you try
+  to move it to another application, instead of moving and breaking.
+- **Health Status** shows members each gateway's replica counts and sync state. The replicas themselves are
+  for administrators.
+- A backup that has not finished in an hour is stopped and reported as failed.
+- Traffic a gateway could only count, not classify, no longer appears as failed upstream.
+
+### Fixed
+
+- Importing a definition over HTTPS works again once a CA is registered in **Trust**.
+- A new configuration no longer makes every gateway ask the identity provider for keys and tokens again.
+- One disconnected client no longer leaves other callers' tokens refused while signing keys are loading.
+- A backend name that resolves to an IPv6 form of a denied IPv4 address is refused.
+- An IP range written without a prefix length is refused instead of allowing everybody.
+- An XSD whose types refer to each other is checked in full, whichever order they are written in.
+- A SOAP message with an empty body is no longer matched to what follows the body.
+- Changing several of a person's details at once saves all of them or none.
+- Example `curl` commands can be pasted into a shell safely, whatever the API's path contains.
+- A pruned revision says it was pruned, and uploading its definition again restores it.
+- Responses of a CORS route carry `Vary: Origin` even when the request had no origin.
+- A Kafka topic resized while its schema waits for the registry is resized on the broker too.
+
 ## 1.5.1 - 23.12.2026
 
 The gateway image has a new name. Change it wherever you name the image yourself.

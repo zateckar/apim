@@ -8,8 +8,8 @@
  * the safe thing is refusing what we do not understand, because the alternative is a parser
  * whose hardening we would have to prove.
  *
- * Two entry points sit on one scanner: `parseDocument` for the control plane's WSDL import, and
- * `scanEnvelope` for the data plane's bounded prefix scan, which never builds a tree.
+ * `parseDocument` is the control plane's WSDL import. The gateway reads an envelope's bounded prefix with
+ * its own scanner (`data-plane/src/validation.rs`, `soap_element`), under the same refusals.
  */
 
 export class XmlError extends Error {
@@ -107,7 +107,9 @@ function decodeEntities(raw: string, offset: number): string {
         continue;
     }
     if (name.startsWith("#")) {
-      const code = name[1] === "x" || name[1] === "X" ? parseInt(name.slice(2), 16) : Number(name.slice(1));
+      // Digits only: `Number` also reads `1e3`, and `parseInt` stops at the first character it cannot.
+      const written = /^#(?:[xX]([0-9a-fA-F]+)|([0-9]+))$/.exec(name);
+      const code = written?.[1] ? parseInt(written[1], 16) : Number(written?.[2] ?? NaN);
       if (!Number.isInteger(code) || code <= 0 || code > 0xffff) {
         throw new XmlError(
           `character reference &${name}; is out of the supported range (bounded to the BMP)`,
@@ -257,6 +259,7 @@ export function scan(input: string, handlers: ScanHandlers, options: ScanOptions
 
     // attributes
     const declarations: Record<string, string> = {};
+    const seen = new Set<string>();
     const pending: Array<{ prefix: string; local: string; value: string; at: number }> = [];
     let selfClosing = false;
     let closed = false;
@@ -290,6 +293,9 @@ export function scan(input: string, handlers: ScanHandlers, options: ScanOptions
       const value = decodeEntities(input.slice(valueStart, valueEnd), valueStart);
       j = valueEnd + 1;
 
+      // Not well-formed XML, and the last one silently won.
+      if (seen.has(attrName)) throw new XmlError(`attribute ${attrName} is written twice`, nameStart);
+      seen.add(attrName);
       if (attrName === "xmlns") declarations[""] = value;
       else if (attrName.startsWith("xmlns:")) declarations[attrName.slice(6)] = value;
       else {

@@ -18,7 +18,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::time::Instant;
+use tokio::{sync::oneshot, time::Instant};
 
 const CHUNK: usize = 64 << 10;
 
@@ -30,6 +30,10 @@ struct State {
 
 pub struct Paced {
     state: Arc<Mutex<State>>,
+    /// Dropped with the body, which ends the watchdog. It used to sleep out its limit first, so at a
+    /// thousand responses a second some thirty thousand of them were waiting for nothing (review
+    /// 2026-12-23, slice 8).
+    _watched: oneshot::Sender<()>,
 }
 
 impl Paced {
@@ -40,10 +44,14 @@ impl Paced {
             stalled: false,
         }));
         let watched = Arc::downgrade(&state);
+        let (body, mut gone) = oneshot::channel::<()>();
         tokio::spawn(async move {
             let mut due = Instant::now() + limit;
             loop {
-                tokio::time::sleep_until(due).await;
+                tokio::select! {
+                    () = tokio::time::sleep_until(due) => {}
+                    _ = &mut gone => return,
+                }
                 let Some(state) = watched.upgrade() else {
                     return;
                 };
@@ -59,7 +67,10 @@ impl Paced {
                 }
             }
         });
-        Self { state }
+        Self {
+            state,
+            _watched: body,
+        }
     }
 }
 
@@ -131,6 +142,21 @@ mod tests {
         }
         assert_eq!(received, data);
         assert_eq!(frames, 4);
+    }
+
+    #[tokio::test]
+    async fn the_watchdog_ends_with_the_body() {
+        let running = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
+        let before = running();
+        let body = Paced::new(Bytes::from_static(b"answer"), Duration::from_secs(600));
+        assert_eq!(running(), before + 1);
+        drop(body);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(running(), before);
     }
 
     #[tokio::test]

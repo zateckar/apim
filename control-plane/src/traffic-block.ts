@@ -33,6 +33,8 @@ export function addTotals(to: Totals, other: Totals) {
   to.requests += other.requests;
   to.ok += other.ok;
   to.upstreamErrors += other.upstreamErrors;
+  // Absent from a block built before v1.5.2, which counted them as failures.
+  to.unclassified += other.unclassified ?? 0;
   to.gatewayRejections += other.gatewayRejections;
   to.bytesIn += other.bytesIn;
   to.bytesOut += other.bytesOut;

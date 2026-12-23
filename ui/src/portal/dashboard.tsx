@@ -158,6 +158,11 @@ export function Dashboard({
           value={shown(traffic ? traffic.requests.toLocaleString() : null)}
           delta={delta(traffic?.requests, previous?.requests, "more")}
           spark={<Sparkline series={traffic?.series ?? []} />}
+          hint={
+            traffic && traffic.unclassified > 0
+              ? `the outcome of ${traffic.unclassified.toLocaleString()} was not recorded`
+              : undefined
+          }
           // No chevron: it opened the APIs list, which says nothing about requests. "Which API is
           // this traffic" is answered by the "Traffic by API" table directly below. No "in DEV"
           // hint: the switcher says which environment every figure here is (ui-review D2).

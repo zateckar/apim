@@ -99,6 +99,11 @@ export function parseCredentialDraft(input: {
     throw new CredentialError(`kind: expected one of ${CREDENTIAL_KINDS.join(", ")}`);
   }
   const shape = CREDENTIAL_SHAPE[kind as CredentialKind];
+  for (const field of ["principal", "secret", "note"] as const) {
+    if (input[field] !== undefined && input[field] !== null && typeof input[field] !== "string") {
+      throw new CredentialError(`${field}: expected text`);
+    }
+  }
   const secret = input.secret ?? "";
   if (secret.length === 0) {
     throw new CredentialError(`secret: expected ${shape.secret.toLowerCase()}, which cannot be empty`);

@@ -9,7 +9,7 @@ import { runOperations } from "../control-plane/src/operations.ts";
 import { TelemetryAggregator } from "../control-plane/src/telemetry.ts";
 import { normalizeSpec } from "../control-plane/src/normalize.ts";
 import { diffModels } from "../shared/diff.ts";
-import { lintPattern } from "../shared/policy.ts";
+import { lintPattern, validateUnit } from "../shared/policy.ts";
 import type { ApiModel } from "../shared/types.ts";
 import { SchemaCompiler, SchemaUnsupported } from "../shared/jsonschema.ts";
 import { MAX_REF_CHAIN } from "../shared/schema-bounds.ts";
@@ -17,6 +17,17 @@ import type { GatewayConfig } from "../shared/config-doc.ts";
 import { compileXsdSet, xsdPatternToJs, XSD_NS } from "../shared/xsd.ts";
 import { matchingDenyRule } from "../control-plane/src/egress.ts";
 import { parseDocument } from "../shared/xml.ts";
+import { existsSync, mkdirSync, utimesSync } from "node:fs";
+import { join } from "node:path";
+import { backupHealth, startBackups } from "../control-plane/src/backup-schedule.ts";
+import { sweepScratch } from "../control-plane/src/recovery.ts";
+import { newId } from "../control-plane/src/db.ts";
+import { enqueueArtifactBackfill } from "../control-plane/src/jobs.ts";
+import { emptyTotals, fold, summarise } from "../control-plane/src/metric-totals.ts";
+import { trustedFetch } from "../control-plane/src/trust-store.ts";
+import { decodeJwt } from "../shared/jwt.ts";
+import { ipv4ToInt, ipv6ToBytes, mappedIpv4 } from "../shared/net.ts";
+import { inDoubleQuotes, shellWord } from "../shared/shell.ts";
 import { generateCertificate } from "./x509.ts";
 import { MINI_SPEC, makeCp, ORIGIN, poll, prepareEnvironment, promote, publishApi, startBackend, type TestCp } from "./helpers.ts";
 
@@ -797,5 +808,167 @@ describe("round 6", () => {
     const reply = await cp.call("PUT", `/api/products/${api.productId}/members`, {
       cookie: await cp.login("pavel"), body: { resourceIds: [api.resourceId, api.resourceId] } });
     expect(await reply.json()).toMatchObject({ resourceIds: [api.resourceId] });
+  });
+});
+
+describe("round 3: shared", () => {
+  test("an IPv6 address that only wraps an IPv4 one is that one", () => {
+    for (const ip of ["::ffff:10.0.0.1", "64:ff9b::10.0.0.1", "::ffff:0:10.0.0.1", "::10.0.0.1"]) {
+      expect([ip, mappedIpv4(ipv6ToBytes(ip)!)]).toEqual([ip, "10.0.0.1"]);
+    }
+    for (const ip of ["::", "::1", "2001:db8::a00:1"]) expect([ip, mappedIpv4(ipv6ToBytes(ip)!)]).toEqual([ip, null]);
+    expect(ipv4ToInt("1.0.0.1e1")).toBeNull();
+    expect(ipv4ToInt("0x7f.0.0.1")).toBeNull();
+  });
+
+  test("a range without a prefix length is refused, not read as every address", () => {
+    for (const cidr of ["10.0.0.1/", "10.0.0.1", "010.0.0.1/8", "10.0.0.0/8/8", "10.0.0.0/33"]) {
+      expect([cidr, validateUnit("ipAllow", [cidr]).length > 0]).toEqual([cidr, true]);
+    }
+    expect(validateUnit("ipAllow", ["10.0.0.0/8"])).toEqual([]);
+  });
+
+  test("a shell passes every quoted value on, and expands only the placeholder", () => {
+    expect(shellWord("it's $HOME")).toBe("'it'\\''s $HOME'");
+    expect(inDoubleQuotes('a"$b`\\')).toBe('a\\"\\$b\\`\\\\');
+  });
+
+  test("a token whose parts are not objects is no token", () => {
+    const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    expect(decodeJwt(`${part([])}.${part({})}.x`)).toBeNull();
+    expect(decodeJwt(`${part({ alg: "RS256" })}.${part(null)}.x`)).toBeNull();
+  });
+
+  test("XML with a repeated attribute or a malformed character reference is refused", () => {
+    expect(() => parseDocument('<a b="1" b="2"/>')).toThrow("written twice");
+    for (const bad of ["&#1e2;", "&#x4G;", "&#;"]) expect(() => parseDocument("<a>" + bad + "</a>")).toThrow();
+  });
+
+  test("the order of an XSD's types does not decide what is checked", () => {
+    const base = '<xs:complexType name="B"><xs:sequence><xs:element name="d" type="D" minOccurs="0"/><xs:element name="must" type="xs:string"/></xs:sequence></xs:complexType>';
+    const derived = '<xs:complexType name="D"><xs:complexContent><xs:extension base="B"><xs:sequence><xs:element name="own" type="xs:string"/></xs:sequence></xs:extension></xs:complexContent></xs:complexType>';
+    const root = '<xs:element name="r" type="B"/>';
+    const types = (body: string) => JSON.stringify(xsd(body).types);
+    expect(types(root + base + derived)).toContain("must");
+    expect(types(root + derived + base).split("must").length).toBe(types(root + base + derived).split("must").length);
+    expect(() => xsd('<xs:complexType name="S"><xs:complexContent><xs:extension base="S"/></xs:complexContent></xs:complexType><xs:element name="r" type="S"/>')).toThrow("derived from itself");
+    expect(() => xsd('<xs:simpleType name="t"><xs:restriction base="xs:string"><xs:maxLength value="ten"/></xs:restriction></xs:simpleType><xs:element name="r" type="t"/>')).toThrow("not a whole number");
+    expect(xsdPatternToJs("a.c", "t")).toContain("[^\\n\\r]");
+  });
+});
+
+describe("round 3: control plane", () => {
+  const status = async (method: string, path: string, cookie: string, body: unknown) =>
+    (await cp.call(method, path, { cookie, body, headers: { "if-match": "*" } })).status;
+
+  test("a body or a field of the wrong type is the caller's mistake", async () => {
+    const alice = await cp.login("alice");
+    const api = await publishApi(cp, { backendUrl: backend.url, subscribe: false });
+    const topic = { applicationId: "application_platform", environment: "test", displayName: "Order Created", domain: "Sales", subdomain: "Orders" };
+    const created = (await (await cp.call("POST", "/api/kafka/topics", { cookie: alice, body: topic })).json()) as any;
+    expect(created.id).toBeString();
+    for (const [method, path, body] of [
+      ["POST", "/api/applications", null],
+      ["POST", "/api/applications", 5],
+      ["PATCH", "/api/users/clara", { disabled: "yes" }],
+      ["POST", "/api/applications", { name: {} }],
+      ["PATCH", "/api/resources/" + api.resourceId, { domain: 5 }],
+      ["POST", "/api/trust/deny-rules", { hostPattern: "a.example.com", reason: "a reason", environment: 5 }],
+      ["POST", "/api/kafka/topics", { ...topic, version: 1 }],
+      ["POST", "/api/kafka/topics", { ...topic, wikiLink: 5 }],
+      ["PATCH", "/api/kafka/topics/" + created.id, { displayName: 5 }],
+      ["PATCH", "/api/kafka/topics/" + created.id, { domain: 5 }],
+      ["PATCH", "/api/kafka/topics/" + created.id, { wikiLink: 5 }],
+    ] as const) {
+      expect([method, path, body, await status(method, path, alice, body)]).toEqual([method, path, body, 400]);
+    }
+  });
+
+  test("a person's change is made whole or not at all", async () => {
+    const alice = await cp.login("alice");
+    const before = cp.app.db.query("SELECT display_name, role, disabled_at FROM principal WHERE id='pavel'").get();
+    expect(await status("PATCH", "/api/users/pavel", alice, { role: "admin", displayName: "" })).toBeGreaterThanOrEqual(400);
+    expect(await status("PATCH", "/api/users/pavel", alice, { role: "admin", disabled: 1 })).toBe(400);
+    expect(cp.app.db.query("SELECT display_name, role, disabled_at FROM principal WHERE id='pavel'").get()).toEqual(before);
+  });
+
+  test("a member reads a fleet's counts and not its replicas", async () => {
+    const read = async (who: string) => (await (await cp.call("GET", "/api/targets/dev/health", { cookie: await cp.login(who) })).json()) as any;
+    const [admin, member] = [await read("alice"), await read("pavel")];
+    expect(admin.instances.length).toBeGreaterThan(0);
+    expect(member.instances).toEqual([]);
+    expect(member.expectedInstances).toBe(admin.expectedInstances);
+    expect(member.gateways.map((g: any) => [g.name, g.inSync, g.configDigest, g.behind])).toEqual(
+      admin.gateways.map((g: any) => [g.name, g.inSync, null, []]));
+  });
+
+  test("a pruned revision is said to be pruned, and uploading it again brings it back", async () => {
+    const api = await publishApi(cp, { backendUrl: backend.url, subscribe: false });
+    const revision = cp.app.db.query<{ id: string }, [string]>("SELECT id FROM revision WHERE resource_id=?").get(api.resourceId)!;
+    cp.app.db.run("UPDATE revision SET model='', original='', index_json=NULL, pruned_at='2026-01-01T00:00:00.000Z' WHERE id=?", [revision.id]);
+    const cloned = await cp.call("POST", "/api/resources/" + api.resourceId + "/versions", { cookie: api.pavel, body: { apiVersion: "v2" } });
+    expect(cloned.status).toBe(409);
+    expect(((await cloned.json()) as { detail: string }).detail).toContain("pruned");
+    const again = await cp.call("POST", "/api/resources/" + api.resourceId + "/revisions", { cookie: api.pavel, body: { spec: MINI_SPEC } });
+    expect(again.status).toBeLessThan(300);
+    expect(cp.app.db.query("SELECT COUNT(*) n FROM revision WHERE resource_id=? AND pruned_at IS NULL").get(api.resourceId)).toEqual({ n: 1 });
+  });
+
+  test("a registered CA does not take the caller's TLS name away", async () => {
+    const calls: any[] = [];
+    const real = globalThis.fetch;
+    const pem = generateCertificate({ cn: "review CA", ca: true }).certPem;
+    const added = await cp.call("POST", "/api/trust/anchors", { cookie: await cp.login("alice"), body: { name: "review-ca", environments: ["dev"], pem } });
+    expect([added.status, await added.text()]).toEqual([201, expect.any(String)]);
+    globalThis.fetch = (async (_url: unknown, init: unknown) => { calls.push(init); return new Response("ok"); }) as never;
+    try {
+      await trustedFetch(cp.app.db)("https://203.0.113.10/spec", { tls: { serverName: "api.example.com" } } as never);
+    } finally { globalThis.fetch = real; }
+    expect(calls[0].tls.serverName).toBe("api.example.com");
+    expect(JSON.stringify(calls[0].tls.ca)).toContain("BEGIN CERTIFICATE");
+  });
+
+  test("traffic folded past a gateway's cap is not a failure", () => {
+    const row = (outcome: string, status: number) => ({ window_start: "", resource_id: "", subscription_id: "", instance_id: "", outcome, status,
+      count: 5, duration_ms_sum: 5, duration_ms_max: 1, bytes_in: 0, bytes_out: 0, buckets_json: "[]", gateway_buckets_json: "[]", backend_ms_sum: 0, backend_count: 0 });
+    const totals = emptyTotals();
+    fold(totals, row("ok", 200));
+    fold(totals, row("overflow", 0));
+    expect(summarise(totals)).toMatchObject({ requests: 10, ok: 5, upstreamErrors: 0, unclassified: 5, errorRate: 0 });
+    // With no outcome known at all, 0% would be a claim nobody can make.
+    expect(summarise(fold(emptyTotals(), row("overflow", 0))).errorRate).toBeNull();
+    expect(summarise(emptyTotals()).errorRate).toBe(0);
+  });
+
+  test("one backfill waits at a time", () => {
+    cp.app.db.run("DELETE FROM job WHERE kind='compile-artifacts'");
+    const id = newId("revision");
+    cp.app.db.run("INSERT INTO resource (id, application_id, name, api_version, kind, created_at, updated_at) SELECT 'res_backfill', id, 'backfill', 'v1', 'rest', '2026-01-01', '2026-01-01' FROM application LIMIT 1");
+    cp.app.db.run("INSERT INTO revision (id, resource_id, rev, version_digest, model, original, original_format, created_at, created_by) VALUES (?, 'res_backfill', 1, 'd', '{}', '{}', 'json', '2026-01-01', 'alice')", [id]);
+    for (let i = 0; i < 3; i++) enqueueArtifactBackfill(cp.app.db);
+    expect(cp.app.db.query("SELECT COUNT(*) n FROM job WHERE kind='compile-artifacts'").get()).toEqual({ n: 1 });
+  });
+
+  test("an interrupted backup's copy is swept, and nothing else is", () => {
+    const old = new Date(Date.now() - 3 * 3_600_000);
+    const at = (name: string) => join(cp.dir, name);
+    for (const name of [".apim-backup-abc123", ".apim-replica-abc123", "apim-restore-abc123", ".apim-backup-young1", "mine"]) mkdirSync(at(name));
+    for (const name of [".apim-backup-abc123", ".apim-replica-abc123", "apim-restore-abc123", "mine"]) utimesSync(at(name), old, old);
+    sweepScratch(cp.dir);
+    expect([".apim-backup-abc123", ".apim-replica-abc123", "apim-restore-abc123", ".apim-backup-young1", "mine"].map((name) => existsSync(at(name)))).toEqual([false, false, false, true, true]);
+  });
+
+  test("a backup that never ends is stopped and reported", async () => {
+    await publishApi(cp, { backendUrl: backend.url, subscribe: false });
+    cp.app.config.backupDir = join(cp.dir, "snapshots");
+    await startBackups(cp.app, 1)();
+    expect(backupHealth(cp.app)).toMatchObject({ running: false, failed: true, recoveryPoint: null });
+  });
+
+  test("a shutdown ends a running backup instead of waiting for it, and does not call it failed", async () => {
+    await publishApi(cp, { backendUrl: backend.url, subscribe: false });
+    cp.app.config.backupDir = join(cp.dir, "snapshots");
+    await startBackups(cp.app)(true);
+    expect(backupHealth(cp.app)).toMatchObject({ running: false, failed: false, recoveryPoint: null });
   });
 });

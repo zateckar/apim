@@ -1,3 +1,4 @@
+import { textField } from "../errors.ts";
 import {project,projectionSummary} from "../projections.ts";
 import {MAX_DOCUMENT_BYTES,PART_BYTES} from "../config-chunks.ts";
 import { writeAudit } from "../audit.ts";
@@ -425,7 +426,7 @@ export function registerFleetRoutes(router: Router): void {
       );
     }
 
-    const name = (body.name ?? "").trim();
+    const name = textField(body.name, "name");
     if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(name)) {
       throw badRequest('name: expected lower-case letters, digits and hyphens, e.g. "dev-2"');
     }
@@ -524,7 +525,7 @@ export function registerFleetRoutes(router: Router): void {
       intranetUrl?: string;
     }>(ctx);
     const environment = assertEnvironment(ctx.app.config, String(body.environment ?? ""));
-    const name = String(body.name ?? "").trim();
+    const name = textField(body.name, "name");
     if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(name)) {
       throw badRequest('name: expected lower-case letters, digits and hyphens, e.g. "onprem"');
     }
@@ -539,7 +540,7 @@ export function registerFleetRoutes(router: Router): void {
         `INSERT INTO target (id, environment, name, adapter, enforce, paused,
                              public_url, intranet_url, label)
          VALUES (?, ?, ?, 'standalone', 1, 0, ?, ?, ?)`,
-        [id, environment, name, publicUrl, intranetUrl, (body.label ?? "").trim() || null],
+        [id, environment, name, publicUrl, intranetUrl, textField(body.label, "label") || null],
       );
       writeAudit(ctx.app.db, {
         actor: user.id,
@@ -594,7 +595,7 @@ export function registerFleetRoutes(router: Router): void {
         ? target.intranet_url
         : readPublicUrl(body.intranetUrl, "intranetUrl");
     const label =
-      body.label === undefined ? target.label : (String(body.label ?? "").trim() || null);
+      body.label === undefined ? target.label : textField(body.label, "label") || null;
     if (body.paused !== undefined && typeof body.paused !== "boolean") {
       throw badRequest("paused: use true or false");
     }
@@ -667,7 +668,15 @@ export function registerFleetRoutes(router: Router): void {
       }
       await project(ctx,{environment,kind:"summary"});
     }
-    return json(healthFor(ctx, environment)!);
+    const health = healthFor(ctx, environment)!;
+    // What a replica runs and what it refused, with its process report, are administrators' to read, as
+    // they are on the replica list; anybody reads the counts (dashboard-health "The convergence detail is
+    // read"; review 2026-12-23, slice 4).
+    return json(ctx.user.isAdmin ? health : {
+      ...health,
+      instances: [],
+      gateways: health.gateways.map((gateway) => ({ ...gateway, configDigest: null, behind: [] })),
+    });
   });
 }
 

@@ -30,6 +30,7 @@ import { ALLOWED } from "../lib/capabilities";
 import { formatDateTime } from "../lib/datetime";
 import { endpointChip, plural, subscriptionChip } from "../lib/status";
 import { listAll } from "../portal/client";
+import { inDoubleQuotes } from "../../../shared/shell";
 import { KindBadge, type Kind } from "../portal/components/KindBadge";
 
 /**
@@ -74,9 +75,10 @@ export function callExample(
   key: KeyUnit | null,
   operations: ReadonlyArray<{ method?: string; path?: string }> = [],
 ): string {
-  const base = url.replace(/\/$/, "");
-  const query = key?.in === "query" ? `?${key.name}=$SUBSCRIPTION_KEY` : "";
-  const header = key?.in === "header" ? ` -H "${key.name}: ${keyHeaderValue(key, "$SUBSCRIPTION_KEY")}"` : "";
+  const base = inDoubleQuotes(url.replace(/\/$/, ""));
+  const query = key?.in === "query" ? `?${inDoubleQuotes(key.name)}=$SUBSCRIPTION_KEY` : "";
+  const header =
+    key?.in === "header" ? ` -H "${inDoubleQuotes(`${key.name}: ${keyHeaderValue(key, "")}`)}$SUBSCRIPTION_KEY"` : "";
   if (kind === "mcp") {
     return `curl -X POST "${base}${query}"${header} -H "content-type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'`;
   }
@@ -91,7 +93,7 @@ export function callExample(
   const get = operations.find(
     (operation) => operation.method?.toUpperCase() === "GET" && operation.path && !/\{[^}]+\}/.test(operation.path),
   );
-  return `curl "${base}${get?.path ?? ""}${query}"${header}`;
+  return `curl "${base}${inDoubleQuotes(get?.path ?? "")}${query}"${header}`;
 }
 
 /** A period exactly, in the largest unit that divides it: `30 days`, `1 hour`, `90 seconds`. */

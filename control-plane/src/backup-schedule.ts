@@ -14,6 +14,10 @@ interface Health {
 
 const states = new WeakMap<App, Health>();
 
+// A backup of the largest database this is sized for takes minutes. One still running after this is
+// stuck, on a volume that stopped answering, and nothing else would ever start the next.
+const DEADLINE_MS = 60 * 60_000;
+
 export function backupHealth(app: App) {
   const state = states.get(app);
   if (!state) return null;
@@ -56,20 +60,22 @@ export function rotateSnapshots(app:App,directory:string,name:string) {
   }
 }
 
-export function startBackups(app: App) {
+export function startBackups(app: App, deadlineMs = DEADLINE_MS) {
   const { dbPath, kekPath, backupDir, backupReplicaDir, backupIntervalSec } = app.config;
-  if (!backupDir) return async () => {};
+  if (!backupDir) return async (_abandon = false) => {};
   const state: Health = { running: false, failed: false, replicaConfigured: !!backupReplicaDir,
     replicated: false, recoveryPoint: null, drillMs: null };
   states.set(app, state);
+  let job: Bun.Subprocess<"ignore", "pipe", "ignore"> | undefined;
+  let stopped = false;
   const run = async () => {
     state.running = true;
     const point = new Date().toISOString();
     const name = "apim-" + point.replaceAll(":", "-") + "-" + randomUUID() + ".sqlite";
     try {
-      const job = Bun.spawn([process.execPath, join(import.meta.dir, "../../scripts/backup.ts"),
+      job = Bun.spawn([process.execPath, join(import.meta.dir, "../../scripts/backup.ts"),
         dbPath, kekPath, join(backupDir, name), ...(backupReplicaDir ? [join(backupReplicaDir, name)] : [])],
-        { stdout: "pipe", stderr: "ignore", stdin: "ignore" });
+        { stdout: "pipe", stderr: "ignore", stdin: "ignore", timeout: deadlineMs, killSignal: "SIGKILL" });
       const [code, output] = await Promise.all([job.exited, new Response(job.stdout).text()]);
       if (code !== 0) throw new Error("backup failed");
       const { elapsedMs } = JSON.parse(output);
@@ -81,6 +87,7 @@ export function startBackups(app: App) {
       state.drillMs = elapsedMs;
       state.failed = false;
     } catch {
+      if (stopped) return;
       state.failed = true;
       console.error("[cp] Scheduled backup or restore drill failed. Check storage, database and key.");
     } finally { state.running = false; }
@@ -89,8 +96,16 @@ export function startBackups(app: App) {
   const timer = setInterval(() => {
     if (!state.running) active = run();
   }, backupIntervalSec * 1000);
-  return async () => {
+  /**
+   * `abandon` ends a running backup instead of waiting for it. A shutdown that waited minutes for a copy was
+   * killed before the telemetry and quota buffers after it were written; the next start takes a new backup.
+   */
+  return async (abandon = false) => {
     clearInterval(timer);
+    if (abandon && state.running) {
+      stopped = true;
+      job?.kill("SIGKILL");
+    }
     await active;
   };
 }

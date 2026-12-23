@@ -1118,6 +1118,32 @@ async fn jwt_algorithms_and_jwks_cache_are_bound_to_the_registered_issuer() {
     assert_eq!(calls.load(Relaxed), 1);
     server.abort();
 
+    // The next document keeps the set, with the provider gone, and only for the address it was read from.
+    let mut next = keys.carried();
+    let later = Jwt::compile(&json!({"issuerRef":"demo"}), &issuers, 60, &mut next).unwrap();
+    assert!(later.authorize(&valid, &transport, &http).await.is_ok());
+    let moved = serde_json::from_value(json!({"demo":{
+        "issuer":"urn:test","jwksUrl":"http://127.0.0.1:1/keys",
+        "algorithms":["ES256","RS256","RS384","RS512","PS256","ES384"],
+        "audienceDefault":["test-api"]
+    }}))
+    .unwrap();
+    let elsewhere = Jwt::compile(
+        &json!({"issuerRef":"demo"}),
+        &moved,
+        60,
+        &mut keys.carried(),
+    )
+    .unwrap();
+    assert_eq!(
+        elsewhere
+            .authorize(&valid, &transport, &http)
+            .await
+            .unwrap_err()
+            .0,
+        Status::SERVICE_UNAVAILABLE
+    );
+
     // A key set that cannot be read says nothing about the token, also for the ones that come within the
     // cooldown and do not ask again (review 2026-12-23, round 6).
     let gone = serde_json::from_value(json!({"demo":{
@@ -1137,6 +1163,120 @@ async fn jwt_algorithms_and_jwks_cache_are_bound_to_the_registered_issuer() {
             Status::SERVICE_UNAVAILABLE
         );
     }
+}
+
+/// Review 2026-12-23, slice 7: the fetch belongs to the issuer or the provider, not to the caller that
+/// started it. Ended with its caller, a key set left every token refused for the cooldown, and a token
+/// endpoint slower than its callers' patience never brought a token.
+#[tokio::test]
+async fn an_identity_fetch_outlives_the_caller_that_started_it() {
+    use backend_auth::{BackendAuth, TokenClients};
+    use bearer::{JwksCache, Jwt};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (endpoint, server) = local_http({
+        let calls = calls.clone();
+        move |request, _| {
+            calls.fetch_add(1, Relaxed);
+            let body = match request.uri().path() {
+                "/token" => json!({"access_token":"slow"}),
+                _ => json!({"keys":[{"kid":"other","kty":"EC","crv":"P-256","alg":"ES256",
+                    "x":"A".repeat(43),"y":"A".repeat(43)}]}),
+            };
+            async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                response(Status::OK, "application/json", body.to_string().into())
+            }
+        }
+    })
+    .await;
+    let transport = IdentityTransport::new(None);
+    let http = client();
+    let hurried = Duration::from_millis(50);
+
+    let refs = serde_json::from_value(json!({"tokenProviders":{"demo":{
+        "tokenUrl":format!("http://{endpoint}/token"),"grant":"client_credentials",
+        "credential":"user:pass"
+    }}}))
+    .unwrap();
+    let unit = json!({"type":"oauth2-client-credentials","tokenProviderRef":"demo"});
+    let mut clients = TokenClients::new();
+    let auth = BackendAuth::compile(&unit, &refs, false, &mut clients)
+        .unwrap()
+        .unwrap();
+    let oauth = auth.oauth().unwrap();
+    assert!(
+        tokio::time::timeout(hurried, oauth.token(&transport, &http))
+            .await
+            .is_err()
+    );
+    // A document published while the token is being fetched waits for that fetch, too.
+    let mut during = backend_auth::carried(&clients);
+    let published = BackendAuth::compile(&unit, &refs, false, &mut during)
+        .unwrap()
+        .unwrap();
+    let grant = oauth.token(&transport, &http).await.unwrap();
+    let same = published.oauth().unwrap().token(&transport, &http).await;
+    assert!(Arc::ptr_eq(&grant, &same.unwrap()));
+    assert_eq!(
+        (grant.header.to_str().unwrap(), calls.load(Relaxed)),
+        ("Bearer slow", 1)
+    );
+    // The next document keeps the token, and one that changed the provider's credential does not.
+    let mut next = backend_auth::carried(&clients);
+    let later = BackendAuth::compile(&unit, &refs, false, &mut next)
+        .unwrap()
+        .unwrap();
+    let kept = later.oauth().unwrap().token(&transport, &http).await;
+    assert!(Arc::ptr_eq(&grant, &kept.unwrap()));
+    let rotated = serde_json::from_value(json!({"tokenProviders":{"demo":{
+        "tokenUrl":format!("http://{endpoint}/token"),"grant":"client_credentials",
+        "credential":"user:new"
+    }}}))
+    .unwrap();
+    let changed = BackendAuth::compile(&unit, &rotated, false, &mut next)
+        .unwrap()
+        .unwrap();
+    let new = changed.oauth().unwrap().token(&transport, &http).await;
+    assert!(!Arc::ptr_eq(&grant, &new.unwrap()));
+
+    let issuers = serde_json::from_value(json!({"demo":{
+        "issuer":"urn:test","jwksUrl":format!("http://{endpoint}/keys"),"algorithms":["ES256"]
+    }}))
+    .unwrap();
+    let mut keys = JwksCache::default();
+    let jwt = Jwt::compile(&json!({"issuerRef":"demo"}), &issuers, 60, &mut keys).unwrap();
+    let mut headers = HeaderMap::new();
+    let encode = |value: Value| {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        URL_SAFE_NO_PAD.encode(value.to_string())
+    };
+    let exp = time::OffsetDateTime::now_utc().unix_timestamp() + 120;
+    let token = format!(
+        "Bearer {}.{}.AAAA",
+        encode(json!({"alg":"ES256","kid":"unknown"})),
+        encode(json!({"iss":"urn:test","exp":exp}))
+    );
+    headers.insert(header::AUTHORIZATION, token.parse().unwrap());
+    let before = calls.load(Relaxed);
+    assert!(
+        tokio::time::timeout(hurried, jwt.authorize(&headers, &transport, &http))
+            .await
+            .is_err()
+    );
+    // The set arrives although its caller has gone, also for a document published before it did.
+    let mut next = keys.carried();
+    let later = Jwt::compile(&json!({"issuerRef":"demo"}), &issuers, 60, &mut next).unwrap();
+    assert_eq!(
+        later
+            .authorize(&headers, &transport, &http)
+            .await
+            .unwrap_err()
+            .0,
+        Status::UNAUTHORIZED
+    );
+    assert_eq!(calls.load(Relaxed), before + 1);
+    server.abort();
 }
 
 #[tokio::test]

@@ -373,6 +373,12 @@ The platform SHALL compile validators onto a separate channel.
 - AND it SHALL NOT activate a configuration whose artifacts are missing, reporting
   `activationBlocked` instead
 
+#### Scenario: Older revisions wait for their validators
+
+- WHEN revisions without a compiled validator are found
+- THEN at most one backfill job SHALL be queued or running, and it SHALL compile a few revisions under the
+  configured artifact limit, because it shares the thread that answers gateway polls
+
 ### Requirement: Retain telemetry, jobs, revisions and playground history under stated bounds
 
 The platform SHALL retain telemetry, jobs, revisions and playground history under stated bounds.

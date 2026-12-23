@@ -108,9 +108,11 @@ export function templateErrorsDeep(value: unknown, where: string): string[] {
   if (typeof value === "string") return templateErrors(value, where);
   if (Array.isArray(value)) return value.flatMap((v, i) => templateErrorsDeep(v, `${where}[${i}]`));
   if (value && typeof value === "object") {
-    return Object.entries(value as Record<string, unknown>).flatMap(([k, v]) =>
-      templateErrorsDeep(v, `${where}.${k}`),
-    );
+    // The names as well: the gateway renders those too.
+    return Object.entries(value as Record<string, unknown>).flatMap(([k, v]) => [
+      ...templateErrors(k, `${where} name`),
+      ...templateErrorsDeep(v, `${where}.${k}`),
+    ]);
   }
   return [];
 }

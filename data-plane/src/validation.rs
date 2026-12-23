@@ -49,8 +49,7 @@ impl SoapVersion {
 type Invalid = &'static str;
 type Result<T> = std::result::Result<T, Invalid>;
 
-/// The body child of a SOAP envelope, read from a prefix the way the bounded scan reads it
-/// (`shared/xml.ts`, `scanEnvelope`). `Ok(None)` means the prefix ended before a body child, or the markup
+/// The first child of a SOAP envelope's first `Body`, read from a prefix. `Ok(None)` means the prefix ended before a body child, or the markup
 /// is not well-formed yet, which is the caller's to decide. `Err` carries the sentence the scanner
 /// throws ("the SOAP envelope was rejected: <message>").
 ///
@@ -72,7 +71,10 @@ pub fn soap_element(
     reader.config_mut().expand_empty_elements = true;
     let mut depth = 0;
     let mut elements = 0;
+    // The first Body, and whether the scan is inside it: a child of what follows an empty Body is no operation
+    // of the message, and was taken for one (review 2026-12-23, slice 10).
     let mut body = false;
+    let mut in_body = false;
     loop {
         let (namespace, event) = match reader.read_resolved_event() {
             Ok(value) => value,
@@ -116,7 +118,8 @@ pub fn soap_element(
                 }
                 if depth == 1 && !body && namespace == version.namespace() && local == "Body" {
                     body = true;
-                } else if depth == 2 && body {
+                    in_body = true;
+                } else if depth == 2 && in_body {
                     return Ok(Some(if namespace.is_empty() {
                         local.to_owned()
                     } else {
@@ -125,7 +128,10 @@ pub fn soap_element(
                 }
                 depth += 1;
             }
-            Event::End(_) => depth = depth.saturating_sub(1),
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                in_body &= depth > 1;
+            }
             Event::Eof => return Ok(None),
             // Text, comments, declarations and processing instructions carry no element, so the scan skips them.
             _ => (),

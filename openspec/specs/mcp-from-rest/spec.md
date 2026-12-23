@@ -211,6 +211,13 @@ The platform SHALL terminate the protocol at the gateway and issue one REST requ
 - AND the configuration version SHALL be one the gateway speaks, because an older gateway would
   serve the generated server as a passthrough
 
+#### Scenario: A regenerated tool makes a different REST request
+
+- GIVEN a tool whose schema is unchanged and whose method or path is not
+- WHEN the two revisions are compared
+- THEN the difference SHALL be listed, and SHALL NOT be breaking, because the caller's contract is the
+  tool's schema
+
 ## Constraints
 
 - The derivation is pure: the same REST revision and selection SHALL always derive the same tools, so a

@@ -31,6 +31,11 @@ is the newest document answered, with nothing but "leave it alone" answered sinc
 before the revocation and processed after it puts the routes back (`late_answer_undoes_revocation`),
 and an older document is activated over a newer one (`older_document_wins`).
 
+What a document inherits from the one before it, the identity caches `poll_document` hands over
+(`self.identities`), is committed in the same tail as `self.held` and not at all by an answer that
+leaves the table alone, so it moves with the table. What is handed over is modelled in
+`RustBackendTokens.lean` (`carried`).
+
 Not modelled: `activationBlocked`. It is a report, not a state anything reads to decide what to
 serve; `test/artifacts.test.ts` holds that an `unchanged` answer clears it. Also not modelled:
 restoring the snapshot saved on disk. The Rust loop does that only after a failed poll, and only

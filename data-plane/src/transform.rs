@@ -28,9 +28,8 @@ impl Node {
         if self.nil {
             return Value::Null;
         }
-        let text = self
-            .text
-            .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        // XML's own white space. A no-break space is part of the value.
+        let text = crate::xsd_schema::xml_trim(&self.text);
         if self.attributes.is_empty() && self.children.is_empty() {
             return Value::String(text.to_owned());
         }
@@ -115,7 +114,8 @@ impl SoapTransform {
                             ResolveResult::Bound(ns)
                                 if ns.as_ref() == XSI && local.as_ref() == "nil" =>
                             {
-                                node.nil = value == "true"
+                                node.nil =
+                                    matches!(crate::xsd_schema::xml_trim(&value), "true" | "1")
                             }
                             ResolveResult::Unknown(_) => return None,
                             _ => (),

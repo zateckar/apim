@@ -263,6 +263,9 @@ function operationsFrom(doc: Record<string, unknown>, isV2: boolean): ApiOperati
   // (review 2026-12-23, round 7).
   const generated = new Map<string, string>();
   const used = new Set(declaredIds);
+  // By id, because looking through the list again for every operation made a contract of 50,000 hold the
+  // process for minutes before anything counted them (review 2026-12-23, slice 2).
+  const byId = new Map<string, ApiOperation>();
   for (const [path, rawItem] of Object.entries(paths).sort(([a], [b]) => (a < b ? -1 : 1))) {
     const item = resolved(doc, rawItem);
     for (const method of METHODS) {
@@ -304,7 +307,7 @@ function operationsFrom(doc: Record<string, unknown>, isV2: boolean): ApiOperati
           : (generated.get(`${method} ${pathTemplate}`) ?? generatedId(method, pathTemplate, (id) => used.has(id)));
       // Schemas, statistics and the diff are all kept by operation id, so two operations that share one
       // were validated against whichever came last.
-      const taken = operations.find((other) => other.operationId === operationId);
+      const taken = byId.get(operationId);
       if (taken) {
         throw badRequest(
           `${method.toUpperCase()} ${pathTemplate} and ${taken.method} ${taken.path} have the same operationId ` +
@@ -322,6 +325,7 @@ function operationsFrom(doc: Record<string, unknown>, isV2: boolean): ApiOperati
         ...(requestBody ? { requestBody } : {}),
         ...(responses ? { responses } : {}),
       });
+      byId.set(operationId, operations.at(-1)!);
     }
   }
 

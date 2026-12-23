@@ -336,7 +336,7 @@ if (import.meta.main) {
     await drain(server, DEFAULT_DRAIN_MS);
     clearInterval(jobs);
     stopReconciliation();
-    await Promise.all([stopChecks(), stopObserver(), stopBackups(), stopCalendar()]);
+    await Promise.all([stopChecks(), stopObserver(), stopBackups(true), stopCalendar()]);
     uptime.stop();
     app.telemetry.stop();
     app.quota.stop();

@@ -413,6 +413,14 @@ goes with it before it is reported as a backup.
 - AND the reason SHALL be that a file copy of the live database can miss committed pages in its
   write-ahead log, and a backup that cannot be restored is found out at restore time otherwise
 
+#### Scenario: A periodic backup is stuck or was interrupted
+
+- GIVEN a backup that has not ended an hour after it started
+- WHEN the hour is over
+- THEN it SHALL be stopped and reported as failed, and the next interval SHALL start another
+- AND a temporary copy an interrupted backup left in either backup directory SHALL be removed once it is
+  two hours old, because no rotation counts it
+
 ### Requirement: Publish the ports on loopback unless told otherwise
 
 The Compose files SHALL publish the portal and the gateway on the loopback interface by default.

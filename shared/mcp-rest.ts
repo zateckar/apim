@@ -190,7 +190,7 @@ function buildTool(model: ApiModel, op: ApiOperation, unsupported: boolean): Omi
         if (RESERVED_ARGUMENTS.includes(parameter.name)) {
           throw new Refused(`parameter ${parameter.name} is named like a reserved argument`);
         }
-        if (properties[parameter.name] !== undefined) {
+        if (Object.hasOwn(properties, parameter.name)) {
           throw new Refused(`two parameters are named ${parameter.name}`);
         }
         const mandatory = parameter.in === "path" || parameter.required;
@@ -203,7 +203,7 @@ function buildTool(model: ApiModel, op: ApiOperation, unsupported: boolean): Omi
         if (reservedHeader(parameter.name)) {
           throw new Refused(`header ${parameter.name} is one a tool call may not set`);
         }
-        if (headers[parameter.name] !== undefined) {
+        if (Object.hasOwn(headers, parameter.name)) {
           throw new Refused(`two headers are named ${parameter.name}`);
         }
         headers[parameter.name] = schemaOf(parameter.schema, scope);

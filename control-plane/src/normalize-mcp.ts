@@ -121,6 +121,11 @@ function readManifest(doc: Record<string, unknown>): McpManifest {
   const tools = asArray(doc.tools)
     .map((entry) => readTool(asRecord(entry)))
     .filter((tool): tool is McpTool => tool !== null);
+  const names = new Set<string>();
+  for (const { name: tool } of tools) {
+    if (names.has(tool)) throw badRequest(`the MCP manifest lists the tool "${tool}" twice, and a call names only one`);
+    names.add(tool);
+  }
   if (capabilities.tools !== undefined && tools.length === 0) {
     // Not an error: a server may legitimately expose the capability and no tools yet. Said out
     // loud because "published, zero operations" is otherwise a puzzling catalog entry.
@@ -297,7 +302,8 @@ async function page(call: RpcCall, method: string, field: string): Promise<unkno
   let cursor: string | undefined;
   for (let i = 0; i < PAGE_LIMIT; i++) {
     const result = asRecord(await call(method, cursor === undefined ? {} : { cursor }));
-    items.push(...asArray(result[field]));
+    // One at a time: a spread of a page of a few hundred thousand is more arguments than a call takes.
+    for (const item of asArray(result[field])) items.push(item);
     const next = result.nextCursor;
     if (typeof next !== "string" || next.length === 0) return items;
     if (next === cursor) return items; // A server that repeats its cursor is not making progress.

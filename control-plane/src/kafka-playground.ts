@@ -2,7 +2,7 @@ import { Router, readJson, json, badRequest, conflict, ownerInBody } from "./rou
 import { nowIso } from "./db.ts";
 import { writeAudit } from "./audit.ts";
 import { PLAYGROUND_MAX_HEADERS, PLAYGROUND_MAX_MESSAGES, PLAYGROUND_MAX_VALUE, dnMatches } from "../../shared/kafka.ts";
-import { HttpError } from "./errors.ts";
+import { HttpError, textField } from "./errors.ts";
 import { kafkaSimulated } from "./kafka-broker.ts";
 import {
   KafkaWireError,
@@ -94,7 +94,7 @@ export function registerKafkaPlayground(router: Router) {
           .query<AccessRow, [string, string, string]>(
             "SELECT * FROM kafka_access WHERE id=? AND topic_id=? AND application_id=?",
           )
-          .get(body.accessId, t.id, body.applicationId!)
+          .get(textField(body.accessId, "accessId"), t.id, body.applicationId!)
       : null;
     if (!grant) throw conflict("choose one of this application's grants on the topic");
     if (grant.state !== "active") throw conflict(`the grant is ${grant.state}; only an active grant can be used`);
@@ -115,7 +115,7 @@ export function registerKafkaPlayground(router: Router) {
               { application_id: string; environment: string; not_after: string; subject: string; cert_pem: string; chain_pem: string | null; key_enc: string },
               [string]
             >("SELECT application_id, environment, not_after, subject, cert_pem, chain_pem, key_enc FROM certificate WHERE id=?")
-            .get(body.certificateId)
+            .get(textField(body.certificateId, "certificateId"))
         : null;
       if (!cert) throw conflict("an mTLS grant is tested with a client certificate; choose one");
       if (cert.application_id !== body.applicationId || cert.environment !== t.environment)

@@ -364,6 +364,15 @@ The platform SHALL refuse a duplicate API within an application.
 - WHEN the same pair is published again
 - THEN it SHALL be refused with `409` saying the API name and version already exist
 
+#### Scenario: A definition names one thing twice
+
+- GIVEN a WSDL binding that declares two operations of one name, or an MCP manifest that lists a tool twice
+- WHEN it is read
+- THEN it SHALL be refused naming the operation or tool, because a call and a policy select by that name
+- AND an XSD type derived from itself, a type that is referenced and not declared, and a length or digits
+  facet that is not a whole number SHALL be refused rather than compiled to a rule that checks nothing
+- AND the order in which a schema declares its types SHALL NOT change what the compiled validator checks
+
 ### Requirement: Validate the backend before accepting it
 
 The platform SHALL validate the backend before accepting it.

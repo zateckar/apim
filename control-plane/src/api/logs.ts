@@ -1,3 +1,4 @@
+import { textField } from "../errors.ts";
 import { MAX_LOGGED_BODY_BYTES } from "../../../shared/config-doc.ts";
 import { writeAudit } from "../audit.ts";
 import { newId, nowIso } from "../db.ts";
@@ -220,7 +221,7 @@ export function registerLogRoutes(router: Router): void {
 
     // The same bar `tls_exception` sets, for the same reader. "debug" six weeks later is a row
     // nobody can act on; the ticket and the symptom are what makes it a record.
-    const reason = (body.reason ?? "").trim();
+    const reason = textField(body.reason, "reason");
     if (reason.length < 20) {
       throw badRequest(
         "reason: required, and at least 20 characters. It is shown beside this API for as long " +

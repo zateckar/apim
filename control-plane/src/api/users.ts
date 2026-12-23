@@ -7,7 +7,7 @@ import {
   setPassword,
 } from "../auth-local.ts";
 import { newId, nowIso } from "../db.ts";
-import { badRequest, conflict, notFound } from "../errors.ts";
+import { badRequest, conflict, notFound, textField } from "../errors.ts";
 import { applicationMetadata, ensureApplicationMetadata } from "../integrations.ts";
 import {
   adminFrom,
@@ -166,7 +166,7 @@ export function registerUserRoutes(router: Router): void {
       throw conflict(`a local account called "${username}" already exists`);
     }
     const role = roleFrom(body.role);
-    const email = (body.email ?? "").trim() || null;
+    const email = textField(body.email, "email") || null;
     const password = body.password ?? "";
     assertPasswordAcceptable(ctx.app.config, password, { username, email });
 
@@ -180,7 +180,7 @@ export function registerUserRoutes(router: Router): void {
       provider: "local",
       subject: username,
       username,
-      displayName: (body.displayName ?? "").trim() || username,
+      displayName: textField(body.displayName, "displayName") || username,
       email,
       role,
       passwordHash,
@@ -233,54 +233,61 @@ export function registerUserRoutes(router: Router): void {
 
     const changed: Record<string, unknown> = {};
 
-    if (body.displayName !== undefined || body.email !== undefined) {
-      assertLocal(row, "the name and email address");
-    }
-    if (body.displayName !== undefined) {
-      const value = body.displayName.trim();
-      if (value.length < 1 || value.length > 120) throw badRequest("displayName: 1–120 characters");
-      ctx.app.db.run("UPDATE principal SET display_name = ? WHERE id = ?", [value, row.id]);
-      changed.displayName = value;
-    }
-    if (body.email !== undefined) {
-      const value = body.email.trim() || null;
-      if (value && !/^[^\s@]+@[^\s@]+$/.test(value)) throw badRequest("email: expected an address");
-      ctx.app.db.run("UPDATE principal SET email = ? WHERE id = ?", [value, row.id]);
-      changed.email = value;
-    }
-    if (body.role !== undefined) {
-      const role = roleFrom(body.role);
-      if (role === "member" && row.role === "admin") {
-        assertStillReachable(ctx.app.db, row, actor.id, "demote");
+    if (body.disabled !== undefined && typeof body.disabled !== "boolean") throw badRequest("disabled: expected true or false");
+    // All of it or none of it, with its audit row. Written one field at a time, a request refused at its
+    // second field had already applied its first, unaudited: `{"role":"member","disabled":true}` demoted
+    // and answered 409 (review 2026-12-23, slice 1).
+    ctx.app.db.transaction(() => {
+      if (body.displayName !== undefined || body.email !== undefined) {
+        assertLocal(row, "the name and email address");
       }
-      ctx.app.db.run("UPDATE principal SET role = ? WHERE id = ?", [role, row.id]);
-      changed.role = role;
-    }
-    if (body.disabled !== undefined) {
-      if (body.disabled) {
-        assertStillReachable(ctx.app.db, row, actor.id, "disable");
-        ctx.app.db.run("UPDATE principal SET disabled_at = ? WHERE id = ?", [nowIso(), row.id]);
-        // A disabled account's sessions go now, not at their next idle timeout. This is the local
-        // kill switch, and a kill switch with an hour of lag is not one.
-        changed.sessionsRevoked = revokeSessionsOf(ctx.app.db, row.id);
-      } else {
-        ctx.app.db.run(
-          "UPDATE principal SET disabled_at = NULL, failed_count = 0, locked_until = NULL WHERE id = ?",
-          [row.id],
-        );
+      if (body.displayName !== undefined) {
+        const value = textField(body.displayName, "displayName");
+        if (value.length < 1 || value.length > 120) throw badRequest("displayName: 1–120 characters");
+        ctx.app.db.run("UPDATE principal SET display_name = ? WHERE id = ?", [value, row.id]);
+        changed.displayName = value;
       }
-      changed.disabled = body.disabled;
-    }
+      if (body.email !== undefined) {
+        const value = textField(body.email, "email") || null;
+        if (value && !/^[^\s@]+@[^\s@]+$/.test(value)) throw badRequest("email: expected an address");
+        ctx.app.db.run("UPDATE principal SET email = ? WHERE id = ?", [value, row.id]);
+        changed.email = value;
+      }
+      if (body.role !== undefined) {
+        const role = roleFrom(body.role);
+        if (role === "member" && row.role === "admin") {
+          assertStillReachable(ctx.app.db, row, actor.id, "demote");
+        }
+        ctx.app.db.run("UPDATE principal SET role = ? WHERE id = ?", [role, row.id]);
+        changed.role = role;
+      }
+      if (body.disabled !== undefined) {
+        if (body.disabled) {
+          // As the role above left them: a demoted administrator is no longer the one that must stay enabled.
+          assertStillReachable(ctx.app.db, principalOr404(ctx.app.db, row.id), actor.id, "disable");
+          ctx.app.db.run("UPDATE principal SET disabled_at = ? WHERE id = ?", [nowIso(), row.id]);
+          // A disabled account's sessions go now, not at their next idle timeout. This is the local
+          // kill switch, and a kill switch with an hour of lag is not one.
+          changed.sessionsRevoked = revokeSessionsOf(ctx.app.db, row.id);
+        } else {
+          ctx.app.db.run(
+            "UPDATE principal SET disabled_at = NULL, failed_count = 0, locked_until = NULL WHERE id = ?",
+            [row.id],
+          );
+        }
+        changed.disabled = body.disabled;
+      }
 
-    if (Object.keys(changed).length === 0) throw badRequest("nothing to change");
+      if (Object.keys(changed).length === 0) throw badRequest("nothing to change");
+      writeAudit(ctx.app.db, {
+        actor: actor.id,
+        action: body.disabled === true ? "user.disable" : body.disabled === false ? "user.enable" : "user.update",
+        subject: `user:${row.id}`,
+        outcome: "ok",
+        detail: changed,
+      });
+    })();
     const fresh = principalOr404(ctx.app.db, row.id);
-    writeAudit(ctx.app.db, {
-      actor: actor.id,
-      action: body.disabled === true ? "user.disable" : body.disabled === false ? "user.enable" : "user.update",
-      subject: `user:${row.id}`,
-      outcome: "ok",
-      detail: changed,
-    });
     return json({
       ...viewOf(fresh, membershipsOf(ctx.app.db, fresh.id).length),
       /**
@@ -459,17 +466,17 @@ export function registerUserRoutes(router: Router): void {
   router.add("POST", "/api/applications", admin("creating an application is admin-only"), async (ctx) => {
     const actor = ctx.user;
     const body = await readJson<{ name?: string; sourceGroup?: string; id?: string }>(ctx);
-    const name = (body.name ?? "").trim();
+    const name = textField(body.name, "name");
     if (name.length < 2 || name.length > 80) throw badRequest("name: 2–80 characters");
     return ctx.app.db.transaction(() => {
       const existing = ctx.app.db
         .query<{ id: string }, [string]>("SELECT id FROM application WHERE lower(name) = lower(?)")
         .get(name);
       if (existing) throw conflict(`an application called "${name}" already exists`);
-      const sourceGroup = (body.sourceGroup ?? "").trim() || null;
+      const sourceGroup = textField(body.sourceGroup, "sourceGroup") || null;
       if (sourceGroup) assertSourceGroupFree(ctx, sourceGroup, null);
 
-      const id = (body.id ?? "").trim() || newId("application");
+      const id = textField(body.id, "id") || newId("application");
       if (!/^[a-z0-9][a-z0-9_-]{1,47}$/.test(id)) {
         throw badRequest("id: lower-case letters, digits, hyphens and underscores, 2–48 characters");
       }
@@ -503,7 +510,7 @@ export function registerUserRoutes(router: Router): void {
       const changed: Record<string, unknown> = {};
 
       if (body.name !== undefined) {
-        const name = body.name.trim();
+        const name = textField(body.name, "name");
         if (name.length < 2 || name.length > 80) throw badRequest("name: 2–80 characters");
         const clash = ctx.app.db
           .query<{ id: string }, [string, string]>(
@@ -515,7 +522,7 @@ export function registerUserRoutes(router: Router): void {
         changed.name = name;
       }
       if (body.sourceGroup !== undefined) {
-        const value = (body.sourceGroup ?? "").trim() || null;
+        const value = textField(body.sourceGroup, "sourceGroup") || null;
         if (value) assertSourceGroupFree(ctx, value, application.id);
         ctx.app.db.run("UPDATE application SET source_group = ? WHERE id = ?", [value, application.id]);
         changed.sourceGroup = value;

@@ -48,6 +48,32 @@ export function tooManyRequests(detail: string, retryAfterSec: number): HttpErro
 export function badGateway(detail: string): HttpError {
   return new HttpError(502, "Bad Gateway", detail);
 }
+
+/**
+ * A text field of a JSON body, trimmed; `""` when it is absent or `null`. The type a handler gives its
+ * body is a claim about it, not a check: `{"name": 5}` reached `.trim()` and was answered `500`
+ * (review 2026-12-23, slice 1).
+ */
+export function textField(value: unknown, field: string): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string") throw badRequest(`${field}: expected text`);
+  return value.trim();
+}
+
+/** A text field that is kept as written, absent and `null` allowed: only that it is text. */
+export function assertText(value: unknown, field: string): asserts value is string | null | undefined {
+  if (value !== undefined && value !== null && typeof value !== "string") throw badRequest(`${field}: expected text`);
+}
+
+/** A list of ids in a JSON body; empty when it is absent or `null`. */
+export function idList(value: unknown, field: string): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || !value.every((id) => typeof id === "string")) {
+    throw badRequest(`${field}: expected a list of ids`);
+  }
+  return value;
+}
+
 /** An upstream this process depends on is unreachable, and the next attempt may well work. */
 export function serviceUnavailable(detail: string, extra: Record<string, unknown> = {}): HttpError {
   return new HttpError(503, "Service Unavailable", detail, extra);

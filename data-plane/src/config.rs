@@ -1,11 +1,11 @@
 use crate::{
     Body, Client,
-    backend_auth::{BackendAuth, TokenClients, http_date},
+    backend_auth::{self, BackendAuth, TokenClients, http_date},
     backend_tls::{
         Material, SecureBackend, SecureClient, TlsPolicy, Trust, WireAnchor, WireIdentity,
         system_roots_enabled,
     },
-    bearer::{Introspection, JwksCache, Jwt},
+    bearer::{IntrospectionCache, JwksCache, Jwt},
     cache::{Cache, CacheRule},
     client_mtls::ClientMtls,
     collect,
@@ -1475,8 +1475,7 @@ impl WireRoute {
         &self,
         doc: &Document,
         client_certificates_configured: bool,
-        tokens: &mut TokenClients,
-        jwks: &mut JwksCache,
+        identities: &mut IdentityCaches,
     ) -> Result<Prerequisites, &'static str> {
         let rpc = crate::rpc::Kind::from_route(&self.kind);
         if (!matches!(self.kind.as_str(), "rest" | "soap") && rpc.is_none())
@@ -1589,7 +1588,7 @@ impl WireRoute {
                         raw,
                         &doc.references,
                         self.client_identity().is_some(),
-                        tokens,
+                        &mut identities.tokens,
                     )?
                 }
                 "concurrency" => admission.concurrency = Some(Concurrency::compile(raw)?),
@@ -1607,14 +1606,15 @@ impl WireRoute {
                         raw,
                         &doc.references.issuers,
                         doc.settings.jwks_min_refetch_sec,
-                        jwks,
+                        &mut identities.jwks,
                     )?)
                 }
                 "auth.introspection" => {
-                    admission.introspection = Some(Box::new(Introspection::compile(
-                        raw,
-                        &doc.references.issuers,
-                    )?))
+                    admission.introspection = Some(
+                        identities
+                            .introspections
+                            .compile(raw, &doc.references.issuers)?,
+                    )
                 }
                 "auth.mtls" => {
                     admission.mtls = Some(ClientMtls::compile(raw, client_certificates_configured)?)
@@ -1652,7 +1652,7 @@ impl WireRoute {
                                 kafka.oauth,
                                 &doc.references.issuers,
                                 doc.settings.jwks_min_refetch_sec,
-                                jwks,
+                                &mut identities.jwks,
                             )
                         })
                         .transpose()?
@@ -2489,6 +2489,24 @@ impl PollStatus {
     }
 }
 
+/// What the gateway has learned from identity providers, kept from one document to the next.
+#[derive(Default)]
+struct IdentityCaches {
+    tokens: TokenClients,
+    jwks: JwksCache,
+    introspections: IntrospectionCache,
+}
+
+impl IdentityCaches {
+    fn carried(&self) -> Self {
+        Self {
+            tokens: backend_auth::carried(&self.tokens),
+            jwks: self.jwks.carried(),
+            introspections: self.introspections.carried(),
+        }
+    }
+}
+
 pub struct Control {
     simulation: Option<crate::simulation::Simulation>,
     simulation_result: Option<Value>,
@@ -2506,6 +2524,7 @@ pub struct Control {
     artifacts: HashMap<String, Arc<ArtifactEntry>>,
     route_concurrency: HashMap<String, Arc<AtomicUsize>>,
     route_streams: HashMap<String, Weak<AtomicUsize>>,
+    identities: IdentityCaches,
     breakers: HashMap<(String, Uri), Arc<Breaker>>,
     client_certificates_configured: bool,
     counters: Arc<Counters>,
@@ -2562,6 +2581,7 @@ impl Control {
             artifacts: HashMap::new(),
             route_concurrency: HashMap::new(),
             route_streams: HashMap::new(),
+            identities: IdentityCaches::default(),
             breakers: HashMap::new(),
             client_certificates_configured: false,
             counters: Arc::default(),
@@ -3150,8 +3170,7 @@ impl Control {
         let mut used = HashMap::<String, Arc<ArtifactEntry>>::new();
         let mut tls_trust = None;
         let mut secure_clients = HashMap::<(&str, TlsPolicy), Arc<SecureBackend>>::new();
-        let mut tokens = TokenClients::new();
-        let mut jwks = JwksCache::default();
+        let mut identities = self.identities.carried();
         let mut reasons = BTreeMap::<&'static str, usize>::new();
         let mut operation_reasons = BTreeMap::<&'static str, usize>::new();
         let mut route_concurrency = HashMap::new();
@@ -3184,12 +3203,7 @@ impl Control {
             .routes
             .iter()
             .map(|route| {
-                route.prerequisites(
-                    &doc,
-                    self.client_certificates_configured,
-                    &mut tokens,
-                    &mut jwks,
-                )
+                route.prerequisites(&doc, self.client_certificates_configured, &mut identities)
             })
             .collect();
         {
@@ -3421,6 +3435,7 @@ impl Control {
         self.artifacts = used;
         self.route_concurrency = route_concurrency;
         self.route_streams = route_streams;
+        self.identities = identities;
         self.breakers = breakers;
         self.report_windows = doc.settings.telemetry_max_windows_per_report.max(1);
         self.series_limit = doc.settings.telemetry_max_series;
@@ -3575,12 +3590,7 @@ mod backend_tls_routes {
                 "operations":[],"artifacts":[]}]}));
         let doc: Document = serde_json::from_value(config).unwrap();
         doc.routes[0]
-            .prerequisites(
-                &doc,
-                false,
-                &mut TokenClients::new(),
-                &mut JwksCache::default(),
-            )
+            .prerequisites(&doc, false, &mut IdentityCaches::default())
             .map(|_| ())
     }
 
@@ -3622,12 +3632,8 @@ mod backend_tls_routes {
                     {"url":"https://127.0.0.1:9444"},{"url":"http://127.0.0.1:9080"}],"tls":{"mode":"verify"}},
                 "operations":[],"artifacts":[]}]}));
         let doc: Document = serde_json::from_value(config).unwrap();
-        let Ok(route) = doc.routes[0].prerequisites(
-            &doc,
-            false,
-            &mut TokenClients::new(),
-            &mut JwksCache::default(),
-        ) else {
+        let Ok(route) = doc.routes[0].prerequisites(&doc, false, &mut IdentityCaches::default())
+        else {
             panic!("the route compiles");
         };
         let policies: Vec<_> = route

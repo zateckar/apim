@@ -17,6 +17,7 @@ import { admin, badRequest, json, READ, readJson, Router } from "../router.ts";
 import {
   listSettingOverrides,
   readSettingOverrides,
+  SettingError,
   writeSettingOverrides,
 } from "../settings.ts";
 import { gatewaysIn } from "./fleet.ts";
@@ -76,7 +77,7 @@ export function registerSettingsRoutes(router: Router): void {
     if (!(SETTING_SCOPES as readonly string[]).includes(scope)) {
       throw badRequest(`scope: expected one of ${SETTING_SCOPES.join(", ")}`);
     }
-    if (body.values === undefined || body.values === null || typeof body.values !== "object") {
+    if (body.values === undefined || body.values === null || typeof body.values !== "object" || Array.isArray(body.values)) {
       throw badRequest("values: expected an object of setting names to values, or null to inherit");
     }
     try {
@@ -97,7 +98,8 @@ export function registerSettingsRoutes(router: Router): void {
     } catch (err) {
       // The store refuses with the message the administrator needs to read — the setting, the
       // variable it replaces and the bound — so it is passed through rather than summarised.
-      throw badRequest((err as Error).message);
+      if (err instanceof SettingError) throw badRequest(err.message);
+      throw err;
     }
   });
 }

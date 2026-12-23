@@ -22,6 +22,9 @@ import {
   type SettingValue,
 } from "../../shared/gateway-settings.ts";
 
+/** A refusal the administrator is to read. Anything else that goes wrong here is not their request's fault. */
+export class SettingError extends Error {}
+
 interface SettingRow {
   scope: string;
   scope_id: string;
@@ -31,12 +34,19 @@ interface SettingRow {
   set_by: string;
 }
 
-/** Every stored override, in no particular order — the resolver imposes the precedence. */
+/** Every stored override — the resolver imposes the precedence. */
 export function readSettingOverrides(db: DB): SettingOverride[] {
+  return listSettingOverrides(db).map(({ scope, scopeId, key, value }) => ({ scope, scopeId, key, value }));
+}
+
+/** The same rows, as the settings screen lists them. */
+export function listSettingOverrides(db: DB): StoredSetting[] {
   const rows = db
-    .query<SettingRow, []>("SELECT scope, scope_id, key, value_json, set_at, set_by FROM gateway_setting")
+    .query<SettingRow, []>(
+      "SELECT scope, scope_id, key, value_json, set_at, set_by FROM gateway_setting ORDER BY scope, scope_id, key",
+    )
     .all();
-  const out: SettingOverride[] = [];
+  const out: StoredSetting[] = [];
   for (const row of rows) {
     if (!isSettingKey(row.key)) continue;
     let value: unknown;
@@ -53,6 +63,8 @@ export function readSettingOverrides(db: DB): SettingOverride[] {
       scopeId: row.scope_id,
       key: row.key,
       value: value as SettingValue,
+      setAt: row.set_at,
+      setBy: row.set_by,
     });
   }
   return out;
@@ -67,23 +79,6 @@ export function settingsFor(db: DB, subject: SettingSubject): GatewaySettings {
 export interface StoredSetting extends SettingOverride {
   setAt: string;
   setBy: string;
-}
-
-export function listSettingOverrides(db: DB): StoredSetting[] {
-  return db
-    .query<SettingRow, []>(
-      "SELECT scope, scope_id, key, value_json, set_at, set_by FROM gateway_setting ORDER BY scope, scope_id, key",
-    )
-    .all()
-    .filter((row) => isSettingKey(row.key))
-    .map((row) => ({
-      scope: row.scope as SettingScope,
-      scopeId: row.scope_id,
-      key: row.key as SettingKey,
-      value: JSON.parse(row.value_json) as SettingValue,
-      setAt: row.set_at,
-      setBy: row.set_by,
-    }));
 }
 
 export interface SettingWrite {
@@ -112,11 +107,15 @@ export function writeSettingOverrides(
   const parsed: Array<[SettingKey, SettingValue | null]> = [];
   for (const [key, raw] of Object.entries(write.values)) {
     if (!isSettingKey(key)) {
-      throw new Error(
+      throw new SettingError(
         `${key} is not a gateway setting. The settings are ${Object.keys(GATEWAY_SETTING_DEFS).join(", ")}`,
       );
     }
-    parsed.push([key, raw === null ? null : parseSetting(key, raw)]);
+    try {
+      parsed.push([key, raw === null ? null : parseSetting(key, raw)]);
+    } catch (err) {
+      throw new SettingError((err as Error).message);
+    }
   }
 
   const changed: SettingKey[] = [];
@@ -174,12 +173,12 @@ function assertScope(
   environments: readonly string[],
 ): void {
   if (scope === "fleet") {
-    if (scopeId !== "") throw new Error("the fleet scope takes no scope id");
+    if (scopeId !== "") throw new SettingError("the fleet scope takes no scope id");
     return;
   }
   if (scope === "environment") {
     if (!environments.includes(scopeId)) {
-      throw new Error(
+      throw new SettingError(
         `"${scopeId}" is not an environment in PROMOTION_CHAIN (${environments.join(", ")})`,
       );
     }
@@ -188,5 +187,5 @@ function assertScope(
   const target = db
     .query<{ id: string }, [string]>("SELECT id FROM target WHERE id = ?")
     .get(scopeId);
-  if (!target) throw new Error(`"${scopeId}" is not a gateway`);
+  if (!target) throw new SettingError(`"${scopeId}" is not a gateway`);
 }

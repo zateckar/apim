@@ -213,6 +213,13 @@ An OIDC session SHALL NOT be a frozen copy of the claims it was issued with.
 - AND the session SHALL NOT be ended by the expiry bound, which applies only where a refresh can
   re-read the claims
 
+#### Scenario: The identity provider hangs
+
+- GIVEN a refresh that failed after waiting two seconds or more
+- WHEN another session's claims fall due within the next 15 seconds
+- THEN its refresh SHALL count as unconfirmed at once rather than wait on the provider too
+- AND a provider that refuses quickly SHALL be asked again at the next request that needs it
+
 ### Requirement: Send the identity provider's secrets only where they were configured to go
 
 The platform SHALL NOT follow a redirect on a call to the identity provider that carries a secret.
@@ -673,6 +680,12 @@ The platform SHALL shape every refusal as a problem document.
 - GIVEN a path that matches a route pattern under a different method
 - WHEN it is called
 - THEN the answer SHALL be `405 Method Not Allowed` naming the method, not `404`
+
+#### Scenario: A body or one of its fields has the wrong type
+
+- GIVEN a request body that is not a JSON object, or a text field or list of ids that is something else
+- WHEN the request is handled
+- THEN it SHALL be answered `400` naming the field, never `500`
 
 ### Requirement: Validate password length before saving
 

@@ -86,6 +86,21 @@ pub struct Provider {
 
 pub type TokenClients = HashMap<(String, String), Arc<TokenClient>>;
 
+/// What the next document starts from: the clients a serving document uses and that hold a token or are
+/// fetching one. A publish used to drop every token, and during an outage of the token endpoint the backends
+/// with them (review 2026-12-23, slice 7; formal/Formal/RustBackendTokens.lean, `carried`).
+pub fn carried(clients: &TokenClients) -> TokenClients {
+    clients
+        .iter()
+        .filter(|(_, client)| {
+            Arc::strong_count(client) > 1
+                && (client.refresh.try_lock().is_err()
+                    || client.state.lock().expect("token cache").grant.is_some())
+        })
+        .map(|(key, client)| (key.clone(), client.clone()))
+        .collect()
+}
+
 pub struct OAuth {
     client: Option<Arc<TokenClient>>,
     invalidate_on: Vec<Status>,
@@ -99,7 +114,7 @@ pub struct TokenClient {
     credential: HeaderValue,
     skew: Duration,
     state: Mutex<TokenState>,
-    refresh: tokio::sync::Mutex<()>,
+    refresh: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -132,8 +147,46 @@ impl TokenClient {
             credential: credential(&format!("Basic {}", STANDARD.encode(&provider.credential)))?,
             skew: Duration::from_secs(provider.skew_sec.unwrap_or(30)),
             state: Mutex::default(),
-            refresh: tokio::sync::Mutex::default(),
+            refresh: Arc::default(),
         })
+    }
+
+    /// Whether the provider is still the one this client was made for.
+    fn serves(&self, other: &Self) -> bool {
+        (&self.endpoint, &self.post, &self.credential, self.skew)
+            == (&other.endpoint, &other.post, &other.credential, other.skew)
+    }
+
+    async fn fetch(
+        &self,
+        transport: &IdentityTransport,
+        http: &Client,
+    ) -> Result<Arc<Grant>, String> {
+        let grant = match self.request() {
+            Ok(request) => match transport.exchange(http, request).await {
+                Ok(response) => self.grant(&response).map_err(str::to_owned),
+                Err(Some(status)) => Err(format!(
+                    "could not obtain a backend token: the token endpoint returned HTTP {}",
+                    status.as_u16()
+                )),
+                Err(None) => Err(UNAVAILABLE.to_owned()),
+            },
+            Err(reason) => Err(reason.to_owned()),
+        };
+        let mut state = self.state.lock().expect("token cache");
+        match grant {
+            Ok(grant) => {
+                state.grant = Some(grant.clone());
+                state.retry_at = None;
+                Ok(grant)
+            }
+            Err(reason) => {
+                state.grant = None;
+                state.retry_at = Some(Instant::now() + Duration::from_secs(1));
+                state.failure = reason.clone();
+                Err(reason)
+            }
+        }
     }
 
     fn request(&self) -> Result<Request<Body>, &'static str> {
@@ -182,42 +235,26 @@ impl TokenClient {
 impl OAuth {
     pub async fn token(
         &self,
-        transport: &IdentityTransport,
+        transport: &Arc<IdentityTransport>,
         http: &Client,
     ) -> Result<Arc<Grant>, String> {
         let client = self.client.as_ref().ok_or_else(|| self.refusal.clone())?;
         if let Some(grant) = client.cached()? {
             return Ok(grant);
         }
-        let _refresh = client.refresh.lock().await;
+        let refresh = client.refresh.clone().lock_owned().await;
         if let Some(grant) = client.cached()? {
             return Ok(grant);
         }
-        let grant = match client.request() {
-            Ok(request) => match transport.exchange(http, request).await {
-                Ok(response) => client.grant(&response).map_err(str::to_owned),
-                Err(Some(status)) => Err(format!(
-                    "could not obtain a backend token: the token endpoint returned HTTP {}",
-                    status.as_u16()
-                )),
-                Err(None) => Err(UNAVAILABLE.to_owned()),
-            },
-            Err(reason) => Err(reason.to_owned()),
-        };
-        let mut state = client.state.lock().expect("token cache");
-        match grant {
-            Ok(grant) => {
-                state.grant = Some(grant.clone());
-                state.retry_at = None;
-                Ok(grant)
-            }
-            Err(reason) => {
-                state.grant = None;
-                state.retry_at = Some(Instant::now() + Duration::from_secs(1));
-                state.failure = reason.clone();
-                Err(reason)
-            }
-        }
+        // On its own task: when every caller gives up sooner than the token endpoint answers, a fetch that
+        // ended with its caller never brought a token (review 2026-12-23, slice 7).
+        let (client, transport, http) = (client.clone(), transport.clone(), http.clone());
+        tokio::spawn(async move {
+            let _refresh = refresh;
+            client.fetch(&transport, &http).await
+        })
+        .await
+        .unwrap_or_else(|_| Err(UNAVAILABLE.to_owned()))
     }
 
     pub fn reject(&self, status: Status, used: &Arc<Grant>) {
@@ -335,21 +372,19 @@ impl BackendAuth {
                 invalidate_on_status,
             } => {
                 let refusal = format!("token provider \"{token_provider_ref}\" is not configured");
-                let client =
-                    if let Some(provider) = references.token_providers.get(&token_provider_ref) {
-                        use std::collections::hash_map::Entry;
-                        let scope = scope.or_else(|| provider.scope.clone()).unwrap_or_default();
-                        let entry = tokens.entry((token_provider_ref, scope));
-                        Some(match entry {
-                            Entry::Occupied(entry) => entry.get().clone(),
-                            Entry::Vacant(entry) => {
-                                let client = TokenClient::new(provider, &entry.key().1)?;
-                                entry.insert(Arc::new(client)).clone()
-                            }
-                        })
-                    } else {
-                        None
-                    };
+                let client = if let Some(provider) =
+                    references.token_providers.get(&token_provider_ref)
+                {
+                    use std::collections::hash_map::Entry;
+                    let scope = scope.or_else(|| provider.scope.clone()).unwrap_or_default();
+                    let fresh = TokenClient::new(provider, &scope)?;
+                    Some(match tokens.entry((token_provider_ref, scope)) {
+                        Entry::Occupied(entry) if entry.get().serves(&fresh) => entry.get().clone(),
+                        entry => entry.insert_entry(Arc::new(fresh)).get().clone(),
+                    })
+                } else {
+                    None
+                };
                 let invalidate_on = invalidate_on_status
                     .unwrap_or_else(|| vec![401, 403])
                     .into_iter()

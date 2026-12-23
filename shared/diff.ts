@@ -48,7 +48,9 @@ export type DetailKind =
   | "response-status"
   | "response-schema"
   | "soap-element"
-  | "selector";
+  | "selector"
+  /** The REST request a generated tool makes. The caller's contract is the tool's schema, so never breaking. */
+  | "rest-call";
 
 export interface DiffDetail {
   kind: DetailKind;
@@ -224,6 +226,11 @@ function diffOperation(
       breaking: field !== "soapAction" || was !== null,
       rule: "soap-element-changed",
     });
+  }
+
+  const call = (op: ApiOperation) => (op.rest ? `${op.rest.method} ${op.rest.path}` : "—");
+  if (JSON.stringify(before.rest ?? null) !== JSON.stringify(after.rest ?? null)) {
+    details.push({ kind: "rest-call", path: operationId, was: call(before), now: call(after), breaking: false });
   }
 
   details.push(...diffParameters(before.parameters ?? [], after.parameters ?? [], fromModel, toModel, budget));

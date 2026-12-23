@@ -209,6 +209,11 @@ const flags = (ctx: Ctx): Confirmation => ({
   confirm: ctx.url.searchParams.get("confirm") === "1",
 });
 
+/** `"false"` is a true value: read as one, a rule asked to be off was stored as on. */
+function assertFlag(value: unknown, field: string): void {
+  if (value !== undefined && typeof value !== "boolean") throw badRequest(`${field}: expected true or false`);
+}
+
 export function registerPolicyRoutes(router: Router): void {
   // ---------------------------------------------------------------- global rules
 
@@ -270,6 +275,7 @@ export function registerPolicyRoutes(router: Router): void {
     const environment = environmentOf(ctx);
     const body = await readJson<Confirmation & { unit?: string; value?: unknown; ownerMay?: unknown; enabled?: boolean }>(ctx);
     const unit = body.unit ?? "";
+    assertFlag(body.enabled, "enabled");
     if (!POLICY_UNITS.includes(unit as never)) throw badRequest(`unit: unknown policy "${unit}" (known: ${POLICY_UNITS.join(", ")})`);
     const rule: StoredRule = {
       id: newId("rule"), unit, ...readRule(ctx, unit, body), enabled: body.enabled !== false, updatedBy: ctx.user.id, updatedAt: nowIso(),
@@ -286,6 +292,7 @@ export function registerPolicyRoutes(router: Router): void {
 
   router.add("PUT", "/api/policy/global/rules/:ruleId", WHO, async (ctx) => {
     const body = await readJson<Confirmation & { value?: unknown; ownerMay?: unknown; enabled?: boolean }>(ctx);
+    assertFlag(body.enabled, "enabled");
     const { environment, rules, rule } = ruleOf(ctx);
     const next: StoredRule = {
       ...rule, ...readRule(ctx, rule.unit, body, rule), enabled: body.enabled ?? rule.enabled, updatedBy: ctx.user.id, updatedAt: nowIso(),
@@ -424,7 +431,7 @@ export function registerPolicyRoutes(router: Router): void {
   router.add("GET", "/api/validation/downgrades", READ, (ctx) => {
     const { db } = ctx.app;
     const asked = ctx.url.searchParams.get("environment");
-    const items = (asked === null ? ctx.app.config.promotionChain : [asked]).flatMap((environment) => {
+    const items = (asked === null ? ctx.app.config.promotionChain : [assertEnvironment(ctx.app.config, asked)]).flatMap((environment) => {
       const facts = policyFacts(db, environment);
       const rules = new Map(storedRules(db, environment).map((rule) => [rule.id, rule]));
       return resourcesInEnvironment(db, environment).flatMap((resource) => {

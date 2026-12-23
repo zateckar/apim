@@ -767,18 +767,16 @@ export function lintPattern(pattern: string, where = "pattern"): string[] {
 
 /** `10.0.0.0/8` and friends, checked at write time so the gateway never parses a bad CIDR. */
 function cidrError(value: string): string | null {
-  const [ip, bitsRaw] = value.split("/");
-  if (!ip || bitsRaw === undefined) return 'expected "<ipv4>/<bits>"';
+  // Held to the form the gateway parses: `Number("")` is 0, so `10.0.0.1/` was saved as a range that
+  // holds everybody, and the gateway then refused the document it was in (review 2026-12-23, slice 5).
+  const [ip, bits, ...rest] = value.split("/");
+  if (!ip || bits === undefined || rest.length > 0) return 'expected "<ipv4>/<bits>"';
   const octets = ip.split(".");
   if (octets.length !== 4) return "expected an IPv4 address";
   for (const octet of octets) {
-    const n = Number(octet);
-    if (!Number.isInteger(n) || n < 0 || n > 255 || !/^\d+$/.test(octet)) {
-      return `"${octet}" is not an octet`;
-    }
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(octet) || Number(octet) > 255) return `"${octet}" is not an octet`;
   }
-  const bits = Number(bitsRaw);
-  if (!Number.isInteger(bits) || bits < 0 || bits > 32) return "expected a prefix length 0-32";
+  if (!/^(?:0|[1-9]\d?)$/.test(bits) || Number(bits) > 32) return "expected a prefix length 0-32";
   return null;
 }
 
@@ -1758,7 +1756,7 @@ export function validateDocument(
   // The same one-header rule for a subscription key read from Authorization — the migrated
   // "`Authorization: Bearer <key>`" form. Beside another Authorization reader no request satisfies both.
   const keyUnit = doc["auth.subscriptionKey"] as SubscriptionKeyUnit | undefined;
-  if (keyUnit?.in === "header" && keyUnit.name.toLowerCase() === "authorization") {
+  if (keyUnit?.in === "header" && String(keyUnit.name).toLowerCase() === "authorization") {
     const others = [
       doc["auth.basic"] !== undefined ? "auth.basic" : null,
       jwtOnAuthorization(doc) ? "auth.jwt" : null,
@@ -1937,8 +1935,9 @@ export function validateDocument(
 }
 
 function jwtOnAuthorization(doc: Record<string, unknown>): boolean {
-  const jwt = doc["auth.jwt"] as JwtAuthUnit | undefined;
-  return jwt !== undefined && (jwt.headerName ?? "Authorization").toLowerCase() === "authorization";
+  // The unit's own shape is another check's to refuse; this one only must not fall over it.
+  const jwt = doc["auth.jwt"];
+  return isPlainObject(jwt) && String(jwt.headerName ?? "Authorization").toLowerCase() === "authorization";
 }
 
 /**
@@ -1957,7 +1956,7 @@ function credentialHeaders(doc: Record<string, unknown>): Map<string, string> {
   if (strips(doc["auth.basic"])) found.set("authorization", "auth.basic");
   if (strips(doc["auth.introspection"])) found.set("authorization", "auth.introspection");
   const jwt = doc["auth.jwt"] as JwtAuthUnit | undefined;
-  if (jwt !== undefined && strips(jwt)) found.set((jwt.headerName ?? "Authorization").toLowerCase(), "auth.jwt");
+  if (jwt !== undefined && strips(jwt)) found.set(String(jwt.headerName ?? "Authorization").toLowerCase(), "auth.jwt");
   return found;
 }
 
@@ -2024,7 +2023,7 @@ export function lintDocument(
   if (cache) {
     const subscriptionKey = doc["auth.subscriptionKey"] as SubscriptionKeyUnit | undefined;
     const keyInAuthorization =
-      subscriptionKey?.in === "header" && subscriptionKey.name.toLowerCase() === "authorization";
+      subscriptionKey?.in === "header" && String(subscriptionKey.name).toLowerCase() === "authorization";
     const why = keyInAuthorization
       ? "auth.subscriptionKey reads the key from Authorization, so every accepted request carries it"
       : doc["auth.basic"] !== undefined

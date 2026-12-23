@@ -1,3 +1,4 @@
+import { idList, textField } from "../errors.ts";
 import { emitIntegration, requestApproval, withdrawApproval } from "../integrations.ts";
 import { writeAudit } from "../audit.ts";
 import { capabilitiesFor, can } from "../auth.ts";
@@ -270,7 +271,7 @@ export function registerCatalogRoutes(router: Router): void {
     const body = await readJson<{ name?: string; applicationId?: string; resourceIds?: string[] }>(ctx);
     assertName(body.name);
     const applicationId = body.applicationId ?? user.applications[0];
-    const members = [...new Set(body.resourceIds ?? [])];
+    const members = [...new Set(idList(body.resourceIds, "resourceIds"))];
 
     return ctx.app.db.transaction(() => {
     const id = newId("prod");
@@ -318,7 +319,7 @@ export function registerCatalogRoutes(router: Router): void {
       // After the body, so the members written are checked against the product as it is now.
       const product = productOr404(ctx, ctx.params.id!);
       assertCan(user, product.application_id, "change this product's members");
-      const resourceIds = [...new Set(body.resourceIds ?? [])];
+      const resourceIds = [...new Set(idList(body.resourceIds, "resourceIds"))];
       // The list replaces the whole one, so a caller says which one it was made from: without that, the
       // second of two people to save undid the first (review 2026-12-23, round 5).
       if (Array.isArray(body.was)) {
@@ -571,7 +572,7 @@ export function createSubscription(
     if (!application) throw notFound(`no application ${body.applicationId}`);
 
     assertCan(user, application.id, "subscribe this application");
-    const purpose = (body.purpose ?? "").trim();
+    const purpose = textField(body.purpose, "purpose");
     if (purpose.length < 3 || purpose.length > 500) throw badRequest("purpose: 3–500 characters");
     const own = product.application_id === application.id;
     const state = own ? "activating" : "pending";

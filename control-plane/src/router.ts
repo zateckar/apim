@@ -494,6 +494,8 @@ export async function readJson<T>(ctx: Ctx, maxBytes = 1024 * 1024): Promise<T> 
   }
   ctx.body = { bytes: Buffer.byteLength(text, "utf8"), value };
   reauthorize(ctx);
+  // Every body here has named fields, and `null` has none to read: it was answered `500`.
+  if (value === null || typeof value !== "object") throw badRequest("the body has to be a JSON object");
   return value as T;
 }
 

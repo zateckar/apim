@@ -10,6 +10,7 @@ import {
 } from "../credentials.ts";
 import { encrypt } from "../crypto.ts";
 import { newId, nowIso } from "../db.ts";
+import { textField } from "../errors.ts";
 import {
   badRequest,
   conflict,
@@ -124,8 +125,13 @@ export function registerCredentialRoutes(router: Router): void {
     }>(ctx, 64 * 1024);
 
     const environment = assertEnvironment(ctx.app.config, body.environment ?? environmentOf(ctx));
-    const applicationId = body.applicationId ?? "";
-    const name = body.name ?? "";
+    const applicationId = textField(body.applicationId, "applicationId");
+    if (!applicationId) throw badRequest("applicationId: required — name the application this credential belongs to");
+    // A member's was judged against their memberships; an administrator's may name anything.
+    if (!ctx.app.db.query("SELECT 1 FROM application WHERE id = ?").get(applicationId)) {
+      throw badRequest(`applicationId: no application ${applicationId}`);
+    }
+    const name = textField(body.name, "name");
     orRefuse(() => assertCredentialName(name));
     const draft = orRefuse(() => parseCredentialDraft(body));
 

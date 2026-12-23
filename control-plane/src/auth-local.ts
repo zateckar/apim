@@ -1,6 +1,6 @@
 import type { CpConfig } from "./config.ts";
 import { nowIso } from "./db.ts";
-import { badRequest, conflict, tooManyRequests, unauthorized } from "./errors.ts";
+import { badRequest, conflict, textField, tooManyRequests, unauthorized } from "./errors.ts";
 import { createPrincipal, localByUsername, principalById, type PrincipalRow } from "./principals.ts";
 import type { App } from "./router.ts";
 import { writeAudit } from "./audit.ts";
@@ -68,7 +68,7 @@ export function assertPasswordAcceptable(
 }
 
 export function assertUsernameAcceptable(username: string): string {
-  const value = (username ?? "").trim();
+  const value = textField(username, "username");
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}$/.test(value)) {
     throw badRequest(
       "username: 2–64 characters, starting with a letter or digit, then letters, digits, dots, " +

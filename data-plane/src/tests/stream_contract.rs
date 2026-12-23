@@ -442,7 +442,7 @@ fn the_declared_body_sentence_names_the_ceiling_that_owns_the_cap() {
 
 #[test]
 fn the_envelope_scan_refuses_in_the_scanner_words() {
-    // shared/xml.ts, `scanEnvelope`: the root's namespace and name, the element count, and the nesting are
+    // The root's namespace and name, the element count, and the nesting are
     // checked as the scan reads them, and a prefix that ends before a body child has no operation.
     use crate::validation::{SoapVersion, soap_element};
     const ENVELOPE: &str = "http://schemas.xmlsoap.org/soap/envelope/";
@@ -462,6 +462,11 @@ fn the_envelope_scan_refuses_in_the_scanner_words() {
 
     let empty = format!(r#"<e:Envelope xmlns:e="{ENVELOPE}"><e:Body></e:Body></e:Envelope>"#);
     assert_eq!(soap_element(empty.as_bytes(), v11, 32, 100), Ok(None));
+    // Nor has one whose Body is empty and is followed by something else with a child.
+    let after = format!(
+        r#"<e:Envelope xmlns:e="{ENVELOPE}"><e:Body/><Holder><Ping xmlns="urn:p"/></Holder></e:Envelope>"#
+    );
+    assert_eq!(soap_element(after.as_bytes(), v11, 32, 100), Ok(None));
 
     // A sibling of Body is not an error: the scan ignores it and finds the operation.
     let sibling =
@@ -873,7 +878,7 @@ async fn a_streamed_body_over_its_cap_names_the_owner_of_the_cap() {
 
 #[tokio::test]
 async fn a_soap_prefix_with_no_envelope_root_is_refused_in_the_scanner_words() {
-    // shared/xml.ts, `scanEnvelope`: a prefix that ends before the root is `no SOAP Envelope found in the scanned
+    // A prefix that ends before the root is `no SOAP Envelope found in the scanned
     // prefix`, which is wrapped as `the SOAP envelope was rejected: ...`. A prefix with a root and
     // no body child is the other sentence, `no operation element was found`.
     let backend = Backend::echo().await;

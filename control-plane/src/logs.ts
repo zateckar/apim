@@ -443,6 +443,9 @@ function fromElkHit(hit: any, F: ElkFields, prefix: string): LogEntry {
 
 // ---------------------------------------------------------------------------- the mock provider
 
+/** The most entries one simulated search makes up. */
+const MOCK_CEILING = 4000;
+
 /**
  * Deterministic simulated traffic.
  *
@@ -462,7 +465,7 @@ export class MockLogSearch implements LogSearchProvider {
     return {
       items: all.slice(query.offset, query.offset + query.limit),
       total: all.length,
-      totalIsLowerBound: false,
+      totalIsLowerBound: all.length >= MOCK_CEILING,
       simulated: true,
       partial: null,
     };
@@ -503,7 +506,6 @@ export class MockLogSearch implements LogSearchProvider {
     const out: LogEntry[] = [];
     // A ceiling on the simulation, not on the query: past it the mock stops inventing rather than
     // spending the request's whole budget producing evidence nobody will page to.
-    const CEILING = 4000;
     for (const resourceId of query.resourceIds) {
       const context = this.contextFor(resourceId, query.environment);
       if (!context) continue;
@@ -512,9 +514,9 @@ export class MockLogSearch implements LogSearchProvider {
       // A long window is sampled rather than walked minute by minute: a 30-day range is 43 200
       // minutes, and the shape of the traffic is what the screen is showing, not every minute of it.
       const step = Math.max(1, Math.ceil((toMinute - fromMinute) / 1500));
-      for (let minute = fromMinute; minute <= toMinute && out.length < CEILING; minute += step) {
+      for (let minute = fromMinute; minute <= toMinute && out.length < MOCK_CEILING; minute += step) {
         for (const entry of this.minuteOf(context, minute, step)) {
-          if (out.length >= CEILING) break;
+          if (out.length >= MOCK_CEILING) break;
           const at = Date.parse(entry.at);
           if (at < query.from.getTime() || at > query.to.getTime()) continue;
           if (!matches(entry, query)) continue;

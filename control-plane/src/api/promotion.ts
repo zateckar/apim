@@ -540,12 +540,12 @@ export function registerPromotionRoutes(router: Router): void {
     const user = ctx.user;
     const row = getResource(ctx, ctx.params.id!);
 
-    const body = await readJson<{ fromEnvironment?: string; environment?: string; units?: string[] }>(ctx);
+    const body = await readJson<{ fromEnvironment?: string; environment?: string; units?: string[]; dryRun?: boolean }>(ctx);
     const from = assertEnvironment(ctx.app.config, body.fromEnvironment ?? "");
     const to = assertEnvironment(ctx.app.config, body.environment ?? "");
     if (from === to) throw badRequest("fromEnvironment and environment must differ");
     const units = body.units ?? [];
-    if (units.length === 0) {
+    if (!Array.isArray(units) || units.length === 0) {
       throw badRequest(
         "units: name the units to copy; copying everything is how an environment gets flattened",
       );
@@ -579,6 +579,9 @@ export function registerPromotionRoutes(router: Router): void {
     if (refusal) throw refusal.status === 400 ? conflict(`the result would be invalid: ${refusal.detail}`) : refused(refusal);
     const after = resolveApi(ctx.app.db, row, to, { own, operations }).document;
 
+    // What would change, before anything does (api-policy-controls).
+    if (body.dryRun === true) return json({ from, to, units, before, after, dryRun: true });
+
     const at = nowIso();
     const write = ctx.app.db.transaction(() => {
       for (const unit of units) {
@@ -599,16 +602,15 @@ export function registerPromotionRoutes(router: Router): void {
           [row.id, to, unit, JSON.stringify(own[unit]), user.id, at],
         );
       }
+      writeAudit(ctx.app.db, {
+        actor: user.id,
+        action: "policy.copyFrom",
+        subject: `resource:${row.id}`,
+        outcome: "ok",
+        detail: { from, to, units },
+      });
     });
     write();
-
-    writeAudit(ctx.app.db, {
-      actor: user.id,
-      action: "policy.copyFrom",
-      subject: `resource:${row.id}`,
-      outcome: "ok",
-      detail: { from, to, units },
-    });
     // An explicit act, so everything it writes is `local` and will never be overwritten by a merge.
     return json({ from, to, units, before, after });
   });

@@ -6,6 +6,7 @@ import type { User } from "./auth.ts";
 import { publicGatewayUrl } from "./api/fleet.ts";
 import { callableGateways, routeFor } from "./playground.ts";
 import { notFound, type App } from "./router.ts";
+import { inDoubleQuotes } from "../../shared/shell.ts";
 
 /**
  * What the console needs to draw the form (G1, plan §5.4).
@@ -54,7 +55,8 @@ export function buildPlaygroundForm(app: App, user: User, resourceId: string, en
   // The address in the copyable `curl` is the reverse proxy's, never a replica's: what somebody
   // pastes into their own terminal has to keep working after the fleet is resized.
   const origin = gateways[0]?.url ?? publicGatewayUrl(app.db, environment) ?? "";
-  const base = `${origin}${route.basePath === "/" ? "" : route.basePath}`;
+  const base = inDoubleQuotes(`${origin}${route.basePath === "/" ? "" : route.basePath}`);
+  const keyHeader = inDoubleQuotes(key?.name ?? "X-Api-Key");
 
   const warnings: string[] = [];
   // Said on the form rather than only on the send: a console that draws a Send it knows will be
@@ -104,8 +106,8 @@ export function buildPlaygroundForm(app: App, user: User, resourceId: string, en
           kind: streaming,
           command:
             streaming === "websocket"
-              ? `websocat "${base.replace(/^http/, "ws")}" -H "${key?.name ?? "X-Api-Key"}: $KEY"`
-              : `curl -N "${base}" -H "${key?.name ?? "X-Api-Key"}: $KEY"`,
+              ? `websocat "${base.replace(/^http/, "ws")}" -H "${keyHeader}: $KEY"`
+              : `curl -N "${base}" -H "${keyHeader}: $KEY"`,
         }
       : null,
     warnings,

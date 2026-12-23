@@ -454,6 +454,8 @@ export async function boundedFetch(url: string, options: BoundedFetchOptions): P
     throw options.unreachable(err as Error);
   }
   if (response.status >= 300 && response.status < 400) {
+    // Nobody reads it, and an unread body keeps the connection.
+    void response.body?.cancel().catch(() => {});
     throw badRequest(
       `${options.subject} redirected to ${response.headers.get("location") ?? "elsewhere"}; ` +
         "redirects are never followed (design section 5.3)",

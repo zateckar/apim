@@ -855,7 +855,10 @@ async function handle(
     case "topic.configure": {
       const topicId = (JSON.parse(event.payload_json) as { topicId?: string }).topicId ?? "";
       const t = topicRow(app, topicId);
-      if (!t || t.state !== "ready") return { skipped: `the topic is ${t?.state ?? "gone"}` };
+      // Also while a created topic waits for its registry: the retry of its creation does not come back to the
+      // broker, so a size saved in between reached nobody (review 2026-12-23, slice 9).
+      const onBroker = t?.state === "ready" || (t?.state === "provisioning" && t.broker_claim === CLAIM.ours);
+      if (!t || !onBroker) return { skipped: `the topic is ${t?.state ?? "gone"}` };
       // Applied as the row is now, size and schema both: each is safe to apply again unchanged.
       return { topic: t.name, ...(await broker.configureTopic(asBrokerTopic(t))), ...(await register(t)) };
     }

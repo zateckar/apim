@@ -520,3 +520,9 @@ Application writes SHALL preserve the prior directory and metadata on failure.
 - WHEN a new application name is available but the requested source group is already taken
 - THEN both original fields SHALL remain unchanged
 - AND application creation, modification or deletion SHALL roll back associated metadata, membership and application writes on audit failure
+
+#### Scenario: Part of a person's change is refused
+
+- GIVEN one request that changes several of a person's fields
+- WHEN any of them is refused
+- THEN none of them SHALL be applied, and nothing SHALL be audited as done

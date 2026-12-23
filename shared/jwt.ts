@@ -183,15 +183,22 @@ export interface DecodedJwt {
   signature: Buffer;
 }
 
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
 /** Structure only — no signature check, no claim check. `null` for anything malformed. */
 export function decodeJwt(token: string): DecodedJwt | null {
   const parts = token.split(".");
   if (parts.length !== 3) return null;
   const [headerPart, payloadPart, signaturePart] = parts as [string, string, string];
   try {
+    const [header, claims] = [headerPart, payloadPart].map(
+      (part) => JSON.parse(base64UrlDecode(part).toString("utf8")) as unknown,
+    );
+    if (!isPlainObject(header) || !isPlainObject(claims)) return null;
     return {
-      header: JSON.parse(base64UrlDecode(headerPart).toString("utf8")) as Record<string, unknown>,
-      claims: JSON.parse(base64UrlDecode(payloadPart).toString("utf8")) as Record<string, unknown>,
+      header,
+      claims,
       signingInput: `${headerPart}.${payloadPart}`,
       signature: base64UrlDecode(signaturePart),
     };

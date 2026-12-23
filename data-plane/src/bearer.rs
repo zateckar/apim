@@ -117,13 +117,13 @@ pub struct IdentityTransport {
 }
 
 impl IdentityTransport {
-    pub fn new(https: Option<SecureClient>) -> Self {
-        Self {
+    pub fn new(https: Option<SecureClient>) -> Arc<Self> {
+        Arc::new(Self {
             https,
             pending: Semaphore::new(32),
             introspections: Semaphore::new(32),
             claims_cache_bytes: Arc::default(),
-        }
+        })
     }
 
     pub(crate) async fn request(
@@ -262,12 +262,48 @@ impl Keys {
 #[derive(Default)]
 pub struct Jwks {
     state: Mutex<Keys>,
-    fetch: Mutex<()>,
+    fetch: Arc<Mutex<()>>,
 }
 
+/// The key set of each registered issuer, with the address and algorithms it was read for.
 #[derive(Default)]
 pub struct JwksCache {
-    issuers: HashMap<String, Arc<Jwks>>,
+    issuers: HashMap<String, (Uri, Vec<Algorithm>, Arc<Jwks>)>,
+}
+
+impl JwksCache {
+    /// What the next document starts from: the sets a serving document uses and that hold keys or are being
+    /// fetched (formal/Formal/RustBackendTokens.lean, `carried`). Each
+    /// document used to start empty, so a publish during an identity-provider outage ended the grace the
+    /// last good set has (review 2026-12-23, slice 7). A set that was never read is left behind, so a
+    /// corrected registration is tried at once.
+    pub fn carried(&self) -> Self {
+        let issuers = self
+            .issuers
+            .iter()
+            .filter(|(_, (_, _, keys))| {
+                Arc::strong_count(keys) > 1
+                    && (keys.fetch.try_lock().is_err()
+                        || keys
+                            .state
+                            .try_lock()
+                            .map_or(true, |state| state.expires.is_some()))
+            })
+            .map(|(issuer, held)| (issuer.clone(), held.clone()))
+            .collect();
+        Self { issuers }
+    }
+
+    fn of(&mut self, issuer: String, endpoint: &Uri, algorithms: &[Algorithm]) -> Arc<Jwks> {
+        let held = self
+            .issuers
+            .entry(issuer)
+            .or_insert_with(|| (endpoint.clone(), algorithms.to_vec(), Arc::default()));
+        if (&held.0, held.1.as_slice()) != (endpoint, algorithms) {
+            *held = (endpoint.clone(), algorithms.to_vec(), Arc::default());
+        }
+        held.2.clone()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -487,6 +523,19 @@ pub struct JwtIdentity {
     pub claims: Value,
 }
 
+async fn fetch_keys(
+    endpoint: Uri,
+    algorithms: &[Algorithm],
+    transport: &IdentityTransport,
+    http: &Client,
+) -> Result<HashMap<String, Arc<SigningKey>>, Reject> {
+    let request = Request::get(endpoint)
+        .body(full(Default::default()))
+        .map_err(|_| INVALID)?;
+    let reply = transport.request(http, request).await?;
+    parse_key_set(&reply, algorithms)
+}
+
 impl Jwt {
     pub fn compile(
         value: &Value,
@@ -512,8 +561,10 @@ impl Jwt {
             .audience
             .or_else(|| issuer.audience_default.clone())
             .unwrap_or_default();
+        let endpoint = endpoint(issuer.jwks_url.as_deref())?;
+        let keys = cache.of(wire.issuer_ref, &endpoint, &algorithms);
         Ok(Self {
-            endpoint: endpoint(issuer.jwks_url.as_deref())?,
+            endpoint,
             issuer: issuer.issuer.clone(),
             algorithms,
             header,
@@ -524,21 +575,21 @@ impl Jwt {
             skew: wire.clock_skew_sec.unwrap_or(60) as f64,
             min_refetch: Duration::from_secs(min_refetch.max(1)),
             forward: wire.forward_credentials,
-            keys: cache.issuers.entry(wire.issuer_ref).or_default().clone(),
+            keys,
         })
     }
 
     async fn key(
         &self,
         kid: &str,
-        transport: &IdentityTransport,
+        transport: &Arc<IdentityTransport>,
         http: &Client,
     ) -> Result<Arc<SigningKey>, Reject> {
         let now = Instant::now();
         if let Some(key) = self.keys.state.lock().await.lookup(kid, now, false) {
             return Ok(key);
         }
-        let gate = match self.keys.fetch.try_lock() {
+        let gate = match self.keys.fetch.clone().try_lock_owned() {
             Ok(gate) => gate,
             Err(_) => {
                 // A refresh is already in flight: answer from the last good set instead of
@@ -552,7 +603,7 @@ impl Jwt {
                 {
                     return Ok(key);
                 }
-                self.keys.fetch.lock().await
+                self.keys.fetch.clone().lock_owned().await
             }
         };
         let now = Instant::now();
@@ -569,39 +620,37 @@ impl Jwt {
             }
             state.last_request = Some(now);
         }
-        let fetched = self.fetch(transport, http).await;
-        let mut state = self.keys.state.lock().await;
-        state.failed = fetched.is_err();
-        if let Ok(set) = fetched {
-            let refreshed = Instant::now();
-            state.keys = set;
-            state.expires = Some(refreshed + JWKS_TTL);
-            state.grace = Some(refreshed + JWKS_TTL + JWKS_GRACE);
-        }
+        // On its own task: a caller that hangs up ends its request and not the fetch. The cooldown is already
+        // running, so a fetch that ended with its caller left every other token of the issuer refused until
+        // the cooldown was over (review 2026-12-23, slice 7).
+        let fetch = {
+            let (keys, transport, http) = (self.keys.clone(), transport.clone(), http.clone());
+            let (endpoint, algorithms) = (self.endpoint.clone(), self.algorithms.clone());
+            tokio::spawn(async move {
+                let _gate = gate;
+                let fetched = fetch_keys(endpoint, &algorithms, &transport, &http).await;
+                let mut state = keys.state.lock().await;
+                state.failed = fetched.is_err();
+                if let Ok(set) = fetched {
+                    let refreshed = Instant::now();
+                    state.keys = set;
+                    state.expires = Some(refreshed + JWKS_TTL);
+                    state.grace = Some(refreshed + JWKS_TTL + JWKS_GRACE);
+                }
+            })
+        };
+        fetch.await.map_err(|_| UNVERIFIED)?;
         // A failed refetch leaves the previous set in place until its grace period ends.
-        let key = state
+        let state = self.keys.state.lock().await;
+        state
             .lookup(kid, Instant::now(), true)
-            .ok_or(state.unknown());
-        drop(gate);
-        key
-    }
-
-    async fn fetch(
-        &self,
-        transport: &IdentityTransport,
-        http: &Client,
-    ) -> Result<HashMap<String, Arc<SigningKey>>, Reject> {
-        let request = Request::get(self.endpoint.clone())
-            .body(full(Default::default()))
-            .map_err(|_| INVALID)?;
-        let reply = transport.request(http, request).await?;
-        parse_key_set(&reply, &self.algorithms)
+            .ok_or(state.unknown())
     }
 
     pub async fn authorize(
         &self,
         headers: &HeaderMap,
-        transport: &IdentityTransport,
+        transport: &Arc<IdentityTransport>,
         http: &Client,
     ) -> Result<JwtIdentity, Reject> {
         let token = token(headers, &self.header, &self.scheme)?;
@@ -748,6 +797,7 @@ impl Drop for Pending<'_> {
 /// to make room, and a usable token's claims are kept only while the claims budget holds them.
 fn record(shard: &mut Shard, key: TokenKey, entry: &TokenAnswer) {
     if shard.answers.len() >= 156
+        && !shard.answers.contains_key(&key)
         && let Some(oldest) = shard
             .answers
             .iter()
@@ -774,8 +824,47 @@ pub struct Introspection {
     answers: [Answers; 64],
 }
 
+/// The compiled introspection policies with their verdicts, by the policy as written. Routes that ask the same
+/// question share its answers, and a publish keeps them, so it does not send every live token to the
+/// provider again (review 2026-12-23, slice 7).
+#[derive(Default)]
+pub struct IntrospectionCache {
+    policies: HashMap<String, Arc<Introspection>>,
+}
+
+impl IntrospectionCache {
+    /// Those a serving document uses.
+    pub fn carried(&self) -> Self {
+        let policies = self
+            .policies
+            .iter()
+            .filter(|(_, held)| Arc::strong_count(held) > 1)
+            .map(|(policy, held)| (policy.clone(), held.clone()))
+            .collect();
+        Self { policies }
+    }
+
+    pub fn compile(
+        &mut self,
+        value: &Value,
+        issuers: &HashMap<String, Issuer>,
+    ) -> Result<Arc<Introspection>, &'static str> {
+        let fresh = Introspection::compile(value, issuers)?;
+        // The policy as written says everything but where the issuer is and what it is asked with.
+        if let Some(held) = self.policies.get(&value.to_string())
+            && held.endpoint == fresh.endpoint
+            && held.credential == fresh.credential
+        {
+            return Ok(held.clone());
+        }
+        let fresh = Arc::new(fresh);
+        self.policies.insert(value.to_string(), fresh.clone());
+        Ok(fresh)
+    }
+}
+
 impl Introspection {
-    pub fn compile(value: &Value, issuers: &HashMap<String, Issuer>) -> Result<Self, &'static str> {
+    fn compile(value: &Value, issuers: &HashMap<String, Issuer>) -> Result<Self, &'static str> {
         let wire: IntrospectionWire =
             serde_json::from_value(value.clone()).map_err(|_| "invalid introspection policy")?;
         let issuer = issuers

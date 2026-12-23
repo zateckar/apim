@@ -139,8 +139,9 @@ have no portal surface that edits it.
 - THEN its IPv6 answers SHALL be checked as well as its IPv4 ones, and SHALL NOT be discarded
 - AND an answer inside `::1/128`, `::/128`, `fc00::/7`, `fe80::/10` or `fec0::/10` SHALL refuse the
   write, naming the address and the range
-- AND an IPv4-mapped answer (`::ffff:a.b.c.d`, in either spelling) SHALL be treated as the IPv4
-  address it is and checked against `denyCidrs`
+- AND an answer that only wraps an IPv4 address SHALL be treated as that address and checked against
+  `denyCidrs`: IPv4-mapped (`::ffff:a.b.c.d`, in either spelling), NAT64 (`64:ff9b::a.b.c.d`), SIIT
+  (`::ffff:0:a.b.c.d`) and IPv4-compatible (`::a.b.c.d`), because a translator delivers it there
 - AND an answer in none of those ranges SHALL be allowed, so an ordinary dual-stack backend is
   unaffected
 - AND an answer neither family parses SHALL refuse the write, because admitting an address nothing
@@ -236,6 +237,11 @@ The platform SHALL make a deny rule an administrator object with a reason and a 
 - THEN it SHALL be refused, naming the constant
 - AND the reason SHALL be that every rule is evaluated against every pool member on every write and
   every configuration build
+
+#### Scenario: A rule's scope is malformed
+
+- WHEN a rule is written with an environment that is not text
+- THEN it SHALL be refused, and SHALL NOT be stored as a rule for every environment
 
 ### Requirement: Enforce a rule when a backend is written and again when the fleet is configured
 

@@ -393,7 +393,7 @@ export function runDueJobs(app: App): number {
           : job.kind === "prune"
             ? pruneOldRows(app)
             : job.kind === "compile-artifacts"
-              ? compileMissingArtifacts(app.db)
+              ? compileMissingArtifacts(app.db, 5, app.config.artifactMaxBytes)
               : (() => {
                   throw new Error(`unknown job kind ${job.kind}`);
                 })();
@@ -466,6 +466,9 @@ export function enqueueArtifactBackfill(db: DB): void {
     )
     .get();
   if ((pending?.n ?? 0) === 0) return;
+  // One at a time, a few revisions each: this runs on the thread that answers the gateways' polls, and a
+  // backlog queued another job on every tick (review 2026-12-23, slice 12).
+  if (db.query("SELECT 1 FROM job WHERE kind = 'compile-artifacts' AND state IN ('queued', 'running')").get()) return;
   enqueueJob(db, "compile-artifacts", { at: nowIso() }, `compile-artifacts:${Date.now()}`);
 }
 

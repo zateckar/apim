@@ -35,6 +35,11 @@ The platform SHALL invalidate a copy preview when its source changes.
 - WHEN its page renders
 - THEN it SHALL NOT claim there are zero policies or that no route is downgraded
 
+#### Scenario: A copy is only asked about
+
+- WHEN a copy between environments is sent with `dryRun: true`
+- THEN the response SHALL say what the copy would write and nothing SHALL be written
+
 ### Requirement: Policy is a closed vocabulary, not a language
 
 The platform SHALL restrict policies to the native vocabulary.
@@ -493,6 +498,12 @@ The platform SHALL validate a policy document against the resource's kind.
 - WHEN it is validated
 - THEN it SHALL be refused, naming the bound
 - AND a per-route `validate` value above the environment's ceilings SHALL be clamped to them
+
+#### Scenario: An address range is written
+
+- GIVEN a policy unit that takes an address range
+- WHEN the range is not `<ipv4>/<bits>` with plain decimal octets and a prefix length from 0 to 32
+- THEN it SHALL be refused, so `10.0.0.1/` is not saved as a range that holds every address
 
 ### Requirement: Check the declared NGINX limits of each destination
 

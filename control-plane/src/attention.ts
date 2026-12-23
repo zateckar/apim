@@ -315,7 +315,9 @@ export function ownerAttention(app: App, scope: Scope): AttentionRow[] {
         ORDER BY r.name`,
     )
     .all(...envs, ...owner.args);
-  const factsOf = (r: EnvResourceRow) => policyFacts(db, r.environment).get(r.id);
+  // Once for each environment: every call asks the database for the configuration's epoch first.
+  const facts = new Map(envs.map((environment) => [environment, policyFacts(db, environment)]));
+  const factsOf = (r: EnvResourceRow) => facts.get(r.environment)?.get(r.id);
   const report = (rule: Parameters<typeof row>[0], affected: EnvResourceRow[], text: (r: EnvResourceRow) => string) => {
     for (const r of affected.slice(0, RULE_LIMIT)) {
       rows.push(

@@ -179,7 +179,7 @@ export function Subscriptions({
               its exact call. Keys work only in {envLabel(s.environment)}. To replace one, rotate the
               key your callers are not using, move them onto it, then rotate the other.
             </p>
-            <pre className="pre">{`curl https://<gateway-host>/<api-base-path>/... \\\n  -H 'X-Api-Key: $SUBSCRIPTION_KEY'`}</pre>
+            <pre className="pre">{`curl https://<gateway-host>/<api-base-path>/... \\\n  -H "X-Api-Key: $SUBSCRIPTION_KEY"`}</pre>
           </details>
           <div className="page-toolbar subscription-filters">
             <div className="catalog-search">

@@ -21,6 +21,7 @@ import {
   summarise,
   type Totals,
 } from "./api/telemetry.ts";
+import { errorRate } from "./metric-totals.ts";
 import { requireUser, type Ctx } from "./router.ts";
 
 /**
@@ -232,7 +233,7 @@ async function trafficFor(ctx: Ctx, scope: Scope, sinceMin: number, now: number)
           ok: group.ok,
           gatewayRejections: group.gatewayRejections,
           upstreamErrors: group.upstreamErrors,
-          errorRate: group.requests === 0 ? 0 : 1 - group.ok / group.requests,
+          errorRate: errorRate(group),
           p95Ms: percentile(group.buckets, 0.95),
         };
       })

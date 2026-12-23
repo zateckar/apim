@@ -296,6 +296,11 @@ export function parseDenyRuleDraft(input: Partial<DenyRuleDraft>): DenyRuleDraft
     throw new DenyRuleError('scheme: expected "http", "https", or nothing for both');
   }
 
+  // Nothing means every environment, so what is not a name must not be read as nothing: `5` took the host
+  // out of service in all of them (review 2026-12-23, slice 6).
+  if (input.environment !== undefined && input.environment !== null && typeof input.environment !== "string") {
+    throw new DenyRuleError("environment: expected its name, or nothing for every environment");
+  }
   const environment =
     typeof input.environment === "string" && input.environment.trim().length > 0
       ? input.environment.trim()

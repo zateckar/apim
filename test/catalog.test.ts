@@ -502,7 +502,7 @@ describe("the listing page", () => {
     const example = detail.example as { environment: string; text: string };
     expect(example.environment).toBe("dev");
     expect(example.text).toContain("/pets-v1/pets");
-    expect(example.text).toContain("-H 'X-Api-Key: $SUBSCRIPTION_KEY'");
+    expect(example.text).toContain('-H "X-Api-Key: $SUBSCRIPTION_KEY"');
 
     // And it is the operation that can actually be pasted. `addPet` is declared first in this
     // document, and a POST with no body is exactly what blocking validation refuses — so an

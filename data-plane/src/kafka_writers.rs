@@ -139,7 +139,7 @@ impl KafkaWriters {
         headers: &HeaderMap,
         names: &CertificateHeaders,
         certificate_trusted: bool,
-        transport: &IdentityTransport,
+        transport: &std::sync::Arc<IdentityTransport>,
         http: &crate::Client,
     ) -> Result<(), Refusal> {
         let Some(writers) = self.topics.get(topic) else {

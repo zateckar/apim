@@ -976,7 +976,12 @@ impl RpcBody {
         true
     }
 
+    /// Read as a request body of its size is: a reply near the cap would hold the worker as long.
     fn has_error(self) -> bool {
+        crate::parse_aside(self.body.len(), || self.reply_error())
+    }
+
+    fn reply_error(&self) -> bool {
         if self.coding == ContentEncoding::Identity {
             return crate::rpc::has_reply_error(&self.body);
         }

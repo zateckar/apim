@@ -39,7 +39,7 @@ import {
 } from "../auth-oidc.ts";
 import { encrypt } from "../crypto.ts";
 import { nowIso } from "../db.ts";
-import { badRequest, forbidden, unauthorized } from "../errors.ts";
+import { badRequest, forbidden, unauthorized, textField } from "../errors.ts";
 import {
   adminFrom,
   DEV_USERS,
@@ -181,7 +181,7 @@ export function registerAuthRoutes(router: Router): void {
     assertProvider(ctx, "local");
     checkLoginOrigin(ctx);
     const body = await readJson<{ username?: string; password?: string }>(ctx);
-    const verified = await verifyLocalLogin(ctx.app, body.username ?? "", body.password ?? "");
+    const verified = await verifyLocalLogin(ctx.app, textField(body.username, "username"), body.password ?? "");
     // No `await` between these two: the re-check and the session are one tick, or a reset, a
     // disable or a lock that lands between them is survived (`acceptLocalLogin`).
     return signedIn(ctx, acceptLocalLogin(ctx.app, verified), "local", null);

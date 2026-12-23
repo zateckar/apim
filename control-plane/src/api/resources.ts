@@ -1,3 +1,4 @@
+import { textField } from "../errors.ts";
 import { registerInactivityRoutes } from "./inactivity.ts";
 import type { SessionCtx } from "../router.ts";
 import { readSource, readIndex, storeSource, type StoredText } from "../revision-source.ts";
@@ -221,6 +222,21 @@ export type RevisionProvenance = "upload" | "url" | "discovery" | "copied" | "co
  * digest, dedupe, compile, promote — is one code path.
  */
 export async function revisionSource(
+  ctx: Ctx,
+  row: Pick<ResourceRow, "kind">,
+  body: { specUrl?: string; spec?: unknown; discoverUrl?: string },
+): Promise<RevisionSource> {
+  try {
+    return await readDefinition(ctx, row, body);
+  } catch (err) {
+    // Every reader below walks the document by calling itself. One nested past the stack is the caller's
+    // document to correct, and was answered `500`.
+    if (err instanceof RangeError && /call stack/i.test(err.message)) throw badRequest("the definition is nested too deeply to be read");
+    throw err;
+  }
+}
+
+async function readDefinition(
   ctx: Ctx,
   row: Pick<ResourceRow, "kind">,
   body: { specUrl?: string; spec?: unknown; discoverUrl?: string },
@@ -522,8 +538,8 @@ export function storeRevision(
 
   return ctx.app.db.transaction((): { status: 200 | 201; body: Record<string, unknown> } => {
     const latest = ctx.app.db
-      .query<{ id: string; rev: number; version_digest: string }, [string]>(
-        "SELECT id, rev, version_digest FROM revision WHERE resource_id = ? ORDER BY rev DESC LIMIT 1",
+      .query<{ id: string; rev: number; version_digest: string; pruned_at: string | null }, [string]>(
+        "SELECT id, rev, version_digest, pruned_at FROM revision WHERE resource_id = ? ORDER BY rev DESC LIMIT 1",
       )
       .get(row.id);
 
@@ -539,7 +555,8 @@ export function storeRevision(
     // The same document twice is not a new revision (the digest is over the normalized model, so
     // a reformatted upload is the same document). For `regenerate` this is the common case, and
     // saying so is the point: "nothing changed" is the answer an operator wants.
-    if (latest && latest.version_digest === versionDigest) {
+    // Of a pruned one only the digest is left, so uploading the definition again is what brings it back.
+    if (latest && !latest.pruned_at && latest.version_digest === versionDigest) {
       return {
         status: 200,
         body: { id: latest.id, rev: latest.rev, versionDigest, unchanged: true, model: source.model },
@@ -838,8 +855,8 @@ export function registerResourceRoutes(router: Router): void {
     assertApiVersion(apiVersion);
     // Optional here and required at `PUT routes`: a draft nobody can call yet does not need a place
     // in the taxonomy, but nothing gets an address without one.
-    const domain = body.domain?.trim() || null;
-    const subdomain = body.subdomain?.trim() || null;
+    const domain = textField(body.domain, "domain") || null;
+    const subdomain = textField(body.subdomain, "subdomain") || null;
     if (domain) {
       const problem = domainError(domain, subdomain);
       if (problem) throw badRequest(problem);
@@ -1017,8 +1034,8 @@ export function registerResourceRoutes(router: Router): void {
      * only accepted while the API has no route yet. Once it is published the portal's configure
      * flow is the way: it rewrites the base path in the same save, in front of the publisher.
      */
-    const domain = body.domain === undefined ? row.domain : body.domain?.trim() || null;
-    const subdomain = body.subdomain === undefined ? row.subdomain : body.subdomain?.trim() || null;
+    const domain = body.domain === undefined ? row.domain : textField(body.domain, "domain") || null;
+    const subdomain = body.subdomain === undefined ? row.subdomain : textField(body.subdomain, "subdomain") || null;
     if (domain !== row.domain || subdomain !== row.subdomain) {
       if (domain) {
         const problem = domainError(domain, subdomain);
@@ -1149,7 +1166,7 @@ export function registerResourceRoutes(router: Router): void {
     const user = ctx.user;
     const body = await readJson<{ applicationId?: string; reason?: string }>(ctx);
     const row = getResource(ctx, ctx.params.id!);
-    const target = (body.applicationId ?? "").trim();
+    const target = textField(body.applicationId, "applicationId");
     if (!target) throw badRequest("applicationId: required — name the application taking this API over");
     if (target === row.application_id) {
       throw badRequest(`${row.name} already belongs to ${target}`);
@@ -1223,6 +1240,35 @@ export function registerResourceRoutes(router: Router): void {
           "also sell other APIs. A product holds only its own application's APIs, so this one " +
           "cannot follow and cannot stay — remove the API from it, or split the product, and the " +
           "subscriptions stay a decision somebody made rather than one this command made for them",
+      );
+    }
+    // What stays behind and would go on holding the API to its old application (workspace-api-catalog
+    // "An owner is changed"; review 2026-12-23, slice 2). A client certificate is one application's, and a
+    // generated MCP server is its REST API's application's.
+    const certificates = ctx.app.db
+      .query<{ environment: string; name: string }, string[]>(
+        `SELECT DISTINCT b.environment, c.name FROM binding b
+           JOIN certificate c ON c.id = json_extract(b.backend_json, '$.clientCertRef')
+          WHERE b.resource_id IN (${placeholders}) AND c.application_id <> ?`,
+      )
+      .all(...ids, target);
+    if (certificates.length > 0) {
+      throw conflict(
+        `${row.name} presents ${certificates.map((c) => `${c.name} in ${c.environment}`).join(", ")} to its backend, ` +
+          `a client certificate that is not ${receiver.name}'s. Take it off the backend first; the new owner binds their own`,
+      );
+    }
+    const generated = ctx.app.db
+      .query<{ id: string; name: string; source: string }, []>(
+        `SELECT id, name, json_extract(generated_from, '$.resourceId') AS source
+           FROM resource WHERE generated_from IS NOT NULL`,
+      )
+      .all()
+      .filter((server) => ids.includes(server.source) !== ids.includes(server.id));
+    if (generated.length > 0) {
+      throw conflict(
+        `${generated.map((server) => server.name).join(", ")} ${generated.length === 1 ? "is an MCP server" : "are MCP servers"} ` +
+          "generated from a REST API, and the two belong to one application. Delete the server first; the new owner can generate it again",
       );
     }
     // Only products that are entirely this family's, and only where the move is a move.
@@ -1322,7 +1368,7 @@ export function registerResourceRoutes(router: Router): void {
       copyPolicyFrom?: string;
       createRoutes?: boolean;
     }>(ctx);
-    const apiVersion = (body.apiVersion ?? "").trim();
+    const apiVersion = textField(body.apiVersion, "apiVersion");
     assertApiVersion(apiVersion);
     if (apiVersion.toLowerCase() === row.api_version.toLowerCase()) {
       throw conflict(`this API is already at version ${row.api_version}`);
@@ -1339,14 +1385,22 @@ export function registerResourceRoutes(router: Router): void {
           version_digest: string;
           artifact_digest: string | null;
           index_json: StoredText | null;
+          rev: number;
+          pruned_at: string | null;
         },
         [string]
       >(
-        `SELECT id, model, original, original_format, version_digest, artifact_digest, index_json
+        `SELECT id, model, original, original_format, version_digest, artifact_digest, index_json, rev, pruned_at
            FROM revision WHERE resource_id = ? ORDER BY rev DESC LIMIT 1`,
       )
       .get(row.id);
     if (!source) throw conflict("this API has no revision yet, so there is nothing to version");
+    if (source.pruned_at) {
+      throw conflict(
+        `revision ${source.rev} was pruned on ${source.pruned_at}, so there is no definition to start a version ` +
+          "from. Upload a new revision first",
+      );
+    }
 
     const newResourceId = newId("res");
     const at = nowIso();
@@ -1476,7 +1530,10 @@ export function registerResourceRoutes(router: Router): void {
       ctx.app.config.maxSpecBytes + 4096,
     );
     const source = await revisionSource(ctx, row, body);
-    return writeRevision(ctx, row, source, "revision.create");
+    // The definition may have taken as long to fetch as its host took to answer: who is asking, and what
+    // they are asking about, are read again (auth-and-access; review 2026-12-23, slice 2).
+    reauthorize(ctx);
+    return writeRevision(ctx, getResource(ctx, row.id), source, "revision.create");
   });
 
   /**
@@ -1498,7 +1555,8 @@ export function registerResourceRoutes(router: Router): void {
       );
     }
     const source = await revisionSource(ctx, row, { discoverUrl: row.discovery_url });
-    return writeRevision(ctx, row, source, "revision.regenerate");
+    reauthorize(ctx);
+    return writeRevision(ctx, getResource(ctx, row.id), source, "revision.regenerate");
   });
 
   /**
@@ -1652,6 +1710,7 @@ export function registerResourceRoutes(router: Router): void {
       ctx.app.config.maxSpecBytes + 4096,
     );
     const source = await revisionSource(ctx, row, body);
+    reauthorize(ctx);
     // A WSDL replacing an OpenAPI would leave routing, validation and the catalog describing a
     // different shape of contract under an unchanged rev number (review `[P1-16]`).
     const family = FORMAT_FAMILY[row.kind] ?? [];
@@ -1746,12 +1805,15 @@ export function registerResourceRoutes(router: Router): void {
 
   router.add("GET", "/api/revisions/:id/spec", READ, (ctx) => {
     const rev = ctx.app.db
-      .query<{ id: string; model: StoredText; original: string | Uint8Array; original_format: string }, [string]>(
-        "SELECT id, model, original, original_format FROM revision WHERE id = ?",
+      .query<{ id: string; rev: number; model: StoredText; original: string | Uint8Array; original_format: string; pruned_at: string | null }, [string]>(
+        "SELECT id, rev, model, original, original_format, pruned_at FROM revision WHERE id = ?",
       )
       .get(ctx.params.id!);
     if (!rev) throw notFound(`no revision ${ctx.params.id}`);
 
+    if (rev.pruned_at) {
+      throw conflict(`revision ${rev.rev} was pruned on ${rev.pruned_at}, so its definition is no longer stored`);
+    }
     const isWsdl = rev.original_format === "wsdl-1.1";
     const format = ctx.url.searchParams.get("format") ?? (isWsdl ? "model" : "openapi-3.1");
     if (format === "original") {

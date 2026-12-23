@@ -40,10 +40,11 @@ structure Slot where
 
 def Slot.empty : Slot := ⟨none, false, 0, 0⟩
 
-/-- Whether the stored verdict, if any, answers a caller at `now`. -/
+/-- Whether the stored verdict, if any, answers a caller at `now`: while it is fresh, whatever it says. A
+    refusal is a verdict too, and is not asked for again. -/
 def answers (slot : Slot) (now : Nat) : Bool :=
   match slot.answer with
-  | some answer => accepts answer now
+  | some answer => now < answer.fetchedUntil
   | none => false
 
 /-- `authorize`: a fresh verdict answers the caller as it is; otherwise the caller starts the lookup when none
@@ -76,6 +77,31 @@ theorem empty_balanced : Balanced Slot.empty :=
 theorem fresh_verdict_asks_nothing (slot : Slot) (now : Nat) (h : answers slot now = true) :
     arrive slot now = slot := by
   simp [arrive, h]
+
+/-- What the caller is told from the stored verdict: `authorize` checks the token's own dates, the active flag
+    and the scope after it has the verdict, not before. -/
+def admits (slot : Slot) (now : Nat) : Bool :=
+  match slot.answer with
+  | some answer => accepts answer now
+  | none => false
+
+/-- A token is admitted only on a verdict that is still fresh. -/
+theorem admitted_only_while_fresh (slot : Slot) (now : Nat) (h : admits slot now = true) :
+    answers slot now = true := by
+  unfold admits at h
+  unfold answers
+  cases hs : slot.answer with
+  | none => simp [hs] at h
+  | some answer =>
+    simp [hs, accepts] at h
+    simp [h.1]
+
+/-- A fresh refusal refuses the caller and costs the provider nothing: a revoked or out-of-scope token
+    presented again is not asked about. -/
+theorem fresh_refusal_refuses_and_asks_nothing (slot : Slot) (answer : Answer) (now : Nat)
+    (hs : slot.answer = some answer) (hf : now < answer.fetchedUntil) (hr : accepts answer now = false) :
+    admits slot now = false ∧ arrive slot now = slot :=
+  ⟨by simp [admits, hs, hr], fresh_verdict_asks_nothing slot now (by simp [answers, hs, hf])⟩
 
 /-- A caller that finds a lookup pending waits for it and asks the provider nothing. -/
 theorem pending_lookup_is_not_repeated (slot : Slot) (now : Nat) (h : slot.pending = true) :

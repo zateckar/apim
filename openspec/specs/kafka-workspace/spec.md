@@ -184,6 +184,12 @@ The platform SHALL record capacity settings for each topic.
   second edit at the write would leave its API configure queued with the topic unchanged
   (`formal/Formal/StaleWrite.lean`)
 
+#### Scenario: A topic is resized while its schema waits for the registry
+
+- GIVEN a topic that exists on the broker and is still being provisioned
+- WHEN its size is changed
+- THEN the broker's topic SHALL be changed as well
+
 ### Requirement: Topic size limits and cluster capacity gate
 
 The platform SHALL check topic size and cluster capacity.

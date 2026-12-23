@@ -16,6 +16,7 @@ import {
   activeDocument,
   parseOperationUnitKey,
   validateDocument,
+  validateUnit,
   type PolicyDocument,
   type PolicyOperation,
   type PolicyUnitKey,
@@ -401,7 +402,10 @@ export function withoutRepeats(own: Record<string, unknown>, global: GlobalRule[
   const off = Array.isArray(own.disabled) ? (own.disabled as string[]) : [];
   return Object.fromEntries(
     Object.entries(own).filter(
-      ([unit, value]) => off.includes(unit) || !global.some((rule) => rule.unit === unit && sameEffect(unit, rule.value, value)),
+      ([unit, value]) =>
+        // A value that is not one of the unit's is kept, for the check that refuses it to find.
+        off.includes(unit) ||
+        !global.some((rule) => rule.unit === unit && validateUnit(unit, value).length === 0 && sameEffect(unit, rule.value, value)),
     ),
   );
 }

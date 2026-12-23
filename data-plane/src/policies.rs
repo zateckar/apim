@@ -40,7 +40,7 @@ pub(crate) struct Admission {
     pub basic: Option<Basic>,
     pub mtls: Option<crate::client_mtls::ClientMtls>,
     pub jwt: Option<crate::bearer::Jwt>,
-    pub introspection: Option<Box<crate::bearer::Introspection>>,
+    pub introspection: Option<std::sync::Arc<crate::bearer::Introspection>>,
     pub backend_auth: Option<crate::backend_auth::BackendAuth>,
     pub concurrency: Option<Concurrency>,
 }
@@ -203,6 +203,9 @@ impl Cors {
     }
 
     pub fn response_headers(&self, request: &HeaderMap, outgoing: &mut HeaderMap) {
+        // On every answer, also one that allows nothing: it is the origin that decided, and a shared cache not
+        // told so gives the answer without the headers to an origin that is allowed.
+        outgoing.insert(header::VARY, HeaderValue::from_static("Origin"));
         let Some(origin) = request
             .get(header::ORIGIN)
             .filter(|origin| !origin.is_empty())
@@ -217,7 +220,6 @@ impl Cors {
             return;
         };
         outgoing.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allowed);
-        outgoing.insert(header::VARY, HeaderValue::from_static("Origin"));
         if self.credentials {
             outgoing.insert(
                 header::ACCESS_CONTROL_ALLOW_CREDENTIALS,

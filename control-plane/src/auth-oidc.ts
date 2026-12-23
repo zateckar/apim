@@ -79,6 +79,7 @@ const jwksCache = new JwksCache({ log: (m) => console.warn(`[cp] ${m}`) });
 export function resetOidcCaches(): void {
   discoveryCache.clear();
   discoveryInFlight.clear();
+  refreshOutage.clear();
   jwksCache.clear();
 }
 
@@ -667,6 +668,16 @@ export function principalForSubject(
  */
 const refreshInFlight = new Map<string, Promise<void>>();
 
+/**
+ * Sessions whose last refresh waited in vain for the provider, and until when that answer stands. A failed
+ * refresh leaves the session due, so without this every request of such an outage waited out the
+ * provider's ten seconds before its own `503` (review 2026-12-23, slice 1). A provider that refuses at
+ * once costs a request nothing, so it is asked again each time and recovery is seen on the next request.
+ */
+const refreshOutage = new Map<string, { until: number; error: HttpError }>();
+const REFRESH_OUTAGE_MS = 15_000;
+const REFRESH_SLOW_MS = 2_000;
+
 function refreshDue(row: SessionRow, oidc: OidcConfig, nowMs: number): boolean {
   if (row.provider !== "oidc" || !row.refresh_token_enc) return false;
   const last = row.claims_refreshed_at ? Date.parse(row.claims_refreshed_at) : 0;
@@ -759,9 +770,22 @@ export async function refreshClaimsIfDue(app: App, sessionId: string | null): Pr
   if (!row || row.revoked_at || row.provider !== "oidc" || !row.refresh_token_enc) return;
 
   if (refreshDue(row, oidc, Date.now())) {
+    const outage = refreshOutage.get(sessionId);
+    if (outage && outage.until > Date.now()) throw outage.error;
     let pending = refreshInFlight.get(sessionId);
     if (!pending) {
-      pending = doRefresh(app, oidc, row).finally(() => refreshInFlight.delete(sessionId));
+      const asked = Date.now();
+      pending = doRefresh(app, oidc, row)
+        .then(() => void refreshOutage.delete(sessionId))
+        .catch((err: unknown) => {
+          const now = Date.now();
+          if (err instanceof HttpError && err.status >= 500 && now - asked >= REFRESH_SLOW_MS) {
+            for (const [id, held] of refreshOutage) if (held.until <= now) refreshOutage.delete(id);
+            refreshOutage.set(sessionId, { until: now + REFRESH_OUTAGE_MS, error: err });
+          }
+          throw err;
+        })
+        .finally(() => refreshInFlight.delete(sessionId));
       refreshInFlight.set(sessionId, pending);
     }
     await pending;

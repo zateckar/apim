@@ -144,7 +144,11 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
     if (!problem) {
       stat.pass++;
       // Without RW_ORIGIN_PEERS the first gateway's writes only: another one's may go to an origin of its own host.
-      if (call.auditOnce && (ORIGIN_PEERS.length || gateway === GATEWAY) && audits.length < 2000) audits.push({ id, api: api.name });
+      if (call.auditOnce && (ORIGIN_PEERS.length || gateway === GATEWAY)) {
+        // The newest: an origin remembers its last quarter to half million ids only.
+        if (audits.length >= 400) audits.shift();
+        audits.push({ id, api: api.name });
+      }
     } else if (flux.inFlux(api.id) && response.status < 500) {
       stat.flux++;
     } else {
@@ -163,7 +167,7 @@ async function auditWrites(limit = 400) {
   // RW_ORIGIN_AUDIT_URL=off: a driver across the internet cannot reach the origin's loopback
   // listener; the run on the VM is the one that audits.
   if (ORIGIN_AUDITS[0] === "off") return { checked: 0, wrong: [] as string[] };
-  const sample = audits.splice(0).slice(0, limit);
+  const sample = audits.splice(0).slice(-limit);
   const wrong: string[] = [];
   for (const { id, api } of sample) {
     let count = 0;

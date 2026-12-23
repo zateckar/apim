@@ -59,11 +59,12 @@ a few KB. Every answer is checked against what its request must produce. NGINX a
 | 1,000/s, 170 KB bodies validated both ways | 1.5.2 | no loss | 1.1 vCPU |
 | 4,000/s | 1.5.2 | 180,011 of 180,011 | 2.4 vCPU |
 | 4,000/s | 1.5.3 | 144,004 of 144,004 | 2.1 vCPU |
+| **4,000/s for ten minutes** | 1.5.3 as published | **2,400,006 of 2,400,006** | gateway 483 MiB |
 | **6,000/s** | 1.5.3 | **216,005 of 216,005** | 3.0 vCPU, gateway 536 MiB |
 | 7,000/s | 1.5.3 | 3,914 refused at the ceiling of 2,048 open requests | 3.4 vCPU |
 | 7,000/s, `maxConcurrentRequests` 4,096 | 1.5.3 | 12 of 252,000 failed | 3.5 vCPU, gateway 872 MiB |
 
-These are runs of 36 to 60 seconds. In this mix many backends take 0.3 to 3 s, so 2,048 open requests are used up at
+All but the ten-minute run took 36 to 60 seconds. In this mix many backends take 0.3 to 3 s, so 2,048 open requests are used up at
 about 7,000/s; where traffic is that heavy and there is memory for it, raise `maxConcurrentRequests`.
 
 | Change | Effect |

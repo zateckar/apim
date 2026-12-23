@@ -89,7 +89,7 @@ jobs:
           bunx playwright install --with-deps chromium
           bun run test/browser-journey.ts
 
-  rust-gateway:
+  gateway:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:

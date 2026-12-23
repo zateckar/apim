@@ -953,8 +953,9 @@ simulations. Binary replacement follows the deployment procedure below.
 
 The gateway image was called `data-plane-rust` up to 1.5.0 and is `data-plane` in every later build. Change the
 image name wherever you name it yourself, and in anything that pulls it on a schedule: the old name still
-resolves, and never gets another build. Tags of `data-plane` up to `1.2.4` are the retired TypeScript gateway;
-do not deploy them.
+resolves, and never gets another build. Tags of `data-plane` up to `1.2.4`, and `latest` until the release after
+1.5.0, are the retired TypeScript gateway; do not deploy them. To deploy 1.5.0 itself, use the compose files of
+the tag `v1.5.0`. The snapshot volume carries over, so a gateway starts under the new name without the control plane.
 
 Before upgrading to 1.5.0, check two things callers may rely on. A signed token without `exp` is now
 refused, and every value of a repeated query parameter has to pass its check, not only the first.

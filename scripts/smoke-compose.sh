@@ -5,11 +5,14 @@
 #
 #   APIM_VERSION=main bash scripts/smoke-compose.sh
 #
-# Needs Docker with Compose, OpenSSL, and nothing listening on 18443. It uses its own project and temporary
+# Needs Docker with Compose, OpenSSL, nothing listening on 18443, and a host without the real deployment. It uses its own project and temporary
 # directory and removes both; KEEP=1 leaves the deployment running and says where.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export APIM_VERSION="${APIM_VERSION:-main}"
+if docker network inspect apim_apim >/dev/null 2>&1; then
+  echo "this host runs the deployment, whose network has the same addresses: use another host" >&2; exit 1
+fi
 work=$(mktemp -d)
 nginx=$(sed -n 's/^ *image: \(nginx:.*\)/\1/p' docker-compose.ingress.yml)
 compose=(docker compose -p apim-smoke --env-file "$work/env" -f docker-compose.control-plane.yml

@@ -407,7 +407,7 @@ function deltaBetween(base: GatewayConfig, next: GatewayConfig): ConfigDelta {
 }
 
 /**
- * The Rust gateway's fixture (`data-plane-rust/src/config_delta.rs`), made here by the control
+ * The gateway's fixture (`data-plane/src/config_delta.rs`), made here by the control
  * plane's own serialisation. The values are chosen to be where two JSON implementations disagree —
  * non-ASCII and control characters, U+2028, a key that sorts differently by code unit than by code
  * point, numbers JavaScript prints in exponent form — so a gateway that re-serialised anything
@@ -459,9 +459,9 @@ function rustFixture() {
   return { base, delta, expected };
 }
 
-test("the Rust gateway's delta fixture is what this control plane produces", async () => {
+test("the gateway's delta fixture is what this control plane produces", async () => {
   const { base, delta, expected } = rustFixture();
-  // The TypeScript gateway's reading of the same bytes agrees.
+  // The control plane's own reading of the same bytes agrees.
   const applied = applyConfigDelta(base, JSON.parse(canonicalDeltaText(delta))) as { config: GatewayConfig };
   expect(canonicalJson(applied.config)).toBe(canonicalJson(expected));
 
@@ -469,7 +469,7 @@ test("the Rust gateway's delta fixture is what this control plane produces", asy
     `{"base":${JSON.stringify(canonicalDocumentText(base))},"baseDigest":${JSON.stringify(base.digest)},` +
     `"delta":${canonicalDeltaText(delta)},"expected":${JSON.stringify(canonicalDocumentText(expected))},` +
     `"expectedDigest":${JSON.stringify(expected.digest)}}\n`;
-  const path = new URL("../data-plane-rust/src/testdata/config_delta.json", import.meta.url);
+  const path = new URL("../data-plane/src/testdata/config_delta.json", import.meta.url);
   if (process.env.UPDATE_FIXTURES === "1") await Bun.write(path, text);
   // Compared with line endings folded: a checkout with `core.autocrlf` writes CRLF, and git stores LF.
   expect((await Bun.file(path).text()).replace(/\r\n/g, "\n")).toBe(text);
@@ -519,7 +519,7 @@ describe("the poll", () => {
 
   test("after a gateway refuses a delta, the control plane answers its next poll in full", async () => {
     // The gateway's half (applying the delta, and asking for the whole document after a refused one) is
-    // data-plane-rust/src/tests/incremental.rs, on the documents the producer below writes.
+    // data-plane/src/tests/incremental.rs, on the documents the producer below writes.
     const [, second] = await publishSome(2);
     const base = (await poll(cp, { acceptsDelta: true })).config!;
     await cp.call("PUT", `/api/resources/${second!.resourceId}/policy/units/timeoutMs`, { cookie: second!.pavel, body: { value: 13_000 } });

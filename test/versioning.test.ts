@@ -18,7 +18,7 @@ afterEach(() => {
 
 describe("versions are resources", () => {
   // The gateway's half (both versions answer, each on its own route) is in
-  // `data-plane-rust/src/tests/versioning.rs`, on the document the fixture test writes.
+  // `data-plane/src/tests/versioning.rs`, on the document the fixture test writes.
   test("two versions of one API are live at once, from different revisions", async () => {
     const backend = startBackend();
     try {
@@ -235,7 +235,7 @@ describe("lifecycle (design section 4.2)", () => {
       expect(patched.status).toBe(200);
 
       // The gateway's half (Deprecation and Sunset on a 200 and on a 401) is in
-      // `data-plane-rust/src/tests/versioning.rs`.
+      // `data-plane/src/tests/versioning.rs`.
       const { config } = await poll(cp);
       const routes = (config as unknown as {
         routes: { basePath: string; lifecycle: string; sunsetAt: string | null }[];
@@ -310,7 +310,7 @@ describe("lifecycle (design section 4.2)", () => {
   });
 });
 
-describe("the fixtures the Rust gateway loads", () => {
+describe("the fixtures the gateway loads", () => {
   test("versioning.json is what this control plane produces", async () => {
     const norm = new Normaliser();
     const v1 = await publishApi(cp, {

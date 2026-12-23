@@ -2,7 +2,8 @@
  * `CHANGELOG.md`, parsed.
  *
  * The file at the repository root is the source; this module is the only thing that reads it, and
- * the portal's Change Log renders whatever comes out. The point of keeping a hand-written file
+ * the portal's Change Log and the release page on GitHub (`releaseNotes`) both render whatever comes
+ * out. The point of keeping a hand-written file
  * rather than deriving the list from git is that a commit subject answers "what did we change" and
  * a changelog entry answers "what can you now see or do" — the two are not the same sentence, and
  * only a person can write the second one.
@@ -143,6 +144,15 @@ export function currentVersion(entries: ChangeLogEntry[]): string {
   return entries[0]?.version ?? "0.0.0";
 }
 
+/**
+ * An entry's items under their categories, in the constant's order and without the empty ones.
+ * Both renderings, the portal's dialog and the release page, take their grouping from here.
+ */
+export function itemsByType(entry: ChangeLogEntry): { type: ChangeLogType; items: ChangeLogItem[] }[] {
+  return CHANGE_LOG_TYPES.map((type) => ({ type, items: entry.items.filter((item) => item.type === type) }))
+    .filter((group) => group.items.length > 0);
+}
+
 /** One run of a bullet: plain text, a `**bold**` span, or a `` `code` `` span. */
 export type InlineSpan = { kind: "text" | "strong" | "code"; text: string };
 
@@ -179,4 +189,28 @@ export function inlineSpans(source: string): InlineSpan[] {
   }
   if (at < source.length) spans.push({ kind: "text", text: source.slice(at) });
   return spans;
+}
+
+/**
+ * One entry as the Markdown of its GitHub release page: the summary, then the same items under the
+ * same labels in the same order as the portal's Change Log, and nothing the portal does not say.
+ *
+ * Only `inlineSpans` decides what is emphasis. Everything else is escaped, because GitHub would
+ * otherwise read more Markdown into a bullet than the portal does: a `<name>` would vanish as a tag,
+ * an underscore would start italics and a `#12` would link to an issue.
+ */
+export function releaseNotes(entry: ChangeLogEntry): string {
+  const plain = (text: string) => text.replace(/[\\`*_~<>[\]#|@&]/g, (c) => (c === "@" ? "@\u200b" : `\\${c}`));
+  const inline = (text: string) =>
+    inlineSpans(text)
+      .map((span) =>
+        span.kind === "code" ? `\`${span.text}\`` : span.kind === "strong" ? `**${plain(span.text)}**` : plain(span.text),
+      )
+      .join("");
+  const parts = itemsByType(entry).map(
+    ({ type, items }) =>
+      `### ${CHANGE_LOG_TYPE_LABELS[type]}\n\n${items.map((item) => `- ${inline(item.text)}`).join("\n")}`,
+  );
+  if (entry.summary) parts.unshift(inline(entry.summary));
+  return `${parts.join("\n\n")}\n`;
 }

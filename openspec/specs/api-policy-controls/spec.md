@@ -369,7 +369,7 @@ produces only for a topic's writers"), which nobody writes.
   stores a route the gateway cannot write a record for
 - AND a gateway handed such a document anyway SHALL NOT call the proxy for that operation: it SHALL
   answer `503` for it, because the fault is the route's and not the caller's
-  (rust-gateway-qualification, "A Kafka produce operation without a topic")
+  (gateway-qualification, "A Kafka produce operation without a topic")
 
 ### Requirement: Edit policy as units, not as a document
 
@@ -666,7 +666,7 @@ control plane SHALL refuse the document when it does. The names are `Connection`
 `Trailer`, `Transfer-Encoding`, `Upgrade`, `Content-Length`, `Content-Encoding`, `Host`,
 `Proxy-Authenticate`, `Proxy-Authorization` and `Proxy-Connection`. Those describe the connection and
 the body the gateway itself sends, and a rule that wrote one would let the backend read a different
-message from the one this gateway validated. The same names are refused by the Rust gateway, which is
+message from the one this gateway validated. The same names are refused by the gateway, which is
 the production one, so a publish cannot succeed and then be uncovered at activation.
 
 The units that name a header are `headers.request` and `headers.response` (every action and `remove`),

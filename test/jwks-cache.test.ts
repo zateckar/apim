@@ -4,7 +4,7 @@ import { JwksCache, type JwkKey } from "../shared/jwt.ts";
 
 /**
  * The control plane's JWKS cache (review 2026-12-11 §O14). The clocks it keeps match the data
- * plane's (`data-plane-rust/src/bearer.rs`, JWKS_TTL and JWKS_GRACE), so the two planes agree on
+ * plane's (`data-plane/src/bearer.rs`, JWKS_TTL and JWKS_GRACE), so the two planes agree on
  * how long a removed signing key is still trusted.
  *
  * The timing tests use real milliseconds with wide margins: the TTL and grace are a hundred and a

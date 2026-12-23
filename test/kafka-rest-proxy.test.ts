@@ -255,7 +255,7 @@ describe("the generated contract", () => {
 });
 
 // The gateway half of the two-hop chain is `a_record_is_checked_against_its_schema_then_produced` in
-// data-plane-rust/src/tests/kafka.rs: the record is checked, produced with the platform's key, and the
+// data-plane/src/tests/kafka.rs: the record is checked, produced with the platform's key, and the
 // schema and key refusals are answered there by a gateway that is really listening. What the platform
 // writes (who may set the proxy up, where it lives, what the topic's API is bound to) is decided here.
 describe("a record through two hops: the platform's half", () => {
@@ -327,7 +327,7 @@ describe("a record through two hops: the platform's half", () => {
 
       // The topic's API presents the topic's certificate to the proxy, and only over HTTPS: the control
       // plane refuses to write that identity over any other origin (assertIdentityOverHttps), and the
-      // gateway refuses it there too (rust-gateway-qualification, "A client identity over an origin that is
+      // gateway refuses it there too (gateway-qualification, "A client identity over an origin that is
       // not HTTPS").
       const binding = JSON.parse(
         cp.app.db
@@ -661,14 +661,14 @@ describe("the shared proxy's contract is brought up to date on reconfigure (§K1
   });
 });
 
-describe("the fixtures the Rust gateway loads", () => {
+describe("the fixtures the gateway loads", () => {
   test("kafka.json is what this control plane produces", async () => {
     const alice = await cp.login("alice");
     const pavel = await cp.login("pavel");
     const clara = await cp.login("clara");
     // The gateway's own address is the one the topic's API calls. The Rust test has one plane and one
     // origin, so both hops land on that origin, which answers as the REST Proxy does; the topic API's
-    // hop is checked there (data-plane-rust/src/tests/kafka.rs).
+    // hop is checked there (data-plane/src/tests/kafka.rs).
     cp.app.db.run("UPDATE target SET public_url = ?, intranet_url = NULL WHERE environment = 'test'", [FIXTURE_TLS_ORIGIN]);
     // The stage's identity provider, for the topic's OAuth writers: the Rust test serves its JWKS at the
     // fixture's plain-HTTP origin, as the policy fixtures' issuers are served.

@@ -6,7 +6,7 @@ and a fleet of data-plane gateways polls it, applies one complete configuration 
 never decides anything.
 
 TypeScript on [Bun](https://bun.sh) for the control plane, with no runtime dependencies there, and
-one authoritative SQLite file and a separate telemetry database. The gateway is Rust (Tokio, hyper, rustls) in `data-plane-rust/`, the only
+one authoritative SQLite file and a separate telemetry database. The gateway is Rust (Tokio, hyper, rustls) in `data-plane/`, the only
 gateway this repository ships. React + Vite for the portal.
 
 ## `openspec/` is the behavioural source of truth
@@ -50,7 +50,7 @@ control-plane/  API, SQLite, migrations, promotion, jobs, telemetry and quota ag
                 config build, gateway settings, artifact compiler, discovery, catalog search,
                 certificates, trust anchors, the playground, the dashboard, authentication and
                 the directory
-data-plane-rust/ the gateway: the config contract, poll, route table, the request pipeline, validation,
+data-plane/ the gateway: the config contract, poll, route table, the request pipeline, validation,
                 rate limit, quota, backend pool and breaker, response cache, stream registry, counters and
                 trust store, in Rust (Tokio, hyper, rustls); its own `cargo test`
 ui/             React + Vite SPA, served by the control plane
@@ -68,7 +68,7 @@ scripts/        seed · stack · demo · mint-instance
 test/           bun test — control plane and shared
 ui/test/        bun test — the parts of the interface that are decisions rather than markup
 lifecycle/       bun test in a container — every lifecycle step through the management API, on the
-                Rust gateway behind NGINX (`bash scripts/lifecycle.sh`)
+                gateway behind NGINX (`bash scripts/lifecycle.sh`)
 realworld/      the 1000-API estate on a test VM — deploy, publish, subscribe, verifying load, churn and
                 gateway-management checks, all through the management API (`realworld/deploy-estate.sh`)
 e2e/            Playwright — read-only smoke tests against a running stack
@@ -115,11 +115,11 @@ bun run test:ui   # the interface's decision tables and source-level rules
 bun run test      # both, in that order
 bun run typecheck # both projects
 bun run test:e2e  # Playwright smoke tests against a running stack
-cargo test --locked --release --manifest-path data-plane-rust/Cargo.toml  # the gateway (Rust 1.100.1, as CI); it compiles on Linux only — on Windows, in the WSL VM with CARGO_TARGET_DIR outside /mnt
+cargo test --locked --release --manifest-path data-plane/Cargo.toml  # the gateway (Rust 1.100.1, as CI); it compiles on Linux only — on Windows, in the WSL VM with CARGO_TARGET_DIR outside /mnt
 bash scripts/smoke-compose.sh  # the compose deployment from published images (APIM_VERSION); Linux + Docker
 bash scripts/prove.sh  # the Lean proofs, in the WSL VM (needs elan)
 bash scripts/test-client-crl.sh  # client certificate revocation against a real NGINX; Linux + Docker
-bun run test:lifecycle  # the API lifecycle on Rust behind NGINX; Linux + Docker (the WSL lab)
+bun run test:lifecycle  # the API lifecycle on the gateway behind NGINX; Linux + Docker (the WSL lab)
 bun run build:ui  # enough on its own for a change to the interface — no stack cycle needed
 ```
 
@@ -143,8 +143,8 @@ the test owns. Point it elsewhere with `E2E_BASE_URL`, `E2E_USER` and `E2E_PASSW
   each file's header names the statements it covers. Adding, removing or changing one of those
   statements — an `UPDATE … SET state`, its `WHERE` guard, an insert with an initial state, the
   order of statements inside the transaction that does it, an `await` between a check and the write
-  it guards, or a method of the gateway's `Breaker` (`data-plane-rust/src/origin_pool.rs`) or of `Control::poll` and
-  `Control::poll_document` (`data-plane-rust/src/config.rs`) — means updating the model
+  it guards, or a method of the gateway's `Breaker` (`data-plane/src/origin_pool.rs`) or of `Control::poll` and
+  `Control::poll_document` (`data-plane/src/config.rs`) — means updating the model
   in the same change and running `cd formal && lake
   build`. A proof that no longer goes through is a finding: fix the code, or say in the model why
   the property changed. A new state machine whose mistakes would not show up in a single request

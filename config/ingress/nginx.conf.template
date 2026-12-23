@@ -1,6 +1,6 @@
 # The TLS ingress docker-compose.ingress.yml runs: the portal under one name, the gateway under another.
 # The NGINX image fills in the INGRESS_ variables at start. The proxy settings and their reasons are in
-# data-plane-rust/README.md, "NGINX `http`"; a limit changed here is declared to the portal as well
+# data-plane/README.md, "NGINX `http`"; a limit changed here is declared to the portal as well
 # (README.md, "The two mounted files").
 worker_processes auto;
 worker_rlimit_nofile 32768;

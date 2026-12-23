@@ -15,7 +15,7 @@ import { FIXTURE_DIR, FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixture
  * back. Enforcement is `aggregate_at_last_poll + own_delta_since >= calls`.
  *
  * This file is the control plane's half. The gateway's half — the windows, the counter, the 403 and
- * the two-instance exchange — is in `data-plane-rust/src/tests/quota.rs`, which loads the document
+ * the two-instance exchange — is in `data-plane/src/tests/quota.rs`, which loads the document
  * written here (`testdata/quota.json`) and records the reports it sends (`testdata/quota_report_*.json`)
  * for the replays below.
  *
@@ -50,7 +50,7 @@ afterEach(() => {
 
 // --------------------------------------------------------------------------- the document
 
-describe("the document the Rust gateway loads", () => {
+describe("the document the gateway loads", () => {
   test("quota: a route with emitted headers, a route shared by two instances, and a product scope", async () => {
     const meter = await publishApi(cp, {
       backendUrl: FIXTURE_ORIGIN,
@@ -223,7 +223,7 @@ describe("the control-plane aggregate", () => {
 // --------------------------------------------------------------------------- what the gateway reports
 
 /**
- * Replays a poll the Rust gateway recorded, with its delta windows moved to the current window.
+ * Replays a poll the gateway recorded, with its delta windows moved to the current window.
  * `seq` and `runId` override the recorded report's, to replay a retransmission or a restart.
  */
 async function replay(
@@ -254,7 +254,7 @@ async function mintReplica(name: string): Promise<string> {
   return minted.token as string;
 }
 
-describe("what the Rust gateway reports, as the control plane stores it", () => {
+describe("what the gateway reports, as the control plane stores it", () => {
   test("deltas ride the poll, are stored, and the aggregate comes back on the reply", async () => {
     await replay("quota_report_deltas");
     cp.app.quota.flush();

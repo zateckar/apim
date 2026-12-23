@@ -1,5 +1,5 @@
 /-
-  Rust response cache from data-plane-rust/src/cache.rs and config.rs.
+  Rust response cache from data-plane/src/cache.rs and config.rs.
   Activation constructs a fresh cache. Requests retain the snapshot they entered with.
   Model entries as immutable values with per-entry cost and expiration. `fits` models
   admission after eviction; the eviction order does not affect the capacity property.

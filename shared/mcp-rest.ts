@@ -29,7 +29,7 @@ export const RESERVED_ARGUMENTS = ["body", "headers"];
 /**
  * Headers a tool call may not set. They are the caller's credentials, the framing of the hop, or the
  * gateway's own request identity: a tool that could set them would be choosing what the backend
- * trusts. The list is mirrored in `data-plane-rust/src/mcp_rest.rs`; keep the two in step.
+ * trusts. The list is mirrored in `data-plane/src/mcp_rest.rs`; keep the two in step.
  */
 export const RESERVED_HEADERS = [
   "authorization",

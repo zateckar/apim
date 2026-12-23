@@ -35,7 +35,7 @@ import { isCanonicalBase64 } from "../../shared/base64.ts";
  * discovery): the name is resolved once, every answer is judged, and the request is sent to the
  * address that was judged (`pinnedRequest`), with the name kept for Host and TLS. A name that does not
  * resolve is refused. Outside this function: the gateway's own connections to a route's backend are
- * dialled by the Rust data plane, which this control-plane check does not run in, and network egress
+ * dialled by the data plane, which this control-plane check does not run in, and network egress
  * policy is the operator's.
  */
 

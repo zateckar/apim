@@ -2,9 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { DEFAULT_GRACE_MS, drain, onShutdown } from "../shared/shutdown.ts";
 
 /*
- * The access log's flush on an orderly stop is a gateway behaviour: `data-plane-rust/src/tests/
+ * The access log's flush on an orderly stop is a gateway behaviour: `data-plane/src/tests/
  * shutdown.rs` tests that the log task writes what was queued when the last sender goes, and the
- * gateway's stop waits for that task. The Bun gateway's `AccessLogWriter` is not tested here.
+ * gateway's stop waits for that task.
  */
 
 /**

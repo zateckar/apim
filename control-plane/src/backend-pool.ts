@@ -17,9 +17,9 @@ export interface ReadPool {
 
 /**
  * A client identity is presented to a backend only over HTTPS. The gateway refuses a route that would
- * present one over plain HTTP (data-plane-rust config.rs, "backend client identity requires HTTPS"),
+ * present one over plain HTTP (data-plane config.rs, "backend client identity requires HTTPS"),
  * and a refused route answers every call with 503 — so the refusal belongs at the write, where the
- * person who set the identity can see which origin to change (rust-gateway-qualification, "A client
+ * person who set the identity can see which origin to change (gateway-qualification, "A client
  * identity over an origin that is not HTTPS"). Applied to the effective pool, so a pool edited later
  * is held to the same rule as one set with its identity.
  */

@@ -3,8 +3,8 @@
  *   .env.local          shared settings, loaded automatically by Bun from the directory it runs in
  *   .data/env/<name>    one file per gateway, each with its own token and port
  *
- * A token never reaches argv (review V1-12), so `stack.sh` starts each gateway (the Rust gateway,
- * data-plane-rust/) with the variables of `.data/env/<name>` in its environment. Re-runnable: it
+ * A token never reaches argv (review V1-12), so `stack.sh` starts each gateway (the gateway,
+ * data-plane/) with the variables of `.data/env/<name>` in its environment. Re-runnable: it
  * mints fresh tokens each time.
  *
  * Since v6 the gateways' ceilings are seeded into the *database* as fleet settings rather than

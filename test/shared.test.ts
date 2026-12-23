@@ -311,7 +311,7 @@ describe("pattern linter (deviation D8: no RE2 in Bun)", () => {
 });
 
 describe("templates", () => {
-  // render's substitution is the gateway's: data-plane-rust/src/tests/routing.rs.
+  // render's substitution is the gateway's: data-plane/src/tests/routing.rs.
   test("deep validation reports the path of the offending string", () => {
     expect(templateErrorsDeep({ a: { b: ["${nope}"] } }, "body").join()).toContain("body.a.b[0]");
   });
@@ -319,7 +319,7 @@ describe("templates", () => {
 
 describe("routing rules", () => {
   // The gateway's own rules (host key, segment match, strip, backend join) are asserted in
-  // data-plane-rust/src/tests/routing.rs, against the same declarations.
+  // data-plane/src/tests/routing.rs, against the same declarations.
   test("base paths are normalized", () => {
     expect(normalizeBasePath("/petstore/").basePath).toBe("/petstore");
     expect(normalizeBasePath("petstore").errors.join()).toContain('must start with "/"');
@@ -454,8 +454,8 @@ describe("spec normalization", () => {
 
 // The write-time half of the gateway-parity rules (openspec api-policy-controls, "Only end-to-end headers
 // are named by a policy", "A passthrough combination the gateway cannot serve is refused"). Each refusal
-// here has a twin in data-plane-rust, so a publish that passes this check is one the Rust gateway serves.
-describe("write-time refusals shared with the Rust gateway", () => {
+// here has a twin in data-plane, so a publish that passes this check is one the gateway serves.
+describe("write-time refusals shared with the gateway", () => {
   test("a header rule may not name the hop's own framing or encoding, in any unit that names one", () => {
     for (const name of FRAMING_HEADERS) {
       const rule = validateDocument({ "headers.request": { set: { [name]: "x" } } }, { kind: "rest" });

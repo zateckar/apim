@@ -161,10 +161,10 @@ The platform SHALL report removals when regenerating from the source.
 
 The platform SHALL terminate the protocol at the gateway and issue one REST request per tool call.
 
-#### Scenario: A generated route is served by the Rust gateway
+#### Scenario: A generated route is served by the gateway
 
 - GIVEN a route whose configuration carries `mcp.generated`
-- WHEN the Rust gateway serves it
+- WHEN the gateway serves it
 - THEN `initialize` SHALL be answered by the gateway, with the requested protocol version when it is
   one the gateway supports and the newest supported version otherwise
 - AND `ping` SHALL be answered with an empty result, and `tools/list` with the tools in the document
@@ -206,9 +206,9 @@ The platform SHALL terminate the protocol at the gateway and issue one REST requ
 
 - GIVEN a generated route on an instance that does not answer generated servers itself
 - WHEN a request arrives for it
-- THEN it SHALL be refused `503` with the same wording as the Rust gateway's refusal of an unsupported
+- THEN it SHALL be refused `503` with the same wording as the gateway's refusal of an unsupported
   route, rather than forwarded as a passthrough
-- AND the configuration version SHALL be one the Rust gateway speaks, because an older gateway would
+- AND the configuration version SHALL be one the gateway speaks, because an older gateway would
   serve the generated server as a passthrough
 
 ## Constraints

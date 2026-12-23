@@ -1,9 +1,9 @@
-# The gateway: the Rust gateway image, the only gateway this repository ships.
+# The gateway.
 name: apim
 
 services:
   gateway:
-    image: ghcr.io/zateckar/apim/data-plane-rust:${APIM_VERSION:-main}
+    image: ghcr.io/zateckar/apim/data-plane:${APIM_VERSION:-main}
     restart: unless-stopped
     stop_grace_period: 255s
     # Published on loopback only (review 2026-12-11 §R2): a gateway's listener is the data plane, and
@@ -25,7 +25,7 @@ services:
       TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
       TRUSTED_PROXY_CLIENT_CERT_HEADERS: ${TRUSTED_PROXY_CLIENT_CERT_HEADERS:-}
       # 127.0.0.1 when NGINX shares this container's network namespace (the production shape,
-      # data-plane-rust/README.md). 0.0.0.0 is the container's own listen address, which the
+      # data-plane/README.md). 0.0.0.0 is the container's own listen address, which the
       # published port above (BIND_ADDRESS, loopback by default) limits to the host's interfaces.
       DP_BIND_IP: ${DP_BIND_IP:-0.0.0.0}
       # Empty writes the access log to stdout.

@@ -5,7 +5,10 @@ import {
   CHANGE_LOG_TYPE_CLASSES,
   CHANGE_LOG_TYPE_LABELS,
   currentVersion,
+  inlineSpans,
+  itemsByType,
   parseChangeLog,
+  releaseNotes,
 } from "../shared/changelog.ts";
 
 /**
@@ -76,6 +79,40 @@ describe("the parser", () => {
     }
     expect(Object.keys(CHANGE_LOG_TYPE_LABELS).sort()).toEqual([...CHANGE_LOG_TYPES].sort());
     expect(Object.keys(CHANGE_LOG_TYPE_CLASSES).sort()).toEqual([...CHANGE_LOG_TYPES].sort());
+  });
+});
+
+describe("the release page", () => {
+  test("carries the summary and the items the portal shows, in its order and under its labels", () => {
+    const [entry] = parseChangeLog(
+      "## 1.0.0 - 01.01.2026\n\nAbout **this**.\n\n### Fixed\n\n- A fix.\n\n### Added\n\n- See **Trust** and `a_b`.\n",
+    );
+    expect(releaseNotes(entry!)).toBe("About **this**.\n\n### New\n\n- See **Trust** and `a_b`.\n\n### Fixed\n\n- A fix.\n");
+  });
+
+  test("text GitHub would read as more Markdown than the portal does is escaped", () => {
+    const [entry] = parseChangeLog("## 1.0.0 - 01.01.2026\n\n### Added\n\n- A <name>, x_y_z, #12 and a lone *.\n");
+    expect(releaseNotes(entry!)).toContain("- A \\<name\\>, x\\_y\\_z, \\#12 and a lone \\*.");
+  });
+
+  test("every entry of CHANGELOG.md reads the same on the page as in the portal", () => {
+    // The page as a reader sees it, compared with the spans the dialog draws.
+    const visible = (markdown: string) => markdown.replace(/`([^`]+)`|\\(.)|\*\*|\u200b/g, (_, code, char) => code ?? char ?? "");
+    for (const entry of parseChangeLog(SOURCE)) {
+      const portal = itemsByType(entry).flatMap(({ type, items }) => [
+        `### ${CHANGE_LOG_TYPE_LABELS[type]}`,
+        ...items.map((item) => `- ${inlineSpans(item.text).map((span) => span.text).join("")}`),
+      ]);
+      if (entry.summary) portal.unshift(inlineSpans(entry.summary).map((span) => span.text).join(""));
+      expect(visible(releaseNotes(entry)).split("\n").filter(Boolean), entry.version).toEqual(portal);
+    }
+  });
+
+  test("a tag that is not the newest version is refused", () => {
+    const run = (tag: string) => Bun.spawnSync([process.execPath, "scripts/release-notes.ts", tag]);
+    const newest = parseChangeLog(SOURCE)[0]!;
+    expect(run(`v${newest.version}`).stdout.toString()).toBe(releaseNotes(newest));
+    for (const tag of ["v0.0.1", newest.version, ""]) expect(run(tag).exitCode, tag).toBe(1);
   });
 });
 

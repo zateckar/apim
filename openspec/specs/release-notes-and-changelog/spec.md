@@ -3,7 +3,7 @@
 ## Purpose
 
 Define the portal's version and its change log: a hand-written `CHANGELOG.md` at the repository
-root, parsed once, rendered in the portal, and the **only** place the version number lives.
+root, parsed once, rendered in the portal and on the GitHub release page, and the **only** place the version number lives.
 
 ## Requirements
 
@@ -106,6 +106,29 @@ The platform SHALL centralize changelog parsing.
 - AND the browser bundle SHALL import the file as raw text, so the same source works under both the
   test runner and the production build
 - AND the parse SHALL be memoised, because the file does not change while the portal is open
+
+### Requirement: The release page is the change log's entry
+
+The platform SHALL publish a GitHub release page for each version tag from that version's change log
+entry, through the same parser and the same grouping as the portal, so the two cannot differ.
+
+#### Scenario: A release page is written
+
+- GIVEN a pushed tag `v<version>` whose images passed qualification and carry their public tags
+- WHEN the images workflow finishes
+- THEN it SHALL write the release page of that tag: the entry's summary, then its items under the
+  labels and in the order the portal shows, with `**bold**` and `` `code` `` as its only emphasis
+- AND every other character that Markdown would interpret SHALL be escaped, so the page says what the
+  portal says
+- AND a version with a pre-release suffix SHALL be marked as a pre-release
+- AND running the workflow again SHALL rewrite the page rather than fail
+
+#### Scenario: The tag is not the newest version
+
+- GIVEN a tag that is not `v` followed by the newest heading of `CHANGELOG.md`
+- WHEN the tag is pushed
+- THEN the workflow SHALL fail before it builds an image, because the portal in that image would name
+  another version than its release
 
 ### Requirement: Reach the change log from the topbar
 

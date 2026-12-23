@@ -3,7 +3,7 @@ import { makeCp, poll, publishApi, setFleetSettings, type TestCp } from "./helpe
 import { FIXTURE_DEAD, FIXTURE_DIR, FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
 
 /*
- * The gateway's half of every case this file used to run is in data-plane-rust/src/tests/data_plane.rs,
+ * The gateway's half of every case this file used to run is in data-plane/src/tests/data_plane.rs,
  * against the fixtures below; the cases themselves are listed where they were, with the test that now
  * covers each. What stays here is what the control plane decides: the keys a document carries, what each
  * replica is offered, and the withdrawal and fleet view that follow from a release.
@@ -73,10 +73,8 @@ describe("config distribution", () => {
   // A revoked instance's token is refused by the control plane (fleet.test.ts, "a revoked gateway's token is
   // refused"); the gateway's 503 for it is data_plane.rs, a_revoked_instance_token_fails_closed_…. The
   // no-config-and-no-cache 503 is data_plane.rs, with_no_config_and_no_cache_every_request_is_503_….
-  // Bun-only runtime behaviour (in-flight poll skip, dev-mode listener, cached log timestamp, DNS cache)
-  // has no Rust counterpart and is not ported; those cases were removed here.
 
-  // The control plane's half: what it offers each replica. The replicas' serving is the Rust
+  // The control plane's half: what it offers each replica. The replicas' serving is the
   // gateway's, in `tests/data_plane.rs`.
   test("an API and a policy change reach two live replicas when each polls", async () => {
     const published = await publishApi(cp, {
@@ -149,10 +147,10 @@ describe("config distribution", () => {
   });
 });
 
-describe("the poll the Rust gateway sends", () => {
+describe("the poll the gateway sends", () => {
   test("the control plane stores from the recorded bytes what a poll of its own would store", async () => {
     // Recorded by `the_first_poll_the_gateway_sends_is_the_one_the_control_plane_replays`
-    // (data-plane-rust/src/tests/data_plane.rs). Read as the bytes the file holds, so nothing between
+    // (data-plane/src/tests/data_plane.rs). Read as the bytes the file holds, so nothing between
     // the two sides rewrites what the gateway sent.
     const recorded = await Bun.file(new URL("poll_report.json", FIXTURE_DIR)).text();
     const instance = cp.instances.find((candidate) => candidate.token === cp.token)!;
@@ -180,7 +178,7 @@ describe("the poll the Rust gateway sends", () => {
 });
 
 /*
- * The fixtures `data-plane-rust/src/tests/data_plane.rs` loads. Each document is the control plane's
+ * The fixtures `data-plane/src/tests/data_plane.rs` loads. Each document is the control plane's
  * own answer to a poll, normalised (`test/fixtures.ts`), with every backend on the placeholder origin.
  * The phases are cumulative: each one is the state after the step before it, and `data_plane_limits`
  * is a plane of its own, with the body cap and Server-Timing the limits tests need.
@@ -230,7 +228,7 @@ async function fullConfig(plane: TestCp) {
   return config as unknown as Record<string, unknown>;
 }
 
-describe("the fixtures the Rust gateway loads", () => {
+describe("the fixtures the gateway loads", () => {
   test("data_plane*.json and data_plane_limits.json are what this control plane produces", async () => {
     const apis: Record<string, Awaited<ReturnType<typeof publishApi>>> = {};
     for (const api of KEYED_APIS) {

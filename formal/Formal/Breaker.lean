@@ -1,7 +1,7 @@
 /-!
 # The circuit breaker
 
-`data-plane-rust/src/origin_pool.rs` `Breaker`, one per origin in a pool and one per gateway
+`data-plane/src/origin_pool.rs` `Breaker`, one per origin in a pool and one per gateway
 instance: a breaker is never shared between instances, so one instance's connectivity fault cannot
 trip the fleet (design section 8.5). Each definition below is the method of the same name in the
 Rust code, statement for statement; times are milliseconds and never go backwards.

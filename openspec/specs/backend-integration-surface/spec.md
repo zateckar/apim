@@ -260,7 +260,7 @@ The platform SHALL present a client certificate the owning application registere
 - THEN the write SHALL be refused, naming the origin, so the person who set the identity sees which
   origin to change
 - AND the gateway SHALL refuse such a route if it is handed one anyway, presenting the identity
-  nowhere (rust-gateway-qualification, "A client identity over an origin that is not HTTPS")
+  nowhere (gateway-qualification, "A client identity over an origin that is not HTTPS")
 
 #### Scenario: The certificate is delivered to the gateway
 

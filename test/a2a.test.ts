@@ -224,7 +224,7 @@ describe("discovery", () => {
 // --------------------------------------------------------------------------- the fixtures the gateway loads
 
 /**
- * The A2A routes the Rust gateway serves (`data-plane-rust/src/tests/a2a.rs`, fixture `a2a.json`). Each is one
+ * The A2A routes the gateway serves (`data-plane/src/tests/a2a.rs`, fixture `a2a.json`). Each is one
  * agent with its own base path and subscription; the binding points at FIXTURE_ORIGIN, which the Rust side
  * replaces with its own fake agent. Discovery above still runs against the real demo agent.
  */
@@ -313,7 +313,7 @@ async function writeArtifactOf(plane: TestCp, document: Record<string, unknown>,
   await writeArtifact(name, await served.text(), producer);
 }
 
-describe("the fixtures the Rust gateway loads", () => {
+describe("the fixtures the gateway loads", () => {
   test("a2a.json is what this control plane produces for the agents the gateway tests serve", async () => {
     const origin = startAgent();
     try {

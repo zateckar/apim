@@ -1,6 +1,9 @@
-import { beforeEach, afterEach, describe, expect, test } from "bun:test";
+import { beforeEach, afterEach, describe, expect, test, setDefaultTimeout } from "bun:test";
 import { makeCp, poll, publishApi, setFleetSettings, type TestCp } from "./helpers.ts";
 import { FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
+
+// The fixture test publishes every API the gateway's tests call, about five seconds' work on a busy machine.
+setDefaultTimeout(30_000);
 
 /**
  * Goal 3, design section 5.8: `passthrough` — WebSocket and SSE — and the stream registry.
@@ -8,7 +11,7 @@ import { FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
  * This file keeps what the control plane decides about a stream: the exclusion table, which is
  * refused at write time, and the document a gateway receives for a streaming route. Everything a
  * gateway does with a live stream (deadlines, budgets, idle and lifetime timers, ceilings,
- * revocation and shutdown closing a stream) is in `data-plane-rust/src/tests/streaming.rs`, which
+ * revocation and shutdown closing a stream) is in `data-plane/src/tests/streaming.rs`, which
  * loads the fixtures written at the bottom of this file.
  */
 
@@ -125,7 +128,7 @@ describe("§5.8's exclusion table, at write time", () => {
   });
 });
 
-// ------------------------------------------------------- the fixtures the Rust gateway loads
+// ------------------------------------------------------- the fixtures the gateway loads
 
 /** Every route the stream tests need. A route is named for the test that uses it. */
 type Route = { name: string; basePath: string; policy: Record<string, unknown> };
@@ -179,7 +182,7 @@ async function publishRoutes(plane: TestCp, routes: Route[]) {
   return apis;
 }
 
-describe("the fixtures the Rust gateway loads", () => {
+describe("the fixtures the gateway loads", () => {
   test("streaming*.json and streaming_limits.json are what this control plane produces", async () => {
     const plane = makeCp();
     try {

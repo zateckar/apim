@@ -19,7 +19,7 @@
 node_modules/
 ui/node_modules/
 ui/dist/
-data-plane-rust/target/
+data-plane/target/
 
 # History and tooling that has no runtime role. Agent worktrees alone were over a gigabyte of context.
 .claude/

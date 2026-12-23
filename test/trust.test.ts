@@ -478,7 +478,7 @@ describe("TLS exceptions", () => {
   });
 
   // "the gateway self-expires: past expiresAt it verifies again" is the gateway's own behaviour, unit-tested in
-  // data-plane-rust/src/backend_tls.rs (an_exception_stops_at_expires_at_without_a_new_document); dropped here.
+  // data-plane/src/backend_tls.rs (an_exception_stops_at_expires_at_without_a_new_document); dropped here.
 
   test("revoking keeps the record and stops the exception", async () => {
     const backend = startBackend();

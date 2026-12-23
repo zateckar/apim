@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, setDefaultTimeout } from "bun:test";
 import { CONFIG_VERSION } from "../shared/config-doc.ts";
 import { pruneOldRows } from "../control-plane/src/telemetry.ts";
 import {
@@ -19,6 +19,9 @@ import {
 } from "../shared/telemetry.ts";
 import { makeCp, poll, publishApi, setFleetSettings, type TestCp } from "./helpers.ts";
 import { FIXTURE_DIR, FIXTURE_ORIGIN, Normaliser, writeArtifacts, writeFixture } from "./fixtures.ts";
+
+// The fixture test publishes every API the gateway's tests call, about five seconds' work on a busy machine.
+setDefaultTimeout(30_000);
 
 /**
  * G4. The decision that everything else rests on: a report is **absolute per (window, series)**
@@ -515,7 +518,7 @@ describe("reading telemetry back", () => {
 
 
 /*
- * The gateway's half of the counts is the Rust gateway's, in `data-plane-rust/src/tests/telemetry.rs`:
+ * The gateway's half of the counts is the gateway's, in `data-plane/src/tests/telemetry.rs`:
  * the outcomes, the latency split, bytes out, the series cap and the two switches (`accessLog`,
  * `telemetry`). Moved here: "client requests, requestsTotal and the control plane's sum agree", "a slow
  * backend moves total latency and leaves the gateway's own share alone", "a rejected request attributes
@@ -523,7 +526,7 @@ describe("reading telemetry back", () => {
  * off still counts", "DP_TELEMETRY off counts nothing", and "past the series cap, further keys fold".
  *
  * What stays is what the control plane does with what the gateway sends. The reports below are the
- * poll bodies the Rust gateway recorded (`testdata/telemetry_report_*.json`), replayed through `poll()`
+ * poll bodies the gateway recorded (`testdata/telemetry_report_*.json`), replayed through `poll()`
  * and read back from the rollup table: a window is stored by its own minute, so the totals are read
  * from the table rather than through the summary, which covers only the last hour.
  */
@@ -548,7 +551,7 @@ async function replayed(name: string) {
     .all();
 }
 
-describe("what the Rust gateway reports, as the control plane stores it", () => {
+describe("what the gateway reports, as the control plane stores it", () => {
   test("client requests, requestsTotal and the control plane's sum agree", async () => {
     const stored = await replayed("telemetry_report_counted");
     const byOutcome = Object.fromEntries(stored.map((row) => [row.outcome, row.count]));
@@ -575,7 +578,7 @@ describe("what the Rust gateway reports, as the control plane stores it", () => 
 });
 
 /*
- * The fixtures `data-plane-rust/src/tests/telemetry.rs` loads. Each document is the control plane's own
+ * The fixtures `data-plane/src/tests/telemetry.rs` loads. Each document is the control plane's own
  * answer to a poll, normalised (`test/fixtures.ts`). The switches are fleet settings, so each switched
  * document comes from a plane of its own.
  */
@@ -594,7 +597,7 @@ async function documentOf(plane: TestCp): Promise<Record<string, unknown>> {
   return config as unknown as Record<string, unknown>;
 }
 
-describe("the fixtures the Rust gateway loads", () => {
+describe("the fixtures the gateway loads", () => {
   test("telemetry*.json are what this control plane produces", async () => {
     const norm = new Normaliser();
 

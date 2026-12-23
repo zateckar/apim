@@ -24,7 +24,7 @@ import { keyException, makeCp, publishApi, type TestCp } from "./helpers.ts";
  * The gateway here is a recording stub (`startStub`): it records what the playground sends and answers
  * with canned responses shaped like the gateway's own (401, 403, 429, SOAP, the agent card). What the
  * gateway itself does with a request — stripping, validation, rate limits, the key check — is tested in
- * `data-plane-rust/src/tests`; this file tests what the playground sends and how it renders the answer.
+ * `data-plane/src/tests`; this file tests what the playground sends and how it renders the answer.
  */
 
 const SPEC = {

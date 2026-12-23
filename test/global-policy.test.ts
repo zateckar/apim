@@ -406,7 +406,7 @@ test("the downgrade list and the dashboard judge the policy that runs", async ()
 /**
  * What no control-plane test can show: that the gateway takes a policy put together from several levels.
  * Each route here carries one, built the way every route is, and the gateway's own test compiles them all
- * (`data-plane-rust/src/tests/policies.rs`).
+ * (`data-plane/src/tests/policies.rs`).
  */
 test("policy_levels.json is what this control plane produces from rules of several levels", async () => {
   const { resourceId } = await publishApi(cp, { backendUrl: FIXTURE_ORIGIN, name: "levels", policy: { "auth.subscriptionKey": KEY }, subscribe: false });

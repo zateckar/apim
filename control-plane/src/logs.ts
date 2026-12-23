@@ -88,7 +88,7 @@ export type { LogsConfig };
 /**
  * The field map, in one place.
  *
- * These are the keys the gateway's access line writes (`data-plane-rust/src/exchange.rs`,
+ * These are the keys the gateway's access line writes (`data-plane/src/exchange.rs`,
  * `enable_log` and the line's completion) — the gateway is the only producer of this index, so the
  * map is its line and nothing else. It used to be an ECS-ish `apim.*` vocabulary that nothing in
  * the estate wrote, which made every real query come back empty with no error to say why.

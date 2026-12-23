@@ -20,7 +20,7 @@ import { constants, createPublicKey, verify as verifySignature } from "node:cryp
  *    `kid` triggers at most one refetch per cooldown, and a known one answers from a set that is
  *    refetched once it is older than the TTL — so a key the issuer removed stops verifying without
  *    waiting for an unknown `kid` or a restart. The constants match the data plane's
- *    (`data-plane-rust/src/bearer.rs` `JWKS_TTL` / `JWKS_GRACE`).
+ *    (`data-plane/src/bearer.rs` `JWKS_TTL` / `JWKS_GRACE`).
  */
 
 export interface JwkKey {

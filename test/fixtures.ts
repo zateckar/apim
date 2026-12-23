@@ -2,7 +2,7 @@ import { canonicalJson, digestOf } from "../shared/canonical.ts";
 import { hashSubscriptionKey } from "../shared/keys.ts";
 
 /**
- * Fixtures for the Rust gateway's tests (`data-plane-rust/src/testdata/<name>.json`).
+ * Fixtures for the gateway's tests (`data-plane/src/testdata/<name>.json`).
  *
  * A producer is a `*.test.ts` file that drives the real control plane, runs what it got back through
  * a {@link Normaliser}, and hands the result to {@link writeFixture}. With `UPDATE_FIXTURES=1` the
@@ -37,7 +37,7 @@ export const FIXTURE_DEAD = "http://127.0.0.1:2";
 /** The producer name every fixture records in its "out of date" message, when none is given. */
 export const DEFAULT_PRODUCER = "test/data-plane.test.ts";
 
-export const FIXTURE_DIR = new URL("../data-plane-rust/src/testdata/", import.meta.url);
+export const FIXTURE_DIR = new URL("../data-plane/src/testdata/", import.meta.url);
 
 /** The timestamp every normalised document carries: the epoch, so it never differs between runs. */
 export const PINNED_GENERATED_AT = "1970-01-01T00:00:00.000Z";
@@ -61,7 +61,7 @@ export async function writeFixture(name: string, document: unknown, producer = D
     : null;
   if (onDisk !== text) {
     throw new Error(
-      `data-plane-rust/src/testdata/${name}.json is ${onDisk === null ? "missing" : "out of date"}: ` +
+      `data-plane/src/testdata/${name}.json is ${onDisk === null ? "missing" : "out of date"}: ` +
         `run UPDATE_FIXTURES=1 bun test ${producer}`,
     );
   }
@@ -81,7 +81,7 @@ export async function writeArtifact(name: string, text: string, producer = DEFAU
   const onDisk = (await Bun.file(path).exists()) ? (await Bun.file(path).text()).replace(/\r\n/g, "\n") : null;
   if (onDisk !== text) {
     throw new Error(
-      `data-plane-rust/src/testdata/${name}.json is ${onDisk === null ? "missing" : "out of date"}: ` +
+      `data-plane/src/testdata/${name}.json is ${onDisk === null ? "missing" : "out of date"}: ` +
         `run UPDATE_FIXTURES=1 bun test ${producer}`,
     );
   }
@@ -197,7 +197,7 @@ export async function writeArtifactFixture(name: string, bytes: string, producer
   const onDisk = (await Bun.file(path).exists()) ? (await Bun.file(path).text()).replace(/\r\n/g, "\n") : null;
   if (onDisk !== bytes) {
     throw new Error(
-      `data-plane-rust/src/testdata/${name}.json is ${onDisk === null ? "missing" : "out of date"}: ` +
+      `data-plane/src/testdata/${name}.json is ${onDisk === null ? "missing" : "out of date"}: ` +
         `run UPDATE_FIXTURES=1 bun test ${producer}`,
     );
   }

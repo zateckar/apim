@@ -105,7 +105,7 @@ export function parseCredentialDraft(input: {
   }
   if (secret.length > 4096) throw new CredentialError("secret: expected at most 4096 characters");
   // An SA-Key-Lite application key is the HMAC key itself, written in base64. The gateway decodes it
-  // strictly and refuses the scheme when it is not (data-plane-rust backend_auth.rs), so a key that is
+  // strictly and refuses the scheme when it is not (data-plane backend_auth.rs), so a key that is
   // not base64 is refused here, where the person who saved it can correct it, rather than at every call.
   if (kind === "hmac" && !isCanonicalBase64(secret)) {
     throw new CredentialError("secret: expected the application key in base64, the form the SA-Key-Lite signature is keyed with");

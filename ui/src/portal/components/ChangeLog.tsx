@@ -1,9 +1,9 @@
 import { Fragment } from "react";
 import {
-  CHANGE_LOG_TYPES,
   CHANGE_LOG_TYPE_CLASSES,
   CHANGE_LOG_TYPE_LABELS,
   inlineSpans,
+  itemsByType,
 } from "../../../../shared/changelog";
 import { changeLog } from "../../lib/changelog";
 import { Modal, Notice } from "../../components";
@@ -72,24 +72,20 @@ export function ChangeLog({ close }: { close: () => void }) {
                   <Inline text={entry.summary} />
                 </p>
               )}
-              {CHANGE_LOG_TYPES.map((type) => {
-                const items = entry.items.filter((item) => item.type === type);
-                if (items.length === 0) return null;
-                return (
-                  <ul className="changelog-items" key={type}>
-                    {items.map((item, index) => (
-                      <li className="changelog-item" key={index}>
-                        <span className={`changelog-tag ${CHANGE_LOG_TYPE_CLASSES[type]}`}>
-                          {CHANGE_LOG_TYPE_LABELS[type]}
-                        </span>
-                        <span className="changelog-text">
-                          <Inline text={item.text} />
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                );
-              })}
+              {itemsByType(entry).map(({ type, items }) => (
+                <ul className="changelog-items" key={type}>
+                  {items.map((item, index) => (
+                    <li className="changelog-item" key={index}>
+                      <span className={`changelog-tag ${CHANGE_LOG_TYPE_CLASSES[type]}`}>
+                        {CHANGE_LOG_TYPE_LABELS[type]}
+                      </span>
+                      <span className="changelog-text">
+                        <Inline text={item.text} />
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ))}
             </section>
           ))}
         </div>

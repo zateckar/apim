@@ -1,6 +1,6 @@
 /**
  * SOAP, SSE, LLM-style streaming and MCP passthrough, each published through the management API and
- * called through NGINX `http` and the Rust gateway.
+ * called through NGINX `http` and the gateway.
  *
  * The streaming tests measure *when* bytes arrive, not only that they do: a front or a gateway that
  * buffers a token stream until it ends delivers every byte and still breaks every agent behind it.

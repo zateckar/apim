@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, setDefaultTimeout } from "bun:test";
 import { readArtifact } from "../control-plane/src/artifacts.ts";
 import { makeCp, poll, publishApi, setFleetSettings, type TestCp } from "./helpers.ts";
 import {
@@ -8,11 +8,14 @@ import {
   writeFixture,
 } from "./fixtures.ts";
 
+// The fixture test publishes every API the gateway's tests call, about five seconds' work on a busy machine.
+setDefaultTimeout(30_000);
+
 /**
  * Goal 1 (design section 5.1): request and response validation, headers and bodies, REST and SOAP,
  * against the contract's own definition.
  *
- * The gateway half of these guarantees is tested in Rust (`data-plane-rust/src/tests/validation.rs`)
+ * The gateway half of these guarantees is tested in Rust (`data-plane/src/tests/validation.rs`)
  * against the documents this file writes: `validation.json` (every policy state, on its own API) and
  * `validation_budget.json` (a body-buffer budget of one mebibyte), each with the one bundle the
  * control plane compiled for SPEC. What stays here is what the control plane decides: that a
@@ -174,7 +177,7 @@ afterEach(() => {
   cp.close();
 });
 
-describe("the fixtures the Rust gateway loads", () => {
+describe("the fixtures the gateway loads", () => {
   test("validation*.json and validation_bundle.json are what this control plane produces", async () => {
     const apis: Record<string, Awaited<ReturnType<typeof publishApi>>> = {};
     for (const api of APIS) {
@@ -264,4 +267,4 @@ describe("what the instance reports", () => {
 });
 
 // The gateway half of the counters (the poll's running totals, subtracted when accepted) is
-// data-plane-rust/src/tests/validation.rs, validation_counters_travel_on_the_poll_and_are_subtracted_when_it_is_accepted.
+// data-plane/src/tests/validation.rs, validation_counters_travel_on_the_poll_and_are_subtracted_when_it_is_accepted.

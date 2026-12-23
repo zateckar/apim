@@ -1,5 +1,5 @@
 /-
-  Rust origin-pool breaker from data-plane-rust/src/origin_pool.rs.
+  Rust origin-pool breaker from data-plane/src/origin_pool.rs.
   This model covers the lifetime of probes and generation guards. Failure-window counting
   is independent of probe admission. Opening and closing a generation preserve probe slots
   until the attempts that own them complete or are canceled.

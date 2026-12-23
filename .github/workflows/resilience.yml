@@ -25,7 +25,7 @@ jobs:
             ./test/promotion.test.ts ./test/certificate-renewal.test.ts ./test/kafka-broker.test.ts \
             ./test/quota.test.ts ./test/telemetry.test.ts ./test/scale.test.ts
       - name: Clock, certificate, poll, stream and cache failures
-        working-directory: data-plane-rust
+        working-directory: data-plane
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           cargo +1.100.1 test --locked --release

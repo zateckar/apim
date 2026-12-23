@@ -5,8 +5,8 @@ import { FIXTURE_DEAD, FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtur
 /**
  * The access log, on the control plane's side of the line.
  *
- * What a line carries, what it redacts and where it rotates is the Rust gateway's, and is asserted in
- * `data-plane-rust/src/tests/access_log.rs` against the fixtures this file writes. The moved cases:
+ * What a line carries, what it redacts and where it rotates is the gateway's, and is asserted in
+ * `data-plane/src/tests/access_log.rs` against the fixtures this file writes. The moved cases:
  * query and body redaction, the excerpt cap, the W3C trace context, the file rotation and the
  * missing-directory case (`redact_query`, `redact_body`, `Excerpt`, `Log::spawn`), one line per request,
  * no header in a line, the where/who/what fields, trace continuation and trace start, the backend-
@@ -14,8 +14,6 @@ import { FIXTURE_DEAD, FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtur
  *
  * What stays here is what the control plane decides: a body-capture window is opened through the
  * endpoint, the document carries it as `logBodiesUntil` on the route, and closing it removes it.
- * Bun-only: the cached log timestamp (`logTimestamp`) was a Bun Date-formatting shortcut and has no
- * counterpart in Rust.
  */
 
 let cp: TestCp;
@@ -133,7 +131,7 @@ describe("body capture, on the control plane", () => {
   });
 });
 
-describe("the fixtures the Rust gateway loads", () => {
+describe("the fixtures the gateway loads", () => {
   test("accesslog*.json are what this control plane produces", async () => {
     const norm = new Normaliser();
     norm.key(published.key!, FIXTURE_KEY);

@@ -16,10 +16,31 @@ env:
   BUN_VERSION: "1.5.0"
 
 jobs:
+  # First, so a tag without its change log entry stops before anything is built or published.
+  notes:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun scripts/release-notes.ts "$GITHUB_REF_NAME" > notes.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: notes.md
+
   checks:
     uses: ./.github/workflows/ci.yml
 
   build:
+    needs: notes
+    # A push to main has no notes job to wait for.
+    if: ${{ !cancelled() && needs.notes.result != 'failure' }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -37,14 +58,14 @@ jobs:
         include:
           - plane: control-plane
             dockerfile: docker/control-plane.Dockerfile
-          - plane: data-plane-rust
-            dockerfile: docker/data-plane-rust.Dockerfile
+          - plane: data-plane
+            dockerfile: docker/data-plane.Dockerfile
 
     steps:
       - uses: actions/checkout@v7
 
       # amd64 only: every host this runs on is amd64, and emulating arm64 under QEMU was most of the
-      # build time (the Rust gateway compiled twice, once at a fraction of native speed).
+      # build time (the gateway compiled twice, once at a fraction of native speed).
       - uses: docker/setup-buildx-action@v4
 
       - name: Sign in to the registry
@@ -107,6 +128,8 @@ jobs:
 
   qualify:
     needs: [checks, build]
+    # Spelled out: the skipped `notes` job behind `build` would otherwise skip this one on `main`.
+    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -127,7 +150,7 @@ jobs:
       - name: Smoke and lifecycle checks against candidate payloads
         run: |
           set -euo pipefail
-          for plane in control-plane data-plane-rust; do
+          for plane in control-plane data-plane; do
             digest=$(cat "candidates/$plane/digest")
             [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
             ref="$REGISTRY/${GITHUB_REPOSITORY,,}/$plane@$digest"
@@ -142,7 +165,7 @@ jobs:
           done
           # The documented deployment, from these two images under the names the compose files use.
           docker tag "$cp_ref" ghcr.io/zateckar/apim/control-plane:smoke
-          docker tag "$gateway_ref" ghcr.io/zateckar/apim/data-plane-rust:smoke
+          docker tag "$gateway_ref" ghcr.io/zateckar/apim/data-plane:smoke
           APIM_VERSION=smoke bash scripts/smoke-compose.sh
           docker build --build-arg CONTROL="$cp_ref" --build-arg GATEWAY="$gateway_ref" \
             -f docker/qualification.Dockerfile -t apim-qualification .
@@ -150,7 +173,7 @@ jobs:
       - name: Promote the two tested manifests without rebuilding
         run: |
           set -euo pipefail
-          for plane in control-plane data-plane-rust; do
+          for plane in control-plane data-plane; do
             digest=$(cat "candidates/$plane/digest")
             image="$REGISTRY/${GITHUB_REPOSITORY,,}/$plane"
             args=()
@@ -161,3 +184,29 @@ jobs:
             docker buildx imagetools create "${args[@]}" "$image@$digest"
             echo "$image@$digest" >> "$GITHUB_STEP_SUMMARY"
           done
+
+  # The release page says what the portal's Change Log says: both come from shared/changelog.ts.
+  release:
+    needs: [notes, qualify]
+    if: ${{ !cancelled() && needs.notes.result == 'success' && needs.qualify.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+      - name: Write the release page
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          kind=()
+          [[ "$GITHUB_REF_NAME" == *-* ]] && kind=(--prerelease)
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md "${kind[@]}"
+          fi

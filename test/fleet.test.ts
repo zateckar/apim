@@ -97,7 +97,7 @@ describe("instance tokens", () => {
 
   test("a revoked gateway's token is refused by the control plane, and the rest of the fleet still polls", async () => {
     // The gateway half (503 for the revoked instance, the other still serving) is
-    // data-plane-rust/src/tests/fleet.rs; here the control plane refuses the revoked token and answers the live one.
+    // data-plane/src/tests/fleet.rs; here the control plane refuses the revoked token and answers the live one.
     const api = await publishApi(cp, {
       backendUrl: FIXTURE_ORIGIN,
       basePath: "/fleet",
@@ -119,7 +119,7 @@ describe("instance tokens", () => {
     expect(api.resourceId).toBeTruthy();
   });
 
-  test("the document the Rust gateway loads: the fleet route", async () => {
+  test("the document the gateway loads: the fleet route", async () => {
     // A fixed name: the default is generated, and the fixture must be the same from run to run.
     const fleet = await publishApi(cp, {
       backendUrl: FIXTURE_ORIGIN,

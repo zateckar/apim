@@ -263,7 +263,7 @@ describe("a running gateway", () => {
 
     setFleetSettings(cp, { maxBodyBytes: 1024 });
     // The gateway's half (the 413 on the next poll, and the live components following the document) is
-    // data-plane-rust/src/tests/gateway_settings.rs, on the documents the producer below writes.
+    // data-plane/src/tests/gateway_settings.rs, on the documents the producer below writes.
     expect((await poll(cp)).config!.settings.maxBodyBytes).toBe(1024);
   });
 
@@ -302,7 +302,7 @@ describe("a running gateway", () => {
 
   test("comes back on the fleet's settings after a restart during an outage", async () => {
     // The gateway's half (a restarted instance with the control plane down serves on the settings it saved)
-    // is data-plane-rust/src/tests/gateway_settings.rs. Here: the fleet's settings are what it is handed.
+    // is data-plane/src/tests/gateway_settings.rs. Here: the fleet's settings are what it is handed.
     await publishApi(cp, {
       backendUrl: FIXTURE_ORIGIN,
       basePath: "/petstore",
@@ -314,7 +314,7 @@ describe("a running gateway", () => {
     expect(config!.settings.telemetry).toBe(false);
   });
 
-  test("the documents the Rust gateway loads: the defaults, a changed body cap, and the fleet settings", async () => {
+  test("the documents the gateway loads: the defaults, a changed body cap, and the fleet settings", async () => {
     const published = await publishApi(cp, {
       backendUrl: FIXTURE_ORIGIN,
       name: "settings",

@@ -80,9 +80,9 @@ const PLANES: Record<string, Plane> = {
    * needs before it can poll. `test/gateway-settings.test.ts` holds the other half — which settings
    * exist, and that the poll interval is not one of them.
    */
-  "Rust data plane": {
+  "data plane": {
     file: "docker-compose.data-plane.yml",
-    sources: ["data-plane-rust/src/main.rs", "data-plane-rust/src/key_exchange.rs"],
+    sources: ["data-plane/src/main.rs", "data-plane/src/key_exchange.rs"],
     atLeast: 9,
     notInCompose: {
       GATEWAY_TOKEN: "use the mounted GATEWAY_TOKEN_FILE",
@@ -149,10 +149,10 @@ describe("the compose files and the environment contract", () => {
   });
 
   test("the default gateway deployment is Rust with full coverage", () => {
-    const rust = read(PLANES["Rust data plane"]!.file);
-    expect(rust).toContain("image: ghcr.io/zateckar/apim/data-plane-rust:");
+    const rust = read(PLANES["data plane"]!.file);
+    expect(rust).toContain("image: ghcr.io/zateckar/apim/data-plane:");
     expect(rust).toContain('APIM_RUST_REQUIRE_FULL_COVERAGE: "1"');
-    expect(read(".github/workflows/images.yml")).toContain("plane: data-plane-rust");
+    expect(read(".github/workflows/images.yml")).toContain("plane: data-plane");
   });
 
   test("the gateway repeats a default for every number it reads", () => {
@@ -160,7 +160,7 @@ describe("the compose files and the environment contract", () => {
     // a value it cannot parse — so a bare passthrough of an integer would stop the gateway at
     // startup. The control plane reads its integers with `intFromEnv`, which treats `""` as absent,
     // and does not need this.
-    const source = read(PLANES["Rust data plane"]!.file);
+    const source = read(PLANES["data plane"]!.file);
     const bare = [...source.matchAll(/^ {6}([A-Z][A-Z0-9_]*): \$\{[A-Z_]+:-\}$/gm)].map((m) => m[1]!);
     // The ones safe to pass straight through are read as a comparison or split on commas, never as
     // a number.
@@ -177,7 +177,7 @@ describe("the compose files and the environment contract", () => {
     // The gateway refuses a retired variable at startup, which catches an operator's own file; this
     // catches ours before it ships. A file that still offered MAX_BODY_BYTES would be a file that
     // cannot bring a gateway up, which is a worse failure than either the old behaviour or the new one.
-    const declared = composeEnv(read(PLANES["Rust data plane"]!.file));
+    const declared = composeEnv(read(PLANES["data plane"]!.file));
     // The two removed outright are checked too: they are in no table any more, and a compose file
     // offering either would be a file that cannot bring the gateway up (main.rs REMOVED_VARIABLES).
     const retired = [

@@ -9,10 +9,9 @@ import { FIXTURE_DEAD, FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtur
  * Goal 3: the rest of design section 5's vocabulary, end to end.
  *
  * What these units do to a request is decided by the gateway, and that is tested in
- * `data-plane-rust/src/tests/policies.rs` against the documents written at the bottom of this file.
+ * `data-plane/src/tests/policies.rs` against the documents written at the bottom of this file.
  * What remains here is the control plane's half: what it refuses at write, what it lints, and what a
- * unit does to the document it is written into. Each gateway case that ran through the Bun gateway is
- * noted below where it was, with the Rust test that replaced it.
+ * unit does to the document it is written into.
  */
 
 const SPEC = {
@@ -120,16 +119,6 @@ describe("auth.mtls", () => {
 // --------------------------------------------------------------------------- cache
 
 describe("cache", () => {
-  // BUN-ONLY, deleted: a capped cache miss streams whole and is not stored, with the sample counted
-  // dropped. Ported to policies.rs as a_miss_too_large_to_inspect_streams_whole_and_is_not_stored and
-  // a_miss_too_large_to_inspect_is_counted_as_a_sample_drop. Its "budget exhausted" variant is not
-  // ported either: the Bun gateway resized its body budget under the response, but the Rust response
-  // cache captures against its own body cap (data-plane-rust/src/cache.rs, `body_cap`), not the body
-  // admission budget, so exhausting that budget changes nothing the cache does.
-
-  // BUN-ONLY, deleted: a config change empties the cache. Ported to policies.rs as
-  // a_policy_change_empties_the_response_cache.
-
   test("varyBySubscription is off by default, which is exactly why it is linted", async () => {
     const backend = startBackend();
     try {
@@ -158,25 +147,9 @@ describe("cache", () => {
 
 // --------------------------------------------------------------------------- response compression
 
-// BUN-ONLY, deleted: the three compression cases (forwarded in the backend's encoding with its Vary;
-// a caller that negotiated nothing is answered decoded; a route that reads the body asks for identity).
-// Ported to policies.rs as a_compressed_body_is_forwarded_in_the_encoding_the_origin_chose_with_its_vary,
-// a_compressed_body_carries_accept_encoding_in_vary, a_caller_that_negotiated_nothing_is_answered_decoded
-// and a_route_whose_response_the_gateway_reads_asks_the_origin_for_identity.
-
 // --------------------------------------------------------------------------- headers, rewrite and templates
 
-// BUN-ONLY, deleted: an undeclared path is refused with a 404 before the proxy step, with the wording
-// "is not an operation this API declares". Ported to policies.rs as
-// a_path_the_definition_does_not_declare_is_refused_not_proxied and
-// a_path_the_definition_does_not_declare_is_worded_as_bun_words_it.
-// BUN-ONLY, deleted: stripBasePath: false forwards the published path. Ported to policies.rs as
-// strip_base_path_false_forwards_the_published_path.
-
 // --------------------------------------------------------------------------- backendAuth
-
-// BUN-ONLY, deleted: hmac-sa-key-lite signs the outbound request. Ported to policies.rs as
-// hmac_sa_key_lite_signs_the_outbound_request (the key is the base64 form the control plane now writes).
 
 // --------------------------------------------------------------------------- per-operation overrides
 
@@ -220,13 +193,6 @@ describe("per-operation overrides", () => {
 // --------------------------------------------------------------------------- kafkaProduce
 
 describe("kafkaProduce", () => {
-  // BUN-ONLY, deleted: the topic is encoded into the proxy's path and a +json body is sent as JSON; a body
-  // that is not JSON is 415 and one that does not parse is 400; and an operation with no {topic} answers
-  // 500 at request time. Ported to policies.rs as a_produce_is_a_v3_produce_and_the_proxys_answer_comes_back_unchanged,
-  // a_json_subtype_is_sent_to_the_proxy_as_plain_json, a_body_that_is_not_json_is_415_and_one_that_does_not_parse_is_400,
-  // a_kafka_refusal_names_what_it_wants and an_operation_with_no_topic_is_refused_by_the_gateway_and_never_reaches_the_proxy.
-  // The 500 is no longer a state a gateway reaches: the control plane refuses that contract at write, below.
-
   // The contract's second operation has nowhere to take its topic from. The gateway would have to answer
   // 500 for it, so the control plane refuses the unit at write, naming the operation (api-policy-controls,
   // "The contract has no topic").
@@ -264,7 +230,7 @@ describe("kafkaProduce", () => {
 // --------------------------------------------------------------------------- the gateway's fixtures
 
 /*
- * Every gateway case these documents serve runs in `data-plane-rust/src/tests/policies.rs` against the
+ * Every gateway case these documents serve runs in `data-plane/src/tests/policies.rs` against the
  * documents below. One control plane publishes every API, so the integrations (secrets, issuers,
  * token providers, the signing scheme) are shared; each API is named for its case, its backend is
  * `<origin>/<name>` so the gateway's fake origin can tell the cases apart by path, and its
@@ -515,7 +481,7 @@ async function fullConfig(plane: TestCp) {
   return config as unknown as Record<string, unknown>;
 }
 
-describe("the fixtures the Rust gateway loads", () => {
+describe("the fixtures the gateway loads", () => {
   test("policies*.json are what this control plane produces", async () => {
     const plane = makeCp({ integrations: POLICY_INTEGRATIONS });
     try {

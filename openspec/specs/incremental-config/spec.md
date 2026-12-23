@@ -150,16 +150,16 @@ The platform SHALL verify the digest before activation.
 - WHEN an instance receives a whole document whose members do not hash to its `digest`
 - THEN it SHALL refuse to activate it, keep serving what it has, and report why as
   `activationBlocked`
-- AND the Rust gateway SHALL hold a restored snapshot to the same check before serving it
+- AND the gateway SHALL hold a restored snapshot to the same check before serving it
 
-#### Scenario: The Rust gateway rebuilds the text without re-serialising it
+#### Scenario: The gateway rebuilds the text without re-serialising it
 
-- GIVEN the Rust gateway applying a delta or checking a document
+- GIVEN the gateway applying a delta or checking a document
 - WHEN it assembles the canonical text
 - THEN it SHALL join the members' and elements' raw bytes in canonical key order (UTF-16 code
   units, as `canonicalize` sorts), and SHALL NOT parse and re-serialise any value, so number
   formatting and string escaping cannot differ from the control plane's
-- AND `data-plane-rust/src/testdata/config_delta.json` SHALL be the control plane's own output for
+- AND `data-plane/src/testdata/config_delta.json` SHALL be the control plane's own output for
   values chosen where JSON implementations disagree, regenerated and compared by the bun suite
 
 #### Scenario: The poll's ordering still holds

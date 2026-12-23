@@ -227,7 +227,7 @@ describe("resolving a reference", () => {
 
 describe("a route using an application's own credential", () => {
   // The gateway's half (401 without the password, 200 with it) is in
-  // `data-plane-rust/src/tests/credentials.rs`, on the document the next test writes.
+  // `data-plane/src/tests/credentials.rs`, on the document the next test writes.
   test("the document carries the reference rather than the value, and a credential a route names cannot be deleted", async () => {
     const pavel = await cp.login("pavel");
     await add(pavel, { name: "orders-basic", kind: "basic", principal: "alice", secret: "s3cret" });

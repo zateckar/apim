@@ -1,5 +1,5 @@
 /-
-  Backend grants in data-plane-rust/src/backend_auth.rs. Each successful fetch creates a
+  Backend grants in data-plane/src/backend_auth.rs. Each successful fetch creates a
   distinct Arc. Model its identity as a generation and cache invalidation as an equality
   checked under the same lock as replacement.
 -/

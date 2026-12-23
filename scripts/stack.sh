@@ -25,9 +25,9 @@ set -euo pipefail
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 state=${APIM_STACK_DIR:-$HOME/apim-stack}
 bun_version=1.5.0     # as package.json's CI
-rust_version=1.100.1  # as CI and docker/data-plane-rust.Dockerfile
+rust_version=1.100.1  # as CI and docker/data-plane.Dockerfile
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/.cache/apim-gateway}
-binary=$CARGO_TARGET_DIR/release/apim-gateway-qualification
+binary=$CARGO_TARGET_DIR/release/apim-gateway
 # Not the Windows PATH that WSL appends: it has a bun.exe on it.
 export PATH=$HOME/.bun/bin:$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -133,7 +133,7 @@ run)
 
   # Always, because cargo knows better than a flag whether the binary is current.
   echo "building the gateway"
-  cargo "+$rust_version" build --release --locked --quiet --manifest-path "$repo/data-plane-rust/Cargo.toml"
+  cargo "+$rust_version" build --release --locked --quiet --manifest-path "$repo/data-plane/Cargo.toml"
 
   if [[ ${2:-} == --rebuild || ! -e .data/env/dev-1 ]]; then
     # Bun loads .env.local into the seed too, and the seed is what writes it.

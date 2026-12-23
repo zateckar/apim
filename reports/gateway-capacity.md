@@ -1,8 +1,8 @@
-# Gateway capacity: NGINX + Rust on four vCPUs
+# Gateway capacity: NGINX and the gateway on four vCPUs
 
-The one tracked measurement. Production runs NGINX `http` in front of the Rust gateway; the
+The one tracked measurement. Production runs NGINX `http` in front of the gateway; the
 settings that produced these numbers, and the ones to deploy, are in
-[the gateway README](../data-plane-rust/README.md#production-exposure-capacity-and-settings). The
+[the gateway README](../data-plane/README.md#production-exposure-capacity-and-settings). The
 harness and the raw runs that produced this were removed when testing moved to the API lifecycle
 (see commit history for `tools/production-validation/`).
 

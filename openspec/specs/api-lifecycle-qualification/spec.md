@@ -4,7 +4,7 @@
 
 Define the end-to-end qualification of the product as an operator uses it: an API taken from
 nothing to served, changed, versioned, promoted, retired and deleted through the management API
-alone, and served by the production gateway (Rust, behind NGINX `http`). The suite is `lifecycle/`,
+alone, and served by the production gateway (behind NGINX `http`). The suite is `lifecycle/`,
 run by `scripts/lifecycle.sh`.
 
 The other suites test parts: `test/` tests control-plane behaviour in process and writes its
@@ -15,7 +15,7 @@ stream looks like. This capability owns those seams.
 
 The behaviours asserted are specified by their own capabilities (`api-publish-flow`,
 `api-subscription-management`, `api-versioning-and-stage`, `api-policy-controls`,
-`data-plane-gateway`, `rust-gateway-qualification`, `ai-gateway-mcp-a2a`). This spec states what
+`data-plane-gateway`, `gateway-qualification`, `ai-gateway-mcp-a2a`). This spec states what
 the qualification covers and the rules it runs by, not those behaviours again.
 
 ## Requirements
@@ -87,7 +87,7 @@ the person whose action it is, and SHALL NOT import control-plane code or write 
 ### Requirement: Run against the production gateway and the production front
 
 The suite SHALL run the gateway binary built by the gateway image's own build stage, and SHALL put
-NGINX `http`, configured as `data-plane-rust/README.md` prescribes, in front of each environment's
+NGINX `http`, configured as `data-plane/README.md` prescribes, in front of each environment's
 first replica when NGINX is installed.
 
 #### Scenario: A consumer call is asserted

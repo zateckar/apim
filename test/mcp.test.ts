@@ -315,7 +315,7 @@ describe("regenerate", () => {
 // --------------------------------------------------------------------------- the fixtures the gateway loads
 
 /**
- * The MCP routes the Rust gateway serves (`data-plane-rust/src/tests/mcp.rs`, fixture `mcp.json`). Each is
+ * The MCP routes the gateway serves (`data-plane/src/tests/mcp.rs`, fixture `mcp.json`). Each is
  * one MCP resource with its own base path and subscription. The binding points at FIXTURE_ORIGIN, which
  * the Rust side replaces with its own fake MCP server; discovery above still runs against the real one.
  */
@@ -407,7 +407,7 @@ async function writeArtifactOf(plane: TestCp, document: Record<string, unknown>,
   await writeArtifact(name, await served.text(), producer);
 }
 
-describe("the fixtures the Rust gateway loads", () => {
+describe("the fixtures the gateway loads", () => {
   test("mcp.json is what this control plane produces for the routes the gateway tests serve", async () => {
     const origin = startServer();
     try {

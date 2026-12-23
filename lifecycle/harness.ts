@@ -1,9 +1,9 @@
 /**
- * The lifecycle suite's world: a control plane, Rust gateways, an NGINX front and upstreams, each a
+ * The lifecycle suite's world: a control plane, gateways, an NGINX front and upstreams, each a
  * real process on its own loopback port, driven only through HTTP.
  *
  * `test/helpers.ts` is the opposite on purpose — an in-process control plane whose tests reach into
- * SQLite to approve a subscription or acknowledge a poll, against the Bun gateway. That is the right
+ * SQLite to approve a subscription or acknowledge a poll, with no gateway at all. That is the right
  * tool for a unit of control-plane behaviour and the wrong one for the question this suite asks:
  * can an operator take an API from nothing to served, changed, versioned, promoted and retired with
  * the management API alone, on the gateway that ships? So nothing here imports control-plane code,
@@ -262,7 +262,7 @@ export interface GatewayOptions {
   env?: Record<string, string>;
 }
 
-/** One replica of the Rust gateway, polling the control plane like a deployed one. */
+/** One replica of the gateway, polling the control plane like a deployed one. */
 export class Gateway {
   private constructor(
     readonly name: string,
@@ -319,7 +319,7 @@ export class Gateway {
 }
 
 /**
- * NGINX `http` in front of one gateway, with the production settings from data-plane-rust/README.md
+ * NGINX `http` in front of one gateway, with the production settings from data-plane/README.md
  * ("NGINX `http`"). Clear HTTP on its listener: the edge TLS profile is the control plane's and is
  * exercised where that feature is tested, not in every lifecycle scenario.
  */

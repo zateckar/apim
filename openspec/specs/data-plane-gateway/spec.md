@@ -11,7 +11,7 @@ in `openspec/project.md`.
 
 ### Requirement: Generate shared wire limits
 
-The gateway SHALL consume its wire version and access-log capture ceiling from the Rust module generated from `shared/config-doc.ts`.
+The gateway SHALL consume its wire version and access-log capture ceiling from the module generated from `shared/config-doc.ts`.
 
 #### Scenario: A wire constant changes
 
@@ -331,7 +331,7 @@ The platform SHALL serve exactly two paths of its own.
   and `validation` with `rejected`, `observed`, `sampleDropped`, `unavailable` and `budgetShed` (the counts
   the next poll would carry, not yet accepted), `blockingBytesInUse` and `blockingBudgetBytes`
 - AND a field with no counterpart in this runtime (the heap and DNS cache, the concurrency gauge,
-  the artifact cache, and the validation `queueDepth` and `poolDropped`, which the Rust gateway has no
+  the artifact cache, and the validation `queueDepth` and `poolDropped`, which the gateway has no
   sampling pool to report) SHALL be absent rather than reported as zero
 
 #### Scenario: An HTTP/1.0 probe omits Host
@@ -571,7 +571,7 @@ the backend reads is the gateway's.
 
 - GIVEN an inbound HTTP/1.0 request that carries no `Host` header
 - WHEN it is forwarded
-- THEN the backend SHALL read `X-Forwarded-Host` as present and empty, as the reference gateway writes it
+- THEN the backend SHALL read `X-Forwarded-Host` as present and empty
 
 #### Scenario: The inbound Authorization is removed only when no owning unit forwards it
 

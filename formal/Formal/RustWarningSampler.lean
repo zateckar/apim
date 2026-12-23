@@ -1,5 +1,5 @@
 /-
-  Request warning sampling in data-plane-rust/src/warning.rs. Inserting a new key for
+  Request warning sampling in data-plane/src/warning.rs. Inserting a new key for
   either the cold-start or escalation path requires the same capacity check. Existing
   entries may change state with no change in count.
 -/

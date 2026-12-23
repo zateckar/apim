@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Key exchange, protocol versions and cipher suites on the edge gateway's direct TLS listener, under
-# each `tlsKeyExchange` policy (rust-gateway-qualification, "The key-exchange policy selects the
+# each `tlsKeyExchange` policy (gateway-qualification, "The key-exchange policy selects the
 # groups every TLS leg uses", "The ingress policy changes without a restart" and "A hybrid-only
 # listener refuses a classical client").
 #
@@ -77,7 +77,7 @@ out=$(hello -groups P-256); g=$(group_of "$out")
 [[ $g =~ ^(secp256r1|prime256v1|P-256)$ ]]; check "a P-256-only client connects" $? "$out"
 out=$(hello -groups X25519MLKEM768:X25519); g=$(group_of "$out")
 [[ $g == X25519MLKEM768 ]]; check "offered both, the hybrid group is preferred" $? "$out"
-# The listener is TLS 1.3 only (rust-gateway-qualification, "The gateway owns the public TLS
+# The listener is TLS 1.3 only (gateway-qualification, "The gateway owns the public TLS
 # connection"), so no TLS 1.2 suite — CBC, static RSA or otherwise — can be negotiated at all.
 out=$(hello -tls1_2); grep -q 'protocol version' <<<"$out"; check "TLS 1.2 is refused with protocol_version" $? "$out"
 out=$(hello -tls1_1); ! grep -q 'Ciphersuite' <<<"$out"; check "TLS 1.1 is refused" $? "$out"

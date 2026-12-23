@@ -9,11 +9,8 @@ import { FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
  *
  * What a gateway does with a pool (rotation, failover, retries to the next backend, the breaker
  * opening and skipping an origin, pool-open 503s, the 4xx rule, the whole-request timeout budget)
- * is in `data-plane-rust/src/tests/backends.rs`, which loads the fixtures written at the bottom of
+ * is in `data-plane/src/tests/backends.rs`, which loads the fixtures written at the bottom of
  * this file. What stays here is what the control plane decides about a pool when it is written.
- *
- * Dropped with the Bun gateway: the selection-order and CircuitBreaker unit tests. Those tested
- * `shared/backend.ts`, which the Rust gateway replaces; `origin_pool.rs` tests the same rules.
  */
 
 const SPEC = {
@@ -193,9 +190,9 @@ describe("binding a pool", () => {
   });
 });
 
-// ------------------------------------------------------- the fixtures the Rust gateway loads
+// ------------------------------------------------------- the fixtures the gateway loads
 
-describe("the fixtures the Rust gateway loads", () => {
+describe("the fixtures the gateway loads", () => {
   test("backends.json is what this control plane produces", async () => {
     const plane = makeCp();
     try {

@@ -10,7 +10,7 @@ import { readArtifact } from "../control-plane/src/artifacts.ts";
  * SOAP as the control plane sees it: the XML reader, the WSDL import that compiles a contract into
  * the model the gateway runs, and the SOAP API's own policy and errors. The gateway's half (the
  * envelope scan, SOAPAction agreement, faults on the wire, and the rejections a SOAP route answers) is
- * in `data-plane-rust/src/tests/soap.rs`, against `testdata/soap.json` and `soap_bundle.json`, which
+ * in `data-plane/src/tests/soap.rs`, against `testdata/soap.json` and `soap_bundle.json`, which
  * the producer at the end of this file writes from this control plane.
  */
 
@@ -260,7 +260,7 @@ describe("a soap API in the control plane", () => {
 /** The fixture's name for a subscription key: a Rust test presents exactly this string. */
 const fixtureKey = (name: string) => `sk_dev_fixture_${name}`;
 
-describe("the fixtures the Rust gateway loads", () => {
+describe("the fixtures the gateway loads", () => {
   test("soap.json and soap_bundle.json are what this control plane produces", async () => {
     const cp = makeCp();
     try {

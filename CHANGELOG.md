@@ -1,8 +1,8 @@
 # Integration Portal Change Log
 
 Every user-visible change ships here. This file is the single source of truth for the in-portal
-Change Log — [`shared/changelog.ts`](shared/changelog.ts) parses it, the portal renders whatever
-comes out, and the **newest heading is the portal's version number**. There is deliberately no
+Change Log — [`shared/changelog.ts`](shared/changelog.ts) parses it, the portal and the
+GitHub release page render whatever comes out, and the **newest heading is the portal's version number**. There is deliberately no
 second copy of the version anywhere else for this one to disagree with.
 
 Conventions, enforced by [`test/changelog.test.ts`](test/changelog.test.ts):

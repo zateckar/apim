@@ -21,19 +21,19 @@ The service SHALL default to observation only.
 - THEN startup SHALL require INACTIVITY_MAIL_URL with HTTPS and INACTIVITY_MAIL_TOKEN
 - AND the bearer token SHALL stay out of responses, logs and outbox payloads
 
-### Requirement: The gateway deployment runs the Rust image
+### Requirement: The gateway deployment runs the data-plane image
 
-The gateway Compose file SHALL run the Rust image, which is the only gateway image this repository builds.
+The gateway Compose file SHALL run the `data-plane` image, which is the only gateway image this repository builds.
 
-#### Scenario: A Rust deployment polls a remote control plane
+#### Scenario: A gateway deployment polls a remote control plane
 
 - **WHEN** the operator configures an HTTPS control-plane origin
 - **THEN** the gateway SHALL verify the server name and chain against the host trust store
 - **AND** credentials SHALL only be sent over the verified connection
 
-#### Scenario: An assigned release has unsupported Rust operations
+#### Scenario: An assigned release has unsupported operations
 
-- **WHEN** a default Rust deployment activates an incomplete snapshot
+- **WHEN** a default deployment activates an incomplete snapshot
 - **THEN** readiness SHALL fail and health SHALL report the unsupported route and operation counts
 - **AND** the instance SHALL report the coverage failure to the control plane on its next successful poll
 - **AND** the activated routes SHALL refuse unsupported traffic without sending it to the origin

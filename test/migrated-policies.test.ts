@@ -5,7 +5,7 @@ import { referencedHeadersDeep, templateErrorsDeep } from "../shared/template.ts
 /**
  * The vocabulary the predecessor estate's policy expressions became (api-policy-controls, "Carry a
  * migrated policy without code"). Each case is one shape that estate wrote in C#, stated as units;
- * the gateway's half is `data-plane-rust/src/tests/migrated.rs`.
+ * the gateway's half is `data-plane/src/tests/migrated.rs`.
  */
 
 describe("${header.<name>}", () => {

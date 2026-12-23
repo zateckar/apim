@@ -223,7 +223,7 @@ describe("renewing a certificate", () => {
 
 describe("binding a client identity", () => {
   test("is refused over an origin that is not HTTPS, and the binding it would replace is left as it was", async () => {
-    // The gateway refuses a route that presents an identity over plain HTTP (rust-gateway-qualification,
+    // The gateway refuses a route that presents an identity over plain HTTP (gateway-qualification,
     // "A client identity over an origin that is not HTTPS"), so the control plane refuses to write one.
     const published = await publishApi(cp, { name: "plain-api", backendUrl: "http://127.0.0.1:9998", subscribe: false });
     const uploaded = await upload("plain-client", identity("plain-client", 1));

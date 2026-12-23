@@ -14,7 +14,7 @@
  *
  * Expectations come from the specs, not from what the gateway did last time: data-plane-gateway
  * "Apply the pipeline in a fixed order", api-policy-controls "Refuse a passthrough combination…",
- * "Merge two tiers by whole unit", and the per-unit refusals in rust-gateway-qualification.
+ * "Merge two tiers by whole unit", and the per-unit refusals in gateway-qualification.
  * Also checked: a global rule reaching all 1000 APIs and applying beside a resource's own unit, the
  * per-operation overrides, and the limits (rate, quota, concurrency, breaker) at their thresholds,
  * measured on one replica so the count is exact.

@@ -519,7 +519,7 @@ describe("configuration and poll versions", () => {
     }
   });
 
-  test("the refusal the Rust gateway is shown is the one this control plane answers", async () => {
+  test("the refusal the gateway is shown is the one this control plane answers", async () => {
     const cp = makeCp();
     try {
       // The gateway reads the status, the content type and the two numbers; nothing else matters.
@@ -537,5 +537,5 @@ describe("configuration and poll versions", () => {
   });
 
   // A gateway speaking the previous version suspends admission: the gateway's half is
-  // data-plane-rust/src/tests/migration.rs (a_gateway_speaking_another_wire_version_blocks_new_requests_until_confirmed).
+  // data-plane/src/tests/migration.rs (a_gateway_speaking_another_wire_version_blocks_new_requests_until_confirmed).
 });

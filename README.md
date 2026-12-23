@@ -100,11 +100,11 @@ gets it without naming it. `pwsh -File scripts/demo.ps1` walks the journeys as a
 | | |
 |---|---|
 | `docker/control-plane.Dockerfile` | The portal: the API, the database, the job runner, the compilers, and the built web interface |
-| `docker/data-plane-rust.Dockerfile` | The gateway (Rust) |
+| `docker/data-plane.Dockerfile` | The gateway (Rust) |
 
 ```
 ghcr.io/<owner>/<repo>/control-plane
-ghcr.io/<owner>/<repo>/data-plane-rust
+ghcr.io/<owner>/<repo>/data-plane
 ```
 
 The images share no runtime state, are versioned independently, and run as a non-root user, read
@@ -118,9 +118,9 @@ upgrade changes them all.
 **What the control-plane image deliberately does not set:** `AUTH_PROVIDERS`. It is required, has
 no default, and an image that guessed would make that guess for every deployment at once.
 
-**Rust gateway startup** requires `GATEWAY_CP_URL` and a minted token. Use
+**The gateway** requires `GATEWAY_CP_URL` and a minted token. Use
 `GATEWAY_TOKEN_FILE` with a read-only mount readable by UID 1000. Remote control planes should
-use an HTTPS origin trusted by the image. [Rust gateway operator notes](data-plane-rust/README.md)
+use an HTTPS origin trusted by the image. See the [gateway operator notes](data-plane/README.md).
 
 **The gateway image takes these values from the control plane:** the body cap, the concurrency and buffer ceilings, the
 cache sizes, the JWKS floor, the telemetry bounds and the access-log switches. Those are gateway
@@ -133,7 +133,7 @@ stack's and permit egress to loopback.
 
 ### Compose, on a clean machine
 
-Run the control plane and the selected gateway as separate services.
+Run the control plane and the gateway as separate services.
 
 | | |
 |---|---|
@@ -147,13 +147,13 @@ traffic. Both declare the project name `apim` and a network called `apim`, so pa
 `docker compose` merges them into one project on one network.
 
 Each file pulls a published image. `APIM_VERSION` names the tag, the same one for both planes. It defaults to
-`main`, which moves with every push; for production set a release such as `1.5.0`, or `sha-<commit>`.
-To test the Rust image from this checkout, build it with
-`docker build -f docker/data-plane-rust.Dockerfile -t ghcr.io/zateckar/apim/data-plane-rust:main .`.
+`main`, which moves with every push; for production set a [release](https://github.com/zateckar/apim/releases), or `sha-<commit>`.
+To test the gateway image from this checkout, build it with
+`docker build -f docker/data-plane.Dockerfile -t ghcr.io/zateckar/apim/data-plane:main .`.
 
-Point the ingress at Rust replicas that pass `/readyz`, and watch the unsupported route and operation counts
+Point the ingress at replicas that pass `/readyz`, and watch the unsupported route and operation counts
 on `/healthz`: a snapshot that names a route or operation the gateway does not support withdraws readiness, and
-the affected endpoints refuse requests rather than proxy them. [The Rust gateway notes](data-plane-rust/README.md)
+the affected endpoints refuse requests rather than proxy them. [The gateway notes](data-plane/README.md)
 say how to read and clear that state. Use separate Compose project names, published ports, and minted instance
 tokens to run more than one pool on one host.
 
@@ -273,7 +273,7 @@ To exercise the whole product against something, run the local stack from source
 Both compose files publish their ports on the loopback interface only (review 2026-12-11 §R2): the
 portal on `127.0.0.1:8080` and a gateway on `127.0.0.1:8081`. Nothing here is meant to be reached from
 the internet directly. The public path is the TLS ingress: `docker-compose.ingress.yml`, or your own NGINX
-with the settings in [`data-plane-rust/README.md`](data-plane-rust/README.md).
+with the settings in [`data-plane/README.md`](data-plane/README.md).
 
 Callers with client certificates are verified at that ingress too, against every private authority you
 list, with revocation. `scripts/client-crl.sh` keeps the CRLs current from a timer; the configuration is
@@ -951,6 +951,11 @@ replica to 8, or resume automatic negotiation after convergence. These controls 
 polls and leave configuration delivery enabled. Rolling back the poll envelope suspends anonymous
 simulations. Binary replacement follows the deployment procedure below.
 
+The gateway image was called `data-plane-rust` up to 1.5.0 and is `data-plane` in every later build. Change the
+image name wherever you name it yourself, and in anything that pulls it on a schedule: the old name still
+resolves, and never gets another build. Tags of `data-plane` up to `1.2.4` are the retired TypeScript gateway;
+do not deploy them.
+
 Before upgrading to 1.5.0, check two things callers may rely on. A signed token without `exp` is now
 refused, and every value of a repeated query parameter has to pass its check, not only the first.
 
@@ -1052,17 +1057,17 @@ were refused yesterday are accepted today unless you say otherwise. In this orde
    for that name too. The migration ships one for the compose service name, which is the only one
    the platform can guess.
 
+No gateway change and no document version bump: a blocked route is one the control plane leaves out
+of the configuration, so the fleet needs nothing new to enforce it.
+
 **Removed in 1.5.0: two gateway settings and three `validate` keys.** Nothing
 reads `VALIDATE_QUEUE_DEPTH` or `ARTIFACT_CACHE_MAX_BYTES` any longer, so they have no replacement.
 A gateway whose environment still sets either refuses to start and names it: remove it from the
 compose file and roll the gateway. A stored override for either is deleted by the migration.
-`maxConcurrent`, `onSaturated` and `logEvents` on a `validate` unit were read by neither gateway, so
+`maxConcurrent`, `onSaturated` and `logEvents` on a `validate` unit were never read by a gateway, so
 the migration strips them from stored policies and no route changes behaviour. An
 `INTEGRATIONS_FILE` that still declares `validationCeilings.maxConcurrent` or
 `maxIncludeBodyExcerptBytes` is refused at boot; delete those keys.
-
-No gateway change and no document version bump: a blocked route is one the control plane leaves out
-of the configuration, so the fleet needs nothing new to enforce it.
 
 **Upgrading to 1.5: the TLS key exchange is a gateway setting, and `APIM_RUST_TLS_KEY_EXCHANGE` is a
 startup failure.** The groups the direct TLS listener and the origin connections offer are the
@@ -1154,7 +1159,7 @@ validation in all three states, backend pools and the breaker, trust anchors, qu
 global rules, MCP, A2A, the catalog, the playground, the dashboard, revisions and the structural
 diff, the concurrency bulkheads, local and OIDC authentication against a real in-process identity
 provider, users, applications and sessions, and a migration test that upgrades a real v1 database.
-The gateway's tests are its own `cargo test` suite in `data-plane-rust/`, which CI runs with the pinned
+The gateway's tests are its own `cargo test` suite in `data-plane/`, which CI runs with the pinned
 toolchain.
 
 ```bash
@@ -1191,7 +1196,7 @@ bash scripts/lifecycle.sh
 The API lifecycle, end to end, on a Linux host with Docker (the WSL lab, CI). It builds the
 production gateway with the gateway image's own build stage, then runs `lifecycle/` in a container
 holding that binary, Bun and NGINX: a real control plane process, gateway replicas enrolled through
-the admin API, NGINX `http` in front with the settings in `data-plane-rust/README.md`, and local
+the admin API, NGINX `http` in front with the settings in `data-plane/README.md`, and local
 upstreams. Every step goes through the management API — publish, subscribe and approve, rotate,
 revise and roll back, promote, version, deprecate, retire, revoke, delete — for REST, SOAP, SSE,
 LLM-style token streams and MCP passthrough, plus backend pools, each policy unit's effect, and
@@ -1229,9 +1234,9 @@ before a fix as the proof that the fix was needed. Each one's comment says what 
 ### Capacity
 
 [`reports/gateway-capacity.md`](reports/gateway-capacity.md) is the one kept measurement: the
-zero-loss limits of the Rust gateway on four vCPUs, alone and behind NGINX, against a 1,000-route
+zero-loss limits of the gateway on four vCPUs, alone and behind NGINX, against a 1,000-route
 estate with blocking validation. The settings to deploy with are in
-[`data-plane-rust/README.md`](data-plane-rust/README.md). The harness that produced it was removed when
+[`data-plane/README.md`](data-plane/README.md). The harness that produced it was removed when
 testing moved to the API lifecycle; it is in git history.
 
 That measurement is of a 1,000-route test estate on four vCPUs. It is not a capacity figure for your
@@ -1256,7 +1261,7 @@ Measure again after changing any of the six values above, or the number of route
 | | |
 |---|---|
 | `.github/workflows/ci.yml` | Validates OpenSpec and Lean, type-checks, runs Bun and Rust checks, builds the SPA and runs the isolated lifecycle suite |
-| `.github/workflows/images.yml` | Builds amd64 candidates, qualifies the pair and promotes their digests |
+| `.github/workflows/images.yml` | Builds amd64 candidates, qualifies the pair and promotes their digests. For a `v*` tag it then writes the release page |
 | `.github/workflows/resilience.yml` | Runs nightly recovery and failure checks and a 30-minute disposable workload with replica replacement |
 
 The images workflow pushes candidates with provenance and a software bill of materials. It pulls
@@ -1265,6 +1270,10 @@ plane sources and gateway binary behind NGINX. The harness uses Debian Bun with 
 as the Alpine control plane. Only a passing pair and passing CI checks allow release tags to move.
 The summary records both digests. Deploy the pair by digest. Registry tag updates are separate
 operations, so a failed publication can leave tags pointing to different releases.
+
+**To release**, write the entry in [`CHANGELOG.md`](CHANGELOG.md), push it to `main`, and push the tag `v<version>`
+of its heading. The [release page](https://github.com/zateckar/apim/releases) is that entry: `scripts/release-notes.ts`
+reads it with the parser the portal's Change Log uses, and refuses a tag that is not the newest version.
 
 The smoke test is what makes the workflow worth having. Building an image nobody has started proves
 that the `COPY` lines are spelled right and nothing else. What is checked instead is what a
@@ -1285,7 +1294,7 @@ shared/         policy vocabulary · config contract · telemetry · JSON Schema
 control-plane/  API, SQLite, migrations, promotion, jobs, telemetry and quota aggregation,
                 config build, artifact compiler, discovery, catalog search, certificates,
                 trust anchors, the playground, the dashboard, authentication and the directory
-data-plane-rust/ the gateway: the config contract, poll, route table, the request pipeline, validation, rate limit,
+data-plane/ the gateway: the config contract, poll, route table, the request pipeline, validation, rate limit,
                 quota, backend pool and breaker, response cache, stream registry, counters and trust store, in
                 Rust (Tokio, hyper, rustls); its own `cargo test`
 ui/             React + Vite SPA, served by the control plane
@@ -1303,7 +1312,7 @@ scripts/        seed · stack · demo · mint-instance · backup · smoke-compos
 test/           bun test — control plane and shared
 ui/test/        bun test — the parts of the interface that are decisions rather than markup
 lifecycle/       bun test in a container — every lifecycle step through the management API, on the
-                Rust gateway behind NGINX (`bash scripts/lifecycle.sh`)
+                gateway behind NGINX (`bash scripts/lifecycle.sh`)
 e2e/            Playwright — read-only smoke tests against a running stack
 formal/         Lean 4 — the lifecycle state machines, modelled and proved
 reports/        gateway-capacity.md, the one kept measurement; anything else here is ignored

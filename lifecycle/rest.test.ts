@@ -1,5 +1,5 @@
 /**
- * A REST API from nothing to deleted, through the management API only, served by two Rust replicas
+ * A REST API from nothing to deleted, through the management API only, served by two gateway replicas
  * in dev behind NGINX `http` and one in test.
  *
  * The tests run in order and share one world: each step starts from the state the last one left,

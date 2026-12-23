@@ -4,10 +4,10 @@ import { compileXsdSet, XsdUnsupported, xsdPatternToJs, type XsdBundle } from ".
 
 /**
  * The control plane's half of the XSD subset: what compileXsdSet accepts, refuses and flattens into
- * the bundle the gateway receives. The runtime moved to the Rust gateway, where the same constructs
- * are checked on a SOAP payload: data-plane-rust/src/validation.rs (`reader_and_xsd_tests`: sequence,
+ * the bundle the gateway receives. The runtime moved to the gateway, where the same constructs
+ * are checked on a SOAP payload: data-plane/src/validation.rs (`reader_and_xsd_tests`: sequence,
  * choice, all, extension, simple content, nil, unqualified locals, unions, lists, patterns, and
- * refusal of a document type declaration) and data-plane-rust/src/xsd_schema.rs
+ * refusal of a document type declaration) and data-plane/src/xsd_schema.rs
  * (`builtin_lexical_tests`: the built-in lexical forms that builtinError used to check).
  */
 

@@ -37,9 +37,9 @@ test("the environment map covers literal settings and control plane defaults", (
     expect(Number(digits?.replaceAll("_", "")) * scale, name).toBe(expected);
   }
   const rustSettings = new Set(tokens(gateway!));
-  for (const path of new Bun.Glob("**/*.rs").scanSync("data-plane-rust/src")) {
+  for (const path of new Bun.Glob("**/*.rs").scanSync("data-plane/src")) {
     if (/^tests[\\/]/.test(path)) continue;
-    const source = readFileSync("data-plane-rust/src/" + path, "utf8");
+    const source = readFileSync("data-plane/src/" + path, "utf8");
     for (const [, name] of source.matchAll(/env::var(?:_os)?\("([A-Z][A-Z_0-9]+)"/g)) {
       expect(rustSettings, name).toContain(name!);
     }
@@ -64,7 +64,7 @@ test("all migrations are registered once in order and the generated wire module 
   const files = readdirSync("control-plane/migrations").filter(f => f.endsWith(".sql"));
   expect(MIGRATIONS.map(m => m.file).sort()).toEqual(files.sort());
   expect(MIGRATIONS.map(m => m.version)).toEqual(files.map((_,i) => i+1));
-  expect(readFileSync("data-plane-rust/src/wire.rs","utf8").replaceAll("\r\n","\n")).toBe(rustWire());
+  expect(readFileSync("data-plane/src/wire.rs","utf8").replaceAll("\r\n","\n")).toBe(rustWire());
 });
 
 test("every advertised capability, rollout and membership combination agrees with the Lean model", async () => {

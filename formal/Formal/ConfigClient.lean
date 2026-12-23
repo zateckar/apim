@@ -1,8 +1,8 @@
 /-!
 # Gateway configuration polling
 
-`data-plane-rust/src/config.rs` `Control::poll` is the only writer of the route table an instance
-serves: `poll_document` does the work, and the loop in `data-plane-rust/src/main.rs` is its only
+`data-plane/src/config.rs` `Control::poll` is the only writer of the route table an instance
+serves: `poll_document` does the work, and the loop in `data-plane/src/main.rs` is its only
 caller. A poll is two steps with the network between them, and the model has one step for each:
 
 * `send` — the `fetch` of `/api/gateway/poll`. Sends are numbered in the order they leave.
@@ -41,7 +41,7 @@ document speak to polls alone.
 ## Deltas (incremental-config)
 
 An answer may carry the document as a difference from one the instance already holds
-(`shared/config-delta.ts`, applied by `data-plane-rust/src/config_delta.rs`): `delta b` says "the document of send `k`, as a difference from the one
+(`shared/config-delta.ts`, applied by `data-plane/src/config_delta.rs`): `delta b` says "the document of send `k`, as a difference from the one
 send `b` delivered". The instance rebuilds the whole document and activates it only if its digest
 reproduces — which, digests being collision-free, is exactly "the table holds `b`'s document". So
 `apply (.delta b) k t` is `some k` when `t = some b`, and `t` otherwise: a refused delta is an
@@ -63,7 +63,7 @@ unchanged: a delta finds no base on an empty table).
 
 The poll's quota report is part of the `process k` tail too, but it is not a document, so it is not
 modelled here. The tail's rule for it is: an answer clears the outstanding report only up to the
-`quotaAck` it carries (`data-plane-rust/src/config.rs` `poll_document`, `QuotaReports::acknowledge`).
+`quotaAck` it carries (`data-plane/src/config.rs` `poll_document`, `QuotaReports::acknowledge`).
 Extraction preserves the admission floor (RustQuota.extraction_preserves_spent).
 A refused or lost answer clears nothing and the report is sent again under the same sequence. The
 counting that makes this safe is `RustQuota.Report`, which proves no report is counted twice and that
@@ -75,7 +75,7 @@ A control plane that speaks another wire version refuses the poll with a `400` w
 the version it speaks (`expected`, plan §10, `[P1-07]`). That answer is a `keep`: it activates
 nothing and clears nothing the table holds. Admission is gated separately below. It is
 the same answer on every poll until one side is upgraded, and the reason is reported as
-`activationBlocked` (not modelled, as above). The Rust gateway (`data-plane-rust/src/config.rs`,
+`activationBlocked` (not modelled, as above). The gateway (`data-plane/src/config.rs`,
 `ControlError::Skew`) takes the same branch: the table is left alone, and its poll loop only
 restores the snapshot from disk when nothing has been activated yet. A saved snapshot of another wire
 version is reported and left unused, which is a `keep` with an empty table; the loop goes on polling
@@ -84,7 +84,7 @@ both versions is an ordinary refusal and is not modelled as a skew.
 
 A `200` whose body does not state this build's wire version is a `keep` too, and it is refused
 before anything it carries is applied: its fleet aggregates are not taken in and the report's
-validation counts are not taken back (`Counters.lean`, the refused answer). The Rust gateway checks
+validation counts are not taken back (`Counters.lean`, the refused answer). The gateway checks
 `wireVersion` in `poll_document`, right after the envelope is read and before `acknowledge`, so the
 `.keep` constructor covers it with no change to the transitions.
 -/

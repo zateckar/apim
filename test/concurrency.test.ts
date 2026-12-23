@@ -7,13 +7,9 @@ import { FIXTURE_ORIGIN, Normaliser, writeFixture } from "./fixtures.ts";
  * Plan G7: a slow backend must not be able to take the gateway down.
  *
  * The gateway's half of this (route and instance ceilings, shed answers, a streaming body holding
- * its slot, a disconnected caller freeing its slot) is in `data-plane-rust/src/tests/concurrency.rs`,
+ * its slot, a disconnected caller freeing its slot) is in `data-plane/src/tests/concurrency.rs`,
  * which loads the fixtures written at the bottom of this file. What stays here is what the control
  * plane decides: the lint that warns about a route with no ceiling, and the unit's own validation.
- *
- * Dropped with the Bun gateway: the ConcurrencyGate unit tests (the gateway's counting is tested
- * through requests in Rust), and the outbound-queue ceiling check (`assertOutboundCeiling`), which
- * is a Bun runtime limit that the Rust gateway does not have.
  */
 
 describe("the concurrency gate's fixtures", () => {

@@ -5,13 +5,13 @@
 Define how the NGINX ingress accepts client certificates from several private certificate authorities
 and refuses the ones their authorities have revoked. The ingress makes both decisions, during the TLS
 handshake and before the gateway sees a request; the gateway's `auth.mtls` policy then decides which
-verified certificate may use which route (`rust-gateway-qualification`). The gateway's own TLS listener
+verified certificate may use which route (`gateway-qualification`). The gateway's own TLS listener
 (`DP_TLS_CLIENT_CA_FILE`) checks no revocation, so callers whose certificates can be revoked come
 through the ingress.
 
 `scripts/client-crl.sh` is the refresher, run on the ingress host from a timer. `scripts/test-client-crl.sh`
 runs it against a real NGINX. The NGINX configuration is in
-`data-plane-rust/README.md`.
+`data-plane/README.md`.
 
 ## Requirements
 

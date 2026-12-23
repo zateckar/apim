@@ -470,10 +470,10 @@ const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
  * The framing and encoding headers no policy may write, read or name. The hop's own framing (the
  * connection, its length, its encoding and its upgrade) is the gateway's to set: a rule that touched
  * it would let the backend read a different message from the one this gateway validated, which is
- * the request-smuggling class. Rust's `parse_header` refuses the same names (data-plane-rust
+ * the request-smuggling class. The gateway's `parse_header` refuses the same names (data-plane
  * config.rs), so a route carrying one would be refused at activation; refusing it here means the
  * publish never succeeds instead. `content-type` and `x-request-id` are not on the list: Bun forwards
- * and reads both, and so does Rust.
+ * and reads both, and so does the gateway.
  */
 export const FRAMING_HEADERS: readonly string[] = [
   "connection",
@@ -1460,7 +1460,7 @@ function validateRetries(value: unknown): string[] {
     );
   }
   boolField(value.idempotentOnly, "retries.idempotentOnly", errors);
-  // The gateway never replays a write (rust-gateway-qualification, "a write SHALL NOT be
+  // The gateway never replays a write (gateway-qualification, "a write SHALL NOT be
   // replayed"), and refused the whole route when told to. Refused here instead, where the publisher
   // sees why, rather than accepted and turned into a 503 for every caller.
   if (value.idempotentOnly === false) {
@@ -1842,7 +1842,7 @@ export function validateDocument(
   const cached = doc.cache !== undefined || Object.keys(doc).some((key) => parseOperationUnitKey(key)?.unit === "cache");
   // An upgrade is a REST contract. On mcp and a2a the GET that would upgrade is not a declared method,
   // and after the upgrade no JSON-RPC message is checked against the declared selectors; on soap the
-  // upgrade GET is never an operation, so the route could not upgrade at all. Rust refuses the same.
+  // upgrade GET is never an operation, so the route could not upgrade at all. The gateway refuses the same.
   if (passthrough?.websocket && opts.kind !== undefined && opts.kind !== "rest") {
     errors.push(
       `passthrough.websocket: only a rest API can be upgraded (this one is "${opts.kind}"), because the ` +

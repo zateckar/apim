@@ -9,4 +9,4 @@ pub const MAX_LOGGED_BODY_BYTES: usize = ${MAX_LOGGED_BODY_BYTES};
 `;
 }
 
-if (import.meta.main) await Bun.write(fileURLToPath(new URL("../data-plane-rust/src/wire.rs", import.meta.url)), rustWire());
+if (import.meta.main) await Bun.write(fileURLToPath(new URL("../data-plane/src/wire.rs", import.meta.url)), rustWire());

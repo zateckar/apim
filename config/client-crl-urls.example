@@ -1,5 +1,5 @@
 # The CRLs of the authorities whose client certificates the ingress accepts, one address a line, for
-# CLIENT_CRL_URLS of scripts/client-crl.sh (data-plane-rust/README.md, "Client certificates from
+# CLIENT_CRL_URLS of scripts/client-crl.sh (data-plane/README.md, "Client certificates from
 # several authorities"). Each authority's certificate has to be in CLIENT_CA_FILE as well.
 # Copy to client-crl-urls, which is gitignored.
 http://crl.example.com/issuing-ca-1.crl

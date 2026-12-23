@@ -1,5 +1,5 @@
 /**
- * Backend pools and the policy vocabulary, through the management API and the Rust gateway.
+ * Backend pools and the policy vocabulary, through the management API and the gateway.
  *
  * Three questions, in increasing breadth:
  *
@@ -256,7 +256,7 @@ describe("each policy unit has its effect", () => {
       const body = await response.text();
       statuses.push(response.status === 200 ? "200" : `${response.status} ${body.slice(0, 160)}`);
     }
-    // rust-gateway-qualification, "Another gateway consumes a subscription quota": a spent fleet
+    // gateway-qualification, "Another gateway consumes a subscription quota": a spent fleet
     // quota is 403, where a per-instance rate limit is 429 — the allowance is gone, not paced.
     expect(statuses.slice(0, 3)).toEqual(["200", "200", "200"]);
     expect(statuses[3]).toStartWith("403");

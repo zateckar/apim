@@ -332,7 +332,7 @@ describe("distribution to the environment", () => {
 // --------------------------------------------------------------------------- the gateway's half, and the fixture
 
 // The gateway's half of the TLS cases that were here (an unknown CA fixed by an anchor within one poll,
-// a mutual-TLS client identity, a skip-hostname exception, a pin) is in data-plane-rust/src/tests/trust.rs,
+// a mutual-TLS client identity, a skip-hostname exception, a pin) is in data-plane/src/tests/trust.rs,
 // on `trust.json`, which this file writes. Those cases dial a TLS origin the test makes, whose certificate
 // is different every run, so the document carries neither an anchor nor an identity: the Rust test adds
 // them, the way `fixture_tls` does for every other TLS origin. What stays here is what the control plane
@@ -340,7 +340,7 @@ describe("distribution to the environment", () => {
 
 const KEY_UNIT = { in: "header", name: "X-Api-Key" };
 
-describe("the fixture the Rust gateway loads", () => {
+describe("the fixture the gateway loads", () => {
   test("trust.json is what this control plane produces", async () => {
     const api = await publishApi(cp, {
       backendUrl: FIXTURE_TLS_ORIGIN,

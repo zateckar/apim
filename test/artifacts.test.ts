@@ -15,7 +15,7 @@ import { FIXTURE_ORIGIN, Normaliser, writeArtifactFixture, writeFixture } from "
  * download — has to be caught, because the failure mode of *not* catching it is a gateway
  * validating against something nobody compiled.
  *
- * The instance's half is in Rust (`data-plane-rust/src/tests/artifacts.rs`, with `control_requires_…` in
+ * The instance's half is in Rust (`data-plane/src/tests/artifacts.rs`, with `control_requires_…` in
  * `tests/mod.rs` for the verification of a download): it fetches the bundles named by
  * `artifacts_v1.json` and `artifacts_v2.json`, which the producer at the end of this file writes, and
  * the bundles themselves (`artifacts_bundle_v*.json`, the bytes the control plane serves).
@@ -158,8 +158,7 @@ describe("the artifact channel", () => {
     }
   });
 
-  // parity-sweep-4 row 29: the Bun gateway percent-encodes the `:` of `sha256:`, the Rust gateway
-  // sends it raw. The router decodes each `:param` with decodeURIComponent, so both must be served.
+  // The gateway sends the `:` of `sha256:` raw, and other clients percent-encode it. The router decodes each `:param` with decodeURIComponent, so both must be served.
   test("the digest path is served with its colon raw or percent-encoded", async () => {
     const backend = startBackend();
     try {
@@ -212,7 +211,7 @@ describe("the artifact channel", () => {
 //  - a corrupted instance cache is read as an error and invalidated: `snapshot_cache.rs`,
 //    cache_requires_the_same_gateway_token_and_rejects_changed_bytes;
 //  - a cold instance with a warm cache and a dead control plane still validates: `artifacts.rs`.
-// Eviction of a bounded artifact cache is not in the Rust gateway: its configuration cache holds one
+// Eviction of a bounded artifact cache is not in the gateway: its configuration cache holds one
 // document and the bundles it names, replaced whole (`main.rs`, GATEWAY_ARTIFACT_CACHE).
 
 // --------------------------------------------------------------------------- fixtures
@@ -220,7 +219,7 @@ describe("the artifact channel", () => {
 /** The fixture's name for a subscription key: a Rust test presents exactly this string. */
 const fixtureKey = (name: string) => `sk_dev_fixture_${name}`;
 
-describe("the fixtures the Rust gateway loads", () => {
+describe("the fixtures the gateway loads", () => {
   test("artifacts_v1 and artifacts_v2 and their bundles are what this control plane produces", async () => {
     const api = await publishApi(cp, { backendUrl: FIXTURE_ORIGIN, spec: SPEC, basePath: "/pets", name: "pets" });
     const norm = new Normaliser();

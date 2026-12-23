@@ -3,12 +3,11 @@ import { SchemaCompiler, SchemaUnsupported } from "../shared/jsonschema.ts";
 
 /**
  * The control plane's half of the JSON Schema subset: what SchemaCompiler accepts, refuses and
- * normalises once at compile time. The runtime moved to the Rust gateway, where it is tested against
+ * normalises once at compile time. The runtime moved to the gateway, where it is tested against
  * the same compiled definitions: what a schema asserts about a value, the pointers it reports, its
- * formats, the bounded body scan and parameter coercion are in data-plane-rust/src/json_schema.rs
- * (`subset_tests`), data-plane-rust/src/validation.rs (`reader_and_xsd_tests`) and
- * data-plane-rust/src/parameters.rs (`tests`). The bun gateway's own operation matcher had no Rust
- * unit port: the Rust index is private to config.rs and needs a compiled Operation to build.
+ * formats, the bounded body scan and parameter coercion are in data-plane/src/json_schema.rs
+ * (`subset_tests`), data-plane/src/validation.rs (`reader_and_xsd_tests`) and
+ * data-plane/src/parameters.rs (`tests`).
  */
 
 /** Compiles one schema against an empty component set and returns what the runtime would walk. */

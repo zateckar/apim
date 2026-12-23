@@ -24,7 +24,7 @@ means the section of that name here.
     gateway that cannot reach the control plane keeps serving the last document it activated.
 - Runtime: the control plane is TypeScript on [Bun](https://bun.sh). **No runtime dependencies** in
   `control-plane/` — Bun's standard library and `shared/` only. The gateway is Rust (Tokio, hyper,
-  rustls) in `data-plane-rust/`, and the only gateway this repository ships. The portal is React 18
+  rustls) in `data-plane/`, and the only gateway this repository ships. The portal is React 18
   + Vite and may take browser dependencies.
 - Storage: one authoritative SQLite file migrated by numbered SQL files and a disposable rollup database with an independent writer.
 - The portal is a single-page React application served by the control plane itself.
@@ -52,7 +52,7 @@ means the section of that name here.
 
 ### Data Plane
 
-- One Rust process per replica. `DP_PORT` defaults to `8081`. Several replicas may sit behind one
+- One process per replica. `DP_PORT` defaults to `8081`. Several replicas may sit behind one
   reverse proxy; that proxy is the **gateway**, and the replicas are its **instances**.
 - The instance polls `POST /api/gateway/poll` every `POLL_INTERVAL_SEC` (default 5 s in Compose) with a
   bearer token minted by the control plane. See *The Gateway Poll Contract*.
@@ -87,7 +87,7 @@ control-plane/  API, SQLite, migrations, promotion, jobs, telemetry and quota ag
                 config build, gateway settings, artifact compiler, discovery, catalog search,
                 certificates, trust anchors, the playground, the dashboard, authentication and
                 the directory
-data-plane-rust/ the gateway, the only one: the config contract, poll, route table, the request
+data-plane/ the gateway, the only one: the config contract, poll, route table, the request
                 pipeline, validation, rate limit, quota, backend pool and breaker, response cache,
                 stream registry, counters and trust store, in Rust (Tokio, hyper, rustls); its
                 own `cargo test`
@@ -105,7 +105,7 @@ scripts/        seed · stack · demo · mint-instance · kafka-lab (a real brok
 test/           bun test — control plane, data plane, shared
 ui/test/        bun test — the parts of the interface that are decisions rather than markup
 lifecycle/       bun test in a container — every lifecycle step through the management API, on the
-                Rust gateway behind NGINX (`bash scripts/lifecycle.sh`)
+                gateway behind NGINX (`bash scripts/lifecycle.sh`)
 e2e/            Playwright — read-only smoke tests against a running stack
 reports/        gateway-capacity.md, the one kept measurement; anything else here is ignored
 openspec/       the behavioural source of truth, and the only one
@@ -151,9 +151,9 @@ Modules named by more than one capability spec:
 | `data-plane-gateway` | The poll, fail-static, the pipeline order, limits, rate limit, quota, cache |
 | `gateway-scale-qualification` | Reproducible large-estate delivery, recovery and backup exercises |
 | `incremental-config` | Re-rendering only the routes a write touched, the delta a gateway is sent instead of the whole document, and the digest checks that keep both exact |
-| `rust-gateway-qualification` | The production gateway: its contract, bounded body validation, PROXY protocol ingress |
+| `gateway-qualification` | The production gateway: its contract, bounded body validation, PROXY protocol ingress |
 | `ingress-client-certificates` | Client certificates from several private authorities at the NGINX ingress, and their CRLs kept current |
-| `api-lifecycle-qualification` | The end-to-end suite: every lifecycle step through the management API, on Rust behind NGINX |
+| `api-lifecycle-qualification` | The end-to-end suite: every lifecycle step through the management API, on the gateway behind NGINX |
 | `gateway-settings` | The fleet's operational bounds, set centrally in three layers and applied without a restart |
 | `workspace-api-catalog` | My APIs, the Catalog, visibility, facets, search, ownership |
 | `api-publish-flow` | The three-step wizard and what a publish creates |
@@ -165,7 +165,7 @@ Modules named by more than one capability spec:
 | `api-testing-playground` | Calling a published API from the portal |
 | `request-logs` | Per-request access logs, from ELK or the mock, and the hour-long body capture window |
 | `ai-gateway-mcp-a2a` | The two RPC variants and the rewritten agent card |
-| `mcp-from-rest` | An MCP server generated from a published REST API: its tools, their arguments, regeneration, and the Rust gateway's answer to `tools/call` |
+| `mcp-from-rest` | An MCP server generated from a published REST API: its tools, their arguments, regeneration, and the gateway's answer to `tools/call` |
 | `backend-integration-surface` | The backend pool, the breaker, named backend-auth schemes |
 | `egress-governance` | What the platform may reach: the denied ranges, and the admin's deny rules |
 | `app-certificates` | The client identity the estate presents, and rotation in place |
@@ -1013,7 +1013,7 @@ it.
 
 One JSON object per line, one line per request, written by the gateway to stdout or to
 `DP_ACCESS_LOG_PATH`, tailed by Logstash and shipped to the central ELK. Built in **one** place,
-the exchange in `data-plane-rust/src/exchange.rs`, so no field can be present on the
+the exchange in `data-plane/src/exchange.rs`, so no field can be present on the
 served path and missing on the refused one. Every field is always a key: `null` when the stage that
 would have filled it was never reached — a `404` has no operation, a rejection at the key check has
 no backend — because a field that sometimes disappears is a field the index maps inconsistently.
@@ -1191,24 +1191,24 @@ names it and the setting that replaced it.
 |---|---|---|
 | `DP_NAME` | `dev-1` | this instance's name |
 | `DP_PORT` | `8081` | |
-| `DP_BIND_IP` (Rust) | `0.0.0.0` or `127.0.0.1` with `DP_UNIX_SOCKET` | bind to loopback for same-host NGINX with a shared network namespace |
-| `DP_UNIX_SOCKET` (Rust) | *(none)* | serve HTTP/1.1 from an absolute Unix socket path for a same-host proxy and reserve the loopback TCP listener for health probes |
+| `DP_BIND_IP` | `0.0.0.0` or `127.0.0.1` with `DP_UNIX_SOCKET` | bind to loopback for same-host NGINX with a shared network namespace |
+| `DP_UNIX_SOCKET` | *(none)* | serve HTTP/1.1 from an absolute Unix socket path for a same-host proxy and reserve the loopback TCP listener for health probes |
 | `TOKIO_WORKER_THREADS` | `2` | runtime worker threads, 1 through 64 |
 | `APIM_RUST_BASELINE` | `0` | set to `1` to benchmark the baseline validation path |
 | `APIM_RUST_REQUIRE_FULL_COVERAGE` | `1` | readiness requires complete route coverage by default |
 | `APIM_RUST_VALIDATION_RESIDENCY` | `0` | enable per-phase validation buffer counters in gateway health |
 | `APIM_RUST_PROXY_HTTP2` | `0` | set to `1` for clear HTTP/2 from a trusted same-host proxy when the gateway binds only to loopback TCP |
-| `APIM_RUST_PROXY_PROTOCOL` (Rust) | `0` | set to `1` to read a PROXY protocol v1/v2 header from a trusted TLS-only front on the loopback TCP listener: client address, scheme, and the verified client certificate from TLVs `0xE0`–`0xE3` |
-| `APIM_RUST_HTTP2_CONN_WINDOW_MIB` (Rust) | `16` | HTTP/2 connection receive window in MiB, from 1 to 64 |
-| `APIM_RUST_HTTP2_STREAM_WINDOW_KIB` (Rust) | `512` | HTTP/2 stream receive window in KiB, from 64 to 16384 and no larger than the connection window |
-| `APIM_RUST_BODY_BUFFER_REUSE` (Rust) | `1` | bounded reuse of allocation capacity for blocking validation of known-length bodies; `0` disables it |
+| `APIM_RUST_PROXY_PROTOCOL` | `0` | set to `1` to read a PROXY protocol v1/v2 header from a trusted TLS-only front on the loopback TCP listener: client address, scheme, and the verified client certificate from TLVs `0xE0`–`0xE3` |
+| `APIM_RUST_HTTP2_CONN_WINDOW_MIB` | `16` | HTTP/2 connection receive window in MiB, from 1 to 64 |
+| `APIM_RUST_HTTP2_STREAM_WINDOW_KIB` | `512` | HTTP/2 stream receive window in KiB, from 64 to 16384 and no larger than the connection window |
+| `APIM_RUST_BODY_BUFFER_REUSE` | `1` | bounded reuse of allocation capacity for blocking validation of known-length bodies; `0` disables it |
 | `APIM_RUST_GZIP_DIRECT_OUTPUT` | `0` | canary option to decode gzip into the blocking validation buffer |
-| `APIM_RUST_VALIDATION_WAIT_MS` (Rust) | `2000` | longest wait in milliseconds for a new request's blocking validation reservation while the shared budget is full, from 0 to 120000; `0` refuses at once. Responses always wait until the exchange deadline |
-| `APIM_RUST_WRITE_STALL_MS` (Rust) | `30000` | how long an ingress connection, or an HTTP/2 stream carrying a validated response, may accept no response byte before it is closed or reset, from 1000 to 600000 |
-| `DP_TLS_CERT_FILE`, `DP_TLS_KEY_FILE` (Rust) | *(none)* | PEM chain and private key, both required to enable direct TLS 1.3 ingress |
-| `DP_TLS_CLIENT_CA_FILE` (Rust) | *(none)* | PEM CA bundle that verifies client certificates at the direct TLS handshake; with it, a verified certificate reaches `auth.mtls` on that connection |
-| `DP_TLS_CLIENT_CERT` (Rust) | `required` | `required` refuses a direct TLS connection without a client certificate for the whole listener; `optional` accepts one without, while a presented certificate must still chain to the CA. Any other value, or the variable without `DP_TLS_CLIENT_CA_FILE`, refuses startup |
-| `GATEWAY_CP_TLS_KEY_EXCHANGE` (Rust) | `hybrid-preferred` | key-exchange groups for the HTTPS control-plane connection alone, with the values of the `tlsKeyExchange` setting; any other value refuses startup. Deliberately not a central setting: it is the channel settings arrive on, so a mistake in it would cut off its own correction |
+| `APIM_RUST_VALIDATION_WAIT_MS` | `2000` | longest wait in milliseconds for a new request's blocking validation reservation while the shared budget is full, from 0 to 120000; `0` refuses at once. Responses always wait until the exchange deadline |
+| `APIM_RUST_WRITE_STALL_MS` | `30000` | how long an ingress connection, or an HTTP/2 stream carrying a validated response, may accept no response byte before it is closed or reset, from 1000 to 600000 |
+| `DP_TLS_CERT_FILE`, `DP_TLS_KEY_FILE` | *(none)* | PEM chain and private key, both required to enable direct TLS 1.3 ingress |
+| `DP_TLS_CLIENT_CA_FILE` | *(none)* | PEM CA bundle that verifies client certificates at the direct TLS handshake; with it, a verified certificate reaches `auth.mtls` on that connection |
+| `DP_TLS_CLIENT_CERT` | `required` | `required` refuses a direct TLS connection without a client certificate for the whole listener; `optional` accepts one without, while a presented certificate must still chain to the CA. Any other value, or the variable without `DP_TLS_CLIENT_CA_FILE`, refuses startup |
+| `GATEWAY_CP_TLS_KEY_EXCHANGE` | `hybrid-preferred` | key-exchange groups for the HTTPS control-plane connection alone, with the values of the `tlsKeyExchange` setting; any other value refuses startup. Deliberately not a central setting: it is the channel settings arrive on, so a mistake in it would cut off its own correction |
 | `APIM_RUST_TLS_KEY_EXCHANGE` | *(retired)* | now the `tlsKeyExchange` gateway setting; set, it refuses startup and names the setting |
 | `GATEWAY_CP_URL` | `http://localhost:8080` | |
 | `GATEWAY_TOKEN` / `GATEWAY_TOKEN_FILE` | *(none)* | the minted instance token |

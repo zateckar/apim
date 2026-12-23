@@ -1,13 +1,13 @@
 /-!
 # Counters reported on the poll
 
-`data-plane-rust/src/config.rs` `poll_document` reads the instance's counters into the report,
+`data-plane/src/config.rs` `poll_document` reads the instance's counters into the report,
 awaits the control plane (the request, then the answer), and on an accepted answer takes back what it
 reported. Increments made during those awaits land in the structure it is about to take back from.
 
-* **Validation counters** (`data-plane-rust/src/telemetry.rs` `ValidationTotals`). The control plane keeps the last
+* **Validation counters** (`data-plane/src/telemetry.rs` `ValidationTotals`). The control plane keeps the last
   report on the instance row (`api/gateway.ts`), so a count that reaches no report is gone.
-* **Telemetry windows** (`data-plane-rust/src/telemetry.rs`, the report of sealed minutes). The control plane accepts a window once
+* **Telemetry windows** (`data-plane/src/telemetry.rs`, the report of sealed minutes). The control plane accepts a window once
   *its* clock has left it (`control-plane/src/telemetry.ts` `accept`), while the instance files a
   request by *its* clock. And the control plane replaces rather than adds (`accept`'s
   `buffer.set`, and `ON CONFLICT … DO UPDATE SET count = excluded.count` on flush), so a window's
@@ -15,7 +15,7 @@ reported. Increments made during those awaits land in the structure it is about 
   the control plane returns no accepted windows, so the instance keeps those series (a lost
   acknowledgement in this model).
 
-`data-plane-rust/src/telemetry.rs` implements the same rule with a sealed-minute watermark.
+`data-plane/src/telemetry.rs` implements the same rule with a sealed-minute watermark.
 It sends only closed minutes and intersects each reply with exactly the minutes that poll sent.
 Rust counts response bytes before filing the finished exchange, and advances the watermark
 monotonically if the local wall clock steps backward.
@@ -24,7 +24,7 @@ own poll. The clear rule below applies to each such series independently.
 
 At most one poll is in flight (`ConfigClient.lean`, `in_order`), so the model has one.
 
-`guarded = true` is the code: the gateway keeps the totals the last accepted poll reported (`data-plane-rust/src/telemetry.rs` `validation_acked`, set by `config.rs` `poll_document`, taken
+`guarded = true` is the code: the gateway keeps the totals the last accepted poll reported (`data-plane/src/telemetry.rs` `validation_acked`, set by `config.rs` `poll_document`, taken
 back in `poll_document` only after the answer is read, so a report that is not accepted is not
 taken back). `clearAccepted(windows, readAtMs)` clears an accepted window only if it had already
 closed on the instance's own clock when the report was read. `guarded = false` is the gateway before

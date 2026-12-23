@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The real-world estate on one host: control plane, six Rust gateway replicas across three
+# The real-world estate on one host: control plane, six gateway replicas across three
 # environments and two gateways, NGINX TLS on :443, the edge gateway's own TLS on :8443, and three
 # origins. Host networking throughout — the test VMs' podman uses CNI without a DNS plugin, so
 # names would not resolve between containers, and loopback ports are what a single-host lab is.
@@ -30,7 +30,7 @@ set -euo pipefail
 RW=/opt/rw
 HOST=${RW_HOST:-epsilon.northeurope.cloudapp.azure.com}
 CP_IMAGE=${CP_IMAGE:-ghcr.io/zateckar/apim/control-plane:main}
-GW_IMAGE=${GW_IMAGE:-ghcr.io/zateckar/apim/data-plane-rust:main}
+GW_IMAGE=${GW_IMAGE:-ghcr.io/zateckar/apim/data-plane:main}
 BUN_IMAGE=docker.io/oven/bun:1.5.0
 NGINX_IMAGE=${NGINX_IMAGE:-docker.io/library/nginx:1.30.9-alpine}
 # name environment port tls
@@ -171,7 +171,7 @@ gateways() {
       extra+=(--health-cmd "curl -fsS --cacert /pki/ca.pem -o /dev/null https://localhost:$port/readyz"
         --health-interval 15s --health-timeout 3s --health-start-period 15s)
       # optional: the handshake asks for a certificate and lets a caller without one through, so
-      # one listener serves both the mTLS route and the key-only ones (data-plane-rust direct TLS).
+      # one listener serves both the mTLS route and the key-only ones (data-plane direct TLS).
       [[ -n ${EDGE_CLIENT_CA:-} ]] && extra+=(-e DP_TLS_CLIENT_CA_FILE=/pki/ca.pem -e DP_TLS_CLIENT_CERT="${EDGE_CLIENT_CERT:-optional}")
     else
       extra=(-e DP_BIND_IP=127.0.0.1 -e TRUSTED_PROXY_CIDRS=127.0.0.1/32)

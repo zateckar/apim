@@ -168,6 +168,7 @@ The gateway SHALL report bounded per-resource telemetry through its normal poll 
 - **WHEN** a gateway validates the representation
 - **THEN** it SHALL apply the constraints from the artifact and retain the JSON structural limits in every validation mode
 - **AND** reference evaluation and assertion evaluation SHALL remain bounded
+- **AND** a JSON body SHALL be checked as it is read, and only the parts of it that a keyword without a streaming rule applies to SHALL be built as values in memory
 - **AND** a schema or XSD whose references would expand past 16,384 rules SHALL be evaluated from its definitions instead of being written out, with the same verdicts (review 2026-12-23 §H3)
 - **AND** a JSON body whose alternatives re-read more than 64 times its size plus 1 MiB SHALL be refused, whatever encloses the alternatives, a `not` included
 - **AND** a property name longer than 4096 bytes SHALL match no pattern property, as an over-long string fails a `pattern`, and a schema without length keywords SHALL NOT measure string length
@@ -285,8 +286,22 @@ The gateway SHALL bound blocking request and response buffers and validate suppo
 - **GIVEN** the origin has answered an exchange whose response body is buffered for blocking validation
 - **WHEN** the response's reservation, its decoder's working memory, its claim on the large-body share or the growth of its wire or decoded bytes does not fit the shared budget
 - **THEN** the gateway SHALL wait for bytes to be released until the exchange deadline, whatever `APIM_RUST_VALIDATION_WAIT_MS` says, rather than refuse the response for momentary fullness after the origin has acted
-- **AND** when the exchange deadline passes first the client SHALL receive the normal timeout outcome
+- **AND** when the exchange deadline passes after such a wait the client SHALL receive HTTP 503 with the `validate-budget` outcome, naming the gateway's buffer ceiling, and not a 504 that blames the backend
+- **AND** that 503 SHALL carry `Retry-After: 1` when the request's method is safe, and otherwise SHALL carry none and say that the backend has already answered
 - **AND** a response larger than the route's inspection limit or the whole budget SHALL still be refused at once
+
+#### Scenario: A request is refused while its body is still arriving
+
+- **WHEN** the gateway refuses a request before it has read the body, whichever ceiling or check refused it
+- **THEN** it SHALL read and discard the rest of the body, for up to 30 seconds and up to the instance's body limit, so the refusal reaches a client or proxy that is still writing
+- **AND** that reading SHALL NOT need a request slot, so it also happens at the instance's concurrent-request ceiling
+
+#### Scenario: The ingress has no gateway to answer with
+
+- **WHEN** the shipped NGINX ingress cannot reach a gateway, or a gateway ends the exchange without an answer
+- **THEN** NGINX SHALL answer in `application/problem+json`: 503 when the request never reached a gateway, and 502 when it may have been processed
+- **AND** `Retry-After: 1` SHALL be sent with every 503 of this kind, and with the 502 only when the method is GET, HEAD or OPTIONS
+- **AND** a body or request target larger than the ingress accepts SHALL be refused with 413 or 414 in the same format
 
 #### Scenario: A large or unknown-length body is buffered for blocking validation
 

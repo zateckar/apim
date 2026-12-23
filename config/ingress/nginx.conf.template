@@ -27,6 +27,11 @@ http {
   map $http_upgrade $upgrade_to         { default ''; ~*^websocket$ websocket; }
   map $http_upgrade $connection_upgrade { default ''; ~*^websocket$ upgrade; }
 
+  # A request no gateway was reached with has had no effect, so it may be sent again whatever its method. After
+  # that only a method that is safe to repeat may.
+  map $upstream_connect_time $unreached { default 0; '' 1; '-' 1; }
+  map "$unreached:$request_method" $come_back { default ''; ~^1: 1; ~^0:(GET|HEAD|OPTIONS)$ 1; }
+
   ssl_certificate     /etc/nginx/tls/tls.crt;
   ssl_certificate_key /etc/nginx/tls/tls.key;
   ssl_protocols TLSv1.2 TLSv1.3;
@@ -62,6 +67,8 @@ http {
   proxy_max_temp_file_size 64m;
   proxy_temp_file_write_size 256k;
   proxy_next_upstream off;
+  # A gateway on the same network answers a connection at once or is gone; the default is a minute of waiting.
+  proxy_connect_timeout 5s;
   proxy_read_timeout 250s;
   proxy_send_timeout 250s;
 
@@ -81,6 +88,28 @@ http {
     # Readiness and process gauges are for the private network.
     location ~ ^/(healthz|readyz)$ { return 404; }
     location / { proxy_pass http://gateway; }
+
+    # NGINX's own refusals, in the form of the gateway's: a client that reads JSON cannot read an HTML page. What
+    # the gateway answers passes as it is (proxy_intercept_errors is off).
+    error_page 413 @too_large;
+    error_page 414 @long_uri;
+    error_page 500 502 504 = @no_answer;
+    location @too_large {
+      default_type application/problem+json;
+      return 413 '{"type":"about:blank","title":"Payload Too Large","status":413,"detail":"the request body is larger than this ingress accepts","requestId":"$request_id"}';
+    }
+    location @long_uri {
+      default_type application/problem+json;
+      return 414 '{"type":"about:blank","title":"URI Too Long","status":414,"detail":"the request target is longer than this ingress accepts","requestId":"$request_id"}';
+    }
+    location @no_answer {
+      default_type application/problem+json;
+      add_header Retry-After $come_back always;
+      if ($unreached) {
+        return 503 '{"type":"about:blank","title":"Service Unavailable","status":503,"detail":"no gateway can be reached; the request was not processed","requestId":"$request_id"}';
+      }
+      return 502 '{"type":"about:blank","title":"Bad Gateway","status":502,"detail":"the gateway ended the exchange without an answer; the request may have been processed","requestId":"$request_id"}';
+    }
   }
   # The container's own health check.
   server { listen 127.0.0.1:8090; location / { return 200 "ok"; } }

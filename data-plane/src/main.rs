@@ -85,7 +85,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpSocket},
     signal::unix::{SignalKind, signal},
-    sync::{oneshot, watch},
+    sync::{Semaphore, oneshot, watch},
     task::JoinSet,
     time::{Instant, Sleep, timeout},
 };
@@ -163,6 +163,23 @@ fn check_body(
     optimized: bool,
 ) -> Result<(), &'static str> {
     parse_aside(bytes.len(), || validator.check(bytes, optimized))
+}
+
+/// Two at a time: naming what is wrong with a large JSON body reads it into a tree many times its size, which the
+/// buffer budget does not count. Only refused bodies are read again.
+static EXPLAINING: Semaphore = Semaphore::const_new(2);
+
+/// Refused uploads still being read so their refusal can be delivered. Not the request slots: when those are what
+/// ran out, closing the connection instead lost the 503 to a reset. One holds a read buffer and nothing else.
+static REFUSED_UPLOADS: Semaphore = Semaphore::const_new(1024);
+
+async fn explain(validator: &validation::Validation, bytes: &[u8], reason: &'static str) -> Issues {
+    let _turn = if bytes.len() >= BLOCKING_CHECK {
+        EXPLAINING.acquire().await.ok()
+    } else {
+        None
+    };
+    parse_aside(bytes.len(), || validator.issues(bytes, reason))
 }
 
 /// Whether a backend could read a dot segment in this one path segment. Servers differ in what they undo
@@ -1238,8 +1255,7 @@ impl Gateway {
         // within the gateway's limits so closing the upstream cannot replace our response.
         if let Some(incoming) = incoming.as_mut().filter(|body| !body.is_end_stream()) {
             let drained = if let Some(settings) = snapshot.as_ref().map(|cfg| &cfg.settings)
-                && let Some(_slot) =
-                    Charge::new(&self.in_flight, 1, settings.max_concurrent_requests)
+                && let Ok(_turn) = REFUSED_UPLOADS.try_acquire()
             {
                 timeout(
                     Duration::from_secs(30),
@@ -2148,7 +2164,8 @@ impl Gateway {
             if let Some(validator) = validator
                 && let Err(reason) = validator.check(&body, optimized)
             {
-                return errors.validation(Status::BAD_REQUEST, validator.issues(&body, reason));
+                let issues = explain(validator, &body, reason).await;
+                return errors.validation(Status::BAD_REQUEST, issues);
             }
             // A generated server answers its protocol methods itself, from the document. They never reach
             // a backend, so they have no request to map and no response to read.
@@ -2317,7 +2334,8 @@ impl Gateway {
             if (!body.is_empty() || operation.request_required)
                 && let Err(reason) = check_body(validator, &body, optimized)
             {
-                return errors.validation(Status::BAD_REQUEST, validator.issues(&body, reason));
+                let issues = explain(validator, &body, reason).await;
+                return errors.validation(Status::BAD_REQUEST, issues);
             }
             charge.enter(body_admission::Phase::RequestForward);
             let mut body = Bytes::from_owner(ChargedBytes {
@@ -2579,6 +2597,7 @@ impl Gateway {
             upgrade.headers(&mut parts.headers);
         }
         parts.uri = target;
+        let repeatable = parts.method.is_safe();
         let paced = parts.version == hyper::Version::HTTP_2;
         parts.version = hyper::Version::HTTP_11;
         let deadline = Instant::now() + op.timeout;
@@ -2750,6 +2769,8 @@ impl Gateway {
             });
             Ok::<_, Failure>((response, Delivery::Http))
         };
+        let held_up = Arc::new(AtomicBool::new(false));
+        let exchange = body_admission::HELD_UP.scope(held_up.clone(), exchange);
         match tokio::time::timeout_at(deadline, exchange).await {
             Ok(Ok((result, Delivery::Http))) => {
                 let (parts, body) = result.into_parts();
@@ -2838,12 +2859,7 @@ impl Gateway {
                 // gateway-qualification ("Blocking validation runs out of its shared buffering budget"), where the status differs:
                 // the other runtime answers 502. The sentence is the same: only the status is the recorded difference.
                 if matches!(cause, Failure::Budget) {
-                    observed.outcome("validate-budget");
-                    return errors.problem(
-                        Status::SERVICE_UNAVAILABLE,
-                        "this gateway is at its blocking-validation buffer ceiling, so the response could not be \
-                         validated and is refused rather than passed through unchecked",
-                    );
+                    return response_budget_shed(&errors, observed, repeatable);
                 }
                 if matches!(cause, Failure::Buffer) {
                     observed.outcome("validate-budget");
@@ -2877,6 +2893,11 @@ impl Gateway {
                     .to_owned();
                 errors.detail_with(Status::BAD_GATEWAY, &detail, observed.backend_extra())
             }
+            Err(_) if held_up.load(Relaxed) => {
+                observed.failure(Failure::Budget.label());
+                self.failures[Failure::Budget as usize].fetch_add(1, Relaxed);
+                response_budget_shed(&errors, observed, repeatable)
+            }
             Err(_) => {
                 observed.failure(Failure::Timeout.label());
                 self.failures[Failure::Timeout as usize].fetch_add(1, Relaxed);
@@ -2901,6 +2922,9 @@ impl Gateway {
             .retries
             .as_ref()
             .filter(|retry| replay.is_some() && retry.allows(request.method()));
+        // Without a retry nothing reads the body again, so it is let go as soon as it is sent and not when a slow
+        // backend answers.
+        let replay = replay.filter(|_| can_retry.is_some());
         // The fast path is for a route with nothing to decide. It used to skip the loop whenever
         // there was one origin and no breaker, retries or not, so `retries` on a single-backend
         // route was silently inert (real-world run,
@@ -3538,7 +3562,7 @@ fn shed_route(errors: &rpc::Errors<'_>, gate: &policies::Concurrency) -> Respons
 
 /// The request-side body-buffer ceiling refused a body that could not be held for inspection
 ///: the caller is told to come back in a second. A response that cannot be buffered is
-/// a different answer, a 502 with no Retry-After, and is not this one.
+/// `response_budget_shed`.
 fn body_budget_shed(errors: &rpc::Errors<'_>, observed: &mut Exchange) -> Response<Body> {
     observed.outcome("validate-budget");
     let mut reply = errors.problem(
@@ -3549,6 +3573,39 @@ fn body_budget_shed(errors: &rpc::Errors<'_>, observed: &mut Exchange) -> Respon
         .headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     reply
+}
+
+/// A response the buffer ceiling left no room for, or no time after waiting for room. The backend has already
+/// acted, so only a request that is safe to repeat is told when to come back.
+fn response_budget_shed(
+    errors: &rpc::Errors<'_>,
+    observed: &mut Exchange,
+    repeatable: bool,
+) -> Response<Body> {
+    observed.outcome("validate-budget");
+    const FULL: &str = "this gateway is at its blocking-validation buffer ceiling, so the response could not be \
+                        validated and is refused rather than passed through unchecked";
+    if !repeatable {
+        let detail = format!(
+            "{FULL}; the backend has already answered this request, so sending it again may repeat its effect"
+        );
+        return errors.problem(Status::SERVICE_UNAVAILABLE, &detail);
+    }
+    let mut reply = errors.problem(Status::SERVICE_UNAVAILABLE, FULL);
+    reply
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    reply
+}
+
+fn resident_bytes() -> usize {
+    let pages = fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| s.split_ascii_whitespace().nth(1)?.parse::<usize>().ok())
+        .unwrap_or(0);
+    // POSIX sysconf requires no pointers or mutable process state.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0);
+    pages * page_size as usize
 }
 
 fn process_stats() -> Value {
@@ -3563,13 +3620,7 @@ fn process_stats() -> Value {
             (0, 0)
         }
     };
-    let resident = fs::read_to_string("/proc/self/statm")
-        .ok()
-        .and_then(|s| s.split_ascii_whitespace().nth(1)?.parse::<i64>().ok())
-        .unwrap_or(0);
-    // POSIX sysconf requires no pointers or mutable process state.
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0);
-    let mut stats = json!({"pid":std::process::id(),"cpuUserMs":user,"cpuSystemMs":system,"rssBytes":resident * page_size,
+    let mut stats = json!({"pid":std::process::id(),"cpuUserMs":user,"cpuSystemMs":system,"rssBytes":resident_bytes(),
         "uptimeSec":STARTED.elapsed().as_secs()});
     // The direct-TLS listener's handshakes by group, so the fleet view can show what `hybrid-only`
     // would refuse before an administrator chooses it (gateway-settings, "A gateway's clients are
@@ -3727,8 +3778,37 @@ fn bind_listener(address: SocketAddr, reuse_port: bool) -> std::io::Result<TcpLi
     socket.listen(1024)
 }
 
+/// How much freed memory the allocator may keep resident before it is handed back.
+const IDLE_HEAP: usize = 128 << 20;
+
+/// Gives freed memory back to the kernel. glibc keeps what is freed below the top of an arena, and buffers of
+/// large bodies leave the arenas full of such holes: a burst's memory stayed for as long as the process did, on a
+/// host that shares it with the ingress (reports/gateway-capacity.md, "Large bodies and slow backends").
+#[cfg(target_env = "gnu")]
+fn return_idle_heap() {
+    std::thread::sleep(Duration::from_secs(5));
+    let resident = resident_bytes();
+    // SAFETY: both take no pointers and lock the allocator's own arenas.
+    let live = unsafe {
+        let heap = libc::mallinfo2();
+        heap.uordblks + heap.hblkhd
+    };
+    if resident > live + IDLE_HEAP {
+        // SAFETY: as above. It takes 10 to 50 ms, on this thread, one arena at a time.
+        unsafe { libc::malloc_trim(0) };
+    }
+}
+
 fn main() -> Result<(), BoxError> {
     LazyLock::force(&STARTED);
+    #[cfg(target_env = "gnu")]
+    std::thread::Builder::new()
+        .name("idle-heap".into())
+        .spawn(|| {
+            loop {
+                return_idle_heap();
+            }
+        })?;
     let workers = env::var("TOKIO_WORKER_THREADS")
         .unwrap_or_else(|_| "2".into())
         .parse::<usize>()?;
@@ -4140,6 +4220,7 @@ async fn serve_peer<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
         IngressProtocol::Http1 => {
             let mut builder = hyper::server::conn::http1::Builder::new();
             builder
+                .max_buf_size(origin_client::READ_BUFFER)
                 .timer(TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(10));
             let mut connection = std::pin::pin!(
@@ -4161,6 +4242,7 @@ async fn serve_peer<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder
         .http1()
+        .max_buf_size(origin_client::READ_BUFFER)
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(10));
     builder

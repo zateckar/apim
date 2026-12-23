@@ -32,17 +32,18 @@ const reports = codes.map((_, i) => JSON.parse(readFileSync(join(dir, `${i}.json
 const sum = (pick: (r: any) => number) => reports.reduce((total, r) => total + pick(r), 0);
 const profiles = new Map<string, any>();
 for (const report of reports) for (const row of report.rows) {
-  const into = profiles.get(row.profile) ?? { count: 0, bad: 0, p50: 0, p95: 0, p99: 0, samples: [] };
+  const into = profiles.get(row.profile) ?? { count: 0, bad: 0, refused: 0, p50: 0, p95: 0, p99: 0, samples: [] };
   into.count += row.count;
   into.bad += row.fail + row.errors;
+  into.refused += row.refused;
   for (const p of ["p50", "p95", "p99"]) into[p] = Math.max(into[p], row[p]);
   into.samples.push(...row.samples);
   profiles.set(row.profile, into);
 }
 const lost = sum((r) => r.totals.fail + r.totals.errors);
-console.log(`[fleet] ${run}: ${sum((r) => r.totals.count)} exchanges, ${lost} failed, ${sum((r) => r.shed)} not sent, ${sum((r) => r.late)} late, ` +
+console.log(`[fleet] ${run}: ${sum((r) => r.totals.count)} exchanges, ${lost} failed, ${sum((r) => r.totals.refused)} refused properly, ${sum((r) => r.shed)} not sent, ${sum((r) => r.late)} late, ` +
   `${sum((r) => r.achievedRps)}/s of ${RPS}/s; writes audited ${sum((r) => r.audit.checked)}, not once ${sum((r) => r.audit.wrong.length)}`);
 const slowest = [...profiles].sort((a, b) => b[1].p99 - a[1].p99);
 for (const [name, row] of process.env.RW_ALL_PROFILES ? slowest : slowest.filter(([, row]) => row.bad).concat(slowest.slice(0, 6)))
-  console.log(`  ${name.padEnd(24)} ${String(row.count).padStart(6)} failed ${row.bad}  p50 ${row.p50} p95 ${row.p95} p99 ${row.p99}${row.samples.slice(0, 3).map((s: string) => `\n      ${s}`).join("")}`);
+  console.log(`  ${name.padEnd(24)} ${String(row.count).padStart(6)} failed ${row.bad} refused ${row.refused}  p50 ${row.p50} p95 ${row.p95} p99 ${row.p99}${row.samples.slice(0, 3).map((s: string) => `\n      ${s}`).join("")}`);
 process.exit(lost ? 1 : 0);

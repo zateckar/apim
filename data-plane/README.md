@@ -64,7 +64,9 @@ wait for a CPU, and at 1,200/s the weight was the difference between 21 lost exc
 
 Set the gateway's blocking budget, the `blockingBufferBudgetBytes` gateway setting, to 512 MiB
 behind NGINX. At 384 MiB the half-budget share for bodies of 4 MiB and more is full often enough to
-refuse a 40 MiB upload about once a minute. Size the container for 1 GiB RSS at these rates.
+refuse a 40 MiB upload about once a minute. Size the container for 1.5 GiB: with bodies of 500 KB to 20 MB and
+slow backends the gateway stays under 1 GiB, and it peaked at 0.9 GiB with far more traffic than it could carry
+(`reports/gateway-capacity.md`). NGINX took as much again there, 2 MiB of `proxy_buffers` for each large answer.
 
 ### NGINX `stream`: TLS only
 
@@ -180,6 +182,7 @@ http {
             proxy_max_temp_file_size 64m;   # keep proxy_temp on tmpfs
             proxy_temp_file_write_size 256k;
             proxy_next_upstream off;
+            proxy_connect_timeout 5s;       # the default waits a minute for a gateway that is gone
             proxy_read_timeout 250s;
             proxy_send_timeout 250s;
             proxy_pass http://gateway;
@@ -190,7 +193,10 @@ http {
 
 WebSocket routes need the usual `Upgrade` and `Connection` mapping.
 [`config/ingress/nginx.conf.template`](../config/ingress/nginx.conf.template), which
-`docker-compose.ingress.yml` runs, has both, and the portal under a second name.
+`docker-compose.ingress.yml` runs, has both, and the portal under a second name. It also answers NGINX's own
+failures (no gateway to reach, a body over `client_max_body_size`) in JSON with `Retry-After` where the request
+may be sent again. Copy its `error_page` lines, the three locations they name and the two `map`s of
+`$unreached` and `$come_back`: NGINX's default is an HTML page.
 
 #### Client certificates from several authorities
 

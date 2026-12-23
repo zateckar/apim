@@ -69,4 +69,11 @@ docker run --rm --network apim-smoke_apim \
   -v "$work/tls/tls.crt:/ca.pem:ro" -v "$PWD/scripts/smoke-compose.ts:/app/scripts/smoke-compose.ts:ro" \
   -e NODE_EXTRA_CA_CERTS=/ca.pem -e SMOKE_PASSWORD="$password" \
   "ghcr.io/zateckar/apim/control-plane:$APIM_VERSION" bun run scripts/smoke-compose.ts
+
+echo "--- the ingress answers for a gateway that is gone"
+"${compose[@]}" stop gateway
+answer=$(curl -sk --max-time 20 --resolve api.apim.test:18443:127.0.0.1 -X POST -d '{}' \
+  -w ' %{http_code} %{content_type} %header{retry-after}' https://api.apim.test:18443/any)
+echo "$answer"
+[[ $answer == '{"type":'*'"status":503,'*' 503 application/problem+json 1' ]]
 echo OK

@@ -248,8 +248,9 @@ async fn a_blocking_response_the_budget_cannot_hold_is_a_503() {
     assert_eq!(answer.status, Status::SERVICE_UNAVAILABLE);
     assert_eq!(
         answer.json()["detail"],
-        "this gateway is at its blocking-validation buffer ceiling, so the response could not be validated and is refused rather than passed through unchecked"
+        "this gateway is at its blocking-validation buffer ceiling, so the response could not be validated and is refused rather than passed through unchecked; the backend has already answered this request, so sending it again may repeat its effect"
     );
+    // The order may have been placed, so nothing invites the caller to send it again.
     assert_eq!(answer.header("retry-after"), None);
 }
 

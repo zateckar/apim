@@ -34,6 +34,12 @@ pub struct PooledClient<C> {
     fresh: Client<C, Body>,
 }
 
+/// What one HTTP/1.1 connection may read ahead, and so also the largest head it accepts, the same as the ingress
+/// passes on. A connection that has carried a large body keeps this much: at hyper's 408 KiB, two thousand of
+/// them on each side held 1.8 GB that no budget counts (reports/gateway-capacity.md, "Large bodies and slow
+/// backends").
+pub const READ_BUFFER: usize = 64 << 10;
+
 pub fn connector() -> HttpConnector {
     let mut connector = HttpConnector::new();
     connector.set_nodelay(true);
@@ -46,6 +52,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> PooledClient<C> {
         let client = |idle| {
             Client::builder(TokioExecutor::new())
                 .pool_timer(TokioTimer::new())
+                .http1_max_buf_size(READ_BUFFER)
                 .pool_max_idle_per_host(idle)
                 .pool_idle_timeout(Duration::from_secs(90))
                 .build(connector.clone())

@@ -165,7 +165,7 @@ impl Gateway {
                 }
             };
             if let Err(reason) = check_body(validator, &bytes, self.optimized) {
-                issues.append(validator.issues(&bytes, reason));
+                issues.append(explain(validator, &bytes, reason).await);
             }
             if !issues.items.is_empty() {
                 return Err(Failure::Validation);

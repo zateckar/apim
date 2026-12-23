@@ -48,6 +48,8 @@ settings() {
     "issuer": "https://rw-issuer.example/", "jwksUrl": "https://rw-origin-a:8443/jwks", "algorithms": ["ES256"],
     "audienceDefault": ["api://rw"], "introspectionUrl": "https://rw-origin-a:8443/introspect", "credentialRef": "rw-introspection" } },
   "sharedSecrets": { "rw-introspection": { "value": "rw-gateway:introspection-secret" } },
+  "xml": { "maxPrefixBytes": 8192, "maxDepth": 32, "maxElements": 2000000, "maxBytes": 50331648, "contentTypes": ["text/xml", "application/soap+xml"] },
+  "validationCeilings": { "maxBodyBytes": 50331648, "minSampleRate": 0.01 },
   "clientCaBundle": { "description": "The real-world estate CA", "issuers": ["CN=apim realworld CA"] }
 }
 EOF
@@ -102,6 +104,10 @@ $(cpus "${RW_REST_CPUS:-}")
     network_mode: service:rw-origin-a
     volumes: ["$lab/origin-nginx.conf:/etc/nginx/nginx.conf:ro", "$lab/pki:/pki:ro"]
 $(cpus "${RW_REST_CPUS:-}")
+  rw-origin-bulk:
+${origin/origin.ts/bulk.ts}
+$(cpus "${RW_REST_CPUS:-}")
+    environment: { RW_BULK_PROCESSES: "${RW_BULK_PROCESSES:-4}" }
   rw-origin-b:
 $origin
 $(cpus "${RW_REST_CPUS:-}")

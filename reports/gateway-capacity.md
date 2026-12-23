@@ -46,6 +46,46 @@ Two things for whoever repeats this. The operator's limits (`validationCeilings.
 `xml.maxBytes` in `INTEGRATIONS_FILE`) have to be raised for the 40 MiB messages. The driver has to
 reconnect after a GOAWAY and send a `REFUSED_STREAM` again, as RFC 9113 asks of clients.
 
+## 2026-12-23: large bodies and slow backends, versions 1.5.3 and 1.5.4
+
+The estate again, now 1,310 APIs with blocking validation both ways on every JSON and SOAP route, and heavy
+traffic among them (`realworld/bulk.ts`). 24 % of the calls carry a large body: 500 KB each way for most of them, and
+5 MB requests, 5 MB answers and 20 MB SOAP uploads. Of their backends 60 % take 50 to 450 ms, 15 % leave the
+request unread for half a second, 15 % send the answer in pieces over two seconds and 10 % take 3 to 8 s. One request
+in twenty is invalid (400) and one answer in fifty (502). NGINX and the gateway share CPUs 0-3; the buffer budget
+is the default 256 MiB. A call counts as failed unless it got the exact answer it should have, or a refusal a
+client can act on: 503 or 429 in the API's own format, with `Retry-After` or, for a write the backend has
+answered, a sentence saying so.
+
+| Offered | 1.5.3: failed / refused, gateway CPU, RSS | 1.5.4: failed / refused, gateway CPU, RSS |
+|---|---|---|
+| 450/s | 0 / 0, 2.5 vCPU, 1.8 GiB | 0 / 0 |
+| 600/s | | 0 / 0, 1.8 vCPU, 0.6 GiB |
+| 700/s | 0 / 221 of 17,500, 3.4 vCPU, 2.3 GiB | |
+| **800/s for ten minutes** | | **0 / 981 of 480,000**, 2.8 vCPU, 0.8 GiB |
+| 900/s | | 0 / 0 of 19,801, 2.6 vCPU, 0.65 GiB |
+| 1,200/s | 23 / 5,059 of 30,000, all CPU, 3.0 GiB | 0 / 87 of 26,400, all CPU |
+| 1,500/s | | 0 / 2,119 of 33,000, all CPU, 0.9 GiB |
+| 2,500/s | | 1 / 23,255 of 54,999, all CPU, 0.8 GiB |
+
+All but the ten-minute run took 20 to 40 s, and two runs of the same thing differ by up to 20 % in CPU. Every audited
+write reached its backend once. The one failure at 2,500/s is a route with a 1.5 s timeout that ran out of it while
+no CPU was free.
+
+| Change in 1.5.4 | Effect |
+|---|---|
+| Only the part of a JSON contract with no streaming rule is read into a tree. One `pattern` used to send the whole document there | 800 calls with 5 MB answers left 531 MiB resident instead of 2.9 GiB. A fifth to two fifths less gateway CPU at 450/s |
+| Typed fields, optional attributes and an empty header no longer send a SOAP document to the full XSD check | Nothing refused at 900/s, 87 instead of 5,059 at 1,200/s, both together with the rows here |
+| 64 KiB of read-ahead for each HTTP/1.1 connection instead of hyper's 408 KiB | RSS at 1,500/s 2.8 to 1.0 GiB. No CPU that could be told from noise |
+| Freed memory is handed back when more than 128 MiB of it is idle | RSS at 1,500/s 1.5 to 0.9 GiB, and 290 MiB seconds after the load ends |
+| A quarter of the buffer budget is kept for answers; a request's bytes are let go once sent when no retry can need them | No answer the backend had given was lost to a full buffer from there on, except 52 at 2,500/s before the CPU savings |
+| A fixed `mmap` threshold, fewer malloc arenas | None that could be told from noise, and four arenas or fewer refused more. Not taken |
+
+What a client receives was also asked directly, over HTTP/1.1 and HTTP/2, with 8 to 60 MB uploads in flight: refused
+for its size or key, refused with the gateway stopped, and cut off by a gateway killed in the middle. Every one of
+those calls got a complete JSON answer. Before, NGINX answered the last two with an HTML page, and callers waited
+over a minute for a gateway that had just gone.
+
 ## 2026-12-23: small mixed traffic, versions 1.5.2 and 1.5.3
 
 The run above moves 500 KB bodies. This one asks how many *requests* the same four vCPUs take: the real-world

@@ -2,7 +2,7 @@
  * Build the real-world estate through the management API, as its people would.
  *
  *   bun realworld/estate.ts setup      # applications, accounts, trust anchors, certificates, credentials
- *   bun realworld/estate.ts publish    # the 1000 APIs in dev, step by step, by the publisher
+ *   bun realworld/estate.ts publish    # the APIs in dev, step by step, by the publisher
  *   bun realworld/estate.ts subscribe  # products, and the consumer's subscriptions to each
  *   bun realworld/estate.ts all
  *

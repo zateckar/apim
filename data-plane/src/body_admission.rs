@@ -5,13 +5,19 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{
-            AtomicU64, AtomicUsize,
+            AtomicBool, AtomicU64, AtomicUsize,
             Ordering::{Relaxed, SeqCst},
         },
     },
     time::{Duration, Instant},
 };
 use tokio::{sync::Notify, time::timeout};
+
+tokio::task_local! {
+    /// Set once this exchange's response has had to wait for budget, so an exchange that then runs out of time
+    /// is answered as this gateway's fullness and not as a slow backend.
+    pub(crate) static HELD_UP: Arc<AtomicBool>;
+}
 
 // Waiting requests hold no budget bytes; each one is an HTTP stream whose sender is stalled by
 // flow control. The cap bounds their bookkeeping, not memory. Responses and growth are not
@@ -262,6 +268,9 @@ impl Queue {
             waiter: &waiter,
             priority,
         };
+        if priority != Priority::Request {
+            let _ = HELD_UP.try_with(|held| held.store(true, Relaxed));
+        }
         let waited = timeout(limit, async {
             loop {
                 let woken = waiter.wake.notified();
@@ -427,6 +436,10 @@ impl Budget {
         if amount > cap {
             return None;
         }
+        let cap = match priority {
+            Priority::Request => request_share(amount, cap),
+            Priority::Response | Priority::Growth => cap,
+        };
         // Overtaking a waiter of the same or a more urgent class would starve it, even when
         // requests are configured never to wait.
         if queue.clear_through(priority)
@@ -516,6 +529,15 @@ impl Budget {
             .await
             .map(Commitment)
     }
+}
+
+/// How full the budget may be for a new request to be admitted: a quarter is kept for answers. Requests hold
+/// their bytes until the backend has them, so with none kept, slow backends' requests took it all and the
+/// answers that would have freed it ran out of time waiting (reports/gateway-capacity.md, "Large bodies and
+/// slow backends"). A request larger than the share may still have the budget to itself.
+fn request_share(amount: usize, cap: usize) -> usize {
+    let share = cap - cap / 4;
+    if amount <= share { share } else { cap }
 }
 
 #[cfg(test)]
@@ -639,6 +661,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn requests_leave_a_quarter_of_the_budget_to_responses() {
+        let budget = Budget::new(Duration::ZERO);
+        let _first = budget.admit(5, 8, Priority::Request).await.unwrap();
+        assert!(budget.admit(2, 8, Priority::Request).await.is_none());
+        let held = Arc::new(AtomicBool::new(false));
+        let answered = HELD_UP
+            .scope(held.clone(), budget.admit(3, 8, Priority::Response))
+            .await;
+        assert!(answered.is_some() && !held.load(Relaxed));
+        let late = budget.admit(1, 8, Priority::Response);
+        let mut late = std::pin::pin!(HELD_UP.scope(held.clone(), late));
+        assert!(poll_once(late.as_mut()).await.is_pending());
+        assert!(held.load(Relaxed));
+        // One request larger than the share still has the whole budget to itself.
+        let alone = Budget::new(Duration::ZERO);
+        assert!(alone.admit(8, 8, Priority::Request).await.is_some());
+    }
+
+    #[tokio::test]
     async fn waiters_are_served_in_order_so_a_large_body_is_not_starved() {
         let budget = Budget::new(Duration::from_secs(1));
         let first = budget.try_charge(6, 10).unwrap();
@@ -708,7 +749,7 @@ mod tests {
         assert!(second.await.is_some());
 
         let mut held = budget.try_charge(10, 10).unwrap();
-        let mut waiter = std::pin::pin!(budget.admit(3, 10, Priority::Request));
+        let mut waiter = std::pin::pin!(budget.admit(3, 10, Priority::Response));
         assert!(poll_once(waiter.as_mut()).await.is_pending());
         held.shrink_to(7);
         assert_eq!(budget.used(), 7);

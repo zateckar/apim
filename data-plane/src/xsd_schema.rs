@@ -29,6 +29,12 @@ pub(crate) struct Attribute {
     fixed: Option<String>,
 }
 
+impl Attribute {
+    pub(crate) fn required(&self) -> bool {
+        self.usage == AttributeUse::Required
+    }
+}
+
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum AttributeUse {
@@ -744,7 +750,7 @@ impl Schema {
         }
     }
 
-    fn value(&self, text: &str, name: &str, depth: usize) -> Result<()> {
+    pub(crate) fn value(&self, text: &str, name: &str, depth: usize) -> Result<()> {
         if depth == 0 {
             return Err("XSD type evaluation depth exceeded");
         }

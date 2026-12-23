@@ -413,9 +413,20 @@ longer a matter of knowing which container to edit.
 |---|---|---|
 | `maxBodyBytes` (setting) | The largest body any route on this gateway must accept | `413` on a legitimate upload |
 | `validate.always.maxBodyBytes` (per route, in policy) | That route's largest body, at or below the above | `413` on one API while the others are fine |
-| `blockingBufferBudgetBytes` (setting) | At least the route's `maxBodyBytes` × the number of concurrent blocking requests you mean to absorb | `503` on a route that was validating fine yesterday |
+| `blockingBufferBudgetBytes` (setting) | At least the route's `maxBodyBytes` × the number of concurrent blocking requests you mean to absorb, and a third more: a quarter of it is kept for responses | `503` on a route that was validating fine yesterday |
 | `maxConcurrentRequests` (setting) | At least peak requests-per-second × the worst backend latency you mean to absorb | `503` shed too early when a backend degrades |
 | `concurrency.maxInFlight` (per route, in policy) | That route's requests-per-second × its p99, plus headroom | One sick backend fills the whole instance |
+
+When one of them is reached the caller gets an answer it can act on, in the API's own error format (JSON, a SOAP
+Fault or a JSON-RPC error), never a dropped connection:
+
+| Status | `Retry-After` | Meaning |
+|---|---|---|
+| `429` | yes | This caller has used up its own rate limit or quota |
+| `503` | yes | The gateway, the route or its backends have no room now. The request was not processed, or its method is safe to repeat |
+| `503` | no | The buffer was full when the backend's answer arrived. The backend has acted, so a write must be checked before it is sent again |
+| `504` | no | The backend took longer than the route's timeout |
+| `502` | only for `GET`, `HEAD` and `OPTIONS`, from the ingress | The backend, or a gateway that was stopped, ended the exchange without an answer |
 
 Three things that are easy to get wrong about these:
 

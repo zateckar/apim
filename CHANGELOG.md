@@ -20,6 +20,29 @@ Conventions, enforced by [`test/changelog.test.ts`](test/changelog.test.ts):
   bullet arrives as its brackets. This preamble is not an entry, so it may use whatever it likes.
 - Newest version first.
 
+## 1.5.4 - 23.12.2026
+
+Large bodies, slow backends and overload. Update both, and take the new `config/ingress/nginx.conf.template`.
+
+### Changed
+
+- A gateway carries about twice as many large validated requests before it has to refuse any.
+- A gateway uses about a third of the memory with large bodies, and gives it back when the traffic is over.
+- Checking a JSON or SOAP body is much cheaper where the contract has a `pattern`, a `format` or typed XML fields.
+- When the gateway is full, a quarter of its buffer is kept for answers from backends that have already done the work.
+
+### Fixed
+
+- A call that ran out of time because the gateway's buffer was full gets a 503 that says so, instead of a 504
+  that blamed the backend.
+- That 503 has `Retry-After` when the request is safe to repeat, and otherwise says that the backend has already
+  answered.
+- A caller that is still uploading when a full gateway refuses it receives the refusal, not a dropped connection.
+- When no gateway can be reached the ingress answers within seconds, in JSON and with `Retry-After`, instead of an
+  HTML page after up to a minute.
+- A valid JSON document with more than a million values is no longer refused for its size when its contract has a
+  `pattern`.
+
 ## 1.5.3 - 23.12.2026
 
 Fixes and savings from load-testing 1.5.2. Update both.

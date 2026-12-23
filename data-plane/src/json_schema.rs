@@ -1,5 +1,5 @@
 use crate::pattern::{MAX_PATTERN_BYTES, Pattern};
-use crate::validation::{Issues, NumericBounds, same_json};
+use crate::validation::{Issues, NumericBounds, same_json, weight};
 use regress::Regex;
 use serde::Deserialize;
 use serde_json::Value;
@@ -15,20 +15,29 @@ type Result<T> = std::result::Result<T, &'static str>;
 // Match the depth bound of the compiled artifact evaluator, and bound total branch work
 // separately from depth. A budget failure must propagate through negation and alternatives.
 const MAX_SCHEMA_DEPTH: usize = 64;
-const MAX_SCHEMA_VISITS: usize = 1_000_000;
+pub(crate) const MAX_SCHEMA_VISITS: usize = 1_000_000;
 
 pub(crate) struct Schema {
     root: Node,
     defs: HashMap<String, Node>,
+    /// What it holds, in the units `validation::weight` counts a compiled contract in.
+    pub(crate) weight: usize,
 }
 
 impl Schema {
     pub(crate) fn compile(defs: &Value, id: &str) -> Result<Self> {
+        Self::compile_part(defs, &defs[id])
+    }
+
+    /// The assertion `part`, which may name definitions in `defs`.
+    pub(crate) fn compile_part(defs: &Value, part: &Value) -> Result<Self> {
         let mut pending = Vec::new();
-        let root = Node::compile(&defs[id], &mut pending)?;
+        let mut held = weight(part);
+        let root = Node::compile(part, &mut pending)?;
         let mut references = HashMap::new();
         while let Some(reference) = pending.pop() {
             if let std::collections::hash_map::Entry::Vacant(entry) = references.entry(reference) {
+                held += weight(&defs[entry.key()]);
                 let rule = Node::compile(&defs[entry.key()], &mut pending)?;
                 entry.insert(rule);
             }
@@ -36,18 +45,47 @@ impl Schema {
         Ok(Self {
             root,
             defs: references,
+            weight: held,
         })
     }
 
-    pub(crate) fn check(&self, value: &Value) -> Result<()> {
+    /// An error is not a verdict: the evaluation ran out of `visits` or depth.
+    pub(crate) fn accepts(&self, value: &Value, visits: &mut usize) -> Result<bool> {
         let mut eval = Evaluator {
-            remaining: MAX_SCHEMA_VISITS,
+            remaining: *visits,
             defs: &self.defs,
         };
-        if self.root.accepts(value, 0, &mut eval)? {
-            Ok(())
-        } else {
-            Err("JSON value failed schema validation")
+        let accepted = self.root.accepts(value, 0, &mut eval);
+        *visits = eval.remaining;
+        accepted
+    }
+
+    /// The verdict on a string, where nothing but the string keywords and the type can decide it. No value is
+    /// built for one, which is what most fields with a `pattern` or a `format` are.
+    pub(crate) fn accepts_text(&self, text: &str) -> Option<bool> {
+        let node = &self.root;
+        let plain = node.reference.is_none()
+            && node.values.is_none()
+            && node.constant.is_none()
+            && node.all_of.is_empty()
+            && node.any_of.is_none()
+            && node.one_of.is_none()
+            && node.not.is_none()
+            && node.condition.is_none();
+        plain.then(|| {
+            node.types
+                .as_ref()
+                .is_none_or(|types| types.iter().any(|kind| matches!(kind, Kind::String)))
+                && node.accepts_string(text)
+        })
+    }
+
+    #[cfg(test)]
+    fn check(&self, value: &Value) -> Result<()> {
+        match self.accepts(value, &mut { MAX_SCHEMA_VISITS }) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("JSON value failed schema validation"),
+            Err(reason) => Err(reason),
         }
     }
 
@@ -324,6 +362,15 @@ impl Node {
         })
     }
 
+    fn accepts_string(&self, text: &str) -> bool {
+        (self.length.unbounded() || self.length.accepts(text.chars().count()))
+            && self.pattern.as_ref().is_none_or(|(_, p)| p.matches(text))
+            && self
+                .format
+                .as_deref()
+                .is_none_or(|format| string_format(format, text))
+    }
+
     fn accepts(&self, value: &Value, depth: usize, ctx: &mut Evaluator<'_>) -> Result<bool> {
         // An error and not a verdict: under a `not`, "does not match" let the document through.
         if depth > MAX_SCHEMA_DEPTH {
@@ -359,14 +406,7 @@ impl Node {
             return Ok(false);
         }
         let valid = match value {
-            Value::String(text) => {
-                (self.length.unbounded() || self.length.accepts(text.chars().count()))
-                    && self.pattern.as_ref().is_none_or(|(_, p)| p.matches(text))
-                    && self
-                        .format
-                        .as_deref()
-                        .is_none_or(|format| string_format(format, text))
-            }
+            Value::String(text) => self.accepts_string(text),
             Value::Number(number) => number.as_f64().is_some_and(|n| {
                 self.number.matches(n) && number_format(self.format.as_deref(), n)
             }),

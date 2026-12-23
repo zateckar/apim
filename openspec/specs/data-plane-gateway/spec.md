@@ -997,7 +997,10 @@ The platform SHALL bound every allocation.
 - WHEN the request body cannot fit in the shared body-buffer budget
 - THEN the gateway SHALL refuse it with `503` before forwarding, saying the body-buffer ceiling was
   reached so the request was shed before it could be inspected, with `Retry-After: 1`
-- AND a request that fits SHALL keep its retained bytes charged through retries
+- AND a request that fits SHALL keep its retained bytes charged through retries, and SHALL release them
+  once they are sent when no retry can need them, so a slow backend does not hold them
+- AND new requests SHALL leave a quarter of the budget to responses, except that one request larger than
+  the rest of it may have the budget to itself
 - AND a queued warning sample SHALL remain charged until validated or dropped
 - AND a body interrupted while being read SHALL be distinguished from a body that exceeds its cap
 
@@ -1069,7 +1072,8 @@ The platform SHALL bound every allocation.
 
 - GIVEN multiple upstream bodies that require buffering at the same time
 - WHEN a response cannot reserve its bounded share of the instance's body-buffer budget
-- THEN blocking response validation SHALL refuse it with `502`
+- THEN blocking response validation SHALL refuse it with `503`, as gateway-qualification says ("Blocking
+  validation memory is full when the origin answers")
 - AND optional response inspection SHALL be skipped and counted, with the original body streamed
 - AND a cache-only response SHALL reserve no more than its cacheable body ceiling
 

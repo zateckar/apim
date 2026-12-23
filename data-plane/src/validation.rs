@@ -7,7 +7,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     str,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 pub const SOAP11: &str = "http://schemas.xmlsoap.org/soap/envelope/";
@@ -22,6 +22,44 @@ const MAX_INLINED_RULES: usize = 16_384;
 /// last of two equal names wins, every member is read once more at each level above it, so the levels are added.
 const REREAD_FACTOR: usize = 64;
 const REREAD_FLOOR: usize = 1 << 20;
+
+const TOO_MANY_RULES: &str = "JSON schema expands past the inlined rule limit";
+const TOO_NESTED: &str = "recursive or excessively nested JSON schema";
+const OUT_OF_EVALUATIONS: &str = "JSON schema evaluation budget exceeded";
+
+/// What one compiled JSON fast path may still hold, and the parts of it the fast path has no rule for.
+struct Inlined {
+    left: usize,
+    parts: HashMap<String, Arc<crate::json_schema::Schema>>,
+}
+
+impl Inlined {
+    fn new() -> Self {
+        Self {
+            left: MAX_INLINED_RULES,
+            parts: HashMap::new(),
+        }
+    }
+
+    fn charge(&mut self, amount: usize) -> Result<()> {
+        self.left = self.left.checked_sub(amount).ok_or(TOO_MANY_RULES)?;
+        Ok(())
+    }
+
+    /// The evaluator that reads a value into a tree, for this part of the contract alone. One `pattern` used to
+    /// send the whole document there: 800 answers of 5 MB left 2.9 GB behind, none of it in the buffer budget
+    /// (reports/gateway-capacity.md, "Large bodies and slow backends"). Equal parts are compiled once.
+    fn part(&mut self, defs: &Value, value: &Value) -> Result<Json> {
+        let key = value.to_string();
+        if let Some(part) = self.parts.get(&key) {
+            return Ok(Json::General(part.clone()));
+        }
+        let part = Arc::new(crate::json_schema::Schema::compile_part(defs, value)?);
+        self.charge(part.weight)?;
+        self.parts.insert(key, part.clone());
+        Ok(Json::General(part))
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SoapVersion {
@@ -173,6 +211,8 @@ pub enum Validation {
 pub struct SchemaSource {
     definitions: Arc<Value>,
     id: Box<str>,
+    /// Compiled at the first refusal, which is the first time the reasons are wanted.
+    compiled: OnceLock<Option<Box<crate::json_schema::Schema>>>,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -291,13 +331,14 @@ impl Issues {
 
 impl Validation {
     pub fn json(defs: &Arc<Value>, id: &str, depth: usize, array: usize) -> Result<Self> {
-        let rule = match Json::compile(defs, &defs[id], 0, &mut { MAX_INLINED_RULES }) {
+        let rule = match Json::compile(defs, &defs[id], 0, &mut Inlined::new()) {
             Ok(rule) => rule,
-            Err(_) => Json::General(Box::new(crate::json_schema::Schema::compile(defs, id)?)),
+            Err(_) => Json::General(Arc::new(crate::json_schema::Schema::compile(defs, id)?)),
         };
         let source = (!matches!(rule, Json::General(_))).then(|| SchemaSource {
             definitions: defs.clone(),
             id: id.into(),
+            compiled: OnceLock::new(),
         });
         Self::json_rule(rule, depth, array, source)
     }
@@ -352,17 +393,28 @@ impl Validation {
             .map(|payload| Xml {
                 namespace: version.namespace().into(),
                 local: "Envelope".into(),
-                text: false,
+                text: None,
                 min: 1,
                 max: 1,
-                children: vec![Xml {
-                    namespace: version.namespace().into(),
-                    local: "Body".into(),
-                    text: false,
-                    min: 1,
-                    max: 1,
-                    children: vec![payload],
-                }],
+                children: vec![
+                    // Empty, as many clients write it. One with blocks in it is for the full check.
+                    Xml {
+                        namespace: version.namespace().into(),
+                        local: "Header".into(),
+                        text: None,
+                        min: 0,
+                        max: 1,
+                        children: Vec::new(),
+                    },
+                    Xml {
+                        namespace: version.namespace().into(),
+                        local: "Body".into(),
+                        text: None,
+                        min: 1,
+                        max: 1,
+                        children: vec![payload],
+                    },
+                ],
             });
         Ok(Self::Soap {
             rule,
@@ -389,12 +441,13 @@ impl Validation {
                         .len()
                         .saturating_mul(REREAD_FACTOR + if *last_wins { *depth } else { 0 })
                         .saturating_add(REREAD_FLOOR),
+                    visits: visits_for(bytes),
                 };
                 let checked = input.value(rule, *depth, *array);
                 // Read before the verdict: a branch that ran out reads as one that did not match, which
                 // under `not` or `if` would turn a missing answer into a pass.
                 if input.reread == 0 {
-                    return Err("JSON schema evaluation budget exceeded");
+                    return Err(OUT_OF_EVALUATIONS);
                 }
                 checked?;
                 if !input.tail().is_empty() {
@@ -407,10 +460,10 @@ impl Validation {
                 depth,
                 count,
             } => {
-                if !rule
-                    .as_ref()
-                    .is_some_and(|rule| rule.document(bytes, *depth, *count, optimized).is_ok())
-                {
+                if !rule.as_ref().is_some_and(|rule| {
+                    rule.document(bytes, full, *depth, *count, optimized)
+                        .is_ok()
+                }) {
                     full.check(bytes, *depth, *count)?;
                 }
             }
@@ -453,6 +506,7 @@ impl Validation {
             optimized: true,
             last_wins: *last_wins,
             reread: usize::MAX,
+            visits: 0,
         };
         if scan.value(&Json::Structure, *depth, *array).is_err() {
             let mut scan = JsonInput {
@@ -490,7 +544,11 @@ impl Validation {
             source: Some(source),
             ..
         } = self
-            && let Ok(schema) = crate::json_schema::Schema::compile(&source.definitions, &source.id)
+            && let Some(schema) = source.compiled.get_or_init(|| {
+                crate::json_schema::Schema::compile(&source.definitions, &source.id)
+                    .ok()
+                    .map(Box::new)
+            })
         {
             return schema.issues(value, limit);
         }
@@ -500,7 +558,7 @@ impl Validation {
 
 pub enum Json {
     Structure,
-    General(Box<crate::json_schema::Schema>),
+    General(Arc<crate::json_schema::Schema>),
     Object {
         fields: Fields,
         required: u64,
@@ -658,7 +716,18 @@ impl Default for Schema {
 }
 
 impl Json {
-    fn compile(defs: &Value, value: &Value, depth: usize, budget: &mut usize) -> Result<Self> {
+    /// A part the fast path has no rule for is left to the evaluator that has; the parts around it are not. A
+    /// contract too large or too deep to write out is refused whole.
+    fn compile(defs: &Value, value: &Value, depth: usize, budget: &mut Inlined) -> Result<Self> {
+        match Self::native(defs, value, depth, budget) {
+            Err(reason) if reason != TOO_MANY_RULES && reason != TOO_NESTED => {
+                budget.part(defs, value)
+            }
+            compiled => compiled,
+        }
+    }
+
+    fn native(defs: &Value, value: &Value, depth: usize, budget: &mut Inlined) -> Result<Self> {
         let schema = value.as_object().ok_or("missing JSON schema")?;
         // Every reference to a list of choices copies the list, so it costs what it holds: 8,000 references
         // to one of a thousand values were 438 MiB (review 2026-12-23, round 2).
@@ -667,11 +736,9 @@ impl Json {
             .filter_map(|keyword| schema.get(*keyword))
             .map(weight)
             .sum();
-        *budget = budget
-            .checked_sub(1 + choices)
-            .ok_or("JSON schema expands past the inlined rule limit")?;
+        budget.charge(1 + choices)?;
         if depth > 48 {
-            return Err("recursive or excessively nested JSON schema");
+            return Err(TOO_NESTED);
         }
         if let Some(reference) = schema.get("$ref") {
             let target = Self::compile(
@@ -715,7 +782,7 @@ impl Json {
         if let Some(test) = schema.get("if") {
             let rest = remainder.get_or_insert_with(|| schema.clone());
             rest.remove("if");
-            let mut branch = |keyword, budget: &mut usize| {
+            let mut branch = |keyword, budget: &mut Inlined| {
                 rest.remove(keyword)
                     .map(|value| Self::compile(defs, &value, depth + 1, budget))
                     .transpose()
@@ -919,7 +986,7 @@ impl Json {
 }
 
 /// What a copy of a value takes, in units of about 64 bytes.
-fn weight(value: &Value) -> usize {
+pub(crate) fn weight(value: &Value) -> usize {
     match value {
         Value::String(text) => 1 + text.len() / 64,
         Value::Array(values) => 1 + values.iter().map(weight).sum::<usize>(),
@@ -954,6 +1021,13 @@ struct JsonInput<'a> {
     last_wins: bool,
     /// What is left of the bytes alternatives may read again. Zero ends the evaluation.
     reread: usize,
+    /// What the parts of the contract that need a parsed value may still evaluate, together.
+    visits: usize,
+}
+
+/// A flat million refused a large document with more values than that, all of them valid.
+fn visits_for(bytes: &[u8]) -> usize {
+    crate::json_schema::MAX_SCHEMA_VISITS.saturating_add(bytes.len())
 }
 
 fn whitespace(b: u8) -> bool {
@@ -1044,16 +1118,35 @@ impl<'a> JsonInput<'a> {
             return Err("JSON depth exceeded");
         }
         if self.reread == 0 {
-            return Err("JSON schema evaluation budget exceeded");
+            return Err(OUT_OF_EVALUATIONS);
         }
         match schema {
             Json::Structure => self.structure(depth, array)?,
             Json::General(schema) => {
                 let token = self.tail();
-                self.structure(depth, array)?;
-                let value = serde_json::from_slice(&token[..token.len() - self.remaining.len()])
-                    .map_err(|_| "invalid JSON document")?;
-                schema.check(&value)?;
+                let verdict = if token.first() == Some(&b'"') {
+                    let text = self.string()?;
+                    schema.accepts_text(&text)
+                } else {
+                    self.structure(depth, array)?;
+                    None
+                };
+                let accepted = match verdict {
+                    Some(accepted) => accepted,
+                    None => {
+                        let token = &token[..token.len() - self.remaining.len()];
+                        let value =
+                            serde_json::from_slice(token).map_err(|_| "invalid JSON document")?;
+                        schema.accepts(&value, &mut self.visits).map_err(|_| {
+                            // Not a verdict, so it ends the evaluation whatever encloses this part.
+                            self.reread = 0;
+                            OUT_OF_EVALUATIONS
+                        })?
+                    }
+                };
+                if !accepted {
+                    return Err("JSON value failed schema validation");
+                }
             }
             Json::Object {
                 fields,
@@ -1256,6 +1349,7 @@ impl<'a> JsonInput<'a> {
             };
             let checked = member.value(rule, depth - 1, array);
             self.reread = member.reread.saturating_sub(span.len() + 1);
+            self.visits = member.visits;
             checked?;
             if !member.tail().is_empty() {
                 return Err("trailing JSON data");
@@ -1569,22 +1663,36 @@ impl Particle {
     }
 }
 
+/// What an element without children may hold.
+enum Text {
+    /// `xsd:string`: any characters XML allows.
+    Any,
+    /// A value of the named simple type.
+    Typed(Box<str>),
+}
+
+/// The fast path over a SOAP document: it reads the document once and keeps none of it. It only ever accepts, so
+/// whatever it has no rule for is an error here and is judged by `xsd_schema::Schema`, which builds the whole
+/// tree. One `int` among the declarations used to send every document there, with a third of the CPU of a mix
+/// of large bodies (reports/gateway-capacity.md, "Large bodies and slow backends").
 pub struct Xml {
     namespace: String,
     local: String,
-    text: bool,
+    text: Option<Text>,
     min: usize,
     max: usize,
     children: Vec<Xml>,
 }
 
-struct Element<'a> {
+struct Element<'a, 'b> {
     rule: &'a Xml,
     next: usize,
     occurrences: usize,
+    /// The text of an element of a simple type, which is judged when the element ends.
+    value: Option<Cow<'b, str>>,
 }
 
-impl<'a> Element<'a> {
+impl<'a> Element<'a, '_> {
     fn child(&mut self, uri: &str, local: &str) -> Result<&'a Xml> {
         while let Some(child) = self.rule.children.get(self.next) {
             if self.occurrences < child.max && child.matches(uri, local) {
@@ -1604,6 +1712,10 @@ impl<'a> Element<'a> {
         Err("unexpected XSD child")
     }
 
+    fn any_text(&self) -> bool {
+        matches!(self.rule.text, Some(Text::Any))
+    }
+
     fn complete(&self) -> bool {
         let Some((current, following)) = self.rule.children[self.next..].split_first() else {
             return true;
@@ -1617,22 +1729,33 @@ impl Xml {
         *budget = budget
             .checked_sub(1)
             .ok_or("XSD declaration expands past the inlined rule limit")?;
-        if decl.qname.is_empty() || decl.nillable || decl.fixed.is_some() || depth > 32 {
+        // A nillable declaration is the ordinary one until an element says `xsi:nil`, and that attribute is an
+        // error to `document`, as is each optional one below.
+        if decl.qname.is_empty() || decl.fixed.is_some() || depth > 32 {
             return Err("unsupported XSD declaration");
         }
         let (namespace, local) = match decl.qname.strip_prefix('{') {
             Some(name) => name.split_once('}').ok_or("invalid XSD qualified name")?,
             None => ("", decl.qname.as_str()),
         };
-        let text = decl.type_ref == "{http://www.w3.org/2001/XMLSchema}string";
+        const BUILTIN: &str = "{http://www.w3.org/2001/XMLSchema}";
+        let text = match decl.type_ref.strip_prefix(BUILTIN) {
+            Some("string") => Some(Text::Any),
+            Some("anyType") => return Err("unsupported XSD content model"),
+            Some(_) => Some(Text::Typed(decl.type_ref.as_str().into())),
+            None => xsd
+                .types
+                .get(&decl.type_ref)
+                .filter(|kind| kind.kind == "simple")
+                .map(|_| Text::Typed(decl.type_ref.as_str().into())),
+        };
         let mut children = Vec::new();
-        if !text {
+        if text.is_none() {
             let kind = xsd.types.get(&decl.type_ref).ok_or("missing XSD type")?;
             if kind.kind != "complex"
-                || kind.any_attribute
                 || kind.mixed
                 || kind.text_type_ref.is_some()
-                || !kind.attributes.is_empty()
+                || kind.attributes.iter().any(|attribute| attribute.required())
             {
                 return Err("unsupported XSD content model");
             }
@@ -1688,12 +1811,19 @@ impl Xml {
         &*self.local == local && &*self.namespace == uri
     }
 
-    fn document(&self, bytes: &[u8], depth: usize, max: usize, optimized: bool) -> Result<()> {
+    fn document(
+        &self,
+        bytes: &[u8],
+        full: &crate::xsd_schema::Schema,
+        depth: usize,
+        max: usize,
+        optimized: bool,
+    ) -> Result<()> {
         let mut reader = NsReader::from_reader(bytes);
         let config = reader.config_mut();
         config.expand_empty_elements = true;
         config.check_comments = true;
-        let mut stack: Vec<Element<'_>> = Vec::with_capacity(depth.min(16));
+        let mut stack: Vec<Element<'_, '_>> = Vec::with_capacity(depth.min(16));
         let mut count = 0;
         loop {
             let initial = reader.buffer_position() == 0;
@@ -1736,6 +1866,7 @@ impl Xml {
                         rule,
                         next: 0,
                         occurrences: 0,
+                        value: None,
                     });
                 }
                 Event::End(_) => {
@@ -1743,31 +1874,57 @@ impl Xml {
                     if !element.complete() {
                         return Err("missing XSD child");
                     }
+                    if let Some(Text::Typed(name)) = &element.rule.text {
+                        let value = element.value.as_deref().unwrap_or_default();
+                        full.value(value, name, depth - stack.len())?;
+                    }
                 }
                 Event::Text(text) => {
-                    if stack.last().is_some_and(|element| element.rule.text) {
+                    if let Some(Element {
+                        rule:
+                            Xml {
+                                text: Some(kind), ..
+                            },
+                        value,
+                        ..
+                    }) = stack.last_mut()
+                    {
                         if !valid_xml_characters(text.as_bytes(), optimized) || text.contains("]]>")
                         {
                             return Err("invalid XML text");
+                        }
+                        if matches!(kind, Text::Typed(_)) {
+                            // Text in pieces, or with a line end XML rewrites, is not the value as it stands.
+                            if value.is_some() || text.contains('\r') {
+                                return Err("unsupported XML text");
+                            }
+                            *value = Some(text.into_inner());
                         }
                     } else if !text.bytes().all(whitespace) {
                         return Err("unexpected XML text");
                     }
                 }
                 Event::CData(text) if !stack.is_empty() => {
-                    if stack.last().is_some_and(|element| element.rule.text) {
+                    if stack.last().is_some_and(Element::any_text) {
                         if !valid_xml_characters(text.as_bytes(), optimized) {
                             return Err("invalid XML CDATA");
                         }
-                    } else if !text.bytes().all(whitespace) {
+                    } else if stack
+                        .last()
+                        .is_some_and(|element| element.rule.text.is_some())
+                        || !text.bytes().all(whitespace)
+                    {
                         return Err("unexpected XML CDATA");
                     }
                 }
                 Event::GeneralRef(reference) if !stack.is_empty() => {
                     let character =
                         xml_reference(reference.as_ref()).ok_or("unsupported XML entity")?;
-                    if !stack.last().is_some_and(|element| element.rule.text)
-                        && !matches!(character, ' ' | '\t' | '\r' | '\n')
+                    if !stack.last().is_some_and(Element::any_text)
+                        && (stack
+                            .last()
+                            .is_some_and(|element| element.rule.text.is_some())
+                            || !matches!(character, ' ' | '\t' | '\r' | '\n'))
                     {
                         return Err("unexpected XML entity");
                     }
@@ -1946,6 +2103,73 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_keyword_without_a_fast_rule_leaves_the_rest_of_the_contract_on_the_fast_path() {
+        let row = json!({
+            "type": ["object"], "required": ["sku", "tags"], "additionalProperties": {"not": {}},
+            "properties": {
+                "sku": {"type": ["string"], "pattern": "^SKU-[0-9]{3}$"},
+                "also": {"type": ["string"], "pattern": "^SKU-[0-9]{3}$"},
+                "tags": {"type": ["array"], "uniqueItems": true, "items": {"type": ["string"]}}
+            }
+        });
+        let rule = checked_json(json!({"type": ["array"], "items": row}));
+        let Validation::Json {
+            rule: Json::Array { items, .. },
+            ..
+        } = &rule
+        else {
+            panic!("the array is read as it stands");
+        };
+        let Json::Object {
+            fields: Fields::Small(fields),
+            ..
+        } = items.as_ref()
+        else {
+            panic!("and so is each row");
+        };
+        let mut parts = fields.iter().filter_map(|field| match &field.rule.1 {
+            Json::General(part) if field.name != "tags" => Some(part),
+            _ => None,
+        });
+        let (first, second) = (parts.next().unwrap(), parts.next().unwrap());
+        assert!(Arc::ptr_eq(first, second), "equal parts are compiled once");
+        for optimized in [false, true] {
+            for good in [
+                r#"[{"sku":"SKU-123","tags":["a","b"]}]"#,
+                r#"[{"tags":[],"sku":"\u0053KU-123"}]"#,
+            ] {
+                assert!(rule.check(good.as_bytes(), optimized).is_ok(), "{good}");
+            }
+            for bad in [
+                r#"[{"sku":"SKU-12","tags":[]}]"#,
+                r#"[{"sku":123,"tags":[]}]"#,
+                r#"[{"sku":"SKU-123","tags":["a","a"]}]"#,
+                r#"[{"sku":"SKU-123","tags":[{"a":1,"a":2}]}]"#,
+                r#"[{"sku":"SKU-123"}]"#,
+            ] {
+                assert!(rule.check(bad.as_bytes(), optimized).is_err(), "{bad}");
+            }
+        }
+        let bad = br#"[{"sku":"SKU-12","tags":[]}]"#;
+        let issue = &rule.issues(bad, "").items[0];
+        assert_eq!((issue.path.as_str(), issue.rule), ("/0/sku", "pattern"));
+    }
+
+    #[test]
+    fn a_part_that_cannot_be_judged_refuses_the_value_under_a_negation() {
+        // Each level of the part tries both branches, so the visits run out before the verdict.
+        let mut defs = doubling(
+            30,
+            |next| json!({"anyOf": [{"$ref": next}, {"$ref": next}]}),
+        );
+        defs["d30"] = json!({"type": ["object"], "minProperties": 1});
+        defs["root"] =
+            json!({"not": {"type": ["array"], "uniqueItems": true, "items": {"$ref": "d0"}}});
+        let rule = Validation::json(&Arc::new(defs), "root", 16, 10).unwrap();
+        assert_eq!(rule.check(b"[{}]", true), Err(OUT_OF_EVALUATIONS));
     }
 
     #[test]
@@ -2192,6 +2416,82 @@ mod tests {
             "types":{"#1":{"kind":"complex","particle":{"kind":"sequence","min":1,"max":1,"items":children}}}
         })).unwrap();
         Validation::soap(&xsd, "{urn:sample}Read", version, 24, 2000).unwrap()
+    }
+
+    #[test]
+    fn a_soap_document_of_typed_fields_is_judged_as_it_is_read_with_the_verdicts_of_the_full_check()
+    {
+        const XS: &str = "{http://www.w3.org/2001/XMLSchema}";
+        let field = |name: &str, kind: &str, min: u32, nillable: bool| {
+            json!({"kind":"element","min":min,"max":1,
+                "decl":{"qname":format!("{{urn:sample}}{name}"),"typeRef":kind,"nillable":nillable}})
+        };
+        let xsd: Xsd = serde_json::from_value(json!({
+            "elements":{"{urn:sample}Order":{"qname":"{urn:sample}Order","typeRef":"#1"}},
+            "types":{
+                "#1":{"kind":"complex",
+                    "attributes":[{"qname":"note","typeRef":format!("{XS}string"),"use":"optional","fixed":null}],
+                    "particle":{"kind":"sequence","min":1,"max":1,"items":[
+                        field("id", &format!("{XS}int"), 1, false),
+                        field("sku", "#2", 1, false),
+                        field("price", &format!("{XS}decimal"), 0, true)]}},
+                "#2":{"kind":"simple","builtin":"string","variety":"atomic","facets":{"patterns":["^S-[0-9]+$"]}}
+            }
+        })).unwrap();
+        let validation =
+            Validation::soap(&xsd, "{urn:sample}Order", SoapVersion::V11, 12, 40).unwrap();
+        let Validation::Soap {
+            rule: Some(rule),
+            full,
+            depth,
+            count,
+        } = &validation
+        else {
+            panic!("typed fields have a fast rule");
+        };
+        let order =
+            r#"<s:Body><Order xmlns="urn:sample"><id>7</id><sku>S-1</sku></Order></s:Body>"#;
+        for (header, fast) in [
+            ("<s:Header/>", true),
+            ("<s:Header> </s:Header>", true),
+            ("<s:Header><a/></s:Header>", false),
+        ] {
+            let body = format!(r#"<s:Envelope xmlns:s="{SOAP11}">{header}{order}</s:Envelope>"#);
+            let settled = rule.document(body.as_bytes(), full, *depth, *count, true);
+            assert_eq!(settled.is_ok(), fast, "{header}: {settled:?}");
+            assert!(validation.check(body.as_bytes(), true).is_ok(), "{header}");
+        }
+        // (the order's content, whether the fast rule settles it, whether it is valid)
+        for (content, fast, valid) in [
+            ("<id>7</id><sku>S-1</sku><price>1.50</price>", true, true),
+            ("<id> 7 </id><sku>S-1</sku>", true, true),
+            (
+                "<id>7</id><sku>S-1</sku><price x:nil=\"true\"/>",
+                false,
+                true,
+            ),
+            ("<id>7</id><sku><![CDATA[S-1]]></sku>", false, true),
+            ("<id>7</id><sku>S-<!-- -->1</sku>", false, true),
+            ("<id>7</id><sku>S&#45;1</sku>", false, true),
+            ("<id>7</id><sku>S-1</sku><price/>", false, false),
+            ("<id>seven</id><sku>S-1</sku>", false, false),
+            ("<id/><sku>S-1</sku>", false, false),
+            ("<id>7</id><sku>T-1</sku>", false, false),
+            ("<id>7</id>", false, false),
+        ] {
+            let body = format!(
+                r#"<s:Envelope xmlns:s="{SOAP11}" xmlns:x="http://www.w3.org/2001/XMLSchema-instance"><s:Body><Order xmlns="urn:sample">{content}</Order></s:Body></s:Envelope>"#
+            );
+            for optimized in [false, true] {
+                let settled = rule.document(body.as_bytes(), full, *depth, *count, optimized);
+                assert_eq!(settled.is_ok(), fast, "{content}: {settled:?}");
+                assert_eq!(
+                    validation.check(body.as_bytes(), optimized).is_ok(),
+                    valid,
+                    "{content}"
+                );
+            }
+        }
     }
 
     #[test]

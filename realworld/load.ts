@@ -27,6 +27,7 @@
 import { appendFileSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { credentials } from "./creds.ts";
 import { loadState, PKI, type EstateApi, type State } from "./estate.ts";
+import { hashOf } from "./bulk.ts";
 import { Histogram } from "./client.ts";
 import { KEY_HEADER, ORIGIN_PEERS, PROFILES, type Call, type Credentials, type Profile } from "./profiles.ts";
 import { runChurn, type Flux } from "./churn.ts";
@@ -49,6 +50,8 @@ interface Stat {
   count: number;
   pass: number;
   fail: number;
+  /** Turned away as a client can handle: 503 or 429 with Retry-After, in the API's own error format. */
+  refused: number;
   flux: number;
   errors: number;
   statuses: Record<string, number>;
@@ -61,7 +64,7 @@ const stats = new Map<string, Stat>();
 const statOf = (name: string) => {
   let s = stats.get(name);
   if (!s) {
-    s = { count: 0, pass: 0, fail: 0, flux: 0, errors: 0, statuses: {}, latency: new Histogram(), ttfb: new Histogram(), samples: [] };
+    s = { count: 0, pass: 0, fail: 0, refused: 0, flux: 0, errors: 0, statuses: {}, latency: new Histogram(), ttfb: new Histogram(), samples: [] };
     stats.set(name, s);
   }
   return s;
@@ -69,14 +72,14 @@ const statOf = (name: string) => {
 
 const audits: Array<{ id: string; api: string }> = [];
 /** This window's, for the log line. */
-const recent = { failures: [] as string[], started: Date.now(), totals: { count: 0, pass: 0, fail: 0, errors: 0, flux: 0 } };
+const recent = { failures: [] as string[], started: Date.now(), totals: { count: 0, pass: 0, fail: 0, refused: 0, errors: 0, flux: 0 } };
 function failed(stat: Stat, what: string) {
   if (stat.samples.length < 8) stat.samples.push(what);
   if (recent.failures.length < 20) recent.failures.push(`${new Date().toISOString()} ${what}`);
 }
 const sumOf = () => [...stats.values()].reduce(
-  (a, s) => ({ count: a.count + s.count, pass: a.pass + s.pass, fail: a.fail + s.fail, errors: a.errors + s.errors, flux: a.flux + s.flux }),
-  { count: 0, pass: 0, fail: 0, errors: 0, flux: 0 });
+  (a, s) => ({ count: a.count + s.count, pass: a.pass + s.pass, fail: a.fail + s.fail, refused: a.refused + s.refused, errors: a.errors + s.errors, flux: a.flux + s.flux }),
+  { count: 0, pass: 0, fail: 0, refused: 0, errors: 0, flux: 0 });
 let late = 0;
 let shed = 0;
 
@@ -94,6 +97,17 @@ async function readStream(response: Response, mode: "ndjson" | "sse"): Promise<{
   }
   const units = mode === "ndjson" ? text.split("\n").filter((l) => l.trim()).length : text.split(/\n\n/).filter((b) => /^(data|event):/m.test(b)).length;
   return { text, units, ttfb };
+}
+
+/** A refusal under load that a client can act on: when to come back, and a body in the format the API's errors have. */
+function refusedProperly(kind: string, response: Response, text: string): boolean {
+  if (response.status !== 503 && response.status !== 429) return false;
+  // No invitation to come back after a write the backend has already answered: the refusal says that instead.
+  if (!/^[1-9]\d*$/.test(response.headers.get("retry-after") ?? "") && !text.includes("the backend has already answered this request")) return false;
+  const type = response.headers.get("content-type") ?? "";
+  if (kind === "soap") return /xml/.test(type) && /Fault>/.test(text);
+  if (!/json/.test(type)) return false;
+  try { return typeof JSON.parse(text) === "object"; } catch { return false; }
 }
 
 function check(call: Call, response: Response, text: string, units: number): string | null {
@@ -123,24 +137,27 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
       method: call.method,
       headers: { "x-rw-id": id, [KEY_HEADER]: key, ...call.headers },
       body: call.body,
-      signal: AbortSignal.timeout(call.read && call.read !== "text" ? 90_000 : 30_000),
+      signal: AbortSignal.timeout(call.read && call.read !== "text" ? 90_000 : 60_000),
       // @ts-ignore Bun's fetch extension
       tls: CA ? { ca: CA } : undefined,
     });
     let text = "";
     let units = 0;
+    let hash: string | undefined;
     if (call.read === "ndjson" || call.read === "sse") {
       const streamed = await readStream(response, call.read);
       text = streamed.text;
       units = streamed.units;
       stat.ttfb.add(streamed.ttfb);
+    } else if (call.expect.hash && response.status === 200) {
+      hash = hashOf(new Uint8Array(await response.arrayBuffer()));
     } else {
       text = await response.text();
     }
     const ms = performance.now() - started;
     stat.latency.add(ms);
     stat.statuses[response.status] = (stat.statuses[response.status] ?? 0) + 1;
-    const problem = check(call, response, text, units);
+    const problem = check(call, response, text, units) ?? (hash !== undefined && hash !== call.expect.hash ? "the answer's bytes are not the ones owed" : null);
     if (!problem) {
       stat.pass++;
       // Without RW_ORIGIN_PEERS the first gateway's writes only: another one's may go to an origin of its own host.
@@ -149,6 +166,8 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
         if (audits.length >= 400) audits.shift();
         audits.push({ id, api: api.name });
       }
+    } else if (refusedProperly(profile.kind, response, text)) {
+      stat.refused++;
     } else if (flux.inFlux(api.id) && response.status < 500) {
       stat.flux++;
     } else {
@@ -223,7 +242,7 @@ async function main() {
     const now = sumOf();
     const line = {
       at: new Date().toISOString(), run: RUN, sec: Math.round((Date.now() - recent.started) / 1000),
-      count: now.count - recent.totals.count, pass: now.pass - recent.totals.pass, fail: now.fail - recent.totals.fail,
+      count: now.count - recent.totals.count, pass: now.pass - recent.totals.pass, fail: now.fail - recent.totals.fail, refused: now.refused - recent.totals.refused,
       errors: now.errors - recent.totals.errors, flux: now.flux - recent.totals.flux, late, shed, apis: live.length,
       audited: audit.checked, notOnce: audit.wrong, failures: recent.failures.splice(0), churn: churnOn ? flux.report?.() : undefined,
       total: now, rssMb: Math.round(process.memoryUsage.rss() / 1048576),
@@ -281,6 +300,7 @@ async function main() {
     count: s.count,
     pass: s.pass,
     fail: s.fail,
+    refused: s.refused,
     errors: s.errors,
     flux: s.flux,
     statuses: s.statuses,

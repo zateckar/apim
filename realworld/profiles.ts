@@ -1,5 +1,5 @@
 /**
- * The real-world estate's catalogue: what each of the 1000 APIs is, and what a call to it must do.
+ * The real-world estate's catalogue: what each of the 1310 APIs is, and what a call to it must do.
  *
  * A profile is one kind of production API — a plain REST read, a validated write, a slow backend
  * behind a timeout, a pool that fails over, an LLM token stream, a SOAP service, an MCP server — with
@@ -8,10 +8,15 @@
  * (`origin.ts`), so the expectation is computed rather than guessed: a gateway that turns a 503
  * into a 200, retries a write, or drops a header fails the check on the very request it happened to.
  *
- * Counts add up to 1000. They lean towards what an estate actually holds — mostly ordinary REST,
+ * Every API validates both directions in blocking mode, streams and MCP excepted (a stream is not a document), and
+ * about one call in four is a heavy document to a slow backend (bulk.ts): that is the traffic that breaks gateways,
+ * and a figure measured without it says little (the user's rule, 2026-12-23).
+ *
+ * Counts lean towards what an estate actually holds — mostly ordinary REST,
  * with every fault, auth scheme, transport and protocol present in numbers large enough that the
  * config build, the route table and the gateways carry them at scale, not as a single specimen.
  */
+import { bulkSpec, bulkWsdl, document, SIZES, type Format, type Size } from "./bulk.ts";
 import { faultFor, fraction, issue, latencyFor, SOAP_NS } from "./origin.ts";
 
 export const ORIGIN_A = process.env.RW_ORIGIN_A ?? "http://rw-origin-a:19083";
@@ -19,6 +24,8 @@ export const ORIGIN_B = process.env.RW_ORIGIN_B ?? "http://rw-origin-b:19083";
 /** Where a second host's origins of the same names are reached, as `<peer>/a` and `<peer>/b`. */
 export const ORIGIN_PEERS = (process.env.RW_ORIGIN_PEERS ?? "").split(",").filter(Boolean);
 export const ORIGIN_A_TLS = process.env.RW_ORIGIN_A_TLS ?? "https://rw-origin-a:8443";
+/** The heavy documents' backend (bulk.ts). */
+export const ORIGIN_BULK = process.env.RW_ORIGIN_BULK ?? "http://rw-origin-bulk:19084";
 /** A port nothing listens on, on a host that exists: a connect failure, not a DNS one. */
 export const ORIGIN_DEAD = process.env.RW_ORIGIN_DEAD ?? "http://rw-origin-a:19099";
 /**
@@ -40,7 +47,7 @@ export interface Call {
   /** Appended to the API's base path. */
   path: string;
   headers?: Record<string, string>;
-  body?: string;
+  body?: string | Buffer;
   /** How the body is read: whole, or as a stream whose shape is checked. */
   read?: "text" | "ndjson" | "sse";
   expect: Expect;
@@ -56,6 +63,8 @@ export interface Expect {
   contains?: string;
   /** For streams: how many data units must arrive. */
   units?: number;
+  /** The hash (bulk.ts, `hashOf`) of the exact bytes owed. */
+  hash?: string;
   /** A failure explanation the report groups by. */
   why?: string;
 }
@@ -203,12 +212,13 @@ export const soapRequest = (operation: string, inner: string) =>
 
 // ------------------------------------------------------------------------------------------- units
 
-const strip = { rewrite: { stripBasePath: true } };
+const routed = { rewrite: { stripBasePath: true } };
+const strip = { ...routed, validate: { request: "blocking", response: "blocking" } };
 const url = (base: string) => ({ urls: [base] });
 const pool = (members: Array<{ url: string; weight?: number }>, rule: "failover" | "round-robin") => ({ pool: members, rule });
 
 /** The latency shape a "real" backend has: a median of tens of ms and a long tail. */
-const REALISTIC = "ms=40&dist=lognormal&p99=900";
+const REALISTIC = "rows=150&ms=40&dist=lognormal&p99=900";
 const TIMEOUT_MS = 1500;
 const TIMEOUT_Q = "ms=400&dist=lognormal&p99=4000";
 /** Within this of the deadline either answer is right: scheduling noise, not a defect. */
@@ -217,7 +227,7 @@ const TIMEOUT_MARGIN_MS = 250;
 const evidence = (path: string): Record<string, string | RegExp> => ({ "x-rw-path": path });
 
 const LATENCY_TIMEOUT_MS = 10_000;
-const LATENCY_Q = "ms=80&dist=lognormal&p99=2500";
+const LATENCY_Q = "rows=600&ms=80&dist=lognormal&p99=2500";
 
 function timeoutExpect(id: string, q = TIMEOUT_Q, timeoutMs = TIMEOUT_MS): Expect {
   const delay = latencyFor(id, new URLSearchParams(q));
@@ -542,7 +552,7 @@ export const PROFILES: Profile[] = [
     name: "rest-nostrip",
     kind: "rest",
     count: 10,
-    policy: () => ({ rewrite: { stripBasePath: false } }),
+    policy: () => ({ ...strip, rewrite: { stripBasePath: false } }),
     binding: () => url(ORIGIN_A),
     // The base path reaches the origin, whose first segment is then the domain: a 404 that proves it.
     call: () => get("/fast", { status: [404], contains: "no behaviour" }),
@@ -552,7 +562,7 @@ export const PROFILES: Profile[] = [
     kind: "rest",
     count: 40,
     // Shorter than the stream: a deadline on an ordinary exchange must not cut a producing stream.
-    policy: () => ({ ...strip, timeoutMs: 2000 }),
+    policy: () => ({ ...routed, timeoutMs: 2000 }),
     binding: () => url(ORIGIN_A),
     call: () => get("/ndjson?tokens=40&gap=75", { status: [200], units: 41 }, { read: "ndjson" }),
   },
@@ -560,7 +570,7 @@ export const PROFILES: Profile[] = [
     name: "soap-plain",
     kind: "soap",
     count: 40,
-    policy: () => ({}),
+    policy: () => ({ validate: strip.validate }),
     binding: () => url(`${ORIGIN_A}/soap`),
     call: (id) => soapCall("Read", `<m:value>${id}</m:value>`, { status: [200], contains: "ReadResponse" }),
     definition: (operations) => ({ spec: wsdl(operations, `${ORIGIN_A}/soap`) }),
@@ -581,7 +591,7 @@ export const PROFILES: Profile[] = [
     name: "soap-transform",
     kind: "soap",
     count: 30,
-    policy: () => ({ transform: { request: "none", response: "soap-to-json" } }),
+    policy: () => ({ validate: strip.validate, transform: { request: "none", response: "soap-to-json" } }),
     binding: () => url(`${ORIGIN_A}/soap`),
     call: (id) => soapCall("Read", `<m:value>${id}</m:value>`, { status: [200], headers: { "content-type": /json/ }, contains: "result" }),
     definition: (operations) => ({ spec: wsdl(operations, `${ORIGIN_A}/soap`) }),
@@ -590,7 +600,7 @@ export const PROFILES: Profile[] = [
     name: "sse",
     kind: "rest",
     count: 25,
-    policy: () => ({ ...strip, passthrough: { sse: true, streamIdleTimeoutSec: 10, maxConnectionSec: 60 } }),
+    policy: () => ({ ...routed, passthrough: { sse: true, streamIdleTimeoutSec: 10, maxConnectionSec: 60 } }),
     binding: () => url(ORIGIN_A),
     call: () => get("/sse?events=10&gap=100", { status: [200], units: 11 }, { read: "sse", headers: { accept: "text/event-stream" } }),
   },
@@ -598,7 +608,7 @@ export const PROFILES: Profile[] = [
     name: "sse-llm",
     kind: "rest",
     count: 25,
-    policy: () => ({ ...strip, timeoutMs: 2000, passthrough: { sse: true, streamIdleTimeoutSec: 10, maxConnectionSec: 120 } }),
+    policy: () => ({ ...routed, timeoutMs: 2000, passthrough: { sse: true, streamIdleTimeoutSec: 10, maxConnectionSec: 120 } }),
     binding: () => url(ORIGIN_A),
     call: () => get("/sse-llm?events=60&gap=50", { status: [200], units: 61, contains: "[DONE]" }, { read: "sse", headers: { accept: "text/event-stream" } }),
   },
@@ -647,6 +657,36 @@ export const PROFILES: Profile[] = [
     },
   },
 ];
+
+/** One size of heavy document each way. One in twenty requests is invalid and one answer in fifty is, in the last line. */
+function heavy(format: Format, size: Size, back: Size, count: number): Profile {
+  const cap = Math.max(SIZES[size], SIZES[back]) * 2;
+  return {
+    name: `${format}-${size}`,
+    kind: format === "json" ? "rest" : "soap",
+    count,
+    policy: () => ({
+      ...(format === "json" ? routed : {}),
+      validate: { ...strip.validate, always: { maxBodyBytes: cap, ...(format === "json" ? { json: { maxArrayLength: 1_000_000 } } : { xml: { maxElements: 2_000_000 } }) } },
+      timeoutMs: 30_000,
+    }),
+    binding: () => url(format === "json" ? ORIGIN_BULK : `${ORIGIN_BULK}/soap`),
+    definition: () => ({ spec: format === "json" ? bulkSpec() : bulkWsdl(`${ORIGIN_BULK}/soap`) }),
+    call: (id) => {
+      const badRequest = fraction(id, "invalid") < 0.05;
+      const badAnswer = !badRequest && fraction(id, "answer") < 0.02;
+      const sent = document(format, size, "Request", badRequest);
+      const expect: Expect = badRequest ? { status: [400], why: "the last line of the request is invalid" }
+        : badAnswer ? { status: [502], why: "the last line of the answer is invalid" }
+        : { status: [200], headers: { "x-rw-request-hash": sent.hash }, hash: document(format, back, "Response").hash };
+      const wish = `size=${back}${badAnswer ? "&invalid=1" : ""}`;
+      return format === "json"
+        ? { method: "POST", path: `/orders?${wish}`, headers: { "content-type": "application/json" }, body: sent.body, expect }
+        : { method: "POST", path: "", headers: { "content-type": "text/xml; charset=utf-8", soapaction: `"${SOAP_NS}:Order"`, "x-rw-size": back, ...(badAnswer ? { "x-rw-invalid": "1" } : {}) }, body: sent.body, expect };
+    },
+  };
+}
+PROFILES.push(heavy("json", "500k", "500k", 200), heavy("soap", "500k", "500k", 80), heavy("json", "5m", "500k", 10), heavy("json", "2k", "5m", 10), heavy("soap", "5m", "5m", 6), heavy("soap", "20m", "2k", 4));
 
 function soapCall(operation: string, inner: string, expect: Expect): Call {
   return {

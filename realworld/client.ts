@@ -103,6 +103,8 @@ export class Client {
     } catch {}
     const shape = `${method} ${path.replace(/\?.*$/, "").replace(/\/(res|prd|sub|cert|cred|anch|gwi|tgt|evt|op|rel|ver)_[A-Za-z0-9_-]+/g, "/:$1").replace(/\/[0-9a-f-]{20,}/g, "/:id")}`;
     const list = this.timings.get(shape) ?? [];
+    // The latest thousand of each: a soak's session makes calls for weeks.
+    if (list.length >= 1000) list.shift();
     list.push(ms);
     this.timings.set(shape, list);
     return { status: response.status, headers: response.headers, body: parsed, text, ms };
@@ -153,6 +155,21 @@ export function percentile(values: number[], p: number): number {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
   return sorted[Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length))]!;
+}
+
+/** Latencies in buckets 10% apart, so a run of weeks costs what a run of a minute does. */
+export class Histogram {
+  private readonly bins = new Uint32Array(160);
+  count = 0;
+  add(ms: number) {
+    this.bins[Math.min(this.bins.length - 1, Math.round(Math.log(Math.max(ms, 0) + 1) / Math.log(1.1)))]!++;
+    this.count++;
+  }
+  percentile(p: number): number {
+    let left = Math.ceil((p / 100) * this.count);
+    for (let i = 0; i < this.bins.length; i++) if ((left -= this.bins[i]!) <= 0) return Math.round(1.1 ** i - 1);
+    return 0;
+  }
 }
 
 /** Run `work` over `items` with at most `limit` in flight. */

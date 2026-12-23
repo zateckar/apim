@@ -18,7 +18,7 @@ key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1"
 
 if [[ ! -f ca.pem ]]; then
   key ca.key
-  openssl req -x509 -new -key ca.key -sha256 -days 30 -subj "/CN=apim realworld CA" \
+  openssl req -x509 -new -key ca.key -sha256 -days "${CA_DAYS:-30}" -subj "/CN=apim realworld CA" \
     -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
     -out ca.pem
 fi

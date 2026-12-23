@@ -13,6 +13,9 @@
  * certificate's subject, a digest of the request body, the headers a policy was supposed to set —
  * so the driver verifies the gateway end to end rather than trusting a status code.
  *
+ * `/switch/<behaviour>` is that behaviour until `/__outage?sec=20` is asked for: it then answers 503
+ * for that long, which is a backend that goes down and comes back, for breakers and pools to meet.
+ *
  * `/__audit?id=…` answers how many times an id reached this origin: the exactly-once check for
  * writes, and the at-most-twice check for retried idempotent reads.
  */
@@ -125,6 +128,7 @@ export function issue(rows: number) {
   return { id: 1, title: "issue", rows: Array.from({ length: rows }, (_, id) => ({ id, message: "m".repeat(64) })) };
 }
 
+let outageUntil = 0;
 let jwksCache: unknown;
 function jwks() {
   if (jwksCache) return jwksCache;
@@ -141,7 +145,7 @@ const MCP_TOOLS = [
 
 async function handle(req: IncomingMessage, res: ServerResponse, fromFront = false) {
   const url = new URL(req.url ?? "/", "http://origin");
-  const [, behaviour = "", ...rest] = url.pathname.split("/");
+  let [, behaviour = "", ...rest] = url.pathname.split("/");
   const q = url.searchParams;
   const id = String(req.headers["x-rw-id"] ?? req.headers["idempotency-key"] ?? "");
   const { transport, cert } = peerOf(req, fromFront);
@@ -169,6 +173,14 @@ async function handle(req: IncomingMessage, res: ServerResponse, fromFront = fal
   if (behaviour === "__audit") {
     const entry = seen.get(q.get("id") ?? "");
     return send(200, JSON.stringify(entry ?? { count: 0 }), { "content-type": "application/json" });
+  }
+  if (behaviour === "__outage") {
+    outageUntil = Date.now() + Math.min(Number(q.get("sec") ?? 20), 600) * 1000;
+    return send(200, "down");
+  }
+  if (behaviour === "switch") {
+    if (Date.now() < outageUntil) return send(503, "origin outage");
+    [behaviour = "", ...rest] = rest;
   }
   if (behaviour === "__stats") return send(200, JSON.stringify({ ...stats, seen: seen.size }), { "content-type": "application/json" });
   if (behaviour === "healthz") return send(200, "ok");
@@ -214,6 +226,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, fromFront = fal
       if (faultFor(id, Number(q.get("fail") ?? 0.2), "reset")) { req.socket.destroy(); return; }
       return send(200, JSON.stringify(issue(4)), { "content-type": "application/json" });
     }
+    case "bulk": return send(200, body, { "content-type": "application/json" });
     case "slowhead": return send(200, JSON.stringify(issue(1)), { "content-type": "application/json" });
     case "denied": return send(403, "origin forbidden");
     case "bad": return send(503, "origin error");

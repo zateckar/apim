@@ -12,7 +12,7 @@
  * with every fault, auth scheme, transport and protocol present in numbers large enough that the
  * config build, the route table and the gateways carry them at scale, not as a single specimen.
  */
-import { faultFor, fraction, latencyFor, SOAP_NS } from "./origin.ts";
+import { faultFor, fraction, issue, latencyFor, SOAP_NS } from "./origin.ts";
 
 export const ORIGIN_A = process.env.RW_ORIGIN_A ?? "http://rw-origin-a:19083";
 export const ORIGIN_B = process.env.RW_ORIGIN_B ?? "http://rw-origin-b:19083";
@@ -123,6 +123,8 @@ const ITEM_OUT = {
   properties: { id: { type: "string" }, name: { type: "string" }, quantity: { type: "integer" } },
 };
 
+const BULK = JSON.stringify(issue(2000));
+
 const json = (schema: unknown) => ({ "application/json": { schema } });
 const ok = (schema: unknown = ISSUE) => ({ "200": { description: "OK", content: json(schema) } });
 const query = (...names: string[]) => names.map((name) => ({ name, in: "query", required: false, schema: { type: "string" } }));
@@ -148,6 +150,7 @@ export function restSpec(title: string, operations: number) {
     "/ndjson": { get: { operationId: "ndjson", parameters: latencyQ, responses: { "200": { description: "token stream" } } } },
     "/sse": { get: { operationId: "sse", parameters: latencyQ, responses: { "200": { description: "event stream" } } } },
     "/sse-llm": { get: { operationId: "sseLlm", parameters: latencyQ, responses: { "200": { description: "LLM event stream" } } } },
+    "/bulk": { post: { operationId: "bulk", requestBody: { required: true, content: json(ISSUE) }, responses: ok() } },
     "/items": {
       post: {
         operationId: "createItem",
@@ -229,7 +232,7 @@ export const PROFILES: Profile[] = [
   {
     name: "rest-plain",
     kind: "rest",
-    count: 65,
+    count: 40,
     policy: () => strip,
     binding: () => url(ORIGIN_A),
     call: (id) => get(`/fast?${REALISTIC}`, { status: [200], headers: { ...evidence("/fast"), "x-rw-echo-id": id } }),
@@ -365,6 +368,29 @@ export const PROFILES: Profile[] = [
     policy: () => strip,
     binding: () => pool([{ url: ORIGIN_A, weight: 1 }, { url: ORIGIN_B, weight: 3 }], "round-robin"),
     call: () => get(`/fast?${REALISTIC}`, { status: [200], headers: { "x-rw-origin": /^rw-origin-[ab]$/ } }),
+  },
+  {
+    // Two thousand rows each way, about 170 KB, checked against the schema in both directions.
+    name: "rest-bulk",
+    kind: "rest",
+    count: 10,
+    policy: () => ({ ...strip, validate: { request: "blocking", response: "blocking" } }),
+    binding: () => pool([{ url: ORIGIN_A }, { url: ORIGIN_B }], "round-robin"),
+    call: () => ({ method: "POST", path: "/bulk", headers: { "content-type": "application/json" }, body: BULK, expect: { status: [200], contains: '"id":1999' } }),
+  },
+  {
+    // Either backend may go down for a while (origin.ts, `/__outage`): the retry covers the failures the
+    // breaker counts, then the open breaker keeps the backend out, and no caller sees any of it.
+    name: "rest-breaker-pool",
+    kind: "rest",
+    count: 15,
+    policy: () => ({
+      ...strip,
+      retries: { attempts: 1, on: ["503", "connect"], idempotentOnly: true },
+      circuitBreaker: { failures: 3, windowSec: 30, openSec: 5, halfOpenProbes: 1 },
+    }),
+    binding: () => pool([{ url: `${ORIGIN_A}/switch` }, { url: `${ORIGIN_B}/switch` }], "round-robin"),
+    call: () => get("/fast", { status: [200], headers: { "x-rw-origin": /^rw-origin-[ab]$/ }, why: "one backend is always up" }),
   },
   {
     name: "rest-dead",

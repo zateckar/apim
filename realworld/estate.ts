@@ -215,7 +215,7 @@ export async function release(client: Client, id: string, revision: number, envi
 
 const specCache = new Map<string, unknown>();
 
-async function publishOne(client: Client, state: State, item: ReturnType<typeof plan>[number]): Promise<EstateApi> {
+export async function publishOne(client: Client, state: State, item: ReturnType<typeof plan>[number]): Promise<EstateApi> {
   const { profile, name, domain, operations } = item;
   const environment = ENVIRONMENTS[0]!;
   const [dom, sub] = domain;

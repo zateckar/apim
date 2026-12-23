@@ -29,6 +29,46 @@ The platform SHALL apply the shared body-buffer budget on each instance.
 - THEN the gateway SHALL charge these reservations to that instance's shared budget
 - AND the listener's upload ceiling SHALL allow every supported live `maxBodyBytes` setting
 
+### Requirement: Defaults carry large bodies and slow backends
+
+The built-in defaults SHALL let one replica on four vCPUs with 2.5 GiB of memory carry large validated bodies and slow
+backends without any setting being changed, as measured in `reports/gateway-capacity.md`.
+
+#### Scenario: Nothing has been set
+
+- GIVEN a fleet with no overrides and an `INTEGRATIONS_FILE` that states no ceilings
+- WHEN a gateway's configuration is built
+- THEN `maxConcurrentRequests` SHALL be 4096 and `blockingBufferBudgetBytes` 512 MiB
+- AND four times `maxConcurrentRequests` SHALL be within the `nofile` limit the compose file sets
+
+#### Scenario: More arrives than the replica can carry
+
+- GIVEN the default settings and a container limited to 2.5 GiB, socket buffers included
+- WHEN several times the traffic it can carry arrives, a quarter of it with bodies of 500 KB to 20 MB
+- THEN the gateway SHALL stay within that limit and refuse the rest with 503
+
+#### Scenario: An API asks for a body the ingress lets through
+
+- GIVEN the same fleet, and a route whose `validate.always.maxBodyBytes` is no more than the `clientMaxBodyBytes`
+  assumed of an undeclared NGINX (48 MiB)
+- WHEN its configuration is built
+- THEN no default ceiling SHALL lower that limit: `maxBodyBytes`, `validationCeilings.maxBodyBytes` and
+  `xml.maxBytes` SHALL each default to that same size
+- AND one such body SHALL fit in the half of the default budget that large uploads may hold
+
+#### Scenario: An API names no limit
+
+- GIVEN a route without `validate.always.maxBodyBytes`
+- WHEN its configuration is built
+- THEN its limit SHALL stay 1 MiB, or 256 KiB for an MCP server or an A2A agent, whatever the ceilings are
+
+#### Scenario: The worker threads are not named
+
+- GIVEN `TOKIO_WORKER_THREADS` unset or empty
+- WHEN a gateway starts
+- THEN it SHALL run one worker thread for each CPU the process may use, but no fewer than two and no more than four
+- AND a value that is not a whole number from 1 to 64 SHALL refuse startup
+
 ### Requirement: Preview the value that clearing an override would restore
 
 The platform SHALL preview the value that clearing an override would restore.

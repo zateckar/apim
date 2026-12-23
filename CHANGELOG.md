@@ -20,6 +20,28 @@ Conventions, enforced by [`test/changelog.test.ts`](test/changelog.test.ts):
   bullet arrives as its brackets. This preamble is not an entry, so it may use whatever it likes.
 - Newest version first.
 
+## 1.5.5 - 23.12.2026
+
+Defaults for large bodies and slow backends. A gateway container needs 2.5 GiB of memory. In one of 1.5 GiB set **Body
+buffer budget** to 256 MB and **Concurrent requests** to 1,024: version 1.5.4 could be killed there under overload as well.
+
+### Changed
+
+- **Concurrent requests** is 4,096 by default instead of 2,048, and **Body buffer budget** 512 MB instead of 256 MB.
+- **Request body cap** is 48 MB by default instead of 8 MB, the same as the ingress. An API still takes 1 MB unless its
+  own limit says more.
+- The XML and validation ceilings in `INTEGRATIONS_FILE` are 48 MB when the file does not say. A file that says
+  `8388608` keeps 8 MB until it is changed.
+- A gateway uses up to four CPUs without being told, instead of two. `TOKIO_WORKER_THREADS` still decides when it is set.
+- **Health Status** names the gateways that refused their current configuration, to every reader.
+- Definitions that stood above every table are in the glossary, and a control that cannot be used now appears when it can.
+
+### Fixed
+
+- An API's own body limit between 8 and 48 MB takes effect. The portal accepted it and the gateway answered 413.
+- An ended subscription no longer shows keys, limits or **Revoke**, and offers to subscribe again.
+- A resource that does not exist says so, and every failed read offers another try.
+
 ## 1.5.4 - 23.12.2026
 
 Large bodies, slow backends and overload. Update both, and take the new `config/ingress/nginx.conf.template`.

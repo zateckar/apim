@@ -62,11 +62,12 @@ to the same one. On shared CPUs, give NGINX four times the gateway's weight (`cp
 the default 1024 in Compose, `--cpu-shares` in Docker): it stalls whole connections whenever it has to
 wait for a CPU, and at 1,200/s the weight was the difference between 21 lost exchanges and none.
 
-Set the gateway's blocking budget, the `blockingBufferBudgetBytes` gateway setting, to 512 MiB
-behind NGINX. At 384 MiB the half-budget share for bodies of 4 MiB and more is full often enough to
-refuse a 40 MiB upload about once a minute. Size the container for 1.5 GiB: with bodies of 500 KB to 20 MB and
-slow backends the gateway stays under 1 GiB, and it peaked at 0.9 GiB with far more traffic than it could carry
-(`reports/gateway-capacity.md`). NGINX took as much again there, 2 MiB of `proxy_buffers` for each large answer.
+The gateway's blocking budget, the `blockingBufferBudgetBytes` gateway setting, is 512 MiB by
+default. At 384 MiB the half-budget share for bodies of 4 MiB and more is full often enough to
+refuse a 40 MiB upload about once a minute. Size the container for 2.5 GiB. With bodies of 500 KB to 20 MB and
+slow backends the process stays under 1 GiB, but with three to five times the traffic it can carry the container took
+2.1 GiB, socket buffers included, and one limited to 1.5 GiB was killed (`reports/gateway-capacity.md`). For 1.5 GiB
+set a budget of 256 MiB and 1,024 concurrent requests. NGINX took as much again there, 2 MiB of `proxy_buffers` for each large answer.
 
 ### NGINX `stream`: TLS only
 
@@ -346,7 +347,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --release profile_qualification_bodies -- --ignored --nocapture
 ```
 
-Set `GATEWAY_CP_URL`, `GATEWAY_TOKEN_FILE`, `DP_NAME` and `DP_PORT` when running the executable behind the existing ingress. `POLL_INTERVAL_SEC` defaults to five seconds and `TOKIO_WORKER_THREADS` defaults to two workers per replica. The A/B baseline uses `APIM_RUST_BASELINE=1` to select the scalar validation scans and original accumulation path. Use the same binary and estate when comparing modes.
+Set `GATEWAY_CP_URL`, `GATEWAY_TOKEN_FILE`, `DP_NAME` and `DP_PORT` when running the executable behind the existing ingress. `POLL_INTERVAL_SEC` defaults to five seconds and `TOKIO_WORKER_THREADS` defaults to the CPUs the process may use, from two to four. The A/B baseline uses `APIM_RUST_BASELINE=1` to select the scalar validation scans and original accumulation path. Use the same binary and estate when comparing modes.
 
 Use an HTTPS control-plane origin on remote hosts. The gateway uses the container's trusted root
 store for that connection. A private control-plane CA must be installed in that store. The existing

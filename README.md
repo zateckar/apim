@@ -401,7 +401,11 @@ my department can see nothing" has a visible cause and a one-click fix.
 
 ### The six values sized from traffic
 
-These are the ones with no correct default, because the right number is a property of your traffic.
+The right number for each is a property of your traffic. The defaults were measured with large bodies and slow backends
+on four vCPUs (4,096 requests at once, a 512 MiB buffer, bodies up to 48 MiB) and need a gateway container of
+2.5 GiB. In one of 1.5 GiB set `blockingBufferBudgetBytes` to 256 MiB and `maxConcurrentRequests` to 1,024, or the
+kernel kills the gateway under overload. Socket buffers count against the container's limit, so watch the container's
+memory and not the process's.
 Each fails in a way that looks like something else, which is why they are together in one table.
 
 Five of the six are **gateway settings**, not environment variables: they are set on the portal's
@@ -489,13 +493,15 @@ for itself, plus the networks nothing may reach: the denied CIDR ranges, registe
 their key sets, registered token providers for backend authentication, registered shared secrets and
 HMAC schemes, the ceilings on XML and validation work, and the maximum length of a TLS exception.
 
-**Messages over 8 MiB need every limit raised, not one.** The smallest applies: the route's own
-`validate.always.maxBodyBytes` (1 MiB when unset), the gateway setting `maxBodyBytes`, and in this file
-`validationCeilings.maxBodyBytes` and, for SOAP, `xml.maxBytes`. The last three are 8 MiB by default. Over
-it a request gets 413, and a response that is validated in blocking mode 502. For 40 MiB SOAP messages:
+**Messages up to 48 MiB need one limit: the route's own `validate.always.maxBodyBytes`** (1 MiB when unset), and for
+SOAP also `validate.always.xml.maxElements` (100,000 when unset). The smallest limit applies, and above 48 MiB all
+of them have to be raised: the gateway setting `maxBodyBytes`, `client_max_body_size` in NGINX with its declaration, and in
+this file `validationCeilings.maxBodyBytes` and, for SOAP, `xml.maxBytes` and `xml.maxElements`. Over it a request gets
+413, and a response that is validated in blocking mode 502. A file written before version 1.5.5 may still say 8 MiB
+(`8388608`), which then applies. These are the defaults:
 
 ```json
-"xml": { "maxBytes": 50331648, "maxElements": 1000000 },
+"xml": { "maxBytes": 50331648, "maxElements": 2000000 },
 "validationCeilings": { "maxBodyBytes": 50331648 }
 ```
 

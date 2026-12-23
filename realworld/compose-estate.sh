@@ -48,8 +48,6 @@ settings() {
     "issuer": "https://rw-issuer.example/", "jwksUrl": "https://rw-origin-a:8443/jwks", "algorithms": ["ES256"],
     "audienceDefault": ["api://rw"], "introspectionUrl": "https://rw-origin-a:8443/introspect", "credentialRef": "rw-introspection" } },
   "sharedSecrets": { "rw-introspection": { "value": "rw-gateway:introspection-secret" } },
-  "xml": { "maxPrefixBytes": 8192, "maxDepth": 32, "maxElements": 2000000, "maxBytes": 50331648, "contentTypes": ["text/xml", "application/soap+xml"] },
-  "validationCeilings": { "maxBodyBytes": 50331648, "minSampleRate": 0.01 },
   "clientCaBundle": { "description": "The real-world estate CA", "issuers": ["CN=apim realworld CA"] }
 }
 EOF
@@ -74,7 +72,7 @@ CP_PORT=${CP_PORT:-8080}
 DP_PORT=${DP_PORT:-8081}
 DP_NAME=dev-1
 GATEWAY_TOKEN_PATH=$PWD/.secrets/dev-1
-TOKIO_WORKER_THREADS=${TOKIO_WORKER_THREADS:-2}
+TOKIO_WORKER_THREADS=${TOKIO_WORKER_THREADS:-}
 SESSION_IDLE_MIN=480
 SESSION_LIFETIME_HOURS=24
 BACKUP_DIR=${BACKUP_DIR:-}
@@ -222,7 +220,7 @@ portal)
   docker compose "${files[@]}" ps --format '{{.Service}} {{.Image}} {{.Status}}' ;;
 gateways)
   : "${GATEWAY_CP_URL:?the address of the portal}" "${RW_GATEWAYS:?the gateways of this host}"
-  printf 'APIM_VERSION=%s\nGATEWAY_CP_URL=%s\nTOKIO_WORKER_THREADS=%s\n' "${APIM_VERSION:-main}" "$GATEWAY_CP_URL" "${TOKIO_WORKER_THREADS:-2}" >.env
+  printf 'APIM_VERSION=%s\nGATEWAY_CP_URL=%s\nTOKIO_WORKER_THREADS=%s\n' "${APIM_VERSION:-main}" "$GATEWAY_CP_URL" "${TOKIO_WORKER_THREADS:-}" >.env
   gateways
   docker compose -f "$lab/gateways.yml" --project-directory . pull -q
   up -f "$lab/gateways.yml" --project-directory .

@@ -87,6 +87,28 @@ The large bodies are what costs. The same estate with only its small calls, a fe
 passed 100,002 of 100,002 at 4,000/s in 25 s with 2.4 vCPU for gateway and NGINX, the same on both versions. At 2,500/s
 the two hold the same memory under load (352 and 317 MiB); six seconds later 1.5.4 is down to 202 MiB and 1.5.3 is not.
 
+### The defaults of 1.5.5, and the container they need
+
+512 MiB of buffer, 4,096 open requests, bodies up to 48 MiB and four worker threads, on the same estate. At 800/s for a
+minute all 48,001 calls passed and none was refused. Past the limit the question is memory. The container's figure is
+what a limit applies to: beside the process it holds the kernel's socket buffers, 0.4 to 0.7 GiB here, which the
+RSS above leaves out. Runs of 24 s:
+
+| Buffer, open requests | Offered | Limit | Peak of the container | Result |
+|---|---|---|---|---|
+| 256 MiB, 2,048 (defaults until 1.5.4) | 2,500/s | none | 1.8 GiB | no failure |
+| 512 MiB, 2,048 | 2,500/s | none | 1.9 GiB | no failure |
+| 256 MiB, 4,096 | 2,500/s | none | 1.9 GiB | no failure |
+| **512 MiB, 4,096 (defaults since 1.5.5)** | 2,500/s | none | 2.1 GiB | no failure |
+| 256 MiB, 2,048 | 3,500/s | 1.5 GiB | killed twice | 9,708 of 84,000 failed |
+| 512 MiB, 4,096 | 2,500/s | 1.5 GiB | killed three times | 11,774 of 62,310 failed |
+| 512 MiB, 4,096 | 3,500/s | 2 GiB | 2.0 GiB | 1 of 67,303 failed |
+| **512 MiB, 4,096**, all of them in use | 4,000/s | 2.5 GiB | 1.8 GiB | 24 and 33 of 96,000 failed |
+| 256 MiB, 1,024 | 2,500/s | 1.5 GiB | 1.2 GiB | no failure |
+
+The rest was refused properly. The failures at 4,000/s that were looked at are the route with the 1.5 s timeout, and one
+connection that was reset.
+
 What a client receives was also asked directly, over HTTP/1.1 and HTTP/2, with 8 to 60 MB uploads in flight: refused
 for its size or key, refused with the gateway stopped, and cut off by a gateway killed in the middle. Every one of
 those calls got a complete JSON answer. Before, NGINX answered the last two with an HTML page, and callers waited

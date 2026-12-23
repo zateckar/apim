@@ -7,12 +7,12 @@
   "xml": {
     "maxPrefixBytes": 8192,
     "maxDepth": 32,
-    "maxElements": 100000,
-    "maxBytes": 8388608,
+    "maxElements": 2000000,
+    "maxBytes": 50331648,
     "contentTypes": ["text/xml", "application/soap+xml"]
   },
   "validationCeilings": {
-    "maxBodyBytes": 8388608,
+    "maxBodyBytes": 50331648,
     "minSampleRate": 0.01
   },
   "tlsExceptionMaxDays": 30

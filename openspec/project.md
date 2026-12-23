@@ -1193,7 +1193,7 @@ names it and the setting that replaced it.
 | `DP_PORT` | `8081` | |
 | `DP_BIND_IP` | `0.0.0.0` or `127.0.0.1` with `DP_UNIX_SOCKET` | bind to loopback for same-host NGINX with a shared network namespace |
 | `DP_UNIX_SOCKET` | *(none)* | serve HTTP/1.1 from an absolute Unix socket path for a same-host proxy and reserve the loopback TCP listener for health probes |
-| `TOKIO_WORKER_THREADS` | `2` | runtime worker threads, 1 through 64 |
+| `TOKIO_WORKER_THREADS` | the CPUs it may use, from 2 to 4 | runtime worker threads, 1 through 64; empty is the default. The process's CPU set and quota count, not the host's CPUs |
 | `APIM_RUST_BASELINE` | `0` | set to `1` to benchmark the baseline validation path |
 | `APIM_RUST_REQUIRE_FULL_COVERAGE` | `1` | readiness requires complete route coverage by default |
 | `APIM_RUST_VALIDATION_RESIDENCY` | `0` | enable per-phase validation buffer counters in gateway health |
@@ -1236,10 +1236,10 @@ of its options is refused on write and read as the default.
 
 | Setting | Was | Default | Range |
 |---|---|---|---|
-| `maxConcurrentRequests` | `MAX_CONCURRENT_REQUESTS` | `2048` | 1 – 1 000 000 |
+| `maxConcurrentRequests` | `MAX_CONCURRENT_REQUESTS` | `4096` | 1 – 1 000 000 |
 | `maxConcurrentUpgrades` | `MAX_CONCURRENT_UPGRADES` | `1024` | 1 – 1 000 000 |
-| `maxBodyBytes` | `MAX_BODY_BYTES` | `8 MiB` | 1 KiB – 1 GiB |
-| `blockingBufferBudgetBytes` | `BLOCKING_BUFFER_BUDGET_BYTES` | `256 MiB` | 1 MiB – 8 GiB |
+| `maxBodyBytes` | `MAX_BODY_BYTES` | `48 MiB` | 1 KiB – 1 GiB |
+| `blockingBufferBudgetBytes` | `BLOCKING_BUFFER_BUDGET_BYTES` | `512 MiB` | 1 MiB – 8 GiB |
 | `validatePoolSize` | `VALIDATE_POOL_SIZE` | `4` | 1 – 256 |
 | `responseCacheMaxEntries` | `RESPONSE_CACHE_MAX_ENTRIES` | `10 000` | 0 – 10 000 000; `0` turns the cache off here |
 | `responseCacheMaxBytes` | `RESPONSE_CACHE_MAX_BYTES` | `64 MiB` | 0 – 8 GiB |
@@ -1291,6 +1291,8 @@ failure** naming both the reference and where it is used — a `tokenProviders` 
 missing secret would otherwise fail at the first request instead. `validationCeilings` carries
 `maxBodyBytes` and `minSampleRate`; a file still carrying `maxConcurrent` or
 `maxIncludeBodyExcerptBytes` there is a boot failure, since no gateway enforces either.
+`validationCeilings.maxBodyBytes` and `xml.maxBytes` are 48 MiB and `xml.maxElements` 2 000 000 when the file does not
+say (gateway-settings, "Defaults carry large bodies and slow backends").
 
 It is no longer the only source. The references that are purely secret resolve through
 `app_credential` as well, written `app:<applicationId>:<name>`, and those are owned and rotated by

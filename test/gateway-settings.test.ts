@@ -14,6 +14,9 @@ import {
   type SettingSubject,
 } from "../shared/gateway-settings.ts";
 
+import { NGINX_DEFAULTS } from "../shared/nginx.ts";
+import { DEFAULT_VALIDATION_CEILINGS, DEFAULT_XML_LIMITS } from "../control-plane/src/egress.ts";
+
 const subject: SettingSubject = { environment: "prod", targetId: "tgt_managed" };
 const other: SettingSubject = { environment: "dev", targetId: "tgt_onprem" };
 
@@ -46,6 +49,22 @@ describe("the settings table", () => {
       expect(value, key).toBeGreaterThanOrEqual(def.min ?? 0);
       expect(value, key).toBeLessThanOrEqual(def.max ?? Number.MAX_SAFE_INTEGER);
     }
+  });
+
+  // gateway-settings, "Defaults carry large bodies and slow backends".
+  test("the defaults fit each other, the shipped ingress and the shipped files", async () => {
+    const { maxBodyBytes, maxConcurrentRequests, blockingBufferBudgetBytes } = defaultGatewaySettings();
+    const ingress = NGINX_DEFAULTS.clientMaxBodyBytes;
+    const shipped = await Promise.all(["config/integrations.json", "config/production/integrations.json"].map((file) => Bun.file(file).json()));
+    for (const { xml, validationCeilings } of [{ xml: DEFAULT_XML_LIMITS, validationCeilings: DEFAULT_VALIDATION_CEILINGS }, ...shipped]) {
+      expect([maxBodyBytes, xml.maxBytes, validationCeilings.maxBodyBytes]).toEqual([ingress, ingress, ingress]);
+      expect(xml.maxElements).toBe(DEFAULT_XML_LIMITS.maxElements);
+    }
+    expect(await Bun.file("config/ingress/nginx.conf.template").text()).toContain(`client_max_body_size ${ingress / 1024 / 1024}m;`);
+    // Large uploads may hold half of the budget (data-plane/src/body_admission.rs).
+    expect(maxBodyBytes).toBeLessThanOrEqual(blockingBufferBudgetBytes / 2);
+    const nofile = Number((await Bun.file("docker-compose.data-plane.yml").text()).match(/soft: (\d+)/)![1]);
+    expect(4 * maxConcurrentRequests).toBeLessThanOrEqual(nofile);
   });
 
   test("no two settings replace the same variable", () => {

@@ -3781,6 +3781,21 @@ fn bind_listener(address: SocketAddr, reuse_port: bool) -> std::io::Result<TcpLi
     socket.listen(1024)
 }
 
+/// `TOKIO_WORKER_THREADS`, or a thread for each CPU this process may use (its CPU set and quota count), from two to
+/// four. Two held a gateway below what it needed on four vCPUs with large bodies (reports/gateway-capacity.md,
+/// 2026-12-23), and one would let a single large check hold up every connection. More than four is not measured, so it
+/// is asked for by name. Compose passes an unset variable on as an empty one.
+pub(crate) fn worker_threads(configured: Option<&str>, cpus: usize) -> Result<usize, &'static str> {
+    match configured {
+        None | Some("") => Ok(cpus.clamp(2, 4)),
+        Some(text) => text
+            .parse()
+            .ok()
+            .filter(|workers| (1..=64).contains(workers))
+            .ok_or("TOKIO_WORKER_THREADS must be between 1 and 64"),
+    }
+}
+
 /// How much freed memory the allocator may keep resident before it is handed back.
 const IDLE_HEAP: usize = 128 << 20;
 
@@ -3812,12 +3827,10 @@ fn main() -> Result<(), BoxError> {
                 return_idle_heap();
             }
         })?;
-    let workers = env::var("TOKIO_WORKER_THREADS")
-        .unwrap_or_else(|_| "2".into())
-        .parse::<usize>()?;
-    if !(1..=64).contains(&workers) {
-        return Err("TOKIO_WORKER_THREADS must be between 1 and 64".into());
-    }
+    let workers = worker_threads(
+        env::var("TOKIO_WORKER_THREADS").ok().as_deref(),
+        std::thread::available_parallelism().map_or(2, usize::from),
+    )?;
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
         .enable_all()

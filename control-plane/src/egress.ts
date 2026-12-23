@@ -73,11 +73,13 @@ export interface XmlLimits {
   contentTypes: string[];
 }
 
+/** Both body ceilings are what the shipped ingress lets through (`NGINX_DEFAULTS`): at 8 MiB they cut a route's own
+ * larger limit down without a word to its owner. A route that names no limit still takes `VALIDATE_DEFAULTS`. */
 export const DEFAULT_XML_LIMITS: XmlLimits = {
   maxPrefixBytes: 8192,
   maxDepth: 32,
-  maxElements: 100_000,
-  maxBytes: 8 * 1024 * 1024,
+  maxElements: 2_000_000,
+  maxBytes: 48 * 1024 * 1024,
   contentTypes: ["text/xml", "application/soap+xml"],
 };
 
@@ -89,7 +91,7 @@ export interface ValidationCeilings {
 }
 
 export const DEFAULT_VALIDATION_CEILINGS: ValidationCeilings = {
-  maxBodyBytes: 8 * 1024 * 1024,
+  maxBodyBytes: 48 * 1024 * 1024,
   minSampleRate: 0.01,
 };
 

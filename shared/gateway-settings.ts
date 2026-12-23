@@ -91,6 +91,13 @@ export type SettingKey = keyof GatewaySettings;
 
 const MIB = 1024 * 1024;
 
+/*
+ * The defaults are for a replica on four vCPUs with large bodies and slow backends, because that is the traffic
+ * that fails first (reports/gateway-capacity.md, 2026-12-23). They need a container of 2.5 GiB: overload
+ * took 2.1, a third of it socket buffers, which count against a container's limit and are not in the process's own
+ * figure. In 1.5 GiB, 256 MiB and 1024 requests held.
+ */
+
 /**
  * Keyed by the setting rather than a list, so TypeScript refuses a table that has drifted from
  * `GatewaySettings` in either direction — a key with no definition, or a definition for a key the
@@ -102,7 +109,9 @@ export const GATEWAY_SETTING_DEFS: {
   maxConcurrentRequests: {
     env: "MAX_CONCURRENT_REQUESTS",
     kind: "count",
-    default: 2048,
+    // At 2048, traffic with backends of 0.3 to 3 s was refused from 7,000 requests a second on with CPU to spare. The
+    // compose file's `nofile` of 32768 has room for twice this.
+    default: 4096,
     min: 1,
     max: 1_000_000,
     label: "Concurrent requests",
@@ -122,7 +131,8 @@ export const GATEWAY_SETTING_DEFS: {
   maxBodyBytes: {
     env: "MAX_BODY_BYTES",
     kind: "bytes",
-    default: 8 * MIB,
+    // What the shipped ingress lets through (`NGINX_DEFAULTS`). A route that names no limit of its own takes 1 MiB.
+    default: 48 * MIB,
     min: 1024,
     max: 1024 * MIB,
     label: "Request body cap",
@@ -133,7 +143,8 @@ export const GATEWAY_SETTING_DEFS: {
   blockingBufferBudgetBytes: {
     env: "BLOCKING_BUFFER_BUDGET_BYTES",
     kind: "bytes",
-    default: 256 * MIB,
+    // 256 MiB refused five times as many large bodies at 800 requests a second and took 0.2 GiB less at its worst.
+    default: 512 * MIB,
     min: MIB,
     max: 8192 * MIB,
     label: "Body buffer budget",

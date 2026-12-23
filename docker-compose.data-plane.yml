@@ -21,7 +21,8 @@ services:
       # Pass through only when explicitly configured for a sensitive pool.
       GATEWAY_MAX_UNCONFIRMED_SEC:
       POLL_INTERVAL_SEC: ${POLL_INTERVAL_SEC:-5}
-      TOKIO_WORKER_THREADS: ${TOKIO_WORKER_THREADS:-2}
+      # Empty is a thread for each CPU the container may use, from two to four.
+      TOKIO_WORKER_THREADS: ${TOKIO_WORKER_THREADS:-}
       TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
       TRUSTED_PROXY_CLIENT_CERT_HEADERS: ${TRUSTED_PROXY_CLIENT_CERT_HEADERS:-}
       # 127.0.0.1 when NGINX shares this container's network namespace (the production shape,

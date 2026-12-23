@@ -11,14 +11,14 @@
   "xml": {
     "maxPrefixBytes": 8192,
     "maxDepth": 32,
-    "maxElements": 100000,
-    "maxBytes": 8388608,
+    "maxElements": 2000000,
+    "maxBytes": 50331648,
     "contentTypes": ["text/xml", "application/soap+xml"]
   },
 
   "_validationCeilings": "Design section 8.4. The bounds a route's own `validate` unit may not exceed, so one API cannot spend the whole gateway's memory or CPU on validation. minSampleRate stops warning mode being switched off by setting a rate of zero and calling it observed.",
   "validationCeilings": {
-    "maxBodyBytes": 8388608,
+    "maxBodyBytes": 50331648,
     "minSampleRate": 0.01
   },
 

@@ -60,13 +60,9 @@ const shared = [
 writeFileSync(".env.local", shared);
 
 /**
- * The fleet's settings, seeded once so a local stack behaves the way the env files used to make it
- * behave: a 48 MiB body cap and an 8192-request ceiling, both well above the code defaults and both
- * chosen in `reports/capacity-report.md`.
- *
- * Fleet scope, so every gateway in every environment inherits them and the Settings screen shows
- * one row per value rather than four identical ones. Overriding one for a single environment or a
- * single gateway is what the other two layers are for.
+ * One fleet setting, so a local stack's Gateway settings screen shows an override beside the defaults: twice the
+ * default number of requests at once. Fleet scope, so every gateway in every environment inherits it. Overriding it
+ * for a single environment or a single gateway is what the other two layers are for.
  */
 writeSettingOverrides(
   app.db,
@@ -74,24 +70,9 @@ writeSettingOverrides(
     scope: "fleet",
     scopeId: "",
     values: {
-      // Per gateway, not per route: raising it for one large-upload API raises it for every API
-      // that gateway serves.
-      maxBodyBytes: 50 * 1024 * 1024,
       // At least (peak rps x the worst backend latency you intend to absorb rather than shed).
       // 2000 rps against a backend degraded to 4 s is 8000 requests held at once.
       maxConcurrentRequests: 8192,
-      // What blocking validation may hold at once: past it a request is shed with 503 rather than
-      // let through unvalidated. It bounds `maxBodyBytes x concurrent blocking requests`, which
-      // with the numbers above would otherwise be far more memory than a process has.
-      blockingBufferBudgetBytes: 256 * 1024 * 1024,
-      // Warning-mode validation concurrency. Past the queue in front of it a sample is dropped and
-      // counted — it is an observation, and a backlog of observations is not worth a request's
-      // latency.
-      validatePoolSize: 4,
-      // Streams held per gateway, on top of each route's own `maxConcurrentConnections`. A stream
-      // holds a client socket and an upstream socket for its whole life, so this counts against
-      // `nofile` too.
-      maxConcurrentUpgrades: 1024,
     },
   },
   "seed",

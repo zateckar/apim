@@ -916,7 +916,7 @@ async fn a_soap_body_over_limits_xml_max_bytes_names_that_limit_as_its_owner() {
     // enabled. Hardening, recorded in gateway-qualification, and the owner is named so the caller is not told
     // the gateway's own ceiling refused it.
     let small = SOAP_DOCUMENT.replace(
-        "\"maxBytes\":8388608,\"maxDepth\":32",
+        "\"maxBytes\":50331648,\"maxDepth\":32",
         "\"maxBytes\":1024,\"maxDepth\":32",
     );
     assert_ne!(

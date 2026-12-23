@@ -168,6 +168,9 @@ describe("the compose files and the environment contract", () => {
       // A path, read as a string, where empty means "write to stdout instead" — so the empty
       // string compose substitutes is the documented default rather than a broken number.
       "DP_ACCESS_LOG_PATH",
+      // The one number whose default is not a number: empty is a thread for each CPU, from two to four
+      // (`worker_threads` in data-plane/src/main.rs).
+      "TOKIO_WORKER_THREADS",
       "TRUSTED_PROXY_CIDRS",
       "TRUSTED_PROXY_CLIENT_CERT_HEADERS",
     ]);

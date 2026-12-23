@@ -33,6 +33,23 @@ mod wire_contract;
 pub(crate) use harness::*;
 
 use super::*;
+
+#[test]
+fn worker_threads_follow_the_cpus_unless_they_are_named() {
+    for (configured, cpus, workers) in [
+        (None, 1, 2),
+        (None, 3, 3),
+        (Some(""), 4, 4),
+        (None, 64, 4),
+        (Some("1"), 4, 1),
+        (Some("16"), 4, 16),
+    ] {
+        assert_eq!(worker_threads(configured, cpus), Ok(workers));
+    }
+    for refused in ["0", "65", "two", "-1"] {
+        assert!(worker_threads(Some(refused), 4).is_err(), "{refused}");
+    }
+}
 use flate2::{
     Compression,
     write::{GzEncoder, ZlibEncoder},

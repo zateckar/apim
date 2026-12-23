@@ -219,7 +219,7 @@ run)
   shift
   # shellcheck disable=SC2046
   docker run --rm ${RW_RUN_ARGS:-} --network apim_apim -v "$PWD:/repo:ro" -v "$lab:/rw" -w /repo \
-    -e RW_STATE=/rw/state.json -e RW_PKI=/rw/pki -e RW_CA_FILE=/rw/pki/ca.pem -e RW_ADMIN_PASSWORD_FILE=/rw/admin-password \
+    -e RW_STATE=/rw/state.json -e RW_REPORT=/rw/load-report.json -e RW_PKI=/rw/pki -e RW_CA_FILE=/rw/pki/ca.pem -e RW_ADMIN_PASSWORD_FILE=/rw/admin-password \
     -e RW_PUBLIC_URL="https://$PORTAL_HOST$port" -e RW_CP_URL="https://$PORTAL_HOST" \
     $(env | grep -E '^RW_[A-Z_]+=' | grep -vE '^RW_(RUN_ARGS|CPUS|REST_CPUS|PORT|MINT|GATEWAYS)=' | sed 's/^/-e /') \
     -e RW_GATEWAY_URL="${RW_GATEWAY_URL:-https://$API_HOST}" docker.io/oven/bun:1.5.0 bun "$@" ;;

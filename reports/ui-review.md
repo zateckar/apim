@@ -1,6 +1,6 @@
 # Portal UI review — every screen, element by element
 
-**14–16 December 2026** · [Latest review](#j-14-december-2026-review) · [Patterns and decisions](#k-patterns-and-decisions) · [D12–D16 implemented](#approved-changes-d12-to-d16)
+**23 December 2026** · [Latest review](#m-23-december-2026-review) · [Previous review](#j-14-december-2026-review) · [Patterns and decisions](#k-patterns-and-decisions) · [D12–D16 implemented](#approved-changes-d12-to-d16)
 
 **Update, 12 December 2026.** [Current results](#g-current-results) supersede the earlier status column and backlog. Sections A–E preserve the original inventory and decisions. Section F records the follow-up inventory.
 
@@ -1566,3 +1566,239 @@ Recovery evidence includes [DEV outside Kafka](ui-review/decisions-after/proxy-d
 **Verification.** Four new regression tests failed before implementation. Browser checks exercised keyboard copying across three network addresses on two gateways, denied clipboard access at 390 pixels and unchanged publication selections. The clipboard was simulated. The publisher bookmark fixture now matches subscription reads with query parameters. [Proxy layouts](ui-review/icons-after/proxy-layouts.json) cover three readers, two themes and three widths. [Screen captures](ui-review/icons-after/action-cases.json) and [expanded controls](ui-review/icons-after/expanded-cases.json) cover desktop and phone layouts on a local snapshot.
 
 **Shared patterns.** A gateway and network determine the address. Display and copy use the same value. A familiar icon can stand alone when its target is clear. Accessible names, tooltips, keyboard focus and copy feedback remain available. Distinct outcomes and actions with consequences keep their wording.
+
+## M. 23 December 2026 review
+
+The brief of section J run again, on `bb2a668` (portal 1.5.3): the interface had changed in about 80 files
+since, among them a new screen (Usage) and a rewritten one (Global policy). D1 to D18 are decided and
+were not reopened.
+
+### Evidence and limits
+
+- **Before captures:** `ui-review/23-before/<shot>.png`, with the page text and accessibility tree beside each
+  in `<shot>.txt`. 214 cases: every route, every resource kind, three readers (`alice` administrator, `pavel`
+  member of Platform APIs, `clara` member of Orders), three environments, and a failed read of every list.
+  `ui-review/23-before/extra/` holds phone width, the dark theme and opened dialogs.
+- **Links:** all 262 distinct links those pages offered were followed. Every one lands, and the sidebar entry,
+  back link, title and kind badge agree on arrival (`23-before/crawl.tsv`). No navigation bug was found.
+- **Layout:** 27 screens at 390 pixels and in the dark theme: no page overflows, no script error.
+- **Stack:** a throwaway copy of the seeded estate. No traffic, so filled charts and a log table with rows were
+  read from source. A change in flight was read from source as well.
+- **Not a defect:** links that cannot name a resource's kind open `/apis/<id>` and are corrected on arrival
+  (`workspaceAddress`). Usage covers REST and SOAP only, so its "API" is right.
+
+Status: `fixed` in this change with a test · `applied (D<n>)` decided below and done · `keep` works and stays.
+
+After captures of every changed screen: `ui-review/23-after/<shot>.png`; `cond-*.png` are the controls that appear only when they apply.
+
+### Shell, all routes (`dashboard-dev`, `err-audit`)
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| "Activity unavailable … Retry activity" banner | Drawn on every screen, Audit and Trust included, although the read only feeds the change counter, the dashboard, Activity and a resource's page. | misplaced | Show it where changes are shown | Failed read, unrelated screen | applied (D19) |
+| Sidebar, picker, switcher, bell, version, theme, account | Each names one thing once and works. | — | — | All | keep |
+
+### Dashboard (`dashboard`) — `dashboard-dev`, `pavel-dashboard`, `clara-dashboard`
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| "Check estate outbox" under Administration | Names the mechanism. The Integrations and Administration rows themselves open tools found nowhere else, and stay. | vague | "Check for missing requests" | Administrator | fixed |
+| "Open your APIs" in the empty traffic table | Repeats the Resources tile and the sidebar. | redundant | "Show the last 24h", the act that can help | No traffic | applied (D22) |
+| Tiles, attention list, quick actions, recent activity | Each count links to what it counts. | — | — | All | keep |
+
+### APIs, MCP Servers, A2A Agents (`apis`, `mcp`, `a2a`) — `apis-dev`, `mcp-dev`, `a2a-dev`, `clara-apis`
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| Rows, stage picker, Publish button | Kind, version and stage each said once; the button names the kind. | — | — | All | keep |
+
+### Resource workspace (`api`) — `ws-rest-tab-*`, `ws-soap-tab-*`, `ws-mcp-tab-*`, `ws-a2a-tab-*`, `clara-ws-rest-*`
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| Unknown or deleted resource (`resource-missing`) | "Every stage is offered: which ones this is in could not be read — 404…", then a raw "404 Not Found" with Try again, which cannot help. | broken | The not-found state every other object has | Missing | fixed |
+| "Only members of … can see the backends and policy" | On all eight tabs, over the definition and the logs, which it is not about. | misplaced | Only on Properties and Policies | Not a member | fixed |
+| Documentation link hint, Description toolbar, gateway hint | Tell a reader who can save nothing what happens "once saved" and "when you save". | wrong | Editing help only for somebody who can edit | Not a member | fixed |
+| Logs, Consumer column | Shows the id `application_platform`. | wrong | The application's name | Rows present | fixed |
+| Revisions "Correct the newest revision", disabled balance select and its paragraph | A panel for something that is not possible now. | too heavy | Draw it when it is possible | One backend; all revisions released | applied (D21) |
+| Revisions intro, History hint, Playground notes, "Set by an administrator…" | The same paragraphs on every object, at every visit. | redundant, too heavy | Removed. "Set by an administrator…" stays: it is now the only place on the tab that says which rule comes first | All | applied (D20) |
+| Policies footer "1 policy is switched off…" | Repeats the card's own "Switched off." | redundant | Keep the card | A policy off | applied (D22) |
+
+### Publish (`publish`) — `publish`, `publish-mcp`, `publish-a2a`
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| "Required to publish" panel | Repeats the three steps under it and the hints beside each field. `api-publish-flow` requires it. | redundant | Change the rule; "Still needed" stays by the button | All | applied (D23) |
+| "Still needed: Name: 2–61 lowercase…" | Repeats the hint printed under the field. | redundant | Name the field only | Empty form | applied (D23) |
+
+### Products (`products`) — `alice-products`, `clara-products`
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| "4 subscriptions" on a product | Verified in source below: counts ended requests as well. | wrong | Count what is current | Revoked or rejected requests | fixed |
+
+### Subscriptions, Approvals (`subscriptions`, `approvals`) — `subscriptions-dev`, `alice-approvals`
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| Rows, filters, decisions | Actions follow the state; an ended row offers Subscribe again. | — | — | All | keep |
+
+### Subscription (`subscription`) — `sub-rest`, `sub-publisher`, `sub-clara-revoked`, `sub-clara-rejected`
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| "What it may call" with addresses | An ended subscription may call nothing. | wrong | Name what it covered, no address | Revoked, rejected, cancelled | fixed |
+| Keys, quota and rate limits | Ages, rotation advice and limits for keys that do not exist or no longer work. | wrong | Not drawn once it has ended | Ended | fixed |
+| "Revoke access", disabled | The only act on the page is one that cannot be done; the list offers Subscribe again, this page does not. | missing | Subscribe again in its place | Ended, consumer | fixed |
+| Rate limits "checkout: 200 calls…" | A product with v1 and v2 lists "checkout" twice. | wrong | Name and version, in the quota table too | Two versions | fixed |
+| Product and Environment rows | The title is "checkout-product in DEV". | redundant | Drop both | All | applied (D22) |
+
+### Kafka Topics, Create Kafka Topic (`kafka`, `kafka-create`) — `alice-kafka`, `kafka-create`
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| Failed list | The error is printed twice. | redundant | Once, with Try again | Failed read | fixed |
+| List, wizard | Stage, version and schema type once each. | — | — | All | keep |
+
+### Kafka Topic (`kafka-topic`) — `topic-schema`, `topic-subscriptions`, `topic-prod`, `clara-topic-*`
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| "Already there — switch to it to stage it further." | PROD is the last stage: there is no further. | wrong | "Already in PROD." | TEST topic also in PROD | fixed |
+| State column under Delete / Describe | Always empty: a companion permission has no state. | redundant | Draw it only when a row has one | Companions only | fixed |
+| "ask a platform administrator for the address" | Shown to the administrator. | wrong | Name the setting for them | Administrator | fixed |
+
+### Kafka REST Proxy, Kafka HTTP Proxy (`kafka-proxy`, `kafka-proxy-edit`) — `alice-kafka-proxy`, `pavel-kafka-proxy`, `ws-kp-test`
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| "Publish the shared Kafka proxy in TEST before creating a topic proxy." | Tells a member to do an administrator's work, and says again what the panel under it says. | wrong | One statement, by reader | Not set up | fixed |
+| "Not in TEST" in the head, "Not published to TEST" in the panel | One state, twice. | redundant | Keep the panel, which has the action | Proxy not in the stage | applied (D22) |
+
+### Credentials, Mail, Activity (`credentials`, `mail`, `activity`) — `credentials-dev`, `alice-mail`, `alice-activity`
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| "…every API this application owns" | MCP servers and A2A agents use them too. | wrong | "every resource" | Empty | fixed |
+| Messages, change list | One line per event, linked to its object. | — | — | All | keep |
+
+### Catalog, Listing, Subscribe (`catalog`, `listing`, `subscribe`) — `alice-catalog`, `listing-*`, `subscribe-*`
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| "This listing could not be opened" + "404 Not Found: no resource…" (`listing-missing`) | A wrong address reads as a fault. | vague | "There is no such resource" | Missing | fixed |
+| Publisher `platform` | The seeded shared proxy belongs to an application that does not exist. | — | Seed data, see the note at the top | Shared proxy | keep |
+
+### Health Status (`fleet`) — `alice-fleet`, `clara-fleet`
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| "Healthy" while a gateway refuses the current configuration | "Up" means it answers. An administrator sees the refusal lower down; a member sees nothing. | missing | A line on the environment's card | Refused configuration | applied (D24) |
+
+### Usage (`usage`) — `alice-usage`, `pavel-usage`, `err-usage`
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| "Decision paused. Check gateway reporting and configuration." | With automation off no decision exists; a member cannot check a gateway. | wrong | Say what is missing, by reader | Incomplete reporting | fixed |
+| "DEV, PROD, TEST" | Alphabetical; everywhere else follows the chain. | wrong | Chain order | Several environments | fixed |
+| "No matching APIs or subscriptions" + Refresh usage | Nothing was filtered, and Refresh is in the toolbar. | wrong, redundant | "Nothing to show yet", with a way to publish | Empty | fixed |
+| "0 verified idle days" | Jargon, and false precision on day zero. | vague | "Unused for 3 days", nothing at zero | All | fixed |
+| Failed read | No way to try again beside the error. | missing | Try again | Failed read | fixed |
+
+### How this works, Your account (`how`, `account`) — `alice-how`, `clara-how`, `clara-account`
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| Workflows, glossary, memberships | Administrators' workflows are hidden from members; each step has a destination. | — | — | All | keep |
+
+### External systems, Telemetry (`integrations`, `telemetry`) — `integrations`, `telemetry-dev`
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| Systems, exchanges, traffic, replicas | Simulated results are marked; an empty window offers a longer one. | — | — | All | keep |
+
+### Gateways, Gateway, Gateway settings (`gateways`, `gateway`, `gateway-settings`)
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| "Not activated: Rust coverage: 1 unsupported routes, 1 unsupported operations" | Names the implementation, not the problem. | vague | A sentence with correct plurals | Refused configuration | fixed |
+| Raw backticks in setting descriptions | `always`, `kid` and `Server-Timing` arrive as typed Markdown. | broken | Draw them as code | All settings | fixed |
+| Each setting says where its value comes from three times | Under the value, in the help and in the select. | redundant | Once, under the value | Inherited setting | applied (D22) |
+
+### Applications, Application, People, Person (`applications`, `application`, `users`, `user`)
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| "Activity And Kafka Records" | The stylesheet capitalises every word. | wrong | The label as written | Application | fixed |
+| "User directory", "Who owns what" panel titles | The page title again. | redundant | Remove (as D7) | All | applied (D22) |
+
+### Global policy (`global-policy`) — `policy-dev`, `clara-policy`
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| "Operations that cannot be validated at all … uses a schema keyword or a WSDL construct outside the supported subset" | False for the rows marked "No schema": those declare nothing, and most are GETs. | wrong | A sentence for each reason | Operations without a schema | fixed |
+| Rules, exceptions, copy, downgrades | Impact is shown before each write. | — | — | All | keep |
+
+### Trust (`trust`) — `trust-dev`, `clara-trust`
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| "You can see the current state here." | A member is shown no authorities. | wrong | Say who can see them | Member | fixed |
+| "Copy from another environment" with nothing to copy | See D21. | too heavy | Draw it when there is something | No authority elsewhere | applied (D21) |
+
+### Audit (`audit`) — `audit`, `err-audit`
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| "Showing the whole audit log, newest first." | Printed over a failed read. | wrong | Only with rows | Failed read | fixed |
+| Failed read | No way to try again beside the error. | missing | Try again | Failed read | fixed |
+
+### Not found (`not-found`)
+
+| Element | Finding | Class | Proposed change | Variant | Status |
+|---|---|---|---|---|---|
+| Recovery link | One, neutral. | — | — | All | keep |
+
+### Decisions D19 to D24
+
+| Decision | Answer | Done | Where the information is now |
+|---|---|---|---|
+| D19 · "Activity unavailable" on every screen | Only where used | Dashboard, Activity and a resource's page. | There; elsewhere the change counter is absent. |
+| D20 · Fixed prose | Remove | Revisions and rollback intros, History hint, two Playground notes, Global policy intro. | Version, revision, release and global policy in the glossary, which How this works lists. Two facts were added to it so they were not lost: what a rollback is, and that the later of two rules decides. |
+| D21 · Controls that cannot be used now | Hide until usable | Correct the newest revision, the balancing choice, Trust's copy form. | They appear when they apply. A control blocked by permission still shows its reason. |
+| D22 · Said twice | Remove the copies | Subscription's Product and Environment rows, the switched-off footer, "Not in TEST", the inherited source, "Open your APIs", two panel titles. | The page title, the policy's card, the panel with the action, the In force column, the Resources tile. |
+| D23 · "Required to publish" | Remove | The panel, and the `api-publish-flow` rule that required it, which now asks for each input once, where it is answered. "Still needed" names the field only. | The stepper and each field. The accepted document moved to the upload field and "optional" to the description, which only the panel had said. |
+| D24 · "Healthy" with a refused configuration | Add the line | "Current configuration refused: local. Recent changes may not be live there.", for every reader. The verdict is unchanged: it says whether the components answer. | The card. Why it was refused stays on the replica list, for administrators. |
+
+Lost with D20: the Playground no longer says, under the request it sent, that the key was left out of the
+list. How this works still says the key never reaches the browser.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Typecheck, UI build | pass |
+| UI tests | 559 pass; 25 new, each failing on the code before its change |
+| Control plane and shared tests | 1474 pass, 3 skipped |
+| Gateway tests, `cargo fmt --check` | 633 pass, 1 ignored; clean |
+| Browser smoke tests | 86 pass, one new |
+| Browser journey (CI) | pass, after its button name followed the new label |
+| Recapture | 87 screens, no script error, none wider than its window |
+| After D23 | Typecheck, build, 559 UI tests and the browser journey pass. Smoke tests of the wizard, layout, addresses and navigation: 51 pass, 25 skipped, on a disposable control plane without the seeded estate. `publish-step1..3.png` |
+| After D24 | Typecheck, build, 560 UI tests, the health tests and the browser journey pass. All smoke tests: 61 pass, 25 skipped for want of the seeded estate. `fleet-refused-*.png` |
+
+Not checked: filled charts and a log table with rows (no traffic on this estate). The gateway's new refusal
+sentence is covered by its tests, but the review stack ran the earlier gateway, so the captures show the old one.
+
+### Patterns across screens
+
+1. **Text written for one reader and shown to all.** Members were told to do an administrator's work, and
+   administrators to ask an administrator. Found on Kafka, Usage, Trust, Properties and the gateway picker.
+2. **Screens that do not notice something is over or absent.** An ended subscription still showed keys and
+   limits; a topic in PROD was told to go further; a missing resource read as a fault.
+3. **A failed read without another try, or with a claim about the data.** Now a rule in `hygiene.test.ts`:
+   a read's error goes through `ReadNotice`.
+4. **One fact in two places.** Usually the head and the first panel, or a card and a footer. The copy to keep
+   is the one beside the action.
+5. **The mechanism's name instead of the reader's.** Outbox, Rust coverage, application ids, raw Markdown.
+6. **Definitions placed above the thing instead of in the glossary.** They were the same on every object.

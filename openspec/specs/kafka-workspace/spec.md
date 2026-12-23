@@ -140,6 +140,8 @@ The platform SHALL stage topics from TEST to PROD.
 - AND staging SHALL be refused with `409` for a topic that is not ready, at the last stage, or
   already in the next stage, and with `403` for anybody but the owner or an administrator
 - AND the stage and the audit SHALL be recorded as `kafka.stage`
+- AND a topic already in the next stage SHALL be told to open it to stage it further only when there is a
+  stage after that one
 
 ### Requirement: A topic is sized
 
@@ -584,7 +586,8 @@ The platform SHALL list principal permissions under Subscriptions.
   authentication, state), Write (principal, authentication, state), and Delete / Describe — one
   row per principal with its companion permissions and no state or action of its own, because a
   companion goes with its parent — and, beside them, each DESCRIBE or DELETE asked for on its own as
-  a grant with its state and its revoke action (review 2026-12-11 §K2); the section says, when empty,
+  a grant with its state and its revoke action (review 2026-12-11 §K2), the State column being drawn
+  only when such a grant is listed; the section says, when empty,
   that companions come with Read and Write and go with the last of them
 - AND an *Other apps' subscriptions* section SHALL list every other application's grants on the
   topic in the same three sections with an Application column, to anybody — one topic's grants are
@@ -599,8 +602,8 @@ The platform SHALL list principal permissions under Subscriptions.
 - WHEN `GET /api/kafka/connection?environment=` answers
 - THEN it SHALL show the stage's public bootstrap host on the mTLS port and on the OAuth port, from
   `KAFKA_BOOTSTRAP_<ENV>`, `KAFKA_MTLS_PORT` (9400) and `KAFKA_OAUTH_PORT` (9800)
-- AND a stage with no host SHALL say "not configured" and name the variable that sets it, rather than
-  show an address that would not answer
+- AND a stage with no host SHALL say "not configured" rather than show an address that would not answer,
+  naming the variable that sets it to an administrator and telling anybody else to ask one
 
 ### Requirement: Delete a topic only when nothing is consuming it or producing through it
 

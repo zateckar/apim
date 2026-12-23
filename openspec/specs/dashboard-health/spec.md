@@ -127,6 +127,14 @@ The platform SHALL roll each environment up into one verdict.
 - AND the count SHALL read "`up`/`probeable` components up", with any disabled components named
   separately
 
+#### Scenario: A gateway refuses its configuration while it answers
+
+- GIVEN a live replica that reports it could not activate its gateway's current configuration
+- WHEN the environment's card renders, for any signed-in reader
+- THEN it SHALL name the gateway and say that recent changes may not be live there
+- AND the verdict SHALL NOT change, because it answers whether the components respond
+- AND the reason for the refusal SHALL stay on the replica list, which is an administrator's (ui-review D24)
+
 #### Scenario: An environment has nothing to probe
 
 - GIVEN a chain stage with no gateway registered
@@ -276,6 +284,7 @@ The platform SHALL serve the application dashboard from one endpoint.
 - AND a failed release SHALL keep its own stage-specific diagnostic
 - AND a nonzero attention count SHALL focus the attention heading below the sticky bar, before traffic detail and integrations
 - AND a zero or unread count SHALL offer no jump
+- AND an empty traffic table SHALL offer the widest window, and nothing once that is the one shown (ui-review D22)
 
 #### Scenario: The dashboard is loaded
 

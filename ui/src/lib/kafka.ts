@@ -239,7 +239,10 @@ export function stageAction(
 ): { next: string | null; reason: string | null } {
   const next = chain[chain.indexOf(topic.environment) + 1] ?? null;
   if (!next) return { next: null, reason: null };
-  if (present.has(next)) return { next, reason: "Already there — switch to it to stage it further." };
+  // Staging further is offered only where there is a stage after that one: PROD is the last, and the
+  // sentence sent people there to do what nobody can (ui-review M, Kafka Topic).
+  if (present.has(next))
+    return { next, reason: chain.at(-1) === next ? `Already in ${next.toUpperCase()}.` : "Already there — switch to it to stage it further." };
   if (!topic.canEdit) return { next, reason: "Only the topic's owner can stage it." };
   if (topic.state !== "ready") return { next, reason: "The topic is still being created here." };
   return { next, reason: null };

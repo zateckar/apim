@@ -8,7 +8,7 @@ import {
   type SyntheticsSnapshot,
 } from "../api";
 import { GatewayCapacity } from "./GatewayCapacity";
-import { ReadNotice, RefreshButton, EmptyState, envLabel, Link, Notice, PageActions, Panel, Skeleton, StatusChip, useAsync, usePageTitle } from "../components";
+import { ReadNotice, RefreshButton, EmptyState, envLabel, Inline, Link, Notice, PageActions, Panel, Skeleton, StatusChip, useAsync, usePageTitle } from "../components";
 import { PAUSED_CHIP } from "../lib/status";
 import { nginxSummary } from "../lib/nginx";
 import { Address, EditGatewayButton, PauseControl, Replicas } from "./GatewayParts";
@@ -144,7 +144,7 @@ export function GatewayDetailView({ environment, gateway }: { environment: strin
                       <tr key={entry.key}>
                         <th scope="row" title={`Was ${entry.env} on each gateway container`}>
                           {entry.label}
-                          <div className="muted small">{entry.purpose}</div>
+                          <div className="muted small"><Inline text={entry.purpose} /></div>
                         </th>
                         <td>{entry.value}</td>
                         <td className="muted">{entry.from}</td>

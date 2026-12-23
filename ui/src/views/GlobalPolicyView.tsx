@@ -105,10 +105,6 @@ export function GlobalPolicyView({
   return (
     <>
       <ReadNotice read={policy} />
-      <p className="muted small">
-        A global rule applies to every resource in {env}, including one promoted into it, and comes before the
-        resource's own policies. Where two rules set the same thing, the later one decides.
-      </p>
       {!canEdit && (
         <Notice kind="info">
           Only a platform administrator can change global rules, because one edit here changes every resource
@@ -206,11 +202,14 @@ export function GlobalPolicyView({
             {downgrades.data.unvalidatable.length > 0 && (
               <>
                 <h3>Operations that cannot be validated at all</h3>
+                {/* Two reasons, each said only when a row has it: the one sentence blamed an unsupported
+                    schema for a GET that declares nothing to check (ui-review M, Global policy). */}
                 <p className="muted">
-                  Not a downgrade anybody chose: the definition uses a schema keyword or a WSDL
-                  construct outside the supported subset, so no setting validates these. The fix is
-                  to the definition, not to the policy — which is also why each appears once, from
-                  the definition currently in force.
+                  {downgrades.data.unvalidatable.some((row) => row.schemaState === "no-schema") &&
+                    "No schema: the definition declares no message to check, which is usual for a GET. "}
+                  {downgrades.data.unvalidatable.some((row) => row.schemaState !== "no-schema") &&
+                    "Unsupported schema: it uses a schema keyword or a WSDL construct outside the supported subset. "}
+                  Only a change to the definition makes one validated; no policy does.
                 </p>
                 <ul className="units">
                   {downgrades.data.unvalidatable.map((row) => (

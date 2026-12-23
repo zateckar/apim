@@ -241,6 +241,8 @@ The platform SHALL preserve the configuration of disabled policies.
 - THEN its key SHALL be added to the document's reserved `disabled` list, and its configuration
   SHALL be kept
 - AND re-enabling it SHALL restore the same values
+- AND the unit's own card SHALL say it is switched off, and the form SHALL NOT count such units again below
+  (ui-review D22)
 - AND the reason SHALL be that an operator suppressing a rate limit during an incident wants the
   numbers back afterwards, and deleting the unit is how they get lost
 
@@ -564,6 +566,8 @@ The platform SHALL report the exceptions somebody has to decide about.
 - AND on the Global policy screen each mode SHALL be a status chip in words — Blocking, Warning only,
   Off — with who changed it and when, and the report SHALL be the selected environment's alone
 - AND the fleet's validation counters SHALL be read on Telemetry (`dashboard-health`), not here
+- AND an operation nothing can validate SHALL be listed apart with its own reason: the definition declares
+  no schema for it, or it uses one outside the supported subset
 
 #### Scenario: The governance report is read
 

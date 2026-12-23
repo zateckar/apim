@@ -2,7 +2,7 @@ import { readLocal, savePreference } from "../lib/storage";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { Session } from "../App";
-import { api, signOut } from "../api";
+import { ApiError, api, signOut } from "../api";
 import {
   type EnvironmentSlot,
   EnvironmentSlotProvider,
@@ -51,6 +51,9 @@ export function stageAbsentReason(routeId: string, environment: string): string 
   if (routeId === "kafka-proxy-edit") return `Not in ${stage} — create it on the topic's ${stage} stage.`;
   return `Not in ${stage} yet — promote it there from the stage before.`;
 }
+
+/** The routes whose screen draws the application's changes, so a failed read of them is theirs to say. */
+const SHOWS_CHANGES = new Set(["dashboard", "activity", "api", "kafka-proxy-edit"]);
 
 export function Portal({ session: s, path }: { session: Session; path: string }) {
   const match = matchRoute(path, s.applications);
@@ -424,10 +427,13 @@ export function Portal({ session: s, path }: { session: Session; path: string })
           </div>
           {/* Where the read of which stages this API is in failed. It degrades to the safe answer —
               every stage offered — so this is a line, not a banner. */}
-          {reach.error && !environmentSlot?.stages && (
+          {/* Not for a resource that does not exist: the screen says that, and no stage is "offered" of it. */}
+          {reach.error && !(reach.cause instanceof ApiError && reach.cause.status === 404) && !environmentSlot?.stages && (
             <p className="hint">Every stage is offered: which ones this is in could not be read — {reach.error}</p>
           )}
-          {operations.error && (
+          {/* Only where changes are drawn. The read is the shell's, so its failure used to stand on
+              Audit and Trust too, which use none of it (ui-review D19). */}
+          {operations.error && SHOWS_CHANGES.has(route.id) && (
             <Notice kind="error">
               Activity unavailable. {operations.error}{" "}
               <button className="btn sm" disabled={operations.loading} onClick={operations.reload}>Retry activity</button>

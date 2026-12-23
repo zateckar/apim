@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Api } from "../portal/icons";
 import { api, type AuthProviders } from "../api";
-import { Panel, Notice, Skeleton, useAction, useAsync } from "../components";
+import { Panel, Notice, ReadNotice, Skeleton, useAction, useAsync } from "../components";
 
 /**
  * Signing in (v5 plan §8).
@@ -44,10 +44,9 @@ export function LoginView({
     return (
       <div className="login">
         <Panel title="Sign in">
-          <Notice kind="error">{providers.error}</Notice>
+          <ReadNotice read={providers} />
           <p className="muted">
-            The portal could not ask its own control plane how to sign in. Reload once it is
-            answering.
+            The portal could not ask its own control plane how to sign in.
           </p>
         </Panel>
       </div>

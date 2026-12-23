@@ -274,7 +274,7 @@ export function CredentialsView({ session: s }: { session: Session }) {
         ) : held.items.length === 0 ? (
           <EmptyState
             title={`Nothing held in ${envLabel(s.environment)}`}
-            detail="Credentials are per environment. One added here appears in the policy editor's picker on every API this application owns."
+            detail="Credentials are per environment. One added here appears in the policy editor's picker on every resource this application owns."
             action={
               <button className="btn primary" onClick={() => setAdding(true)}>
                 Add a credential

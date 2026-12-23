@@ -445,7 +445,9 @@ The platform SHALL provide a dedicated Kafka REST Proxy view.
 - AND the page head SHALL hold the only *New HTTP Proxy* button, even with eligible topics (D14)
 - AND while the shared proxy is not published in that environment, a panel above the list SHALL say
   so — to an administrator with the form for its Kafka REST Proxy URL and cluster id, whose button
-  says what it will do: publish it, promote it here, or save; to anybody else as a sentence
+  says what it will do: publish it, promote it here, or save; to anybody else as a sentence naming
+  a platform administrator. It SHALL be the only statement of it, and the reason *New HTTP Proxy* is
+  disabled refers to it
 - AND once it is published, the form SHALL stay reachable to an administrator below the list, folded
   away, because it is changed rarely and the list is what the screen is for
 - AND anybody but an administrator SHALL NOT be returned the far end

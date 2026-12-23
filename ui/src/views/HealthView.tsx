@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   api,
+  type EnvironmentRollup,
   type HealthItem,
   type HealthSnapshot,
   type SyntheticsSnapshot,
@@ -72,6 +73,39 @@ function latencyTone(ms: number): string {
   return "ok";
 }
 
+export function EnvironmentCard({ rollup }: { rollup: EnvironmentRollup }) {
+  const verdict = VERDICTS[rollup.status];
+  const probeable = rollup.up + rollup.down;
+  return (
+    <div className={`health-env-card ${verdict.tone}`}>
+      <div className="env-tag">{envLabel(rollup.environment)}</div>
+      <div className="health-env-verdict">
+        <div className={`pulse ${verdict.tone}`} />
+        <span className="v">{verdict.label}</span>
+      </div>
+      <div className="health-env-meta">
+        {rollup.status === "unknown"
+          ? "No gateway has been registered here yet"
+          : `${rollup.up}/${probeable} components up${rollup.disabled ? ` · ${rollup.disabled} not configured` : ""}`}
+      </div>
+      {(rollup.impact.length > 0 || rollup.refused.length > 0) && (
+        <ul className="health-impact">
+          {rollup.impact.map((label) => (
+            // The label is a component ("local replicas", "onprem address"), plural or
+            // not, so the sentence does not conjugate a verb around it.
+            <li key={label}>Not answering: {label}</li>
+          ))}
+          {/* The verdict is whether it answers. A gateway that refused its configuration does, so
+              "Healthy" stood alone to whoever was about to promote (ui-review D24). */}
+          {rollup.refused.length > 0 && (
+            <li>Current configuration refused: {rollup.refused.join(", ")}. Recent changes may not be live there.</li>
+          )}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export function HealthView({ user }: { user: User }) {
   const [refreshing, setRefreshing] = useState(false);
   const [tick, setTick] = useState(0);
@@ -133,33 +167,7 @@ export function HealthView({ user }: { user: User }) {
       <ReadNotice read={health} asOf={snapshot?.generatedAt} />
 
       <div className="health-hero">
-        {(snapshot?.environments ?? []).map((rollup) => {
-          const verdict = VERDICTS[rollup.status];
-          const probeable = rollup.up + rollup.down;
-          return (
-            <div key={rollup.environment} className={`health-env-card ${verdict.tone}`}>
-              <div className="env-tag">{envLabel(rollup.environment)}</div>
-              <div className="health-env-verdict">
-                <div className={`pulse ${verdict.tone}`} />
-                <span className="v">{verdict.label}</span>
-              </div>
-              <div className="health-env-meta">
-                {rollup.status === "unknown"
-                  ? "No gateway has been registered here yet"
-                  : `${rollup.up}/${probeable} components up${rollup.disabled ? ` · ${rollup.disabled} not configured` : ""}`}
-              </div>
-              {rollup.impact.length > 0 && (
-                <ul className="health-impact">
-                  {rollup.impact.map((label) => (
-                    // The label is a component ("local replicas", "onprem address"), plural or
-                    // not, so the sentence does not conjugate a verb around it.
-                    <li key={label}>Not answering: {label}</li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          );
-        })}
+        {(snapshot?.environments ?? []).map((rollup) => <EnvironmentCard key={rollup.environment} rollup={rollup} />)}
       </div>
 
       {health.loading && !snapshot && <Skeleton rows={3} />}

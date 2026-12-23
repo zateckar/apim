@@ -26,7 +26,7 @@ The isolated browser test SHALL start its own loopback server and temporary data
 #### Scenario: A publisher, consumer and administrator use the integration map
 
 - WHEN the disposable test runs against the built SPA
-- THEN it SHALL exercise keyboard navigation, mobile minimum inputs, switching contract kind, an owner migration announcement, workspace tab focus, an anonymous simulation and promotion scheduling and cancellation
+- THEN it SHALL exercise keyboard navigation, the publish wizard on a phone, switching contract kind, an owner migration announcement, workspace tab focus, an anonymous simulation and promotion scheduling and cancellation
 - AND a consumer SHALL acknowledge the announcement and follow the successor subscription link without gaining access from the acknowledgement
 - AND an administrator SHALL repair a missing metadata request, pause poll negotiation and roll it back
 - AND a simulated Kafka form SHALL exercise grant isolation and write confirmation without contacting a broker

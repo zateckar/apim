@@ -441,6 +441,8 @@ The platform SHALL keep the four context indicators in the top bar.
   SHALL say what it counts ("2 changes rolling out") and SHALL be a link to Activity
 - AND in compact layouts the shell MAY shorten the visible simulation link to *Simulated* and the rollout link to its icon and count, preserving full accessible names and keeping the bell on screen
 - AND unread operation data SHALL NOT produce zero Activity filter counts, empty History or convergence text, and a failed read SHALL offer retry
+- AND that failure SHALL be shown only on the screens that draw the changes — the dashboard, Activity and a
+  resource's workspace — and elsewhere the count SHALL simply be absent (ui-review D19)
 - AND the Activity link SHALL be absent when that count is zero, because a permanent "0" beside the bell read as a
   second, broken notification count
 - AND the bell SHALL count **unread** notifications, which is a different question, and SHALL open

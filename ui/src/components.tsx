@@ -7,6 +7,7 @@ import { answered, failed, unread, type Settled } from "./lib/async-state";
 import { bySeverity, labelFor, sameSentence, severityTone, SEVERITY_LABEL, type AttentionRow } from "./lib/attention";
 import { define } from "./lib/glossary";
 import type { Permission } from "./lib/capabilities";
+import { inlineSpans } from "../../shared/changelog";
 import { operationChip, type Chip as StatusChipModel } from "./lib/status";
 import { formatDateTime } from "./lib/datetime";
 
@@ -244,6 +245,35 @@ export function Notice({
     <div className={`banner ${kind === "error" ? "err" : kind}`} role={kind === "error" ? "alert" : undefined}>
       {children}
     </div>
+  );
+}
+
+/**
+ * A line of text with its emphasis: `**bold**` and `` `code` ``, nothing else.
+ *
+ * The change log and the gateway settings are written with those two markers, and rendered as plain
+ * strings they arrived as visible asterisks and backticks (ui-review M, Gateway settings).
+ *
+ * Tokenised in JSX rather than through `dangerouslySetInnerHTML`. The text comes from files in this
+ * repository, so there is no untrusted input here today; an HTML sink is still a thing a later change
+ * could feed, and two markers are not worth owning one. Anything the tokeniser does not recognise
+ * stays exactly as written.
+ */
+export function Inline({ text }: { text: string }) {
+  return (
+    <>
+      {inlineSpans(text).map((span, index) =>
+        span.kind === "strong" ? (
+          <strong key={index}>{span.text}</strong>
+        ) : span.kind === "code" ? (
+          <code key={index}>{span.text}</code>
+        ) : (
+          // A fragment, not a `span`: plain text needs no element, and adding one would put a box
+          // between the emphasis and the words either side of it for the stylesheet to catch.
+          <Fragment key={index}>{span.text}</Fragment>
+        ),
+      )}
+    </>
   );
 }
 

@@ -46,7 +46,6 @@ export function ApplicationsView({ user, unmappedGroups }: { user: User; unmappe
   return (
     <>
       <Panel
-        title="Who owns what"
         hint="Applications own resources and grant their members permission to manage them."
         actions={user.isAdmin && creating === null && <button className="btn primary" onClick={() => setCreating("")}><I.Plus /> Create an application</button>}
       >
@@ -417,7 +416,7 @@ function AddMember({
         placeholder="Name, username or email"
         hint="Type at least two characters."
       />
-      <Notice kind="error">{found.error}</Notice>
+      <ReadNotice read={found} />
       <Notice kind="error">{action.error}</Notice>
       {searching &&
         (found.loading ? (

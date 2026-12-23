@@ -7,7 +7,7 @@ import { RevisionsPanel } from "../views/RevisionsPanel";
 import { useEffect, useState, useId } from "react";
 import { EditorView } from "@codemirror/view";
 import type { Session } from "../App";
-import { api, type Locality } from "../api";
+import { ApiError, api, type Locality } from "../api";
 import {
   ReadNotice,
   WorkspaceTabs,
@@ -73,15 +73,17 @@ function DescriptionField({
   onChange,
   rows,
   disabled,
+  optional,
 }: {
   value: string;
   onChange: (next: string) => void;
   rows?: number;
   disabled?: boolean;
+  optional?: boolean;
 }) {
   return (
     <div className="native-field">
-      <span className="lbl">Description</span>
+      <span className="lbl">Description{optional && " (optional)"}</span>
       <MarkdownEditor
         value={value}
         onChange={onChange}
@@ -293,9 +295,10 @@ export function Publish({ session: s }: { session: Session }) {
   /** What is still missing from a step, in one sentence, or `null` when it is answered. */
   function missing(at: number): string | null {
     if (at === 0) {
-      // The hint alone did not say which field it was about: "Still needed: 2–61 lowercase letters…".
-      if (nameProblem) return nameError(name) ? `Name: ${nameProblem}` : nameProblem;
-      if (versionProblem) return `Version: ${versionProblem}`;
+      // Which field, and not its rule: that is the hint under the field already (ui-review D23).
+      if (nameError(name)) return name ? "A valid name." : "A name.";
+      if (duplicate) return "A name this application does not use yet.";
+      if (versionProblem) return apiVersion ? "A valid version." : "A version.";
       if (resources.loading) return "Checking existing names…";
       if (resources.error) return "Reload the existing names before continuing.";
       if (!domain) return "A domain. It is the first segment of the address and how the catalog is browsed.";
@@ -320,29 +323,11 @@ export function Publish({ session: s }: { session: Session }) {
   const blocked = missing(at);
   const definition = kind === "soap" ? "WSDL" : kind === "rest" ? "OpenAPI or Swagger" :
     kind === "mcp" ? "MCP manifest" : "Agent card";
-  const minimum = [
-    "Unique name and domain. Version defaults to v1.",
-    definition + (fixedKind ? " or discovery URL." : " by file, paste or URL."),
-    `${envLabel(first)} backend URL and at least one gateway. ${localities.length ? "All selected by default." : "No gateways available."}`,
-  ];
 
   return (
     // No panel title: it said "Publish API to DEV" under the page's "Publish an API"; the stage is
     // on the last step's button (ui-review D7).
     <Panel className="publish-flow">
-      <section aria-label="Minimum requirements" className="publish-minimum">
-        <strong>Required to publish</strong>
-        <ol>
-          {minimum.map((detail, index) => (
-            <li key={index}>
-              <strong>{PUBLISH_STEPS[index]!.label}</strong>
-              {missing(index) === null && <span className="muted"> · Inputs complete</span>}
-              <div>{detail}</div>
-            </li>
-          ))}
-        </ol>
-        <span className="muted">Optional — subdomain, description and documentation link. A product is created automatically.</span>
-      </section>
       <Stepper
         steps={PUBLISH_STEPS.map((entry) => entry.label)}
         current={at}
@@ -400,7 +385,7 @@ export function Publish({ session: s }: { session: Session }) {
               </div>
             </div>
             {duplicate && <p><Link to={resourceAddress(duplicate, s.application)}>Open {duplicate.name} workspace →</Link></p>}
-            {resources.error && <><ReadNotice read={resources} /><button type="button" className="btn" onClick={resources.reload}>Retry name check</button></>}
+            <ReadNotice read={resources} />
             <DomainPicker domain={domain} subdomain={subdomain} onChange={(next) => { setDomain(next.domain); setSubdomain(next.subdomain); }} />
             {!nameProblem && !versionProblem && domain && (
               <Field label="Public path">
@@ -433,7 +418,7 @@ export function Publish({ session: s }: { session: Session }) {
               <>
                 {/* Labelled on screen, not only for a screen reader: a bare "Choose file" did not
                     say what file, or that pasting below is the alternative. */}
-                <Field label="Upload a file" hint="Or paste the document below.">
+                <Field label="Upload a file" hint={`${definition}. Or paste it below.`}>
                   <input
                     type="file"
                     accept=".json,.yaml,.yml,.xml,.wsdl"
@@ -461,6 +446,7 @@ export function Publish({ session: s }: { session: Session }) {
               value={description}
               onChange={setDescription}
               rows={6}
+              optional
             />
             <Field label="Documentation link">
               <input
@@ -593,11 +579,21 @@ export function Editor({
   // a bookmark — moves under its own listing, so the sidebar and the trail name the list it is in.
   // Declared after the prefix correction so it reads the address that one left.
   const kind: string | undefined = data.data?.resource.kind;
+  const missing = !data.data && data.cause instanceof ApiError && data.cause.status === 404;
   useEffect(() => {
     if (!kind || kafkaTopic) return;
     const corrected = workspaceAddress(location.pathname, id, kind);
     if (corrected) replaceAddress(`${corrected}${location.search}`);
   }, [kind, owner]);
+  // The state every other object has. A raw 404 with Try again offered the one thing that cannot help.
+  if (missing)
+    return (
+      <EmptyState
+        title="There is no such resource"
+        detail="It may have been deleted, or the address is incomplete."
+        action={<Link className="btn primary" to="/catalog">Open the Catalog</Link>}
+      />
+    );
   return (
     <>
       <ReadNotice read={data} />
@@ -1185,8 +1181,9 @@ function EditorForm({
         <div className="workspace-head">
           <div className="workspace-identity">
             <p className="workspace-summary">
-              {ownerShown && <>{s.applicationName(d.resource.applicationId)} · </>}<KindBadge kind="kproxy" /> ·{" "}
-              {d.published ? <StatusChip chip={{ label: "Published", tone: "live", title: `published in ${ENV}` }} /> : `Not in ${ENV}`}
+              {ownerShown && <>{s.applicationName(d.resource.applicationId)} · </>}<KindBadge kind="kproxy" />
+              {/* Absent, the panel below says so beside the action (ui-review D22). */}
+              {d.published && <>{" "}· <StatusChip chip={{ label: "Published", tone: "live", title: `published in ${ENV}` }} /></>}
             </p>
           </div>
           {/* Where a normal API's version and Promote sit: the Kafka stages, each one the proxy is
@@ -1332,7 +1329,7 @@ function EditorForm({
         )}
         {/* Not an empty state: the API is published and answering, and what is hidden is hidden on
             purpose. Saying "nothing here" about somebody else's configuration would be a lie. */}
-        {hidden && (
+        {hidden && (tab === "properties" || tab === "policies") && (
           <Notice kind="info">
             Only members of {d.resource.applicationName} can see the backends and policy in {ENV}.
           </Notice>
@@ -1417,7 +1414,7 @@ function EditorForm({
                     "where do I read more", and two answers to it means one of them is stale. */}
                 <Field
                   label="Documentation link"
-                  hint="Once saved, it appears as Documentation at the top of this workspace and on the catalog listing. Leave it empty for no link."
+                  hint={d.resource.canEdit ? "Once saved, it appears as Documentation at the top of this workspace and on the catalog listing. Leave it empty for no link." : undefined}
                 >
                   <input
                     type="url"
@@ -1510,12 +1507,12 @@ function EditorForm({
                     <span className="hint">At most {MAX_POOL_SIZE} backends.</span>
                   )}
                 </div>
-                {/* Load balancing is a choice between backends, so it only exists once there are
-                    two. Shown disabled with the reason rather than hidden, so "where did the
-                    setting go" has an answer on the screen. */}
-                <Field label="How calls are spread across the backends">
+                {/* Load balancing is a choice between backends, so it is drawn once there are two
+                    (ui-review D21). It was a disabled select and a paragraph on every API with one
+                    backend, which is most of them. */}
+                {canBalance && <Field label="How calls are spread across the backends">
                   <select
-                    disabled={!d.resource.canEdit || !canBalance}
+                    disabled={!d.resource.canEdit}
                     value={rule}
                     onChange={(e) => setRule(e.target.value)}
                   >
@@ -1526,14 +1523,8 @@ function EditorForm({
                       Round-robin — spread calls across them
                     </option>
                   </select>
-                </Field>
-                {!canBalance ? (
-                  <p className="muted">
-                    Add a second backend to choose between failover and round-robin. With one
-                    backend every call goes to it, and a circuit breaker has nothing to fail over
-                    to — so that policy is unavailable too.
-                  </p>
-                ) : rule === "round-robin" ? (
+                </Field>}
+                {rule === "round-robin" ? (
                   <p className="muted">
                     Each gateway keeps its own place in the rotation, so the spread is even per
                     gateway rather than exactly even in total.
@@ -1561,8 +1552,8 @@ function EditorForm({
                     notice, from and to (ui-review D3). */}
                 {!d.resource.domain && !domain && (
                   <Notice kind="warn">
-                    This {thing} was published before the catalog had domains. Choose one to give it a
-                    catalog location — its address will change to match when you save.
+                    This {thing} was published before the catalog had domains.{d.resource.canEdit &&
+                      " Choose one to give it a catalog location — its address will change to match when you save."}
                   </Notice>
                 )}
                 {move && (
@@ -1707,7 +1698,7 @@ function EditorForm({
         {tab === "history" && (
           /* The one place deployment progress is reported. Finishing is announced by the bell
              rather than by a table somebody has to be looking at (`operation.complete`). */
-          <Panel title="History" hint={`Every change to this ${thing}, and how far each has reached the gateways.`}>
+          <Panel title="History">
             {/* Unlinked: every row names the resource on screen, and linked it to this page. */}
             {operationsLoading ? <Skeleton rows={3} /> : operations ? (
               <OperationList items={operations} linked={false} onChanged={reloadOperations} />
@@ -1916,7 +1907,7 @@ function NewVersion({
             existing key for {d.resource.apiVersion} will not open it.
           </p>
         )}
-        <Notice kind="error">{products.error}</Notice>
+        <ReadNotice read={products} />
         <Notice kind="error">{w.error}</Notice>
         <Field label="Version identifier">
           <input

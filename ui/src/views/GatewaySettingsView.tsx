@@ -7,7 +7,7 @@ import {
   type SettingScope,
   type SettingValue,
 } from "../api";
-import { ReadNotice, DangerZone, envLabel, Field, Link, Notice, Panel, Skeleton, useAction, useAsync } from "../components";
+import { ReadNotice, DangerZone, envLabel, Field, Inline, Link, Notice, Panel, Skeleton, useAction, useAsync } from "../components";
 import { ALLOWED } from "../lib/capabilities";
 import { formatDateTime } from "../lib/datetime";
 
@@ -384,7 +384,7 @@ function LayerEditor({
                       should have to read past it. */}
                   <th scope="row" title={`Was ${def.env} on each gateway container`}>
                     {def.label}
-                    <div className="muted small">{def.purpose}</div>
+                    <div className="muted small"><Inline text={def.purpose} /></div>
                   </th>
                   <td>
                     {source ? formatValue(def, source.value) : "—"}
@@ -402,7 +402,9 @@ function LayerEditor({
                         onChange={(event) => setEdits({ ...edits, [key]: event.target.value })}
                       >
                         <option value="">
-                          Inherit from {parent.from} ({formatValue(def, parent.value)})
+                          {/* Where from only while a value is set here: inherited, the column
+                              beside this one already says it (ui-review D22). */}
+                          {row ? `Inherit from ${parent.from} (${formatValue(def, parent.value)})` : "Inherit"}
                         </option>
                         {def.kind === "flag" ? (
                           <>
@@ -448,7 +450,7 @@ function LayerEditor({
                         </div>
                         <p id={help} className={errors[key] ? "field-error" : "muted small"}>
                           {errors[key] ??
-                            `Allowed ${rangeOf(def)}. Empty inherits ${formatValue(def, parent.value)} from ${parent.from}.`}
+                            `Allowed ${rangeOf(def)}.${row ? ` Empty inherits ${formatValue(def, parent.value)} from ${parent.from}.` : ""}`}
                         </p>
                       </>
                     )}

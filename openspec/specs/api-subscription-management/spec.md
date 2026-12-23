@@ -244,6 +244,8 @@ The platform SHALL show a subscription from the reader's own side.
 - GIVEN the Products screen, with several products and their subscriber tables
 - WHEN a product has no subscriptions
 - THEN its count SHALL remain visible without a repeated empty subscriber section
+- AND the count SHALL be of open subscriptions — `pending`, `activating`, `active` or `revoking` — as the
+  delete control counts them, while the table lists the ended ones too
 
 #### Scenario: A publisher reviews the queue
 
@@ -275,8 +277,8 @@ The platform SHALL show a subscription from the reader's own side.
 - GIVEN a subscription's own screen that has loaded
 - WHEN its head renders
 - THEN the page title SHALL be its product and environment, as "orders in DEV"
-- AND the header SHALL list its state, the application holding it, the product, the environment,
-  the purpose and when it was requested
+- AND the header SHALL list its state, the application holding it, the purpose and when it was requested,
+  and SHALL NOT repeat the product and the environment the title is made of (ui-review D22)
 
 #### Scenario: What a subscription may call is shown
 
@@ -287,6 +289,8 @@ The platform SHALL show a subscription from the reader's own side.
 - AND an API that cannot be read SHALL say so on its own line without hiding the others
 - AND the reason SHALL be that the route's purpose promised "what it may call" and the screen did
   not show it, so a reader holding a key still had to go and find where it worked
+- AND once the subscription is `revoked`, `rejected` or `cancelled` the panel SHALL name what it covered
+  with no address, state or example, because it may call nothing (ui-review M)
 
 ### Requirement: Keys belong to the consumer alone
 
@@ -464,10 +468,21 @@ The platform SHALL offer the actions the subscription's state actually has.
 
 #### Scenario: Ending a subscription is offered when there is something to end
 
-- GIVEN a subscription that is `revoking`, `revoked`, `rejected` or `cancelled`
+- GIVEN a subscription that is `revoking`
 - WHEN its own screen offers to end it
-- THEN the control SHALL be disabled, and SHALL say which of those it is
+- THEN the control SHALL be disabled, and SHALL say that the gateways still accept its keys
 - AND it SHALL NOT say "already revoked" for a state that is not revoked
+
+#### Scenario: The screen of a subscription that is over
+
+- GIVEN a subscription that is `revoked`, `rejected` or `cancelled`
+- WHEN its own screen renders
+- THEN it SHALL show its state, its application and what it covered, and SHALL NOT show keys, limits or a
+  control to end it
+- AND the consuming side SHALL be offered Subscribe again, with the product and environment chosen, as
+  the list offers it, while the product still holds a resource
+- AND the reason SHALL be that the screen gave rotation advice for keys that do not work, under a
+  disabled Revoke, and left out the one act that state permits (ui-review M)
 
 ### Requirement: Show a consumer what they have spent
 
@@ -485,8 +500,9 @@ The platform SHALL show a consumer what they have spent.
   membership, scope and period. Operation counters SHALL match their own override only.
   An ambiguous product limit or a removed unit SHALL yield no limit and no exhaustion warning.
 - AND both reads SHALL exclude closed windows before selecting the newest 100 live counters
-- AND each window SHALL name what it is counted for — the API by name, the whole product, or one
-  operation — rather than an id
+- AND each window SHALL name what it is counted for — the API by name and version, the whole product, or
+  one operation — rather than an id, and a rate limit SHALL name its API the same way, because a product
+  may hold two versions with different limits
 - AND the figure SHALL be the aggregate across every gateway instance rather than one instance's count
 - AND where a rate limit applies, the screen SHALL state that it is counted on each gateway
   instance separately, so the total across instances is that many times higher, rather than hide it

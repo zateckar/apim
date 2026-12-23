@@ -472,6 +472,21 @@ export class UptimeMonitor {
   }
 
   /**
+   * The gateways a change has not fully reached and will not on its own (ui-review D24). Names only: the
+   * reason can quote internals, and is on the replica list, which is an administrator's.
+   */
+  private refusing(environment: string): string[] {
+    try {
+      const refused = instancesOf(this.app, environment)
+        .filter((instance) => !instance.revoked && !instance.stale && instance.activationBlocked !== null);
+      return [...new Set(refused.map((instance) => instance.gateway))];
+    } catch {
+      // The database probe says what is wrong; the snapshot must still be served to show it.
+      return [];
+    }
+  }
+
+  /**
    * The current picture. Assembled from `latest`, so it is cheap and never blocks; a component
    * whose probe has not produced anything yet is simply absent, and `warming` says so.
    */
@@ -490,7 +505,7 @@ export class UptimeMonitor {
       generatedAt: nowIso(),
       intervalMs: SNAPSHOT_POLL_MS,
       summary,
-      environments: this.app.config.promotionChain.map((environment) => rollup(environment, items)),
+      environments: this.app.config.promotionChain.map((environment) => rollup(environment, items, this.refusing(environment))),
       items,
       warming,
     };
@@ -505,7 +520,7 @@ export class UptimeMonitor {
  * paint all three environments red for one shared failure, which tells the reader nothing about
  * which stage of the chain to stop promoting into.
  */
-export function rollup(environment: string, items: HealthItem[]): EnvironmentRollup {
+export function rollup(environment: string, items: HealthItem[], refused: string[] = []): EnvironmentRollup {
   const scoped = items.filter((item) => item.environment === environment);
   let up = 0;
   let down = 0;
@@ -526,5 +541,6 @@ export function rollup(environment: string, items: HealthItem[]): EnvironmentRol
     disabled,
     total: scoped.length,
     impact: scoped.filter((item) => item.status === "down").map((item) => item.label),
+    refused,
   };
 }

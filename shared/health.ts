@@ -56,6 +56,8 @@ export interface EnvironmentRollup {
   total: number;
   /** The components that are down, by label — what the hero card lists under its verdict. */
   impact: string[];
+  /** Gateways with a live replica that refused its current configuration, by name. It answers, so it is up. */
+  refused: string[];
 }
 
 export interface HealthSnapshot {

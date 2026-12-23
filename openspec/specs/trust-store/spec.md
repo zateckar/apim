@@ -106,6 +106,8 @@ The platform SHALL configure trust anchors per environment.
 - WHEN anchors are copied from one to the other
 - THEN the difference SHALL be shown before it is applied
 - AND the copy SHALL be an explicit act rather than something promotion does
+- AND the copy form SHALL be drawn only when another environment has a live authority, SHALL offer only
+  the environments that have one, and SHALL say so with a retry when they could not be read (ui-review D21)
 
 ### Requirement: Anchors apply to every mode that verifies anything
 

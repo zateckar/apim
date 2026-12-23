@@ -96,6 +96,20 @@ test("a notification about an agent or server links under its own listing", asyn
   expectNoErrors(errors);
 });
 
+test("a resource that does not exist says so under the listing it was asked for", async ({ page }) => {
+  const app = await openPortal(page);
+  for (const [section, listing] of Object.entries({ apis: "APIs", ...LISTING })) {
+    await page.goto(`/${app}/${section}/res_missing`);
+    await expect(page.getByText("There is no such resource")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
+    await expect(page.getByText("Every stage is offered")).toHaveCount(0);
+    await expect(page.locator("aside [aria-current=page]")).toHaveText(listing);
+    await expect(page.locator("nav.page-trail a")).toHaveAttribute("href", `/${app}/${section}`);
+    // Nothing was read, so no kind may be claimed.
+    await expect(page.locator("main .api-kind-badge")).toHaveCount(0);
+  }
+});
+
 for (const kind of ["mcp", "a2a"] as const) {
   test(`Publish from ${kind} retains the kind on reload`, async ({ page }) => {
     const app = await openPortal(page);

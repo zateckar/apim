@@ -50,7 +50,7 @@ export const GLOSSARY: Record<string, GlossaryEntry> = {
   release: {
     term: "release",
     definition:
-      "The act of making one revision the live one in one environment. Until a revision is released, editing it changes nothing anybody can call.",
+      "The act of making one revision the live one in one environment. Until a revision is released, editing it changes nothing anybody can call. A rollback releases an older revision again; nothing is deleted.",
     see: ["revision", "promote", "environment"],
     group: "publishing",
   },
@@ -168,7 +168,7 @@ export const GLOSSARY: Record<string, GlossaryEntry> = {
   "global policy": {
     term: "global policy",
     definition:
-      "A rule an administrator sets for a whole environment. It applies to every API there and comes before the API's own policies; the rule says whether an owner may make it stricter or replace it.",
+      "A rule an administrator sets for a whole environment. It applies to every API there and comes before the API's own policies; the rule says whether an owner may make it stricter or replace it. Where two rules set the same thing, the later one decides.",
     see: ["effective policy"],
     group: "policy",
   },

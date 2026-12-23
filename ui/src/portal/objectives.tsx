@@ -35,7 +35,7 @@ export function ReadinessButton({ environment }: { environment: string }) {
 export function OutboxButton() {
   const [open, setOpen] = useState(false);
   return <>
-    <button className="btn sm" aria-haspopup="dialog" onClick={() => setOpen(true)}>Check estate outbox</button>
+    <button className="btn sm" aria-haspopup="dialog" onClick={() => setOpen(true)}>Check for missing requests</button>
     {open && <Modal title="Integration outbox · All environments" close={() => setOpen(false)}>
       <Reconciliation />
     </Modal>}
@@ -129,7 +129,7 @@ function Reconciliation() {
     <h3>Missing integration requests across all stages · {report.data?.items.length ?? "Unknown"}</h3>
     <p>Checks local requests against the outbox. Remote delivery is unverified.
       Restoring a missing request leaves approvals pending.</p>
-    <Notice kind="error">{report.error}</Notice>
+    <ReadNotice read={report} />
     <Notice kind="error">{repair.error}</Notice>
     <Notice kind="ok">{repair.message}</Notice>
     {report.data && <p>Checked {formatDateTime(report.data.at)}{report.data.truncated && " · First 50 shown"}</p>}

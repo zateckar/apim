@@ -198,7 +198,7 @@ export const SCREENS: Record<string, (context: ScreenContext) => ReactNode> = {
     ) : (
       <AdministratorsOnly answer="people" />
     ),
-  usage: ({ session }) => <UsageView key={typeof location==="undefined"?"":location.search} admin={session.user.isAdmin} />,
+  usage: ({ session }) => <UsageView key={typeof location==="undefined"?"":location.search} admin={session.user.isAdmin} chain={session.meta.chain} />,
   telemetry: ({ session }) =>
     session.user.isAdmin ? (
       <TelemetryView meta={session.meta} environment={session.environment} />

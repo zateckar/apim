@@ -1028,10 +1028,13 @@ impl Gateway {
         snapshot
             .filter(|cfg| self.require_full_coverage && !cfg.complete())
             .map(|cfg| {
+                // Read on the gateway's page by somebody who does not know what this is written in.
+                let count =
+                    |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
                 format!(
-                    "Rust coverage: {} unsupported routes, {} unsupported operations",
-                    cfg.total - cfg.supported,
-                    cfg.unsupported_operations
+                    "this gateway version cannot serve all of it: {} and {} not supported",
+                    count(cfg.total - cfg.supported, "route"),
+                    count(cfg.unsupported_operations, "operation")
                 )
             })
     }

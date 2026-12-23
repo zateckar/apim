@@ -253,7 +253,8 @@ export function ProductCard({
       // It used to open "Owned by application_platform" — a raw id, and a redundant one: the
       // screen only lists products the selected application owns, so the answer was always the
       // application named in the picker two inches away.
-      hint={subscriptionsKnown ? `${subscriptions.length} subscription${subscriptions.length === 1 ? "" : "s"} across all environments.` : "Subscriber counts are unavailable."}
+      // Open ones: it counted revoked and rejected requests too, so a product nobody uses read "4 subscriptions".
+      hint={subscriptionsKnown ? `${openCount} open subscription${openCount === 1 ? "" : "s"} across all environments.` : "Subscriber counts are unavailable."}
     >
       <Notice kind="error">{action.error}</Notice>
       <Notice kind="ok">{action.message}</Notice>

@@ -82,14 +82,15 @@ try {
 
       await page.setViewportSize({ width: 390, height: 844 });
       await page.goto("/application_platform/publish");
-      const minimum = page.getByRole("region", { name: "Minimum requirements" });
-      await expect(minimum).toContainText("OpenAPI or Swagger");
-      await expect(minimum).toContainText("at least one gateway");
-      await expect(minimum).toContainText("Optional");
-      await expect(page.getByRole("button", { name: "Next: Define" })).toBeDisabled();
+      const define = page.getByRole("button", { name: "Next: Define" });
+      await expect(define).toBeDisabled();
+      await expect(page.getByText("Still needed: A name.")).toBeVisible();
+      await page.getByLabel("API name").fill("journey-mobile");
       await page.getByText("SOAP", { exact: true }).last().click();
-      await expect(minimum).toContainText("WSDL");
-      expect(await minimum.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      await page.getByLabel("Domain", { exact: true }).selectOption({ index: 1 });
+      await define.click();
+      await expect(page.getByText("WSDL. Or paste it below.")).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
       await page.setViewportSize({ width: 1280, height: 900 });
       await signIn(api.clara);
@@ -109,7 +110,7 @@ try {
       await map.click();
       await page.getByRole("checkbox", { name:"All applications",exact:true }).check();
       await expect(page.getByText(/Diagnostic poll rollout/)).toHaveCount(0);
-      await page.getByRole("button", {name:"Check estate outbox"}).click();
+      await page.getByRole("button", {name:"Check for missing requests"}).click();
       const request = page.locator("p").filter({hasText:/metadata.*application_platform/});
       await request.getByRole("button", {name:"Restore missing request"}).click();
       await expect(page.getByText("Missing request queued.")).toBeVisible();

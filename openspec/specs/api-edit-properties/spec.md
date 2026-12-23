@@ -16,7 +16,8 @@ The platform SHALL keep the selected pool rule consistent.
 
 - GIVEN an editable backend pool
 - WHEN fewer than two addresses remain
-- THEN the editor SHALL display and submit failover and omit balancing weights
+- THEN the editor SHALL submit failover and omit balancing weights
+- AND the balancing choice SHALL be absent until there are two addresses to choose between (ui-review D21)
 - AND An untouched single-backend pool SHALL count as clean
 - AND When there are no gateways, administrators SHALL have a link to Gateways and members to Health Status.
 
@@ -110,6 +111,13 @@ The platform SHALL open one workspace with eight panels, in reading order.
   because a switcher that greys out mid-request is worse than one that offers a stage the screen
   then explains it is not in
 
+#### Scenario: The resource does not exist
+
+- GIVEN an address naming a resource that was deleted or never existed
+- WHEN its workspace opens
+- THEN it SHALL say there is no such resource and offer the Catalog, without the control plane's raw
+  refusal, a retry that cannot help, or a word about which stages are offered
+
 #### Scenario: An ordinary resource has no publication in the selected stage
 
 - GIVEN a REST or SOAP API, MCP server or A2A agent without a publication in the selected stage
@@ -142,13 +150,16 @@ The platform SHALL gate every write to the owning application, visibly.
 - THEN every editing control SHALL be **disabled with a reason**, not hidden
 - AND the reason SHALL name the owning application by its display name
 - AND the definition, operations and release state SHALL still be readable
+- AND help that says what saving does, and the description's formatting tools, SHALL be left out,
+  because this reader saves nothing
 
 #### Scenario: A per-environment detail is hidden from a non-owner
 
 - GIVEN a non-owner
 - WHEN they open a panel carrying the backend pool or the policy
 - THEN they SHALL be told those belong to the owning application and are not shown outside it
-- AND the reason SHALL be stated rather than the panel left empty
+- AND the reason SHALL be stated rather than the panel left empty, on Properties and Policies alone: over
+  the definition or the logs it explains nothing that is missing there
 - AND neither the policy editor nor the backend pool SHALL be drawn, because an empty one claims that
   the API has no policy
 

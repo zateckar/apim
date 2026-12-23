@@ -8,6 +8,7 @@ import {
   type SubscriptionUsage,
 } from "../api";
 import { publisherSubscriptionAddress } from "../lib/routes";
+import { subscribeHref } from "../lib/subscribe";
 import { SubscriptionKeys } from "./SubscriptionKeys";
 import {
   ReadNotice,
@@ -43,6 +44,14 @@ const ENDABLE = ["pending", "activating", "active"];
 
 /** The states in which calling it is, or is about to be, a thing somebody does. */
 const CALLABLE = ["pending", "activating", "active"];
+
+/**
+ * Over: its keys do not work and never will again. The page used to go on as if they did — live
+ * addresses under "What it may call", key ages with rotation advice, limits, and a disabled Revoke
+ * (ui-review M, Subscription). `revoking` is not here: the gateways may still accept its keys.
+ */
+export const hasEnded = (state: Subscription["state"]): boolean =>
+  state === "revoked" || state === "rejected" || state === "cancelled";
 
 /** How an API asks for its key: the `auth.subscriptionKey` unit, as the gateway will be served it. */
 export interface KeyUnit {
@@ -159,6 +168,7 @@ export function SubscriptionView({ subscriptionId }: { subscriptionId: string })
   // being taken away, and the two words mean different things to whoever reads the audit later.
   const pending = subscription.state === "pending";
   const environment = envLabel(subscription.environment);
+  const ended = hasEnded(subscription.state);
 
   return (
     <>
@@ -171,10 +181,7 @@ export function SubscriptionView({ subscriptionId }: { subscriptionId: string })
           <dd><StatusChip chip={subscriptionChip(subscription.state, subscription.suspended)} /></dd>
           <dt>{asPublisher ? "Application (key owner)" : "Application"}</dt>
           <dd>{subscription.applicationName ?? subscription.applicationId}</dd>
-          <dt>Product</dt>
-          <dd>{subscription.productName ?? subscription.productId}</dd>
-          <dt>Environment</dt>
-          <dd>{environment}</dd>
+          {/* No product and no environment: the title is the two of them (ui-review D22). */}
           {subscription.purpose && (
             <>
               <dt>Purpose</dt>
@@ -190,7 +197,7 @@ export function SubscriptionView({ subscriptionId }: { subscriptionId: string })
         </dl>
       </div>
 
-      {!asPublisher && (
+      {!asPublisher && !ended && (
         <Panel title="Keys" hint="Two keys, so one can be replaced while your callers use the other.">
           <SubscriptionKeys subscription={subscription} onChanged={list.reload} />
         </Panel>
@@ -198,7 +205,7 @@ export function SubscriptionView({ subscriptionId }: { subscriptionId: string })
 
       <Entitlements subscription={subscription} consumer={!asPublisher} />
 
-      <Panel title={pending ? "Cancel the request" : "Revoke access"}>
+      {!ended && <Panel title={pending ? "Cancel the request" : "Revoke access"}>
         <DangerZone
           what={pending ? "Cancel this request" : "Revoke this subscription"}
           name={subscription.applicationName ?? subscription.id}
@@ -210,16 +217,12 @@ export function SubscriptionView({ subscriptionId }: { subscriptionId: string })
                 : "The keys stop working once the gateways apply the change, and cannot be brought back. Subscribing again issues new ones."
           }
           permission={
-            // Six of the seven states can be ended, one way or another — and the button used to
-            // read "already revoked" at all of them, including `pending`, where nothing had been
-            // granted to revoke, and `revoking`, where the request is in flight and not yet done.
+            // Only `revoking` is left here: the request is in flight and not yet done. A
+            // subscription that is over has no such panel at all.
             !ENDABLE.includes(subscription.state)
               ? {
                   enabled: false,
-                  reason:
-                    subscription.state === "revoking"
-                      ? "This subscription is being revoked — the gateways have not stopped accepting its keys yet."
-                      : `This subscription is ${subscriptionChip(subscription.state, subscription.suspended).label.toLowerCase()}, so there is nothing left to end.`,
+                  reason: "This subscription is being revoked — the gateways have not stopped accepting its keys yet.",
                 }
               : (subscription.capabilities ?? []).includes("delete")
                 ? ALLOWED
@@ -236,7 +239,7 @@ export function SubscriptionView({ subscriptionId }: { subscriptionId: string })
             if (ok) list.reload();
           }}
         />
-      </Panel>
+      </Panel>}
     </>
   );
 }
@@ -286,14 +289,15 @@ function Entitlements({ subscription, consumer }: { subscription: Subscription; 
     [product?.id, memberIds, subscription.environment],
     `${product?.id}:${memberIds}:${subscription.environment}`,
   );
+  const ended = hasEnded(subscription.state);
   // The usage endpoint answers the consumer only; a publisher would read a 404 as "no such thing".
   const usage = useAsync(
     () =>
-      consumer
+      consumer && !ended
         ? api.get<SubscriptionUsage>(`/api/subscriptions/${subscription.id}/usage`)
         : Promise.resolve(null),
-    [subscription.id, consumer],
-    `${subscription.id}:${consumer}`,
+    [subscription.id, consumer, ended],
+    `${subscription.id}:${consumer}:${ended}`,
   );
   const callable = !subscription.suspended && CALLABLE.includes(subscription.state);
   if (!consumer && product) {
@@ -304,9 +308,16 @@ function Entitlements({ subscription, consumer }: { subscription: Subscription; 
   return (
     <>
       <Panel
-        title="What it may call"
+        title={ended ? "What it covered" : "What it may call"}
+        // The list offers Subscribe again on an ended row; this page left the reader with a disabled
+        // Revoke instead. It needs a member to open the wizard on, so an emptied product has none.
+        actions={ended && consumer && members[0] && (
+          <Link className="btn sm" to={subscribeHref(members[0].id, { product: subscription.productId, environment: subscription.environment })}>Subscribe again</Link>
+        )}
         hint={
-          consumer && callable
+          ended
+            ? `It was ${subscriptionChip(subscription.state).label.toLowerCase()}, so its keys call nothing in ${environment}.`
+            : consumer && callable
             ? `The resources in ${subscription.productName}, at their addresses in ${environment}. Set SUBSCRIPTION_KEY to one of the keys above before running an example.`
             : `The resources in ${subscription.productName}, at their addresses in ${environment}.`
         }
@@ -330,12 +341,13 @@ function Entitlements({ subscription, consumer }: { subscription: Subscription; 
               target={target}
               environment={subscription.environment}
               showCall={consumer && callable}
+              ended={ended}
             />
           ))
         )}
       </Panel>
 
-      {consumer && (
+      {consumer && !ended && (
         <Panel title="Quota usage" hint={`Counted across every gateway in ${environment} — the number the gateway enforces. Not a billing record.`}>
           <ReadNotice read={usage} />
           {!usage.data ? (
@@ -357,7 +369,7 @@ function Entitlements({ subscription, consumer }: { subscription: Subscription; 
                   const limit = window.limit ?? null;
                   return (
                     <tr key={`${window.scopeKind}-${window.scopeId}-${window.periodSec}`}>
-                      <td>{scopeLabel(window, members)}</td>
+                      <td>{scopeLabel(window, targets.data ?? [])}</td>
                       <td>{periodLabel(window.periodSec)}</td>
                       <td className="right">
                         {window.used.toLocaleString()}
@@ -381,10 +393,13 @@ function CallTargetBlock({
   target,
   environment,
   showCall,
+  ended,
 }: {
   target: CallTarget;
   environment: string;
   showCall: boolean;
+  /** Named and linked only: an address here would say it can still be called. */
+  ended: boolean;
 }) {
   const { member, listing, document } = target;
   const endpoint = listing?.endpoints.find((entry) => entry.environment === environment);
@@ -396,9 +411,9 @@ function CallTargetBlock({
         <Link to={`/catalog/${member.id}`}>{listing?.title ?? member.name}</Link>
         {listing && <span className="mono muted">{listing.apiVersion}</span>}
         {listing && <KindBadge kind={listing.kind as Kind} kafkaTopic={listing.kafkaTopic} />}
-        {listing && <StatusChip chip={endpointChip(Boolean(endpoint?.live))} />}
+        {listing && !ended && <StatusChip chip={endpointChip(Boolean(endpoint?.live))} />}
       </h3>
-      {target.failed ? (
+      {ended ? null : target.failed ? (
         <p className="muted">Its listing could not be read: {target.failed}</p>
       ) : !endpoint?.live ? (
         <p className="muted">Not released in {envLabel(environment)} yet, so there is nothing to call there.</p>
@@ -451,9 +466,20 @@ export function CallExample({ text }: { text: string }) {
   );
 }
 
+/**
+ * A member as a limit names it. With its version: a product holding v1 and v2 listed "checkout" twice,
+ * with two different limits and nothing to say which was whose (ui-review M, Subscription).
+ */
+export function memberLabel(target: Pick<CallTarget, "member"> & { listing: Pick<MarketListingDetail, "title" | "apiVersion"> | null }): string {
+  return target.listing ? `${target.listing.title} ${target.listing.apiVersion}` : target.member.name;
+}
+
 /** What a quota window is counted for, by name rather than by id. */
-function scopeLabel(window: SubscriptionUsage["windows"][number], members: Array<{ id: string; name: string }>): string {
-  const name = (id: string) => members.find((member) => member.id === id)?.name ?? id;
+function scopeLabel(window: SubscriptionUsage["windows"][number], targets: CallTarget[]): string {
+  const name = (id: string) => {
+    const target = targets.find((entry) => entry.member.id === id);
+    return target ? memberLabel(target) : id;
+  };
   if (window.scopeKind === "product") return "The whole product";
   if (window.scopeKind === "operation") {
     const [resourceId, ...operation] = window.scopeId.split(":");
@@ -482,7 +508,7 @@ function RateLimits({ targets }: { targets: CallTarget[] }) {
       <ul className="plain">
         {limited.map(({ target, limits }) => (
           <li key={target.member.id}>
-            <strong>{target.listing?.title ?? target.member.name}</strong>: {" "}
+            <strong>{memberLabel(target)}</strong>: {" "}
             {limits.map((limit) => `${limit.calls.toLocaleString()} calls ${perPeriod(limit.periodSec)}`).join(", and ")} on each gateway instance, so the total across instances is that many times higher.
           </li>
         ))}

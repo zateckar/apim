@@ -639,14 +639,6 @@ export function PolicyForm({
         );
       })}
 
-      {off.length > 0 && (
-        <p className="muted small">
-          {off.length} polic{off.length === 1 ? "y is" : "ies are"} switched off: kept exactly as
-          configured, and not sent to any gateway. Turning one back on is one click and no
-          re-typing.
-        </p>
-      )}
-
       {Object.keys(removed).length > 0 && (
         <p className="muted">
           Removed in this tab and not yet saved:{" "}

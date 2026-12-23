@@ -60,7 +60,7 @@ function Announce({ resource, endpoint, reload }: { resource: Integration; endpo
   const dateError = migrationDateError(targetDate);
   const action = useAction();
   return <div>
-    <Notice kind="error">{targets.error}</Notice>
+    <ReadNotice read={targets} />
     <Notice kind="error">{action.error !== dateError ? action.error : null}</Notice>
     <Notice kind="ok">{action.message}</Notice>
     <div className="native-form-grid">

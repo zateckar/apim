@@ -388,8 +388,7 @@ function Console({
 
       {form.streaming && (
         <Panel
-          title="This is a streaming route"
-          hint="The console cannot hold a stream open, so here is the line that does work."
+          title="Call this streaming route from a terminal"
         >
           <div className="copy-row">
             <code className="pre">{form.streaming.command}</code>
@@ -405,8 +404,7 @@ function Console({
             <span className="mono">
               {form.key!.in === "header" ? form.key!.name : `?${form.key!.name}`}
             </span>
-            . Owning it is not the same as being one of its callers, so you need a{" "}
-            <Term name="subscription" /> like anybody else.
+, which comes with a <Term name="subscription" /> — the owner's calls included.
           </p>
           {/* "New subscription", the same words the Subscriptions panel uses for the same act.
               It read "Subscribe an application to this API", which named the wrong object: what is
@@ -694,10 +692,6 @@ function ResultCard({ result }: { result: PlaygroundResponse }) {
           <code className="pre">{sent}</code>
           <CopyButton value={sent} what="the request as sent" />
         </div>
-        <p className="muted small">
-          The key is not in this list, and never was in your browser: the portal injected it on the
-          way out.
-        </p>
       </details>
 
       {shown !== null && (
@@ -748,7 +742,7 @@ function History({
   const remove = useAction();
   // A history that failed to load is not a history that is empty, and the difference matters to
   // somebody looking for a call they know they made.
-  if (!history.data) return <Notice kind="error">{history.error && `Your calls could not be listed: ${history.error}`}</Notice>;
+  if (!history.data) return <ReadNotice read={history} />;
   if (history.data.items.length === 0) return null;
 
   return (

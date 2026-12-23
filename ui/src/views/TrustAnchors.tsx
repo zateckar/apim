@@ -26,7 +26,7 @@ import {
   useAction,
   useAsync,
 } from "../components";
-import { ALLOWED, permitAdmin } from "../lib/capabilities";
+import { ALLOWED } from "../lib/capabilities";
 import { anchorExpiryChip, plural } from "../lib/status";
 
 /**
@@ -56,7 +56,6 @@ export function TrustAnchors({
   /** Where a member is sent from here, since there is nothing on this tab they can change. */
   openExceptions?: () => void;
 }) {
-  const permission = permitAdmin(isAdmin, "register or remove a certificate authority");
   const anchors = useAsync(
     () =>
       isAdmin
@@ -71,7 +70,9 @@ export function TrustAnchors({
     return (
       <EmptyState
         title="Certificate authorities are managed by platform administrators"
-        detail={permission.reason!}
+        // Not `permitAdmin`'s sentence: that one ends "You can see the current state here", and the list
+        // is an administrator's read, so nothing is shown (ui-review M, Trust).
+        detail="They decide which internal authorities every gateway here trusts, and only they can list them. If a backend of yours fails verification, ask one of them."
         // A muted sentence stood where the action belongs. What a member *can* do about an
         // unverified backend of theirs is ask for a TLS exception, which is the next tab.
         action={
@@ -324,6 +325,9 @@ function Register({ environment, onRegistered, taken }: { environment: string; o
 /**
  * Copying to another environment is an explicit act with a diff and a confirmation, exactly as
  * promoting a policy is: nothing about trust propagates along the chain on its own.
+ *
+ * Drawn only when another environment has an authority to copy (ui-review D21), so every one of them
+ * is read: which has any decides both whether there is a panel and what its source select offers.
  */
 function CopyFrom({
   meta,
@@ -335,18 +339,26 @@ function CopyFrom({
   onCopied: () => void;
 }) {
   const others = meta.chain.filter((candidate) => candidate !== environment);
-  const [from, setFrom] = useState(others[0] ?? "");
+  const [picked, setPicked] = useState<string | null>(null);
   const [chosen, setChosen] = useState<string[]>([]);
   const [plan, setPlan] = useState<TrustAnchorCopy | null>(null);
   const source = useAsync(
-    () => (from ? api.get<TrustAnchorList>(`/api/trust/anchors?environment=${from}`) : Promise.resolve(null)),
-    [from],
-    from,
+    () => Promise.all(others.map(async (stage) => ({
+      stage,
+      live: (await api.get<TrustAnchorList>(`/api/trust/anchors?environment=${stage}`)).items.filter((row) => row.live),
+    }))),
+    [others.join()],
+    others.join(),
   );
   const action = useAction();
 
-  if (others.length === 0) return null;
-  const candidates = (source.data?.items ?? []).filter((row) => row.live);
+  // "Trusts nothing" and "could not be read" are not the same: the first draws no panel, and the
+  // second is the one somebody would act on by uploading a duplicate PEM.
+  if (!source.data) return <ReadNotice read={source} />;
+  const sources = source.data.filter((entry) => entry.live.length > 0);
+  if (sources.length === 0) return <ReadNotice read={source} />;
+  const from = (sources.find((entry) => entry.stage === picked) ?? sources[0]!).stage;
+  const candidates = sources.find((entry) => entry.stage === from)!.live;
   const env = envLabel(environment);
   const blocked =
     plan === null
@@ -360,6 +372,7 @@ function CopyFrom({
       title="Copy an authority from another environment"
       hint="Trusting a certificate authority in PROD is a PROD decision, so nothing arrives here by being promoted. This copies what you pick, after showing you what it would do."
     >
+      <ReadNotice read={source} />
       <Notice kind="error">{action.error}</Notice>
       <Notice kind="ok">{action.message}</Notice>
 
@@ -369,30 +382,21 @@ function CopyFrom({
             disabled={action.busy}
             value={from}
             onChange={(event) => {
-              setFrom(event.target.value);
+              setPicked(event.target.value);
               setChosen([]);
               setPlan(null);
             }}
           >
-            {others.map((candidate) => (
-              <option key={candidate} value={candidate}>
-                {envLabel(candidate)}
+            {sources.map((entry) => (
+              <option key={entry.stage} value={entry.stage}>
+                {envLabel(entry.stage)}
               </option>
             ))}
           </select>
         </Field>
       </div>
 
-      {source.error ? (
-        // "Trusts nothing" and "could not be read" look identical as an empty list, and the first
-        // is the one somebody would act on by uploading a duplicate PEM.
-        <Notice kind="error">
-          {envLabel(from)}'s authorities could not be listed: {source.error}
-        </Notice>
-      ) : source.loading ? <Skeleton rows={3} /> : candidates.length === 0 ? (
-        <p className="muted small">{envLabel(from)} trusts no authorities of its own.</p>
-      ) : (
-        <ul className="plain">
+      <ul className="plain">
           {candidates.map((row) => (
             <li key={row.id}>
               <label className="check-inline">
@@ -417,7 +421,6 @@ function CopyFrom({
             </li>
           ))}
         </ul>
-      )}
 
       {plan && (
         <>
@@ -444,7 +447,7 @@ function CopyFrom({
         <button
           type="button"
           className="btn"
-          disabled={action.busy || source.loading || Boolean(source.error) || chosen.length === 0}
+          disabled={action.busy || chosen.length === 0}
           onClick={async () => {
             await action.run(async () => {
               setPlan(
@@ -460,7 +463,7 @@ function CopyFrom({
           Show me what this would do
         </button>
           {/* Disabled with the reason beside it, like the copy button next to it. */}
-          {chosen.length === 0 && !source.loading && !source.error && (
+          {chosen.length === 0 && (
             <span className="action-reason">Choose at least one authority.</span>
           )}
         </span>

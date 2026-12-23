@@ -153,6 +153,8 @@ The platform SHALL point releases at immutable revisions.
 - WHEN a definition has been pasted into it
 - THEN leaving the workspace SHALL ask first, because the pasted document is an unsaved edit
 - AND its submit control SHALL say why it is disabled while nothing has been pasted
+- AND when every revision has been released the form SHALL be absent, because there is nothing it could
+  correct (ui-review D21); a reader who may not change the API SHALL still see it with the reason
 
 #### Scenario: A revision freezes when its publishing is accepted
 
@@ -346,12 +348,15 @@ The platform SHALL confirm a promotion against the plan that was shown.
 
 ### Requirement: Explain the three levels of publication
 
-The revisions panel SHALL explain version, revision and release together.
+The glossary SHALL define version, revision and release, and say what a rollback is.
 
-#### Scenario: A publisher opens revision history
+#### Scenario: A publisher meets the three words
 
-- WHEN the revision table appears
-- THEN its introduction SHALL distinguish a public address, a definition and a release to an environment
+- GIVEN *How this works* and the tooltips, which read the same glossary
+- WHEN a publisher looks up version, revision or release
+- THEN the definitions SHALL distinguish a public address, a definition and a release to an environment
+- AND the revision table and the rollback card SHALL NOT open with those definitions, which are the same on
+  every API at every visit (ui-review D20)
 
 ### Requirement: Restore compatible operating limits independently of definition rollback
 

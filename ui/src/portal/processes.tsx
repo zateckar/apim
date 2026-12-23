@@ -977,7 +977,8 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
         </button>
       </PageActions>
       <ReadNotice read={status} />
-      {!here?.published && <p id="shared-proxy-required" className="hint">Publish the shared Kafka proxy in {envLabel(s.environment)} before creating a topic proxy.</p>}
+      {/* One statement of what is missing, by who can act on it, and the reason New HTTP Proxy is disabled:
+          a member was told to publish the shared proxy, then told an administrator does (ui-review M). */}
       {!here?.published && (
         <Panel
           title={`Shared Kafka proxy in ${envLabel(s.environment)}`}
@@ -987,11 +988,12 @@ export function KafkaProxy({ session: s, tick }: { session: Session; tick: numbe
           actions={busyOperation ? <StatusChip chip={operationChip(busyOperation.state as OperationState)} /> : undefined}
         >
           {here?.operation?.error && <Notice kind="warn">{here.operation.error}</Notice>}
-          {sharedForm || (
-            <p className="muted">
-              Not set up in {envLabel(s.environment)} yet. An administrator sets it up here; until then no topic can have an HTTP proxy.
-            </p>
-          )}
+          <p id="shared-proxy-required" className="muted">
+            Not set up in {envLabel(s.environment)} yet. {s.user.isAdmin
+              ? "Until it is, no topic can have an HTTP proxy."
+              : "A platform administrator sets it up; until then no topic can have an HTTP proxy."}
+          </p>
+          {sharedForm}
         </Panel>
       )}
       <Panel className="kafka-topic-list" flush>

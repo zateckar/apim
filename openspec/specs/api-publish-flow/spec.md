@@ -8,14 +8,16 @@ plane refuses, and what one publish creates. See *Published Path Derivation*, *T
 
 ## Requirements
 
-### Requirement: Show the minimum publication inputs up front
+### Requirement: Ask for each publication input once, where it is answered
 
-The wizard SHALL keep all three steps and show the required inputs, defaults and optional information before the first answer.
+The wizard SHALL state what an input needs beside that input, and SHALL NOT list the inputs of all three
+steps above the stepper (ui-review D23): the list repeated the steps and the hints under their fields.
 
-#### Scenario: Check readiness
+#### Scenario: A publisher answers a step
 
-- **WHEN** a publisher opens the wizard or edits an answer
-- **THEN** the summary SHALL reflect the chosen kind and current step checks without implying server acceptance.
+- **WHEN** a publisher opens a step of the wizard or edits an answer
+- **THEN** each field SHALL carry its own rule, and the upload field SHALL name the document the chosen kind takes
+- **AND** what is optional SHALL be marked at its field.
 
 ### Requirement: Ask the three publishing questions one at a time
 
@@ -37,6 +39,7 @@ was before the product it asked for became automatic.
 - WHEN it renders
 - THEN the reason SHALL be shown as a sentence on the screen — "Still needed: …" — and the Next
   action SHALL be disabled
+- AND it SHALL name the field, without repeating a rule the field already states under it
 - AND the reason SHALL NOT live only in a disabled button's tooltip, which is a reason nobody can
   read on a phone
 

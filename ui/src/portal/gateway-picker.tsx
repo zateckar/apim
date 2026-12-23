@@ -124,9 +124,11 @@ export function GatewayPicker({
           </div>
         );
       })}
-      <p className="hint">
-        It must be published on at least one gateway, so the last one ticked cannot be unticked.
-      </p>
+      {!disabled && (
+        <p className="hint">
+          It must be published on at least one gateway, so the last one ticked cannot be unticked.
+        </p>
+      )}
     </div>
   );
 }

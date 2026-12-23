@@ -180,8 +180,10 @@ export function KafkaTopics({ session: s, tick }: { session: Session; tick: numb
           </>
         }
       >
-        <Notice kind="error">{topics.error}</Notice>
-        <Notice kind="error">{access.error}</Notice>
+        {/* One failure said once: both reads fail together when the control plane is unreachable, and the
+            access list only decides the Subscribed side. */}
+        <ReadNotice read={topics} />
+        {!topics.error && <ReadNotice read={access} />}
         {!topics.data || (side === "subscribed" && !access.data) ? (
           topics.error || (side === "subscribed" && access.error) ? null : <Skeleton rows={4} />
         ) : shown.length === 0 ? (
@@ -250,7 +252,7 @@ function UnownedTopics({ search, tick }: { search: string; tick: number }) {
       hint="Created outside the portal, so no application owns them. Only administrators see this list, and the portal does not change these topics."
       actions={<RefreshButton onClick={unowned.reload} disabled={unowned.loading} />}
     >
-      <Notice kind="error">{unowned.error}</Notice>
+      <ReadNotice read={unowned} />
       {unowned.data?.stages.map(
         (stage) =>
           stage.error && (
@@ -1122,8 +1124,8 @@ export function KafkaTopic({
           )}
         </div>
       </div>
-      <Notice kind="error">{access.error}</Notice>
-      <Notice kind="error">{navigation.error}</Notice>
+      <ReadNotice read={access} />
+      <ReadNotice read={navigation} />
       {topic.state === "deleting" && (
         <Notice kind="info">
           This topic was deleted, and the broker still has to confirm it. It stays here until the broker does.
@@ -1560,9 +1562,11 @@ function SubscriptionsTab({
                   {listener.address ? (
                     <span className="copy-row"><code>{listener.address}</code><CopyButton value={listener.address} what={`the ${AUTH_LABEL[listener.authType]} bootstrap address`} /></span>
                   ) : (
-                    // The variable is for whoever can set it; a member is told who to ask.
-                    <span className="muted" title={`Set by ${connection.data!.variable} on the control plane`}>
-                      not configured yet (port {listener.port}) — ask a platform administrator for the address
+                    // The variable is for whoever can set it; a member is told who to ask. An
+                    // administrator was told to ask an administrator (ui-review M, Kafka Topic).
+                    <span className="muted">
+                      not configured yet (port {listener.port}) —{" "}
+                      {s.user.isAdmin ? <>set <code>{connection.data!.variable}</code> on the control plane</> : "ask a platform administrator for the address"}
                     </span>
                   )}
                 </span>
@@ -1604,6 +1608,8 @@ function GrantSections({
   const standalone = sections.other.filter((g) => !isCompanion(g));
   if (empty && sections.read.length + sections.write.length + companions.length + standalone.length === 0)
     return <p className="muted kafka-grant-none">{empty}</p>;
+  // A companion has no state and no action of its own, so a table of nothing else drew two empty columns.
+  const stated = standalone.length > 0;
   const app = (g: Pick<GrantRow, "applicationId" | "applicationName">) => (withApp ? <td>{withApp(g)}</td> : null);
   const appHead = withApp ? <th>Application</th> : null;
   return (
@@ -1654,7 +1660,7 @@ function GrantSections({
       <h3 className="kafka-grant-head">Delete / Describe</h3>
       {companions.length || standalone.length ? (
         <table className="tbl">
-          <thead><tr>{appHead}<th>Principal</th><th>Auth</th><th>Permissions</th><th>State</th><th /></tr></thead>
+          <thead><tr>{appHead}<th>Principal</th><th>Auth</th><th>Permissions</th>{stated && <><th>State</th><th /></>}</tr></thead>
           <tbody>
             {companions.map((row) => (
               <tr key={row.key}>
@@ -1662,8 +1668,7 @@ function GrantSections({
                 <td>{principalCell(row)}</td>
                 <td>{AUTH_LABEL[row.authType ?? ""] ?? "—"}</td>
                 <td>{row.operations.map((op) => <span key={op} className="chip">{op.toUpperCase()}</span>)}</td>
-                <td />
-                <td />
+                {stated && <><td /><td /></>}
               </tr>
             ))}
             {standalone.map((g) => (

@@ -1,5 +1,5 @@
 import { useEffect, useId, useState } from "react";
-import { api, type Application, type EffectivePolicyView, type MarketListingDetail, type Meta, type Subscription, type User } from "../api";
+import { ApiError, api, type Application, type EffectivePolicyView, type MarketListingDetail, type Meta, type Subscription, type User } from "../api";
 import {
   ReadNotice,
   Panel,
@@ -90,10 +90,12 @@ export function MarketListing({
   }, [tab, item]);
 
   if (listing.error && !item) {
+    // A wrong address is not a fault: trying again cannot help, and the raw refusal read like an outage.
+    const missing = listing.cause instanceof ApiError && listing.cause.status === 404;
     return (
       <EmptyState
-        title="This listing could not be opened"
-        detail={listing.error}
+        title={missing ? "There is no such resource in the Catalog" : "This listing could not be opened"}
+        detail={missing ? "It may have been deleted, or the address is incomplete." : listing.error}
         action={<Link to="/catalog">Back to the catalog →</Link>}
       />
     );

@@ -65,7 +65,6 @@ export function UsersView({ user, canCreate }: { user: User; canCreate: boolean 
   return (
     <>
       <Panel
-        title="User directory"
         hint={canCreate ? "Directory accounts appear on first sign-in. Local accounts are created here." : undefined}
         actions={canCreate && <button className={creating ? "btn" : "btn primary"} onClick={() => setCreating(open => !open)}>{creating ? <I.X /> : <I.Plus />}{creating ? "Cancel" : "Create a local account"}</button>}
       >

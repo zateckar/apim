@@ -102,6 +102,9 @@ export function Dashboard({
   // echoes. The screen used to default to its own first button, an hour, whatever the deployment
   // had configured (dashboard-health, "The window is changed").
   const sinceMin = chosen ?? d?.sinceMin ?? null;
+  // The empty table's way on; at the widest window there is none, and no traffic is the answer.
+  const widest = WINDOWS[WINDOWS.length - 1]!;
+  const wider = sinceMin !== null && sinceMin < widest.sinceMin ? widest : null;
   const traffic = d?.owner.traffic;
   const previous = traffic?.previous ?? null;
   const inFlight = operations?.filter((row) => !["complete", "superseded"].includes(row.state)) ?? [];
@@ -256,12 +259,12 @@ export function Dashboard({
         ) : d.owner.topApis.length === 0 ? (
           <EmptyState
             title={`No traffic in ${env} over this window`}
-            detail="Only resources with traffic appear here. Try a longer window."
-            action={
-              <Link className="btn sm" to={`/${s.application}/apis`}>
-                Open your APIs
-              </Link>
-            }
+            detail="Only resources with traffic appear here."
+            action={wider && (
+              <button type="button" className="btn sm" onClick={() => choose(wider.sinceMin)}>
+                Show the last {wider.label}
+              </button>
+            )}
           />
         ) : (
           <table className="tbl">

@@ -374,6 +374,12 @@ The platform SHALL show a consumer what they need before subscribing.
 - AND it SHALL NOT expose the publisher's editing controls
 - AND an empty or whitespace-only description SHALL show "No description provided." rather than an empty panel
 
+#### Scenario: A listing does not exist
+
+- GIVEN an address naming no resource
+- WHEN the listing opens
+- THEN it SHALL say there is no such resource in the Catalog, and any other failure SHALL keep its reason
+
 #### Scenario: A listing has no contract to show
 
 - GIVEN a resource whose owner has not imported a definition

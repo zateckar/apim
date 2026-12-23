@@ -11,7 +11,7 @@ import {
   SYNTHETICS_RANGES,
   trimUnelapsed,
 } from "../control-plane/src/synthetics.ts";
-import { makeCp, startBackend, type TestCp } from "./helpers.ts";
+import { makeCp, poll, startBackend, type TestCp } from "./helpers.ts";
 
 /**
  * The Health screen's two reads.
@@ -207,6 +207,32 @@ describe("GET /api/health/uptime", () => {
     const pavel = await cp.login("pavel");
     const response = await cp.call("GET", "/api/health/uptime", { cookie: pavel });
     expect(response.status).toBe(200);
+  });
+
+  test("a gateway refusing its configuration is named to a member, and not why (ui-review D24)", async () => {
+    const fresh = makeCp();
+    try {
+      const pavel = await fresh.login("pavel");
+      const read = async () => {
+        const response = await fresh.call("GET", "/api/health/uptime", { cookie: pavel });
+        const text = await response.text();
+        return { text, dev: JSON.parse(text).environments.find((row: { environment: string }) => row.environment === "dev") };
+      };
+      const replica = fresh.instances.find((row) => row.environment === "dev")!;
+      const digest = (await poll(fresh, { token: replica.token, name: replica.name })).config!.digest;
+      expect((await read()).dev.refused).toEqual([]);
+
+      await poll(fresh, { token: replica.token, name: replica.name, activeDigest: digest, activationBlocked: "cannot read /etc/secret-host" });
+      const refused = await read();
+      expect(refused.dev.refused).toHaveLength(1);
+      // The verdict is whether it answers, and it does. The reason can name internals.
+      expect(refused.text).not.toContain("secret-host");
+
+      await poll(fresh, { token: replica.token, name: replica.name, activeDigest: digest });
+      expect((await read()).dev.refused).toEqual([]);
+    } finally {
+      fresh.close();
+    }
   });
 });
 

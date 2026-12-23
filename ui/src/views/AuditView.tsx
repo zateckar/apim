@@ -217,7 +217,7 @@ export function AuditView() {
         <span className="muted small">
           {/* Unfiltered only: with a filter on, the empty state already says the filters search the
               whole log, and this line said it again above it (ui-review D5). */}
-          {filtered ? "" : "Showing the whole audit log, newest first."}
+          {filtered || error ? "" : "Showing the whole audit log, newest first."}
         </span>
         <button type="button" className="btn sm" onClick={exportCsv} disabled={exporting}>
           {exporting ? "Exporting…" : "Export CSV"}
@@ -226,7 +226,9 @@ export function AuditView() {
       {/* The failure is said once, here; the table is not drawn under it, so nothing claims the
           audit is empty when it could not be read (`platform-administration`, *Directory or audit
           reads fail*). */}
-      <Notice kind="error">{error}</Notice>
+      <Notice kind="error">
+        {error && <>{error} <button type="button" className="btn sm" disabled={loading} onClick={() => setRefreshes((n) => n + 1)}>Try again</button></>}
+      </Notice>
       <Notice kind="error">{exportError}</Notice>
       {!error && (
         <Panel>

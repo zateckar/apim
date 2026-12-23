@@ -1,7 +1,7 @@
 import { readLocal } from "./lib/storage";
 import { useEffect, useState } from "react";
 import { api, onSessionLost, signOut, type AuthProviders, type Me, type Meta, type User } from "./api";
-import { useAction, Notice, useAsync, usePath } from "./components";
+import { ReadNotice, useAction, Notice, useAsync, usePath } from "./components";
 import { Portal } from "./portal/Portal";
 import { ForcedPasswordChange, LoginView } from "./views/LoginView";
 
@@ -185,7 +185,7 @@ function PasswordGate({ onChanged }: { onChanged: () => void }) {
   const providers = useAsync(() => api.get<AuthProviders>("/api/auth/providers"), []);
   return (
     <>
-      <Notice kind="error">{providers.error}</Notice>
+      <ReadNotice read={providers} />
       <ForcedPasswordChange
         minLength={providers.data?.passwordMinLength ?? 12}
         onChanged={onChanged}

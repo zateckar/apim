@@ -152,7 +152,9 @@ export function MarkdownEditor({
   return (
     <div className="md-editor">
       <div className="md-editor-toolbar">
-        {mode === "write" &&
+        {/* No tools for a reader who may not write: fourteen dead buttons explained nothing the banner
+            above the page had not (ui-review M, Resource workspace). */}
+        {mode === "write" && !disabled &&
           TOOLS.map((tool, index) =>
             "sep" in tool ? (
               <span className="md-tb-sep" key={index} />
@@ -203,7 +205,7 @@ export function MarkdownEditor({
           )}
         </div>
       )}
-      {mode === "write" && (
+      {mode === "write" && !disabled && (
         <div className="md-editor-hint">
           Markdown — headings, lists, links, tables. <b>Preview</b> shows it as the catalog will.
         </div>

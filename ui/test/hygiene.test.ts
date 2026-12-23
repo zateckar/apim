@@ -277,6 +277,29 @@ describe("interaction hygiene", () => {
     expect(offenders).toEqual([]);
   });
 
+  test("a failed read always offers another try", () => {
+    // `ReadNotice` is the error with *Try again*, and says when what is under it is an older answer.
+    // Written as a bare banner, the same failure was a dead end on some screens and not on others
+    // (ui-review M: Audit, Usage, Kafka Topics).
+    const offenders: string[] = [];
+    for (const file of sources) {
+      const text = withoutComments(readFileSync(file, "utf8"));
+      for (const match of text.matchAll(/\bconst (\w+) = useAsync\b/g)) {
+        const at = text.search(new RegExp(`<Notice kind="error">\\{\\s*${match[1]}\\.error\\b`));
+        if (at >= 0) offenders.push(`${relative(SRC, file)}:${text.slice(0, at).split("\n").length} ${match[1]}`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  test("a label is written as it is meant to read, never capitalised by the stylesheet", () => {
+    // `text-transform: capitalize` turned "Activity and Kafka records" into "Activity And Kafka Records".
+    // The taxonomy's domain names are the one exception: they are data, stored in one case.
+    const css = readFileSync(join(SRC, "portal", "brand.css"), "utf8");
+    const rules = [...css.matchAll(/([^{}]+)\{[^{}]*text-transform:\s*capitalize[^{}]*\}/g)].map((rule) => rule[1]!.trim().split("\n").at(-1));
+    expect(rules).toEqual([".native-portal .domain-name"]);
+  });
+
   test("there is one shared component module", () => {
     // `portal/common.tsx` used to be the second one, and which components a screen got was decided
     // by which file it happened to import: `Field` took `children` in one and `value`/`onChange` in

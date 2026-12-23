@@ -1509,7 +1509,7 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
                 );
                 if phase == 1
                     && poll["instance"]["activationBlocked"]
-                        == "Rust coverage: 0 unsupported routes, 1 unsupported operations"
+                        == "this gateway version cannot serve all of it: 0 routes and 1 operation not supported"
                 {
                     assert!(poll["instance"]["requestsTotal"].as_u64().unwrap() >= 8);
                     reported_block.notify_one();

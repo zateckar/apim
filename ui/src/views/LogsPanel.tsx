@@ -17,6 +17,7 @@ import {
   StatusChip,
   envLabel,
   useAction,
+  useApplicationName,
   useAsync,
   useTicker,
 } from "../components";
@@ -554,6 +555,7 @@ function Row({
   /** Narrow the table to this line's subscription; absent when it has none or already is. */
   onSubscription?: () => void;
 }) {
+  const applicationName = useApplicationName();
   return (
     <>
       <tr>
@@ -576,7 +578,8 @@ function Row({
           <StatusChip chip={httpStatusChip(entry.status, { durationMs: entry.durationMs })} />
         </td>
         <td className="mono">{formatDuration(entry.durationMs)}</td>
-        <td>{entry.consumerApplicationId ?? <span className="muted">—</span>}</td>
+        {/* Its name, as every other screen has it; the log index knows only the id. */}
+        <td>{entry.consumerApplicationId ? applicationName(entry.consumerApplicationId) : <span className="muted">—</span>}</td>
       </tr>
       {open && (
         <tr className="log-detail-row">

@@ -11,6 +11,7 @@ import {
   Modal,
   Notice,
   Panel,
+  ReadNotice,
   RefreshButton,
   Skeleton,
   TextField,
@@ -90,7 +91,23 @@ export function deadlineLabel(row: Pick<Item, "stage" | "deadline">) {
   return event ? event + " " + stamp(row.deadline) : "";
 }
 
-export function UsageView({ admin }: { admin: boolean }) {
+/** In promotion order, as every other screen lists them; the answer has them by name. */
+export function environmentsLabel(environments: string, chain: readonly string[]): string {
+  const at = (name: string) => (chain.includes(name) ? chain.indexOf(name) : chain.length);
+  return environments.split(", ").sort((a, b) => at(a) - at(b)).map((name) => envLabel(name)).join(", ");
+}
+
+/**
+ * What incomplete reporting means for this row, or nothing. With automation off no decision exists to
+ * pause, and only an administrator can look at a gateway (ui-review M, Usage).
+ */
+export function reportingNote(row: Pick<Item, "stage" | "observed" | "checked">, enabled: boolean, admin: boolean): string | null {
+  if (row.observed !== null && row.checked !== -1) return null;
+  if (!enabled) return row.stage === "unknown" ? null : "Gateway reporting is incomplete";
+  return admin ? "Decision paused. Check gateway reporting and configuration." : "Decision paused until its gateways report again.";
+}
+
+export function UsageView({ admin, chain }: { admin: boolean; chain: readonly string[] }) {
   const params = new URLSearchParams(typeof location === "undefined" ? "" : location.search);
   const id = params.get("id") ?? "";
   const [kind, setKind] = useState("");
@@ -183,7 +200,8 @@ export function UsageView({ admin }: { admin: boolean }) {
         {(id || kind || stage || q || resource) && clear}
         <RefreshButton label="Refresh usage" onClick={data.reload} disabled={data.loading} />
       </div>
-      <Notice kind="error">{data.error ?? (!deleting && work.error)}</Notice>
+      <ReadNotice read={data} />
+      <Notice kind="error">{!deleting && work.error}</Notice>
       <Notice kind="ok">{work.message}</Notice>
       {admin &&
         data.data?.holds?.map((h) => (
@@ -245,17 +263,9 @@ export function UsageView({ admin }: { admin: boolean }) {
           {resource && <p>Last use includes calls to any API in each product.</p>}
           {data.data.items.length === 0 ? (
             <EmptyState
-              title="No matching APIs or subscriptions"
-              detail="Usage covers published APIs and approved subscriptions."
-              action={
-                id || kind || stage || q || resource ? (
-                  clear
-                ) : (
-                  <button className="btn" onClick={data.reload}>
-                    Refresh usage
-                  </button>
-                )
-              }
+              title={id || kind || stage || q || resource ? "No matching APIs or subscriptions" : "No APIs or subscriptions to track yet"}
+              detail="Usage covers published REST and SOAP APIs and approved subscriptions."
+              action={id || kind || stage || q || resource ? clear : <Link className="btn" to="/catalog">Open the Catalog</Link>}
             />
           ) : (
             <div className="usage-table" tabIndex={0} role="region" aria-label="Usage records">
@@ -289,14 +299,15 @@ export function UsageView({ admin }: { admin: boolean }) {
                       </td>
                       <td data-label="Owner">{row.application}</td>
                       <td data-label="Environment">
-                        {row.environments ? envLabel(row.environments) : "Withdrawn"}
+                        {row.environments ? environmentsLabel(row.environments, chain) : "Withdrawn"}
                       </td>
                       <td data-label="Last use">
                         <div>
                           {row.last_used ? stamp(row.last_used) : "None observed"}
-                          {!row.suspended && (
+                          {/* From the first whole day: "0 verified idle days" on every row said nothing. */}
+                          {!row.suspended && row.verified_ms >= 86400000 && (
                             <div className="small muted">
-                              {plural(Math.floor(row.verified_ms / 86400000), "verified idle day")}
+                              {plural(Math.floor(row.verified_ms / 86400000), "day")} confirmed without use
                             </div>
                           )}
                         </div>
@@ -311,10 +322,8 @@ export function UsageView({ admin }: { admin: boolean }) {
                           {row.check_id && row.stage === "warned" && (
                             <div className="small muted">Checking for new calls</div>
                           )}
-                          {(row.observed === null || row.checked === -1) && (
-                            <div className="small muted">
-                              Decision paused. Check gateway reporting and configuration.
-                            </div>
+                          {reportingNote(row, policy.enabled, admin) && (
+                            <div className="small muted">{reportingNote(row, policy.enabled, admin)}</div>
                           )}
                           {row.suspended && (
                             <div className="small muted">

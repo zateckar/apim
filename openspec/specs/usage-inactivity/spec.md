@@ -78,7 +78,9 @@ The control plane SHALL store the latest control-plane receipt time of dedicated
 - THEN an API SHALL use all current placements across environments and selected targets, and a subscription SHALL use its product's published placements in its environment
 - AND each required target SHALL have fresh coverage from every non-revoked replica and be unpaused
 - AND the control plane SHALL durably accumulate verified quiet time per subject even with enforcement off, counting only the intersection of covered intervals since creation, first publication, recovery or last use
-- AND the inventory SHALL show accumulated time and flag incomplete reporting
+- AND the inventory SHALL show accumulated time once it reaches a whole day and flag incomplete reporting
+- AND it SHALL call a decision paused only while enforcement is on, and tell only an administrator to check the gateways
+- AND it SHALL list an item's environments in promotion order
 
 #### Scenario: An older control plane or gateway is upgraded
 

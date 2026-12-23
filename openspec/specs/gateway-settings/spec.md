@@ -42,6 +42,8 @@ The platform SHALL preview the value that clearing an override would restore.
   the built-in default — as "inherits 8 MB from the fleet", because "inherit 8388608" said neither
   where the number came from nor what it measured
 - AND it SHALL NOT use the selected layer's current override as its inherited value
+- AND a setting that is already inherited SHALL name the value and its layer once, in the value in force,
+  and not again in its choice or under its field (ui-review D22)
 
 #### Scenario: A sensitive switch is saved beside other drafts
 
@@ -360,7 +362,8 @@ The portal SHALL offer an administrator one place to read and change every setti
 
 - GIVEN an administrator
 - WHEN Gateway settings renders
-- THEN each setting SHALL be shown with its label, its one-line purpose, the value in force for the
+- THEN each setting SHALL be shown with its label, its one-line purpose with its code markers drawn as
+  code, the value in force for the
   selected layer, and either "Set here" with who set it and when, or the layer it is inherited from
 - AND the variable it replaced SHALL be the setting's tooltip rather than a line of the row: an
   administrator upgrading from a compose file is looking for it, and nobody else should read past a

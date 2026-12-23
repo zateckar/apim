@@ -133,7 +133,6 @@ export function RevisionsPanel({
       <Panel
         title="Revisions"
         className="revision-history"
-        hint="A version has its own public address. A revision records one definition within that version. A release selects a revision for an environment and freezes its definition."
       >
         <table>
           <thead>
@@ -367,7 +366,6 @@ function RollBackCard({
   return (
     <Panel
       title={`Roll ${envLabel(environment)} back to revision ${revision.rev}`}
-      hint="A rollback is a release of an older revision. Nothing is deleted, and the revision that was live stays in this list."
     >
       {done ? (
         <>
@@ -453,9 +451,7 @@ function PlanSummary({ dryRun }: { dryRun: ReleaseDryRun }) {
     return (
       <>
         {policy}
-        <p className="muted small">
-          Nothing stands in the way. Confirming applies exactly the plan shown here.
-        </p>
+        <p className="muted small">Nothing stands in the way.</p>
       </>
     );
   }
@@ -694,9 +690,8 @@ function DiffBody({ diff }: { diff: ModelDiff }) {
  * the contract somebody else is running is not something to edit under them — and the refusal from
  * the server says so and offers the next revision.
  *
- * When nothing can be corrected the panel says why in one line and draws no box to paste into. A
- * disabled textarea the height of a definition, on every API whose revisions have all shipped —
- * which is most of them — was the largest thing on the tab and the one that could do nothing.
+ * Absent when every revision has been released, which is most APIs: a panel that could do nothing
+ * and said so at length (ui-review D21). A reader who may not correct one still sees it, with why.
  */
 function Correct({
   revisions,
@@ -713,13 +708,7 @@ function Correct({
   // A pasted definition is lost to a tab switch or a navigation like any other edit.
   useLeaveGuard(spec.trim().length > 0, `the corrected definition for revision ${draft?.rev ?? ""}`.trim());
 
-  const permission = first(
-    canEdit,
-    blockedBecause(
-      draft === null,
-      "Every revision has been released, so none can be corrected. Save a changed definition to make a new one.",
-    ),
-  );
+  if (!draft) return null;
 
   return (
     <Panel
@@ -728,8 +717,8 @@ function Correct({
     >
       <Notice kind="error">{action.error}</Notice>
       <Notice kind="ok">{action.message}</Notice>
-      {!permission.enabled ? (
-        <p className="muted">{permission.reason}</p>
+      {!canEdit.enabled ? (
+        <p className="muted">{canEdit.reason}</p>
       ) : (
         <>
           <div className="field">
@@ -747,8 +736,8 @@ function Correct({
               disabled={action.busy || spec.trim().length === 0}
               onClick={async () => {
                 const ok = await action.run(
-                  () => api.put(`/api/revisions/${draft!.id}/spec`, { spec: parse(spec) }),
-                  `Revision ${draft!.rev} now carries the definition you pasted.`,
+                  () => api.put(`/api/revisions/${draft.id}/spec`, { spec: parse(spec) }),
+                  `Revision ${draft.rev} now carries the definition you pasted.`,
                 );
                 if (ok) {
                   setSpec("");
@@ -756,7 +745,7 @@ function Correct({
                 }
               }}
             >
-              {action.busy ? "Replacing…" : `Replace revision ${draft!.rev}`}
+              {action.busy ? "Replacing…" : `Replace revision ${draft.rev}`}
             </button>
             {spec.trim().length === 0 && <span className="action-reason">Paste a definition first.</span>}
           </div>

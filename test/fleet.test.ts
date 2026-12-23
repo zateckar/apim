@@ -175,7 +175,7 @@ describe("the fleet view", () => {
     // gateway reports while it serves a partial snapshot (`/readyz` is 503 for it).
     const replicas = cp.instances.filter((i) => i.environment === "dev");
     expect(replicas.length).toBeGreaterThanOrEqual(2);
-    const block = "Rust coverage: 1 unsupported routes, 0 unsupported operations";
+    const block = "this gateway version cannot serve all of it: 1 route and 0 operations not supported";
     for (const replica of replicas) {
       await poll(cp, { token: replica.token, name: replica.name, activeDigest: digest, activationBlocked: block });
     }

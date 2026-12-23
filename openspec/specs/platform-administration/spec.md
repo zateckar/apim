@@ -70,6 +70,8 @@ screen explains something about their own APIs.
 - GIVEN a member who opens Trust, Global policy or Applications
 - WHEN it renders
 - THEN the current state the control plane lets them read SHALL be shown
+- AND on Trust, where the list of authorities is an administrator's read, the tab SHALL say so rather than
+  that the state is visible there
 - AND every control SHALL be disabled with one sentence saying only a platform administrator can
   change it and that the current state is readable here
 - AND the reason SHALL be that these explain why a member's own API behaves as it does — which
@@ -452,7 +454,7 @@ The platform SHALL make audit events easy to scan.
 - AND a search SHALL match, without regard to case, the action, the actor, the subject, the outcome, and
   the display names of the actor and of the subject — and its wildcard characters SHALL be searched for, not obeyed
 - AND a filter the control plane cannot read SHALL be refused with `400` naming the parameter
-- AND when no filter is set, the screen SHALL say it is showing the whole log
+- AND when no filter is set and the log was read, the screen SHALL say it is showing the whole log
 - AND a search with no matches SHALL say so and offer Clear filters
 
 #### Scenario: The audit is paged without drifting

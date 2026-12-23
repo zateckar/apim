@@ -8,16 +8,15 @@
 //! `TRUST_SYSTEM_ROOTS=0`. A client identity is presented in every mode.
 
 use crate::{
-    Body, Failure, backend_connector,
+    Body, Failure,
     buffered_io::BufferedConnector,
-    client_builder,
     exchange::Transport,
     key_exchange::{self, Policy},
+    origin_client::PooledClient,
 };
 use arc_swap::ArcSwap;
 use hyper::{Request, Response, body::Incoming};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::Client;
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
     client::{
@@ -30,7 +29,7 @@ use serde::Deserialize;
 use std::{env, ffi::OsStr, fmt, sync::Arc};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-pub(crate) type SecureClient = Client<HttpsConnector<BufferedConnector>, Body>;
+pub(crate) type SecureClient = PooledClient<HttpsConnector<BufferedConnector>>;
 
 /// The client half of an origin or control-plane leg: TLS 1.2 and 1.3, the policy's key-exchange
 /// groups, and the given roots. Callers choose the client authentication.
@@ -67,14 +66,14 @@ fn system_roots_from(value: Option<&OsStr>) -> bool {
 }
 
 fn secure_client(config: ClientConfig) -> SecureClient {
-    let mut tcp = backend_connector();
+    let mut tcp = crate::origin_client::connector();
     tcp.enforce_http(false);
     let connector = HttpsConnectorBuilder::new()
         .with_tls_config(config)
         .https_only()
         .enable_http1()
         .wrap_connector(BufferedConnector(tcp));
-    client_builder().build(connector)
+    PooledClient::new(connector)
 }
 
 #[derive(Deserialize)]

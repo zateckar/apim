@@ -171,7 +171,9 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for WriteStall<T> {
 
 impl<T: Connection> Connection for WriteStall<T> {
     fn connected(&self) -> Connected {
-        self.inner.connected()
+        self.inner
+            .connected()
+            .extra(crate::origin_client::Served::default())
     }
 }
 

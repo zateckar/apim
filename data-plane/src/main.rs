@@ -19,6 +19,7 @@ mod json_schema;
 mod kafka_writers;
 mod key_exchange;
 mod mcp_rest;
+mod origin_client;
 mod origin_pool;
 mod paced_body;
 mod parameters;
@@ -59,7 +60,6 @@ use hyper::{
     header::{self, HeaderName, HeaderValue},
 };
 use hyper_util::{
-    client::legacy::{Client as HyperClient, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto,
 };
@@ -95,7 +95,7 @@ use warning::{Observation, Warnings};
 
 type BoxError = Box<dyn Error + Send + Sync>;
 type Body = UnsyncBoxBody<Bytes, BoxError>;
-type Client = HyperClient<buffered_io::OriginConnector, Body>;
+type Client = origin_client::PooledClient<buffered_io::OriginConnector>;
 const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const KAFKA_RECORD: &[u8] = b"{\"value\":{\"type\":\"JSON\",\"data\":";
 const KAFKA_END: &[u8] = b"}}";
@@ -126,23 +126,7 @@ fn full(bytes: Bytes) -> Body {
 }
 
 fn client() -> Client {
-    client_builder().build(buffered_io::OriginConnector(backend_connector()))
-}
-
-fn backend_connector() -> HttpConnector {
-    let mut connector = HttpConnector::new();
-    connector.set_nodelay(true);
-    connector.set_connect_timeout(Some(Duration::from_secs(10)));
-    connector
-}
-
-fn client_builder() -> hyper_util::client::legacy::Builder {
-    let mut client = HyperClient::builder(TokioExecutor::new());
-    client
-        .pool_timer(TokioTimer::new())
-        .pool_max_idle_per_host(128)
-        .pool_idle_timeout(Duration::from_secs(90));
-    client
+    Client::new(buffered_io::OriginConnector(origin_client::connector()))
 }
 
 #[derive(Clone, Copy, Debug)]

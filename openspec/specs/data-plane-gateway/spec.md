@@ -819,6 +819,26 @@ The platform SHALL cache responses under the active configuration digest.
 - AND a bound lowered by a settings change SHALL evict down to it rather than be exceeded until the
   next restart
 
+### Requirement: Send a safe request again when its pooled connection was dead
+
+The gateway keeps connections to a backend open between requests. A backend that closes one just as a request is
+written, or whose host went away without closing it, SHALL NOT cost a caller a request that is safe to send again.
+
+#### Scenario: The backend closed a connection it had answered on before
+
+- GIVEN a `GET`, `HEAD` or `OPTIONS` request without a body and without `Upgrade`
+- WHEN it is sent on a connection that had answered an earlier request, and that connection is closed or reset
+  before an answer
+- THEN the gateway SHALL send it once more, on a new connection, within the same deadline
+- AND the resend SHALL be part of the same attempt: it SHALL NOT use up a retry of the route's retry policy, and
+  the breaker SHALL count the attempt's final outcome only
+
+#### Scenario: Sending again could repeat an effect, or hide a failure
+
+- GIVEN any other method, a request with a body, or a connection that had answered nothing yet
+- WHEN the connection closes before an answer
+- THEN the gateway SHALL NOT send the request again of its own accord
+
 ### Requirement: Verify backend TLS by default
 
 The platform SHALL verify backend TLS by default.

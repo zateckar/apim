@@ -34,6 +34,8 @@ Fixes and savings from load-testing 1.5.2. Update both.
 
 - More than 4,096 open requests and streams on one gateway no longer delay every further request by 100 ms and
   leave it out of the access log.
+- A `GET`, `HEAD` or `OPTIONS` request no longer fails with 502 because the backend had dropped an idle
+  connection.
 - The ingress works under Podman as well as Docker.
 
 ## 1.5.2 - 23.12.2026

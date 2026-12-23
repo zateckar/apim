@@ -78,14 +78,18 @@ export const soapEnvelope = (operation: string, value: string) =>
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 interface Seen { count: number; transport: string; cert: string; digests: string[] }
-const seen = new Map<string, Seen>();
-const SEEN_CAP = 2_000_000;
+/** Two generations: a full one replaces the older. One map of two million took 1.3 GB and slowed the origin until
+ *  the gateway in front of it looked saturated (reports/gateway-capacity.md, 2026-12-23). */
+const GENERATION = Number(process.env.RW_SEEN ?? 250_000);
+let seen = new Map<string, Seen>();
+let older = new Map<string, Seen>();
+const recall = (id: string) => seen.get(id) ?? older.get(id);
 const stats = { requests: 0, byBehaviour: {} as Record<string, number>, started: new Date().toISOString() };
 
 function remember(id: string, transport: string, cert: string, digest: string): number {
-  let entry = seen.get(id);
+  let entry = recall(id);
   if (!entry) {
-    if (seen.size >= SEEN_CAP) seen.delete(seen.keys().next().value!);
+    if (seen.size >= GENERATION) [older, seen] = [seen, new Map()];
     entry = { count: 0, transport, cert, digests: [] };
     seen.set(id, entry);
   }
@@ -171,7 +175,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, fromFront = fal
   };
 
   if (behaviour === "__audit") {
-    const entry = seen.get(q.get("id") ?? "");
+    const entry = recall(q.get("id") ?? "");
     return send(200, JSON.stringify(entry ?? { count: 0 }), { "content-type": "application/json" });
   }
   if (behaviour === "__outage") {
@@ -182,7 +186,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, fromFront = fal
     if (Date.now() < outageUntil) return send(503, "origin outage");
     [behaviour = "", ...rest] = rest;
   }
-  if (behaviour === "__stats") return send(200, JSON.stringify({ ...stats, seen: seen.size }), { "content-type": "application/json" });
+  if (behaviour === "__stats") return send(200, JSON.stringify({ ...stats, seen: seen.size + older.size }), { "content-type": "application/json" });
   if (behaviour === "healthz") return send(200, "ok");
   // The token issuer the integrations file vets as `rw`: its key set, and an introspection endpoint
   // that calls a token active when the driver minted it as one.

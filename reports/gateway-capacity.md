@@ -56,25 +56,28 @@ a few KB. Every answer is checked against what its request must produce. NGINX a
 | Offered | Version | Result | Gateway + NGINX |
 |---|---|---|---|
 | 1,000/s | 1.5.2 | 55,002 of 55,002 | 0.46 vCPU |
-| 4,000/s | 1.5.2 | 180,011 of 180,011 | 2.4 vCPU |
-| 5,000/s | 1.5.3 | 180,000 of 180,000 | 2.5 vCPU |
-| 5,500/s | 1.5.2 | 1,363 refused at the ceiling of 2,048 open requests | full |
-| 6,000/s | 1.5.3 | 2,898 refused at the same ceiling | 3.4 vCPU |
 | 1,000/s, 170 KB bodies validated both ways | 1.5.2 | no loss | 1.1 vCPU |
+| 4,000/s | 1.5.2 | 180,011 of 180,011 | 2.4 vCPU |
+| 4,000/s | 1.5.3 | 144,004 of 144,004 | 2.1 vCPU |
+| **6,000/s** | 1.5.3 | **216,005 of 216,005** | 3.0 vCPU, gateway 536 MiB |
+| 7,000/s | 1.5.3 | 3,914 refused at the ceiling of 2,048 open requests | 3.4 vCPU |
+| 7,000/s, `maxConcurrentRequests` 4,096 | 1.5.3 | 12 of 252,000 failed | 3.5 vCPU, gateway 872 MiB |
 
-These are runs of 36 to 60 seconds. Above 5,000/s the test origin, one Bun process, was itself full, so 6,000/s is
-the limit of this set-up and not proved to be the gateway's.
+These are runs of 36 to 60 seconds. In this mix many backends take 0.3 to 3 s, so 2,048 open requests are used up at
+about 7,000/s; where traffic is that heavy and there is memory for it, raise `maxConcurrentRequests`.
 
-| Change | Effect on gateway CPU for each request, at 4,000/s |
+| Change | Effect |
 |---|---|
-| The log writer waits 5 ms for more lines instead of waking for each; the line is a list instead of a JSON map; trace ids from a block of random bytes | 331 to 285 µs, 12 to 14 % (three runs). Shipped in 1.5.3 |
+| The log writer waits 5 ms for more lines instead of waking for each; the line is a list instead of a JSON map; trace ids from a block of random bytes | Gateway CPU for each request 331 to 285 µs at 4,000/s, 12 to 14 % (three runs). Shipped in 1.5.3 |
 | mimalloc on top of that | 263 µs, and three times the memory with large bodies. Not taken |
 | jemalloc on top of that | 268 µs. Not taken |
-| `maxConcurrentRequests` 6,000 instead of 2,048 at 6,000/s | Worse: 3,812 failed and 12,359 never sent. Requests queued for a full origin instead of being refused |
+| A safe request is sent once more when its pooled connection was dead | Backends killed under 2,000/s: 33 callers got a 502 before, none after. No CPU that could be told from noise. Shipped in 1.5.3 |
 
-The last row also showed open requests stopping at exactly 4,096. Each held a slot in the access log's queue from
-its arrival, streams for their whole life, so past that number every new request waited 100 ms and went unlogged.
-Since 1.5.3 only finished lines take a slot.
+Two findings on the way. Open requests stopped at exactly 4,096 whatever the setting said: each held a slot in the
+access log's queue from its arrival, streams for their whole life, so past that number every new request waited
+100 ms and went unlogged. Since 1.5.3 only finished lines take a slot. And a test origin can pass for a gateway's
+limit: this one remembered two million request ids in 1.3 GB, and once slow it filled the gateway with waiting
+requests at 5,000/s. Look at the origin's CPU before believing a ceiling.
 
 About half of the gateway's CPU is the kernel's (sockets), 15 % the allocator and 7 % its own code, with no single
 hot spot left.

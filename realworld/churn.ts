@@ -443,7 +443,8 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
     },
   };
 
-  const order = (process.env.RW_CHURN_ACTIONS ?? "policy,publish,revision,backend,outage,soap,rotate,mcp,policy,settings,publish,promote,version,backend,retire,outage,retire").split(",");
+  // As many retired as added: with one fewer, twenty extra APIs were soon reached and `version` never ran again.
+  const order = (process.env.RW_CHURN_ACTIONS ?? "policy,publish,revision,backend,outage,soap,rotate,mcp,policy,settings,publish,promote,version,backend,retire,outage,retire,retire").split(",");
   let i = 0;
   while (!stop.stopped) {
     const action = order[i++ % order.length]!;

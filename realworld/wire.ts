@@ -2,9 +2,28 @@
  * What `fetch` cannot say: requests byte by byte on a connection of their own, client certificates, chosen TLS versions
  * and ciphers (through openssl), and how often a request id reached a backend. The edge cases (edge.ts) are built on it.
  */
+import { lookup } from "node:dns/promises";
 import { readFileSync } from "node:fs";
 import { connect, type TLSSocket } from "node:tls";
 import { ORIGIN_PEERS } from "./profiles.ts";
+
+/** Addresses, kept for five minutes: every probe opens its own connection, and podman's name server drops lookups in a burst. */
+const addresses = new Map<string, { address: string; until: number }>();
+async function addressOf(host: string): Promise<string> {
+  const known = addresses.get(host);
+  if (known && known.until > Date.now()) return known.address;
+  for (let tries = 1; ; tries++) {
+    try {
+      const { address } = await lookup(host, { family: 4 });
+      addresses.set(host, { address, until: Date.now() + 300_000 });
+      return address;
+    } catch (error) {
+      if (known) return known.address;
+      if (tries === 4) throw error;
+      await Bun.sleep(500 * tries);
+    }
+  }
+}
 
 export const CA_FILE = process.env.RW_CA_FILE;
 export const CA = CA_FILE ? readFileSync(CA_FILE, "utf8") : undefined;
@@ -71,9 +90,10 @@ export class Wire {
   error: Error | null = null;
   private constructor(readonly socket: TLSSocket) {}
 
-  static open({ host, port, cert, key, timeoutMs = 10_000 }: Dial): Promise<Wire> {
+  static async open({ host, port, cert, key, timeoutMs = 10_000 }: Dial): Promise<Wire> {
+    const address = await addressOf(host);
     return new Promise((resolve, reject) => {
-      const socket = connect({ host, port, servername: host, ca: CA, ALPNProtocols: ["http/1.1"], ...(cert ? { cert, key } : {}) });
+      const socket = connect({ host: address, port, servername: host, ca: CA, ALPNProtocols: ["http/1.1"], ...(cert ? { cert, key } : {}) });
       const wire = new Wire(socket);
       const timer = setTimeout(() => { socket.destroy(); reject(new Error(`no TLS connection to ${host}:${port} in ${timeoutMs} ms`)); }, timeoutMs);
       const ended = (error: Error | null) => { clearTimeout(timer); wire.closed = true; wire.error ??= error; wire.wake(); };

@@ -122,7 +122,7 @@ async function propagated(what: string, probe: () => Promise<Response>, accept: 
   throw new Error(`${what} did not propagate in ${PROPAGATION_TIMEOUT} ms; last answer ${last}`);
 }
 
-/** A new certificate of the estate's CA for `cn`, by openssl, as an owner's authority would issue one. */
+/** A new certificate of the estate's CA for `cn`, by openssl, as an owner's authority would issue one: it ends after any before it, as a renewal must. */
 async function mint(cn: string) {
   const dir = mkdtempSync(`${tmpdir()}/rw-`);
   const serial = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("").replace(/^./, "5").toUpperCase();
@@ -133,7 +133,7 @@ async function mint(cn: string) {
   try {
     writeFileSync(`${dir}/ext`, "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n");
     await run("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", `${dir}/key`, "-subj", `/CN=${cn}`, "-out", `${dir}/csr`);
-    await run("x509", "-req", "-in", `${dir}/csr`, "-CA", `${PKI}/ca.pem`, "-CAkey", `${PKI}/ca.key`, "-set_serial", `0x${serial}`, "-sha256", "-days", "3000", "-extfile", `${dir}/ext`, "-out", `${dir}/crt`);
+    await run("x509", "-req", "-in", `${dir}/csr`, "-CA", `${PKI}/ca.pem`, "-CAkey", `${PKI}/ca.key`, "-set_serial", `0x${serial}`, "-sha256", "-days", "3700", "-extfile", `${dir}/ext`, "-out", `${dir}/crt`);
     return { certPem: readFileSync(`${dir}/crt`, "utf8"), keyPem: readFileSync(`${dir}/key`, "utf8"), serial };
   } finally {
     rmSync(dir, { recursive: true, force: true });

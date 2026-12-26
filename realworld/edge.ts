@@ -54,7 +54,9 @@ class Context {
 
   async ask(api: EstateApi, path: string, init: RequestInit & { headers?: Record<string, string> } = {}) {
     const started = Date.now();
-    const response = await tlsFetch(`${this.t.base}${api.basePath}${path}`, { ...init, headers: { [KEY_HEADER]: this.key(api), "x-rw-id": this.id, ...init.headers } });
+    // The gateway's own listener ends a connection that idled for ten seconds, and a call that meets that end is lost with
+    // it: any HTTP/1.1 client has to live with it, and http/reused-and-idle looks at it alone.
+    const response = await tlsFetch(`${this.t.base}${api.basePath}${path}`, { ...(this.t.way === "direct" ? { keepalive: false } : {}), ...init, headers: { [KEY_HEADER]: this.key(api), "x-rw-id": this.id, ...init.headers } });
     return { status: response.status, headers: response.headers, text: await response.text(), ms: Date.now() - started };
   }
   wire(more: { cert?: string; key?: string } = {}) { return Wire.open({ host: this.t.host, port: this.t.port, ...more }); }

@@ -137,9 +137,9 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
   };
   /** The APIs this churn, or one before it, published. */
   const added = () => state.apis.filter((a) => a.index === -1 && !a.gone);
-  const gw = (api: EstateApi, path: string, environment = "dev", headers: Record<string, string> = {}) =>
-    call(`${environment === "dev" ? devGateway() : `${GATEWAY_BASE}/${environment}`}${api.basePath}${path}`, {
-      headers: { [KEY_HEADER]: keyOf(api, environment), "x-rw-id": `churn-${Date.now()}-${Math.random()}`, ...headers },
+  const gw = (api: EstateApi, path: string, environment = "dev", gateway = environment === "dev" ? devGateway() : `${GATEWAY_BASE}/${environment}`) =>
+    call(`${gateway}${api.basePath}${path}`, {
+      headers: { [KEY_HEADER]: keyOf(api, environment), "x-rw-id": `churn-${Date.now()}-${Math.random()}` },
     });
 
   /** The API's own kind of request (a SOAP envelope, a JSON-RPC call, a stream), from its profile. */
@@ -312,8 +312,11 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       const apiMs = Date.now() - t0;
       const v2Api: EstateApi = { ...api, index: -1, id: v2.id, name: `${api.name}-v2`, basePath, released: { dev: 1 } };
       const propagationMs = await propagated(`${v2Api.name} served, v1 deprecated`, async () => {
-        const [a, b] = await Promise.all([gw(v2Api, "/fast"), gw(api, "/fast")]);
-        await a.arrayBuffer();
+        // Both of one gateway, then both of the next. Taking turns per call asked v2 of one gateway only, and a v1
+        // that an earlier, since retired v2 had deprecated vouched for the other before it had polled (2026-12-26).
+        const gateway = devGateway();
+        const [a, b] = await Promise.all([gw(v2Api, "/fast", "dev", gateway), gw(api, "/fast", "dev", gateway)]);
+        await Promise.all([a.arrayBuffer(), b.arrayBuffer()]);
         return new Response(null, { status: a.status === 200 && b.headers.get("deprecation") === "true" ? 200 : 503 });
       }, (r) => r.status === 200);
       state.apis.push(v2Api);

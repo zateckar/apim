@@ -10,7 +10,7 @@ second=$(curl -s -m 10 --cacert "$lab/pki/ca.pem" "$RW_GATEWAY_BASE/watch.json" 
 [[ $second == {* ]] || second='{"host":"the second host","alarms":["it does not answer /watch.json"],"containers":{}}'
 hosts=$(jq -c . "$lab/watch/watch.json" <(echo "$second"))
 jq -rs '[.[] | .host as $h | (if .at and (now - (.at | fromdate)) > 1800 then ["its watcher last looked \(.at)"] else [] end + .alarms)[] | "ALARM \($h): \(.)"] | if length == 0 then "no alarm" else .[] end' <<<"$hosts"
-cat "$lab"/soak.jsonl.1 "$lab/soak.jsonl" 2>/dev/null | jq -s -c --arg s "$since" '
+{ cat "$lab"/soak.jsonl.1 "$lab/soak.jsonl" 2>/dev/null || true; } | jq -s -c --arg s "$since" '
   map(select(.at > $s)) | {
     windows: length, first: .[0].at, last: .[-1].at, runs: ([.[].run] | unique | length),
     requests: ([.[].count] | add), passed: ([.[].pass] | add), failed: (map(.fail + .errors) | add), refused: ([.[].refused // 0] | add),

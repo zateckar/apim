@@ -15,9 +15,14 @@
 # is, and /origins/a|b/ for the driver's audits and outages: RW_GATEWAY_URL=<alpha>,<epsilon>/dev-2,
 # RW_GATEWAY_BASE=<epsilon>, RW_ORIGIN_PEERS=<epsilon>/origins.
 #
+# That NGINX also asks for client certificates and refuses revoked ones, as data-plane/README.md describes. With
+# RW_TLS_GATEWAY=dev-3 one more dev gateway answers on RW_TLS_PORT with its own TLS 1.3 listener, no proxy before it;
+# the driver is then given RW_TLS_URL=https://<epsilon>:<that port>. Its token is minted by the portal's host too.
+#
 # PORTAL_HOST, API_HOST  the two names of the ingress; RW_PORT the port it is published on
 # INGRESS_BIND_ADDRESS   the host's own address where podman's netavark is older than 1.5: it takes 0.0.0.0 literally
 # RW_EDGE_HOST           the name of the second host, for the certificate
+# RW_PROJECT, RW_HOSTS   where both halves run on one machine: the second project's name, and "<portal>:host-gateway"
 # RW_CPUS                the CPUs the ingress and gateway share; everything else is kept off them (RW_REST_CPUS)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -33,6 +38,8 @@ files=(-f docker-compose.control-plane.yml -f docker-compose.data-plane.yml -f d
 secret() { [[ -s $lab/$1 ]] || head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 28 >"$lab/$1"; cat "$lab/$1"; }
 cpus() { [[ -z ${1:-} ]] || echo "    cpuset: \"$1\""; }
 
+# The certificates of the edge cases, and the CRL: where the CA's key is; elsewhere they are copied with the rest.
+extra_pki() { [[ -f $lab/pki/clients-crl.conf ]] || bash realworld/pki-extra.sh "$lab/pki"; }
 bundle() { cat /etc/ssl/certs/ca-certificates.crt "$lab/pki/ca.pem" >"$lab/ca-bundle.crt"; chmod 644 "$lab/ca-bundle.crt"; }
 
 settings() {
@@ -40,6 +47,7 @@ settings() {
     bash realworld/pki.sh "$lab/pki" rw-origin-a "$API_HOST,DNS:$PORTAL_HOST${RW_EDGE_HOST:+,DNS:$RW_EDGE_HOST}" >/dev/null
   cat "$lab/pki/gateway.pem" "$lab/pki/ca.pem" >"$lab/tls/tls.crt"
   cp "$lab/pki/gateway.key" "$lab/tls/tls.key"
+  extra_pki
   bundle
   cat >"$lab/config/integrations.json" <<'EOF'
 {
@@ -47,7 +55,10 @@ settings() {
   "issuers": { "rw": {
     "issuer": "https://rw-issuer.example/", "jwksUrl": "https://rw-origin-a:8443/jwks", "algorithms": ["ES256"],
     "audienceDefault": ["api://rw"], "introspectionUrl": "https://rw-origin-a:8443/introspect", "credentialRef": "rw-introspection" } },
-  "sharedSecrets": { "rw-introspection": { "value": "rw-gateway:introspection-secret" } },
+  "tokenProviders": { "rw-backend": { "tokenUrl": "https://rw-origin-a:8443/oauth-token", "credentialRef": "rw-token-client", "grant": "client_credentials", "skewSec": 10 } },
+  "hmacSchemes": { "rw-hmac": { "appIdRef": "rw-hmac-app", "appKeyRef": "rw-hmac-key" } },
+  "sharedSecrets": { "rw-introspection": { "value": "rw-gateway:introspection-secret" }, "rw-token-client": { "value": "rw-client:rw-client-secret" },
+    "rw-hmac-app": { "value": "rwapp" }, "rw-hmac-key": { "value": "cmVhbC13b3JsZC1zaWduaW5nLWtleQ==" } },
   "clientCaBundle": { "description": "The real-world estate CA", "issuers": ["CN=apim realworld CA"] }
 }
 EOF
@@ -85,6 +96,7 @@ EOF
 
 origins() {
   sed -e 's/__TLS_PORT__/8443/' -e 's/__FRONT_PORT__/19085/' realworld/origin-nginx.conf >"$lab/origin-nginx.conf"
+  cp realworld/origin-tls-nginx.conf "$lab/origin-tls-nginx.conf"
   local origin="    image: docker.io/oven/bun:1.5.0
     restart: unless-stopped
     working_dir: /repo
@@ -95,12 +107,12 @@ origins() {
   rw-origin-a:
 $origin
 $(cpus "${RW_REST_CPUS:-}")
-    environment: { RW_HTTP_PORT: "19083", RW_FRONT_PORT: "19085", RW_ORIGIN_NAME: rw-origin-a, RW_TLS_DIR: /pki }
+    environment: { RW_HTTP_PORT: "19083", RW_FRONT_PORT: "19085", RW_MORE: "1", RW_ORIGIN_NAME: rw-origin-a, RW_TLS_DIR: /pki }
   rw-origin-a-tls:
     image: docker.io/library/nginx:1.30.9-alpine
     restart: unless-stopped
     network_mode: service:rw-origin-a
-    volumes: ["$lab/origin-nginx.conf:/etc/nginx/nginx.conf:ro", "$lab/pki:/pki:ro"]
+    volumes: ["$lab/origin-nginx.conf:/etc/nginx/nginx.conf:ro", "$lab/origin-tls-nginx.conf:/etc/nginx/extra/tls.conf:ro", "$lab/pki:/pki:ro"]
 $(cpus "${RW_REST_CPUS:-}")
   rw-origin-bulk:
 ${origin/origin.ts/bulk.ts}
@@ -133,28 +145,44 @@ EOF
 
 # The gateways of a second host, in one project, from the deployment's own compose file.
 gateways() {
+  extra_pki
   bundle
   cat "$lab/pki/gateway.pem" "$lab/pki/ca.pem" >"$lab/tls/tls.crt"
   cp "$lab/pki/gateway.key" "$lab/tls/tls.key"
-  local name locations="" services="" volumes=""
-  for name in $RW_GATEWAYS; do
+  mkdir -p "$lab/watch"
+  local name locations="" services="" volumes="" more="" hosts=""
+  [[ -z ${RW_HOSTS:-} ]] || hosts="    extra_hosts: [\"$RW_HOSTS\"]"$'\n'
+  for name in $RW_GATEWAYS ${RW_TLS_GATEWAY:-}; do
     chown 1000 ".secrets/$name"; chmod 600 ".secrets/$name"
     volumes+="  state-$name:"$'\n'
+    more="    ports: !override []
+    environment: { DP_NAME: $name }"
+    if [[ $name == "${RW_TLS_GATEWAY:-}" ]]; then
+      mkdir -p "$lab/gateway-tls"
+      cp "$lab/tls/tls.crt" "$lab/tls/tls.key" "$lab/pki/ca.pem" "$lab/gateway-tls/"
+      chown -R 1000 "$lab/gateway-tls"; chmod 600 "$lab/gateway-tls/tls.key"
+      # The image's own check asks in plain HTTP.
+      more="    ports: !override [\"${INGRESS_BIND_ADDRESS:-0.0.0.0}:${RW_TLS_PORT:-443}:8081\"]
+    environment: { DP_NAME: $name, DP_TLS_CERT_FILE: /tls/tls.crt, DP_TLS_KEY_FILE: /tls/tls.key, DP_TLS_CLIENT_CA_FILE: /tls/ca.pem, DP_TLS_CLIENT_CERT: optional, TRUSTED_PROXY_CIDRS: \"\" }
+    healthcheck: { test: [CMD, curl, -fsSk, \"https://127.0.0.1:8081/readyz\"], interval: 15s, timeout: 3s, start_period: 15s, retries: 3 }"
+    fi
     services+="  $name:
     extends: { file: $PWD/docker-compose.data-plane.yml, service: gateway }
-    ports: !override []
-    environment: { DP_NAME: $name }
-    volumes:
+$more
+$hosts    volumes:
       - state-$name:/var/lib/apim
+      - $lab/gateway-tls:/tls:ro
       - $PWD/.secrets/$name:/run/secrets/gateway-token:ro
       - $lab/ca-bundle.crt:/etc/ssl/certs/ca-certificates.crt:ro
     logging: { driver: json-file, options: { max-size: 10m, max-file: \"2\" } }"$'\n'
+    [[ $name != "${RW_TLS_GATEWAY:-}" ]] || continue
     local path=$name; [[ $name == dev-* ]] || path=${name%%-*}
     locations+="    location /$path/ { js_header_filter server_header.name; set \$to http://$name:8081; rewrite ^/$path(/.*)\$ \$1 break; proxy_pass \$to; }"$'\n'
   done
   cat >"$lab/edge.conf" <<EOF
 load_module modules/ngx_http_js_module.so;
 worker_processes 2;
+worker_shutdown_timeout 300s;
 events { worker_connections 4096; }
 http {
   access_log off;
@@ -162,6 +190,8 @@ http {
   server_tokens off;
   js_path /etc/nginx/njs/;
   js_import server_header from server-header.js;
+  # Before any map: it sets the size of their tables.
+  include /pki/clients-crl.conf;
   resolver \${NGINX_LOCAL_RESOLVERS} valid=5s ipv6=off;
   map \$http_upgrade \$connection_upgrade { default upgrade; '' ''; }
   server {
@@ -169,34 +199,59 @@ http {
     http2 on;
     ssl_certificate /tls/tls.crt;
     ssl_certificate_key /tls/tls.key;
+    # As config/ingress/nginx.conf.template.
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE+AESGCM:ECDHE+CHACHA20;
+    ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;
+    # As data-plane/README.md, "Client certificates from several authorities".
+    ssl_client_certificate /pki/ca.pem;
+    ssl_verify_client optional;
+    # What the gateway refuses in a path it has to see.
+    merge_slashes off;
+    default_type application/problem+json;
+    if (\$client_certificate_refused) { return 403 '{"type":"about:blank","title":"Forbidden","status":403,"detail":"the client certificate is revoked"}'; }
     client_max_body_size 128m;
     proxy_http_version 1.1;
     proxy_set_header Host \$http_host;
     proxy_set_header Upgrade \$http_upgrade;
     proxy_set_header Connection \$connection_upgrade;
+    proxy_set_header Forwarded "";
+    proxy_set_header X-Forwarded-Host \$http_host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For \$remote_addr;
+    proxy_set_header X-Client-Cert-Subject-DN \$ssl_client_s_dn;
+    proxy_set_header X-Client-Cert-Issuer-DN \$ssl_client_i_dn;
+    proxy_set_header X-Client-Cert-Verify \$ssl_client_verify;
+    proxy_set_header X-Client-Cert-Fingerprint \$ssl_client_fingerprint;
+    proxy_set_header X-Client-Cert-San "";
+    proxy_buffer_size 64k;
+    proxy_buffers 32 64k;
+    proxy_busy_buffers_size 256k;
     proxy_buffering off;
     proxy_request_buffering off;
     proxy_next_upstream off;
     proxy_read_timeout 300s;
-    error_page 400 404 405 413 414 494 497 500 501 502 503 504 505 /.ingress-refusal;
+    error_page 400 404 405 413 414 494 495 496 497 500 501 502 503 504 505 /.ingress-refusal;
     location = /.ingress-refusal { internal; client_max_body_size 0; js_header_filter server_header.name; default_type application/problem+json; return 400 '{"type":"about:blank","title":"Request Refused","status":\$status}'; }
+    # What soak/watch.py saw on this host, for soak/status.sh on the other.
+    location = /watch.json { js_header_filter server_header.name; default_type application/json; alias /watch/watch.json; }
 $locations    location /origins/a/ { js_header_filter server_header.name; set \$to http://rw-origin-a:19083; rewrite ^/origins/a(/.*)\$ \$1 break; proxy_pass \$to; }
     location /origins/b/ { js_header_filter server_header.name; set \$to http://rw-origin-b:19083; rewrite ^/origins/b(/.*)\$ \$1 break; proxy_pass \$to; }
   }
 }
 EOF
   cat >"$lab/gateways.yml" <<EOF
-name: apim
+name: ${RW_PROJECT:-apim}
 services:
 $services  edge:
     image: docker.io/library/nginx:1.30.9-alpine
     restart: unless-stopped
     ports: ["${INGRESS_BIND_ADDRESS:-0.0.0.0}:$RW_PORT:443"]
     environment: { NGINX_ENTRYPOINT_LOCAL_RESOLVERS: "1", NGINX_ENVSUBST_OUTPUT_DIR: /etc/nginx, NGINX_ENVSUBST_FILTER: "^NGINX_LOCAL_RESOLVERS\$\$" }
-    volumes: ["$lab/edge.conf:/etc/nginx/templates/nginx.conf.template:ro", "$PWD/config/ingress/server-header.js:/etc/nginx/njs/server-header.js:ro", "$lab/tls:/tls:ro"]
-    networks: [apim]
+    volumes: ["$lab/edge.conf:/etc/nginx/templates/nginx.conf.template:ro", "$PWD/config/ingress/server-header.js:/etc/nginx/njs/server-header.js:ro", "$lab/tls:/tls:ro", "$lab/pki:/pki:ro", "$lab/watch:/watch:ro"]
+    networks: { apim: { ipv4_address: 172.30.251.2 } }
 $(origins)
-networks: { apim: {} }
+networks: { apim: { ipam: { config: [{ subnet: 172.30.251.0/24, ip_range: 172.30.251.128/25 }] } } }
 volumes:
 $volumes
 EOF
@@ -219,19 +274,23 @@ up() { # compose arguments
 
 case ${1:-} in
 portal)
+  old=$(md5sum <"$lab/config/integrations.json" 2>/dev/null || true)
   settings
   docker compose "${files[@]}" pull -q
   docker compose "${files[@]}" up -d --wait control-plane
   for name in dev-1 ${RW_MINT:-}; do mint "${name%%-*}" "$name"; done
   up "${files[@]}"
+  # The control plane reads the file when it starts.
+  [[ -z $old || $old == $(md5sum <"$lab/config/integrations.json") ]] || { docker compose "${files[@]}" restart control-plane; up "${files[@]}"; }
   docker compose "${files[@]}" ps --format '{{.Service}} {{.Image}} {{.Status}}' ;;
 gateways)
   : "${GATEWAY_CP_URL:?the address of the portal}" "${RW_GATEWAYS:?the gateways of this host}"
-  printf 'APIM_VERSION=%s\nGATEWAY_CP_URL=%s\nTOKIO_WORKER_THREADS=%s\n' "${APIM_VERSION:-main}" "$GATEWAY_CP_URL" "${TOKIO_WORKER_THREADS:-}" >.env
+  printf 'APIM_VERSION=%s\nGATEWAY_CP_URL=%s\nTOKIO_WORKER_THREADS=%s\nTRUSTED_PROXY_CIDRS=172.30.251.2/32\n' "${APIM_VERSION:-main}" "$GATEWAY_CP_URL" "${TOKIO_WORKER_THREADS:-}" >"$lab/gateways.env"
   gateways
-  docker compose -f "$lab/gateways.yml" --project-directory . pull -q
-  up -f "$lab/gateways.yml" --project-directory .
-  docker compose -f "$lab/gateways.yml" --project-directory . ps --format '{{.Service}} {{.Image}} {{.Status}}' ;;
+  second=(-f "$lab/gateways.yml" --project-directory . --env-file "$lab/gateways.env")
+  docker compose "${second[@]}" pull -q
+  up "${second[@]}"
+  docker compose "${second[@]}" ps --format '{{.Service}} {{.Image}} {{.Status}}' ;;
 compose) shift; docker compose "${files[@]}" "$@" ;;
 run)
   shift

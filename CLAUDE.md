@@ -70,7 +70,8 @@ ui/test/        bun test — the parts of the interface that are decisions rathe
 lifecycle/       bun test in a container — every lifecycle step through the management API, on the
                 gateway behind NGINX (`bash scripts/lifecycle.sh`)
 realworld/      the 1310-API estate on a test VM — deploy, publish, subscribe, verifying load, churn and
-                gateway-management checks, all through the management API (`realworld/deploy-estate.sh`)
+                gateway-management checks, all through the management API (`realworld/deploy-estate.sh`);
+                `realworld/soak/` keeps it running for good: planned restarts, a watcher and its alarms
 e2e/            Playwright — read-only smoke tests against a running stack
 formal/         Lean 4 — the lifecycle state machines, modelled and proved (`lake build`)
 reports/        gateway-capacity.md, the one kept measurement; anything else here is ignored

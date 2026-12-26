@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""One look at this host of the soak, every ten minutes: what each container holds, and what is wrong.
+
+Written to .secrets/rw/watch: samples.jsonl keeps the looks (thirty days), watch.json the last one with its alarms,
+which the second host's NGINX serves as /watch.json, so rw-soak-status on the first shows both. An alarm is a line of
+text; there is none for a restart or a loss that was planned.
+"""
+import datetime as dt, glob, json, os, re, shutil, statistics, subprocess, sys
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+LAB = f"{ROOT}/.secrets/rw"
+OUT = f"{LAB}/watch"
+PROJECT = os.environ.get("RW_PROJECT", "apim")
+ENGINE = shutil.which("podman") or shutil.which("docker")
+MB = 1 << 20
+HOUR = 3600
+
+
+def run(*args, timeout=20):
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout).stdout
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def epoch(text):
+    return dt.datetime.fromisoformat(re.sub(r"(\.\d{1,6})\d*", r"\1", text).replace("Z", "+00:00")).timestamp()
+
+
+def container(name):
+    state = json.loads(run(ENGINE, "inspect", name))[0]
+    pid = state["State"]["Pid"]
+    group = "/sys/fs/cgroup" + read(f"/proc/{pid}/cgroup").strip().split("::")[-1]
+    # Podman may put the processes one level down.
+    pids = [p for f in glob.glob(f"{group}/**/cgroup.procs", recursive=True) for p in read(f).split()]
+    anon = re.search(r"^anon (\d+)", read(f"{group}/memory.stat"), re.M)
+    fds = 0
+    for p in pids:
+        try:
+            fds += len(os.listdir(f"/proc/{p}/fd"))
+        except OSError:
+            pass
+    look = {"started": epoch(state["State"]["StartedAt"]), "running": state["State"]["Running"], "restarts": state.get("RestartCount", 0),
+            "mb": round(int(anon.group(1)) / MB, 1) if anon else None, "fds": fds}
+    if "/data-plane:" in state["Config"]["Image"]:
+        for scheme in ("http", "https"):
+            text = run(ENGINE, "exec", name, "curl", "-sk", "-m", "5", f"{scheme}://127.0.0.1:8081/healthz")
+            if text.startswith("{"):
+                h = json.loads(text)
+                look["gateway"] = {"stale": h["stale"], "lastError": h["lastError"], "inFlight": h["process"]["inFlight"], "peak": h["process"]["peakInFlight"],
+                                   "served": h["process"]["served"], "streams": h["streams"]["open"], "reserved": h["validationBufferUsage"]["reservedBytes"],
+                                   "logErrors": h["accessLog"]["errors"], "cacheWriteFailed": h["cacheWriteFailed"], "unsupported": h["unsupportedRoutes"],
+                                   "digest": h["configDigest"][7:19]}
+                break
+        else:
+            look["gateway"] = None
+    return look
+
+
+def grown(samples, name, key, now, slack):
+    """A container that holds half as much again as it did in its second to seventh hour, by medians six hours long."""
+    mine = [(s["t"], s["containers"][name]) for s in samples if name in s["containers"]]
+    started = mine[-1][1]["started"]
+    mine = [(t, c[key]) for t, c in mine if c["started"] == started and c.get(key) is not None]
+    first = [v for t, v in mine if HOUR <= t - started <= 7 * HOUR]
+    last = [v for t, v in mine if t > now - 6 * HOUR]
+    if now - started < 14 * HOUR or len(first) < 12 or len(last) < 12:
+        return None
+    was, is_ = statistics.median(first), statistics.median(last)
+    return (was, is_) if is_ > was * 1.5 + slack else None
+
+
+def driver(now):
+    """The load driver's own lines, where it runs."""
+    path = f"{LAB}/soak.jsonl"
+    if not os.path.exists(path):
+        return []
+    lines = [json.loads(l) for l in (read(path + ".1") + read(path)).splitlines()[-600:] if l.startswith("{")]
+    if not lines:
+        return []
+    alarms, last = [], lines[-1]
+    if now - epoch(last["at"]) > 15 * 60:
+        alarms.append(f"the driver has written nothing since {last['at'][:16]}")
+    recent = [l for l in lines if now - epoch(l["at"]) < 24 * HOUR]
+    lost = sum(l["fail"] + l["errors"] + len(l["notOnce"]) for l in recent)
+    if lost:
+        alarms.append(f"{lost} calls failed in the last 24 hours")
+    broken = sum(l["edge"].get("windowFailed", 0) for l in recent if l.get("edge"))
+    if broken:
+        alarms.append(f"{broken} edge cases failed in the last 24 hours")
+    speeds = [(epoch(l["at"]), l["plainP95"]) for l in lines if l.get("plainP95")]
+    was = [v for t, v in speeds if t < now - 6 * HOUR]
+    is_ = [v for t, v in speeds if t > now - 2 * HOUR]
+    if len(was) > 48 and len(is_) > 12 and statistics.median(is_) > 2 * statistics.median(was) + 100:
+        alarms.append(f"plain calls take {statistics.median(is_):.0f} ms at the 95th percentile, {statistics.median(was):.0f} ms before")
+    return alarms
+
+
+def main():
+    os.makedirs(OUT, exist_ok=True)
+    now = dt.datetime.now(dt.timezone.utc).timestamp()
+    names = [n for n in run(ENGINE, "ps", "-a", "--format", "{{.Names}}").split() if n.startswith(f"{PROJECT}-") or n == "rw-soak"]
+    look = {"t": round(now), "containers": {n: container(n) for n in names}, "diskPct": round(100 * (1 - shutil.disk_usage("/").free / shutil.disk_usage("/").total), 1)}
+
+    path = f"{OUT}/samples.jsonl"
+    samples = [json.loads(l) for l in read(path).splitlines() if l.startswith("{")]
+    kept = [s for s in samples if s["t"] > now - 30 * 24 * HOUR] + [look]
+    if len(kept) > len(samples):
+        with open(path, "a") as f:
+            f.write(json.dumps(look) + "\n")
+    else:
+        with open(path + ".new", "w") as f:
+            f.writelines(json.dumps(s) + "\n" for s in kept)
+        os.replace(path + ".new", path)
+    samples = kept
+
+    alarms = []
+    night = dt.datetime.now(dt.timezone.utc).strftime("%H:%M")
+    quiet = "02:00" <= night <= "03:20"
+    for n, c in look["containers"].items():
+        if not c["running"]:
+            if not quiet:
+                alarms.append(f"{n} is not running")
+            continue
+        if c["restarts"]:
+            alarms.append(f"{n} ended by itself and was started again, {c['restarts']} times since it was created")
+        for key, slack, unit in (("mb", 40, "MB"), ("fds", 60, "open files")):
+            if more := grown(samples, n, key, now, slack):
+                alarms.append(f"{n} holds {more[1]:.0f} {unit}, {more[0]:.0f} in its first hours")
+        if "gateway" not in c or quiet:
+            continue
+        g = c["gateway"]
+        if g is None:
+            alarms.append(f"{n} does not answer /healthz")
+            continue
+        if g["stale"] or g["lastError"]:
+            alarms.append(f"{n} does not follow the portal: {g['lastError'] or 'its configuration is stale'}")
+        if g["cacheWriteFailed"] or g["logErrors"] or g["unsupported"]:
+            alarms.append(f"{n}: cacheWriteFailed={g['cacheWriteFailed']} accessLog.errors={g['logErrors']} unsupportedRoutes={g['unsupported']}")
+        before = [s["containers"].get(n, {}).get("gateway") for s in samples[-3:]]
+        if len(before) == 3 and all(b and b["inFlight"] == 0 and b["reserved"] for b in before):
+            alarms.append(f"{n} is idle and still holds {g['reserved']} bytes of its body budget")
+    if look["diskPct"] > 94:
+        alarms.append(f"the disk is {look['diskPct']} % full")
+    left = run("openssl", "x509", "-in", f"{LAB}/tls/tls.crt", "-noout", "-enddate").strip().split("=")[-1]
+    if left and dt.datetime.strptime(left, "%b %d %H:%M:%S %Y %Z").timestamp() < now + 14 * 24 * HOUR:
+        alarms.append(f"the certificate of the ingress ends {left}")
+    daily = json.loads(read(f"{OUT}/daily.json") or "null")
+    if daily:
+        if now - epoch(daily["at"]) > 27 * HOUR:
+            alarms.append(f"the daily checks last ran {daily['at'][:16]}")
+        alarms += [f"{lines} lines of {n}'s log hold a secret" for n, lines in daily["secrets"].items() if lines]
+        if daily["restore"] and not daily["restore"]["ok"]:
+            alarms.append(f"the newest backup does not restore: {daily['restore']['error']}")
+    alarms += driver(now)
+    with open(f"{OUT}/watch.new", "w") as f:
+        json.dump({"host": os.uname().nodename, "at": dt.datetime.now(dt.timezone.utc).isoformat()[:19] + "Z", "alarms": alarms, "daily": daily, **look}, f)
+    os.chmod(f"{OUT}/watch.new", 0o644)
+    os.replace(f"{OUT}/watch.new", f"{OUT}/watch.json")
+    print("\n".join(alarms) or "no alarm")
+
+
+main()

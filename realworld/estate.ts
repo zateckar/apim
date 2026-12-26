@@ -5,6 +5,7 @@
  *   bun realworld/estate.ts publish    # the APIs in dev, step by step, by the publisher
  *   bun realworld/estate.ts subscribe  # products, and the consumer's subscriptions to each
  *   bun realworld/estate.ts all
+ *   bun realworld/estate.ts edge       # beside it, the kinds of edge-profiles.ts, for a load with RW_EDGE_RPS
  *
  * Every phase is idempotent against the state file (RW_STATE, default .data/rw-state.json): a run
  * that dies halfway resumes where it stopped instead of publishing the same names into conflicts.
@@ -18,6 +19,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { domainPrefix } from "../shared/domains.ts";
 import { ApiError, Client, endpointFromEnv, percentile, pool, waitFor } from "./client.ts";
+import { COMBOS, EDGE_PLAN } from "./edge-profiles.ts";
 import {
   CONSUMER_APP,
   DOMAINS,
@@ -46,6 +48,8 @@ export interface EstateApi {
   productId?: string;
   /** Environments it is released in, with the revision. */
   released: Record<string, number>;
+  /** The units of a `combo` API: the churn exchanges them. */
+  units?: string[];
   /** Set when the churn deleted or retired it: the load driver stops calling it. */
   gone?: boolean;
 }
@@ -59,6 +63,8 @@ export interface State {
   products: Array<{ id: string; name: string; apis: string[] }>;
   /** productId → environment → keys. */
   keys: Record<string, Record<string, { subscriptionId: string; primaryKey: string; secondaryKey: string }>>;
+  /** A second consumer's subscriptions, by productId, in dev: what is one's must never reach the other. */
+  partner?: Record<string, { subscriptionId: string; primaryKey: string; secondaryKey: string }>;
   timings: Record<string, { n: number; p50: number; p95: number; max: number }>;
   phases: Record<string, number>;
 }
@@ -215,7 +221,7 @@ export async function release(client: Client, id: string, revision: number, envi
 
 const specCache = new Map<string, unknown>();
 
-export async function publishOne(client: Client, state: State, item: ReturnType<typeof plan>[number]): Promise<EstateApi> {
+export async function publishOne(client: Client, state: State, item: ReturnType<typeof plan>[number] & { nth?: number }): Promise<EstateApi> {
   const { profile, name, domain, operations } = item;
   const environment = ENVIRONMENTS[0]!;
   const [dom, sub] = domain;
@@ -254,9 +260,12 @@ export async function publishOne(client: Client, state: State, item: ReturnType<
   await client.put(`/api/resources/${id}/routes`, { environment, host: "*", basePath });
   const ctx = context(state, environment);
   await client.put(`/api/resources/${id}/binding`, { environment, ...profile.binding(ctx) });
-  await setUnits(client, id, environment, { "auth.subscriptionKey": { in: "header", name: KEY_HEADER }, ...profile.policy(ctx) });
+  await setUnits(client, id, environment, { "auth.subscriptionKey": { in: "header", name: KEY_HEADER }, ...profile.policy(ctx, item.nth) });
   await release(client, id, revision.rev, environment);
-  return { index: item.index, id, name, profile: profile.name, kind: profile.kind, basePath, operations, released: { [environment]: revision.rev } };
+  return {
+    index: item.index, id, name, profile: profile.name, kind: profile.kind, basePath, operations, released: { [environment]: revision.rev },
+    ...(profile.name === "combo" ? { units: COMBOS[(item.nth ?? 0) % COMBOS.length]! } : {}),
+  };
 }
 
 async function publish(state: State) {
@@ -318,12 +327,12 @@ async function subscribe(state: State, environment = ENVIRONMENTS[0]!) {
   console.log(`[subscribe] ${state.products.length} products, subscribed in ${environment}`);
 }
 
-export async function subscribeOne(publisher: Client, consumer: Client, productId: string, environment: string) {
-  const mine = async () => (await consumer.get<{ items: Array<{ id: string; state: string }> }>(`/api/subscriptions?product=${productId}&application=${CONSUMER_APP}&environment=${environment}`)).items;
+export async function subscribeOne(publisher: Client, consumer: Client, productId: string, environment: string, application = CONSUMER_APP) {
+  const mine = async () => (await consumer.get<{ items: Array<{ id: string; state: string }> }>(`/api/subscriptions?product=${productId}&application=${application}&environment=${environment}`)).items;
   // A run that died while it waited left its request behind.
   const subscription = (await conflictOk(() => consumer.post<{ id: string; state: string }>("/api/subscriptions", {
     productId,
-    applicationId: CONSUMER_APP,
+    applicationId: application,
     environment,
     purpose: "Real-world estate consumer",
   }))) ?? (await mine()).find((s) => ["pending", "approved", "active", "applying", "waiting-for-gateways"].includes(s.state));
@@ -340,6 +349,32 @@ export async function subscribeOne(publisher: Client, consumer: Client, productI
   }, { timeoutMs: 120_000 });
   const keys = await consumer.post<{ primaryKey: string; secondaryKey: string }>(`/api/subscriptions/${subscription.id}/reveal`);
   return { subscriptionId: subscription.id, ...keys };
+}
+
+/** The APIs the edge cases and the wider steady load need, beside the numbered 1310; one that is there gets its policy again. */
+async function edge(state: State) {
+  const publisher = await person(state, "rw-publisher");
+  const failures: string[] = [];
+  await pool(EDGE_PLAN, 4, async (item) => {
+    try {
+      const there = state.apis.find((a) => a.name === item.name);
+      // The churn draws the units of a combination, so those are its own.
+      if (there) { if (!there.units && !there.gone) await setUnits(publisher, there.id, "dev", item.profile.policy(context(state, "dev"), item.nth)); return; }
+      state.apis.push(await publishOne(publisher, state, item));
+      saveState(state);
+    } catch (err) {
+      failures.push(`${item.name}: ${(err as Error).message}`);
+    }
+  });
+  await subscribe(state);
+  const partner = await person(state, "rw-partner");
+  state.partner ??= {};
+  for (const api of state.apis.filter((a) => a.profile === "cache" && !a.gone)) {
+    state.partner[api.productId!] ??= await subscribeOne(publisher, partner, api.productId!, "dev", "rw_partner");
+  }
+  saveState(state);
+  console.log(`[edge] ${EDGE_PLAN.length - failures.length} of ${EDGE_PLAN.length} APIs${failures.length ? `; failed:\n  ${failures.join("\n  ")}` : ""}`);
+  if (failures.length) process.exitCode = 1;
 }
 
 /** Wait until every live replica of the environment serves the digest the control plane built. */
@@ -372,6 +407,7 @@ if (import.meta.main) {
   if (phase === "setup" || phase === "all") await setup(state);
   if (phase === "publish" || phase === "all") await publish(state);
   if (phase === "subscribe" || phase === "all") await subscribe(state);
+  if (phase === "edge") await edge(state);
   if (phase === "converge" || phase === "all") {
     const root = await admin();
     console.log(`[converge] dev`, await converged(root, "dev"));

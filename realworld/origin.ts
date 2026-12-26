@@ -25,6 +25,9 @@ import { createServer as createHttp, type IncomingMessage, type ServerResponse }
 import { createServer as createHttps } from "node:https";
 import type { TLSSocket } from "node:tls";
 
+/** The edge cases' backends, where they are asked for: deploy-origin.sh copies this file alone. */
+const more = process.env.RW_MORE ? await import("./origin-more.ts") : null;
+
 /** Deterministic per-id fraction in [0, 1). */
 export function fraction(id: string, salt = ""): number {
   const digest = createHash("sha256").update(`${salt}:${id}`).digest();
@@ -162,6 +165,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, fromFront = fal
     "x-rw-client-cert": cert || "none",
     "x-rw-echo-id": id,
     "x-rw-path": url.pathname,
+    ...(fromFront ? { "x-rw-tls": String(req.headers["x-rw-front-protocol"] ?? ""), "x-rw-client-serial": String(req.headers["x-rw-front-serial"] ?? "") } : {}),
   };
   // Headers a policy was supposed to add on the way in come back out, so the driver sees them.
   for (const [name, value] of Object.entries(req.headers)) {
@@ -169,7 +173,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, fromFront = fal
       evidence[`x-rw-saw-${name}`] = Array.isArray(value) ? value.join(",") : String(value);
     }
   }
-  const send = (status: number, body: string | Buffer, headers: Record<string, string> = {}) => {
+  const send = (status: number, body: string | Buffer, headers: Record<string, string | string[]> = {}) => {
     res.writeHead(status, { ...evidence, ...headers });
     res.end(body);
   };
@@ -235,7 +239,8 @@ async function handle(req: IncomingMessage, res: ServerResponse, fromFront = fal
     case "denied": return send(403, "origin forbidden");
     case "bad": return send(503, "origin error");
     case "credential": {
-      if (req.headers["x-rw-backend-key"] !== (process.env.RW_BACKEND_KEY ?? "rw-backend-secret")) return send(401, "missing backend credential");
+      // Or that key with a suffix: the churn rotates it while calls run.
+      if (!String(req.headers["x-rw-backend-key"] ?? "").startsWith(process.env.RW_BACKEND_KEY ?? "rw-backend-secret")) return send(401, "missing backend credential");
       return send(200, JSON.stringify(issue(2)), { "content-type": "application/json" });
     }
     case "ndjson": {
@@ -284,7 +289,10 @@ async function handle(req: IncomingMessage, res: ServerResponse, fromFront = fal
       }
       return send(405, "method not allowed");
     }
-    default: return send(404, `no behaviour "${behaviour}"`);
+    default: {
+      const answer = more?.moreBehaviour(behaviour, rest, q, { method: req.method ?? "", path: req.url ?? "", headers: req.headers, body }, issue);
+      return answer ? send(answer.status, answer.body, answer.headers) : send(404, `no behaviour "${behaviour}"`);
+    }
   }
 }
 
@@ -335,6 +343,7 @@ function serve() {
   http.keepAliveTimeout = 75_000;
   http.listen(httpPort, process.env.RW_BIND ?? "0.0.0.0");
   console.log(`[origin] http on ${httpPort}`);
+  more?.startMore();
   const frontPort = Number(process.env.RW_FRONT_PORT ?? 0);
   if (frontPort) {
     const front = createHttp(listener(true));

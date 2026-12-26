@@ -39,8 +39,10 @@ const REMOTE_NAME = process.env.RW_ORIGIN_REMOTE_NAME ?? "rw-origin-a";
 export const PUBLISHER_APP = "rw_platform";
 export const CONSUMER_APP = "rw_consumer";
 export const KEY_HEADER = "x-api-key";
+/** The one web origin every `cors` unit here allows. */
+export const ORIGIN_HEADER = "https://app.rw.example";
 
-export type Kind = "rest" | "soap" | "mcp";
+export type Kind = "rest" | "soap" | "mcp" | "a2a";
 
 export interface Call {
   method: string;
@@ -78,12 +80,17 @@ export interface Credentials {
 export interface Profile {
   name: string;
   kind: Kind;
+  /** How many the numbered estate of 1310 holds. */
   count: number;
-  /** Units, in addition to the subscription key every API carries. */
-  policy: (ctx: BuildContext) => Record<string, unknown>;
+  /** How many `estate.ts edge` adds beside it (edge-profiles.ts), named rw-x-<profile>-<i>. */
+  extra?: number;
+  /** Called by the edge cases alone (edge.ts), never by the steady load. */
+  edgeOnly?: boolean;
+  /** Units, in addition to the subscription key every API carries; `nth` is which of the profile's APIs it is. */
+  policy: (ctx: BuildContext, nth?: number) => Record<string, unknown>;
   binding: (ctx: BuildContext) => Record<string, unknown>;
-  /** One call for request id `id`. */
-  call: (id: string, creds: Credentials) => Call;
+  /** One call for request id `id`; `units` are the API's own where the churn exchanges them. */
+  call: (id: string, creds: Credentials, units?: string[]) => Call;
   /** The spec as `{ spec }`, or a discovery URL as `{ discoverUrl }`. */
   definition?: (operations: number) => Record<string, unknown>;
   /**
@@ -103,7 +110,7 @@ export interface BuildContext {
 
 // ------------------------------------------------------------------------------------------- specs
 
-const ISSUE = {
+export const ISSUE = {
   type: "object",
   required: ["id", "title", "rows"],
   additionalProperties: false,
@@ -122,13 +129,13 @@ const ISSUE = {
     },
   },
 };
-const ITEM_IN = {
+export const ITEM_IN = {
   type: "object",
   required: ["name", "quantity"],
   additionalProperties: false,
   properties: { name: { type: "string", minLength: 1, maxLength: 64 }, quantity: { type: "integer", minimum: 1, maximum: 1000 } },
 };
-const ITEM_OUT = {
+export const ITEM_OUT = {
   type: "object",
   required: ["id", "name"],
   properties: { id: { type: "string" }, name: { type: "string" }, quantity: { type: "integer" } },
@@ -212,10 +219,10 @@ export const soapRequest = (operation: string, inner: string) =>
 
 // ------------------------------------------------------------------------------------------- units
 
-const routed = { rewrite: { stripBasePath: true } };
-const strip = { ...routed, validate: { request: "blocking", response: "blocking" } };
-const url = (base: string) => ({ urls: [base] });
-const pool = (members: Array<{ url: string; weight?: number }>, rule: "failover" | "round-robin") => ({ pool: members, rule });
+export const routed = { rewrite: { stripBasePath: true } };
+export const strip = { ...routed, validate: { request: "blocking", response: "blocking" } };
+export const url = (base: string) => ({ urls: [base] });
+export const pool = (members: Array<{ url: string; weight?: number }>, rule: "failover" | "round-robin") => ({ pool: members, rule });
 
 /** The latency shape a "real" backend has: a median of tens of ms and a long tail. */
 const REALISTIC = "rows=150&ms=40&dist=lognormal&p99=900";
@@ -236,7 +243,7 @@ function timeoutExpect(id: string, q = TIMEOUT_Q, timeoutMs = TIMEOUT_MS): Expec
   return { status: [200, 504], why: "within the timeout margin" };
 }
 
-const get = (path: string, expect: Expect, extra: Partial<Call> = {}): Call => ({ method: "GET", path, expect, ...extra });
+export const get = (path: string, expect: Expect, extra: Partial<Call> = {}): Call => ({ method: "GET", path, expect, ...extra });
 
 // ---------------------------------------------------------------------------------------- profiles
 
@@ -659,7 +666,7 @@ export const PROFILES: Profile[] = [
 ];
 
 /** One size of heavy document each way. One in twenty requests is invalid and one answer in fifty is, in the last line. */
-function heavy(format: Format, size: Size, back: Size, count: number): Profile {
+export function heavy(format: Format, size: Size, back: Size, count: number): Profile {
   const cap = Math.max(SIZES[size], SIZES[back]) * 2;
   return {
     name: `${format}-${size}`,

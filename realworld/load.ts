@@ -19,6 +19,10 @@
  * cannot exhaust its own host; requests that could not start on time are counted, not silently
  * delayed.
  *
+ * RW_EDGE_RPS above 0 runs realworld/edge.ts beside the load: that many cases a second of what a steady load is not,
+ * after `estate.ts edge` published the APIs they need. What fails while an interruption was planned (planned.ts) is
+ * counted as planned, unless the answer itself was wrong.
+ *
  * `--churn` runs realworld/churn.ts beside the load: revisions, releases, promotions, policy and
  * backend changes, key rotation, deprecation and deletion, while traffic flows. An API being changed
  * is "in flux" for a bounded window; a mismatch on it inside that window is counted apart, and the
@@ -30,6 +34,9 @@ import { credentials } from "./creds.ts";
 import { loadState, PKI, type EstateApi, type State } from "./estate.ts";
 import { hashOf } from "./bulk.ts";
 import { Histogram } from "./client.ts";
+import { startEdge } from "./edge.ts";
+import { planned } from "./planned.ts";
+import { deliveries, ORIGIN_AUDITS } from "./wire.ts";
 import { KEY_HEADER, ORIGIN_PEERS, PROFILES, type Call, type Credentials, type Profile } from "./profiles.ts";
 import { runChurn, type Flux } from "./churn.ts";
 
@@ -42,8 +49,7 @@ const DURATION = Number(process.env.RW_DURATION_SEC ?? 120);
 const LOG = process.env.RW_LOG;
 const WINDOW = Number(process.env.RW_WINDOW_SEC ?? 300) * 1000;
 const MAX_IN_FLIGHT = Number(process.env.RW_MAX_IN_FLIGHT ?? 600);
-/** Every host's origins: a write went to the ones beside the gateway that took it. */
-const ORIGIN_AUDITS = [process.env.RW_ORIGIN_AUDIT_URL ?? "http://rw-origin-a:19083", ...ORIGIN_PEERS.map((peer) => `${peer}/a`)];
+const EDGE_RPS = Number(process.env.RW_EDGE_RPS ?? 0);
 const CA = process.env.RW_CA_FILE ? readFileSync(process.env.RW_CA_FILE, "utf8") : undefined;
 const RUN = process.env.RW_RUN_ID ?? `L${Date.now().toString(36)}`;
 const REPORT = process.env.RW_REPORT ?? `.data/rw-load-${RUN}.json`;
@@ -54,6 +60,8 @@ interface Stat {
   fail: number;
   /** Turned away as a client can handle: 503 or 429 with Retry-After, in the API's own error format. */
   refused: number;
+  /** Lost while an interruption was planned. */
+  planned: number;
   flux: number;
   errors: number;
   statuses: Record<string, number>;
@@ -66,22 +74,24 @@ const stats = new Map<string, Stat>();
 const statOf = (name: string) => {
   let s = stats.get(name);
   if (!s) {
-    s = { count: 0, pass: 0, fail: 0, refused: 0, flux: 0, errors: 0, statuses: {}, latency: new Histogram(), ttfb: new Histogram(), samples: [] };
+    s = { count: 0, pass: 0, fail: 0, refused: 0, planned: 0, flux: 0, errors: 0, statuses: {}, latency: new Histogram(), ttfb: new Histogram(), samples: [] };
     stats.set(name, s);
   }
   return s;
 };
 
+/** Answered calls by the minute they began, for the churn to hold the portal's telemetry against. */
+const minutes = new Map<number, number>();
 const audits: Array<{ id: string; api: string }> = [];
 /** This window's, for the log line. */
-const recent = { failures: [] as string[], started: Date.now(), totals: { count: 0, pass: 0, fail: 0, refused: 0, errors: 0, flux: 0 } };
+const recent = { failures: [] as string[], started: Date.now(), plain: new Histogram(), totals: { count: 0, pass: 0, fail: 0, refused: 0, planned: 0, errors: 0, flux: 0 } };
 function failed(stat: Stat, what: string) {
   if (stat.samples.length < 8) stat.samples.push(what);
   if (recent.failures.length < 20) recent.failures.push(`${new Date().toISOString()} ${what}`);
 }
 const sumOf = () => [...stats.values()].reduce(
-  (a, s) => ({ count: a.count + s.count, pass: a.pass + s.pass, fail: a.fail + s.fail, refused: a.refused + s.refused, errors: a.errors + s.errors, flux: a.flux + s.flux }),
-  { count: 0, pass: 0, fail: 0, refused: 0, errors: 0, flux: 0 });
+  (a, s) => ({ count: a.count + s.count, pass: a.pass + s.pass, fail: a.fail + s.fail, refused: a.refused + s.refused, planned: a.planned + s.planned, errors: a.errors + s.errors, flux: a.flux + s.flux }),
+  { count: 0, pass: 0, fail: 0, refused: 0, planned: 0, errors: 0, flux: 0 });
 let late = 0;
 let shed = 0;
 
@@ -129,16 +139,21 @@ function check(call: Call, response: Response, text: string, units: number): str
 }
 
 async function exchange(api: EstateApi, profile: Profile, key: string, id: string, creds: Credentials, flux: Flux) {
-  const call = profile.call(id, creds);
+  const call = profile.call(id, creds, api.units);
   const stat = statOf(profile.name);
   stat.count++;
+  const minute = Math.floor(Date.now() / 60_000);
+  minutes.set(minute, (minutes.get(minute) ?? 0) + 1);
+  if (minutes.size > 120) minutes.delete(minutes.keys().next().value!);
   const started = performance.now();
+  const startedAt = Date.now();
   const gateway = Math.random() < FIRST_SHARE ? GATEWAY : GATEWAYS[Math.floor(Math.random() * GATEWAYS.length)]!;
   try {
     const response = await fetch(`${gateway}${api.basePath}${call.path}`, {
       method: call.method,
       headers: { "x-rw-id": id, [KEY_HEADER]: key, ...call.headers },
       body: call.body,
+      redirect: "manual",
       signal: AbortSignal.timeout(call.read && call.read !== "text" ? 90_000 : 60_000),
       // @ts-ignore Bun's fetch extension
       tls: CA ? { ca: CA } : undefined,
@@ -158,6 +173,8 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
     }
     const ms = performance.now() - started;
     stat.latency.add(ms);
+    // One plain kind of call, by which one window's speed can be compared with another's.
+    if (profile.name === "rest-plain") recent.plain.add(ms);
     stat.statuses[response.status] = (stat.statuses[response.status] ?? 0) + 1;
     const problem = check(call, response, text, units) ?? (hash !== undefined && hash !== call.expect.hash ? "the answer's bytes are not the ones owed" : null);
     if (!problem) {
@@ -168,6 +185,9 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
         if (audits.length >= 400) audits.shift();
         audits.push({ id, api: api.name });
       }
+    // A gateway that stops ends its event streams at once, in good order: such an answer is short, not wrong.
+    } else if ((response.status >= 500 || /event-stream|ndjson/.test(response.headers.get("content-type") ?? "")) && planned(gateway, startedAt)) {
+      stat.planned++;
     } else if (refusedProperly(profile.kind, response, text)) {
       stat.refused++;
     } else if (flux.inFlux(api.id) && response.status < 500) {
@@ -178,6 +198,7 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
     }
   } catch (err) {
     stat.latency.add(performance.now() - started);
+    if (planned(gateway, startedAt)) { stat.planned++; return; }
     stat.errors++;
     failed(stat, `${api.name} via ${gateway} id=${id}: ${(err as Error).name}: ${(err as Error).message}`);
   }
@@ -191,12 +212,7 @@ async function auditWrites(limit = 400) {
   const sample = audits.splice(0).slice(-limit);
   const wrong: string[] = [];
   for (const { id, api } of sample) {
-    let count = 0;
-    for (const origin of ORIGIN_AUDITS) {
-      const response = await fetch(`${origin}/__audit?id=${encodeURIComponent(id)}`, { // @ts-ignore Bun's fetch extension
-        tls: CA ? { ca: CA } : undefined });
-      count += ((await response.json()) as { count: number }).count;
-    }
+    const count = await deliveries(id);
     if (count !== 1) wrong.push(`${api} id=${id}: delivered ${count} times`);
   }
   return { checked: sample.length, wrong };
@@ -207,7 +223,7 @@ function targets(state: State) {
   // RW_ONLY: a comma list of profiles, to load one kind of traffic by itself.
   const only = process.env.RW_ONLY?.split(",");
   return state.apis
-    .filter((a) => (!only || only.includes(a.profile)) && !a.gone && a.released[ENVIRONMENT] && a.productId && state.keys[a.productId]?.[ENVIRONMENT])
+    .filter((a) => !byName.get(a.profile)?.edgeOnly && (!only || only.includes(a.profile)) && !a.gone && a.released[ENVIRONMENT] && a.productId && state.keys[a.productId]?.[ENVIRONMENT])
     .map((api) => ({ api, profile: byName.get(api.profile)!, key: () => state.keys[api.productId!]![ENVIRONMENT]!.primaryKey }));
 }
 
@@ -226,7 +242,9 @@ async function main() {
   const flux: Flux = new (await import("./churn.ts")).FluxWindow();
   const churnOn = process.argv.includes("--churn");
   const stop = { stopped: false };
-  const churn = churnOn ? runChurn(state, flux, stop, () => (live = targets(state))) : Promise.resolve(null);
+  const churn = churnOn ? runChurn(state, flux, stop, () => (live = targets(state)), () => creds, minutes) : Promise.resolve(null);
+
+  const edge = EDGE_RPS > 0 ? startEdge(state, EDGE_RPS, () => creds, stop, (what) => recent.failures.length < 20 && recent.failures.push(`${new Date().toISOString()} ${what}`)) : undefined;
 
   console.log(`[load] ${RUN}: ${live.length} APIs in ${ENVIRONMENT} via ${GATEWAY}, ${RPS} rps for ${DURATION}s, in flight ≤ ${MAX_IN_FLIGHT}${churnOn ? ", with churn" : ""}`);
   const started = performance.now();
@@ -244,12 +262,13 @@ async function main() {
     const now = sumOf();
     const line = {
       at: new Date().toISOString(), run: RUN, sec: Math.round((Date.now() - recent.started) / 1000),
-      count: now.count - recent.totals.count, pass: now.pass - recent.totals.pass, fail: now.fail - recent.totals.fail, refused: now.refused - recent.totals.refused,
+      count: now.count - recent.totals.count, pass: now.pass - recent.totals.pass, fail: now.fail - recent.totals.fail, refused: now.refused - recent.totals.refused, planned: now.planned - recent.totals.planned, plainP95: recent.plain.percentile(95),
       errors: now.errors - recent.totals.errors, flux: now.flux - recent.totals.flux, late, shed, apis: live.length,
-      audited: audit.checked, notOnce: audit.wrong, failures: recent.failures.splice(0), churn: churnOn ? flux.report?.() : undefined,
+      audited: audit.checked, notOnce: audit.wrong, failures: recent.failures.splice(0), churn: churnOn ? flux.report?.() : undefined, edge: edge?.(),
       total: now, rssMb: Math.round(process.memoryUsage.rss() / 1048576),
     };
     recent.totals = now;
+    recent.plain = new Histogram();
     recent.started = Date.now();
     if (!LOG) return;
     if (existsSync(LOG) && statSync(LOG).size > 20 << 20) renameSync(LOG, `${LOG}.1`);
@@ -303,6 +322,7 @@ async function main() {
     pass: s.pass,
     fail: s.fail,
     refused: s.refused,
+    planned: s.planned,
     errors: s.errors,
     flux: s.flux,
     statuses: s.statuses,
@@ -313,7 +333,7 @@ async function main() {
     samples: s.samples,
   }));
   const totals = sumOf();
-  const report = { run: RUN, gateway: GATEWAYS.join(","), environment: ENVIRONMENT, rps: RPS, durationSec: DURATION, wallSec: Math.round(wall), achievedRps: Math.round(totals.count / wall), late, shed, totals, audit, churn: churnReport, rows };
+  const report = { run: RUN, gateway: GATEWAYS.join(","), environment: ENVIRONMENT, rps: RPS, durationSec: DURATION, wallSec: Math.round(wall), achievedRps: Math.round(totals.count / wall), late, shed, totals, audit, churn: churnReport, edge: edge?.(), rows };
   writeFileSync(REPORT, JSON.stringify(report, null, 1));
 
   console.log(`\n[load] ${totals.count} exchanges in ${Math.round(wall)}s (${report.achievedRps} rps achieved, ${late} late, ${shed} shed)`);

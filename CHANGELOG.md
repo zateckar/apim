@@ -20,6 +20,23 @@ Conventions, enforced by [`test/changelog.test.ts`](test/changelog.test.ts):
   bullet arrives as its brackets. This preamble is not an entry, so it may use whatever it likes.
 - Newest version first.
 
+## 1.5.8 - 26.12.2026
+
+A gateway that is told to stop now waits up to 30 seconds for open event streams. If it is the only gateway of its
+environment, that is also how much longer a restart can take: set `DP_STREAM_DRAIN_SEC` to `0` there to stop at once.
+
+### Changed
+
+- A stopping gateway lets event streams finish for up to 30 seconds, and breaks off the rest so a client can tell the answer is not whole.
+- A gateway that restarts while the portal is unreachable serves its saved configuration after two seconds. It took ten.
+- An operation whose bodies are not JSON and which types no parameter is listed as **No schema**, because nothing in it is checked.
+
+### Fixed
+
+- Uploads and downloads pass validation when the definition declares them and **validate** accepts their content type. They were refused as invalid JSON.
+- A body declared without a schema, or as Swagger 2.0 form fields, is accepted. It was refused as unexpected.
+- A second stop signal ends a gateway at once.
+
 ## 1.5.7 - 26.12.2026
 
 ### Fixed

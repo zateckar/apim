@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, setDefaultTimeout } from "bun:test";
-import { readArtifact } from "../control-plane/src/artifacts.ts";
+import { compileArtifact, readArtifact } from "../control-plane/src/artifacts.ts";
+import { normalizeSpec } from "../control-plane/src/normalize.ts";
 import { makeCp, poll, publishApi, setFleetSettings, type TestCp } from "./helpers.ts";
 import {
   FIXTURE_ORIGIN,
@@ -76,6 +77,44 @@ const SPEC = {
         ],
         responses: { "200": { description: "ok" } },
       },
+    },
+  },
+};
+
+/**
+ * An API that takes files beside JSON. The binary body is written as OpenAPI 3.1 writes one, with no schema.
+ * The gateway's half is `data-plane/src/tests/validation.rs`, over `uploads.json`.
+ */
+const NAMED = { type: "object", required: ["name"], properties: { name: { type: "string" } } };
+const ANSWER = {
+  "200": {
+    description: "ok",
+    content: { "application/json": { schema: NAMED }, "application/pdf": { schema: { type: "string", format: "binary" } } },
+  },
+};
+const UPLOADS = {
+  openapi: "3.1.0",
+  info: { title: "uploads", version: "1.0.0" },
+  paths: {
+    "/files": {
+      post: {
+        operationId: "putFile",
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": { schema: NAMED },
+            "application/octet-stream": {},
+            "multipart/form-data; boundary=x": { schema: { type: "object", required: ["file"] } },
+          },
+        },
+        responses: ANSWER,
+      },
+    },
+    "/raw": {
+      post: { operationId: "putRaw", requestBody: { required: true, content: { "application/octet-stream": {} } }, responses: ANSWER },
+    },
+    "/any": {
+      post: { operationId: "putAny", requestBody: { required: true, content: { "*/*": { schema: NAMED } } }, responses: ANSWER },
     },
   },
 };
@@ -217,6 +256,82 @@ describe("the fixtures the gateway loads", () => {
     } finally {
       budget.close();
     }
+  });
+
+  test("uploads.json and uploads_bundle.json are what this control plane produces", async () => {
+    const norm = new Normaliser();
+    const always = {
+      contentType: ["application/json", "application/octet-stream", "multipart/form-data", "text/plain"],
+    };
+    const modes = { request: "blocking", response: "blocking", always };
+    const watched = { request: "warning", response: "warning", downgradeReason: REASON, sample: { rate: 1 }, always };
+    for (const [name, validate] of [["uploads", modes], ["uploads-warning", watched]] as const) {
+      const api = await publishApi(cp, {
+        backendUrl: FIXTURE_ORIGIN, name, basePath: `/${name}`, spec: UPLOADS, policy: { ...AUTH, validate },
+      });
+      norm.key(api.key!, fixtureKey(name));
+    }
+    const document = await fullConfig(cp);
+    await writeFixture("uploads", norm.document(document), "test/validation.test.ts");
+    await writeArtifactFixture("uploads_bundle", bundleOf(cp, document), "test/validation.test.ts");
+  });
+});
+
+// --------------------------------------------------------------------------- bodies that are not JSON
+
+describe("a declared body that is not JSON", () => {
+  const compile = (spec: object) => compileArtifact(normalizeSpec(JSON.stringify(spec)).model);
+  const operation = (requestBody: object | undefined, extra: object = {}) => ({
+    openapi: "3.1.0",
+    info: { title: "t", version: "1" },
+    paths: { "/f": { post: { operationId: "f", ...(requestBody ? { requestBody } : {}), responses: { "200": { description: "ok" } }, ...extra } } },
+  });
+  const typed = { parameters: [{ name: "q", in: "query", schema: { type: "integer" } }] };
+
+  test("keeps its declaration without a schema, and the import says it is not checked", () => {
+    const { artifact, notes } = compile(UPLOADS);
+    if (artifact?.kind !== "json-schema") throw new Error("no bundle");
+    expect(Object.keys(artifact.operations.putFile!.request!.content)).toEqual([
+      "application/json", "application/octet-stream", "multipart/form-data; boundary=x",
+    ]);
+    expect(notes).toEqual([
+      expect.stringContaining("putFile: a body sent as application/octet-stream or multipart/form-data"),
+      expect.stringContaining("putRaw: a body sent as application/octet-stream"),
+    ]);
+  });
+
+  test("does not make an operation count as validated", () => {
+    const { artifact } = compile({ ...operation({ content: { "application/octet-stream": {} } }), paths: {
+      ...operation({ content: { "application/octet-stream": {} } }).paths,
+      "/g": { get: { operationId: "g", ...typed, responses: {} } },
+    } });
+    expect(artifact!.operations.f!.state).toBe("no-schema");
+    expect(artifact!.operations.g!.state).toBe("ok");
+  });
+
+  test("is known to the gateway when the operation is validated for something else", () => {
+    // Left out of the contract, the body is one the operation does not declare, and the gateway refuses it.
+    const bare = compile(operation({ required: true, content: { "application/json": {} } }, typed)).artifact!;
+    expect(Object.keys(bare.operations.f!.request!.content)).toEqual(["application/json"]);
+    expect(compile(operation(undefined, typed)).artifact!.operations.f!.request).toBeUndefined();
+  });
+
+  test("is known when Swagger 2.0 lists the fields of a form", () => {
+    const { artifact } = compile({
+      swagger: "2.0",
+      info: { title: "t", version: "1" },
+      paths: { "/pet/{petId}/image": { post: {
+        operationId: "uploadFile", consumes: ["multipart/form-data"],
+        parameters: [
+          { name: "petId", in: "path", required: true, type: "integer" },
+          { name: "file", in: "formData", required: true, type: "file" },
+        ],
+        responses: { "200": { description: "ok" } },
+      } } },
+    });
+    expect(artifact!.operations.uploadFile!.request).toMatchObject({
+      required: true, content: { "multipart/form-data": expect.any(String), "application/x-www-form-urlencoded": expect.any(String) },
+    });
   });
 });
 

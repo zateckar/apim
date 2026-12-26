@@ -165,11 +165,29 @@ function inlineV2Schema(p: Record<string, unknown>): unknown {
   return Object.keys(schema).length > 0 ? schema : undefined;
 }
 
+/**
+ * Whether the gateway holds a declared media type to its schema as JSON (`reads_as_json` in
+ * `data-plane/src/config.rs`). A range that covers JSON is held: under one the caller names the type.
+ * Any other body is an upload or a download, and is forwarded unread.
+ */
+export function readsAsJson(mediaType: string): boolean {
+  const type = mediaType.split(";")[0]!.trim().toLowerCase();
+  return ["application/json", "text/json", "*/*", "application/*"].includes(type) || type.endsWith("+json");
+}
+
+/**
+ * The schema of one declared media type. OpenAPI 3.1 writes a binary body as `application/octet-stream: {}`,
+ * so a type that is not JSON is declared with or without one; dropped, the gateway refused it as undeclared.
+ */
+function schemaOfMedia(mediaType: string, entry: unknown): unknown {
+  return asRecord(entry).schema ?? (readsAsJson(mediaType) ? undefined : {});
+}
+
 function requestBodyV3(body: Record<string, unknown>): ApiRequestBody | undefined {
   if (Object.keys(body).length === 0) return undefined;
   const content: Record<string, unknown> = {};
   for (const [mediaType, entry] of Object.entries(asRecord(body.content))) {
-    const schema = asRecord(entry).schema;
+    const schema = schemaOfMedia(mediaType, entry);
     if (schema !== undefined) content[mediaType] = schema;
   }
   return { required: body.required === true, content };
@@ -209,7 +227,7 @@ function responsesOf(
     } else {
       const content: Record<string, unknown> = {};
       for (const [mediaType, mediaRaw] of Object.entries(asRecord(entry.content))) {
-        const schema = asRecord(mediaRaw).schema;
+        const schema = schemaOfMedia(mediaType, mediaRaw);
         if (schema !== undefined) content[mediaType] = schema;
       }
       if (Object.keys(content).length > 0) response.content = content;

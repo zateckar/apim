@@ -11,6 +11,7 @@ import type { ConfigOperation } from "../../shared/config-doc.ts";
 import { SchemaCompiler, SchemaUnsupported } from "../../shared/jsonschema.ts";
 import type { ApiModel, ApiOperation } from "../../shared/types.ts";
 import { nowIso, type DB } from "./db.ts";
+import { readsAsJson } from "./normalize.ts";
 
 /**
  * Design section 8.7: compiled validators are derived from `model`, content-addressed, immutable,
@@ -122,6 +123,10 @@ function compileJsonArtifact(model: ApiModel): CompileResult {
     try {
       const compiled = compileOperation(compiler, op);
       operations[op.operationId] = compiled;
+      const unread = Object.keys(compiled.request?.content ?? {}).filter((type) => !readsAsJson(type));
+      if (unread.length > 0) {
+        notes.push(`${op.operationId}: a body sent as ${unread.join(" or ")} is forwarded without a check, because only JSON is held to a schema`);
+      }
       if (compiled.state === "ok") anySchema = true;
     } catch (err) {
       if (!(err instanceof SchemaUnsupported)) throw err;
@@ -158,6 +163,19 @@ function compileOperation(compiler: SchemaCompiler, op: ApiOperation): Operation
       content[mediaType] = compiler.hoist(schema, `${where}.requestBody.${mediaType}`);
     }
     request = { required: op.requestBody.required, content };
+  } else if (op.requestBody) {
+    // A JSON body declared with no schema: any JSON is accepted. Left out, the gateway would take it for undeclared.
+    request = { required: op.requestBody.required, content: { "application/json": compiler.hoist({}, `${where}.requestBody`) } };
+  } else {
+    // Swagger 2.0 lists a form's fields as parameters. The form is a declared body all the same.
+    const fields = op.parameters.filter((parameter) => parameter.in === "formData");
+    if (fields.length > 0) {
+      const form = compiler.hoist({}, `${where}.formData`);
+      request = {
+        required: fields.some((field) => field.required),
+        content: { "multipart/form-data": form, "application/x-www-form-urlencoded": form },
+      };
+    }
   }
 
   let responses: Record<string, CompiledResponse> | undefined;
@@ -183,12 +201,19 @@ function compileOperation(compiler: SchemaCompiler, op: ApiOperation): Operation
     if (entry.content || entry.headers) (responses ??= {})[status] = entry;
   }
 
+  // Counted only where the gateway checks something: an operation whose bodies are all forwarded unread, and
+  // which types no parameter, must not be shown as validated.
+  const held = (content: Record<string, string> | undefined) => Object.keys(content ?? {}).some(readsAsJson);
   const hasSomething =
-    request !== undefined || responses !== undefined || parameters.some((p) => p.ref !== undefined);
+    (Object.keys(op.requestBody?.content ?? {}).length > 0 && held(request?.content)) ||
+    Object.values(responses ?? {}).some((response) => response.headers || held(response.content)) ||
+    parameters.some((p) => p.ref !== undefined);
   if (!hasSomething) {
     return {
       state: "no-schema",
-      reason: "the document declares no request body, response or parameter schema for this operation",
+      reason: request || responses
+        ? "its bodies are not JSON, so there is no schema to hold them to"
+        : "the document declares no request body, response or parameter schema for this operation",
       ...(parameters.length > 0 ? { parameters } : {}),
     };
   }

@@ -142,15 +142,29 @@ impl Ceiling {
 #[derive(Default)]
 pub struct Access {
     pub subscriptions: HashSet<String>,
+    /// The gateway has been told to stop. A WebSocket closes now: it has no end to wait for, and its close frame
+    /// tells the client to connect again. An event stream may still end by itself.
+    pub draining: bool,
+    /// The wait for event streams is over, and what is still open is cut.
     pub stopping: bool,
     pub ready: bool,
 }
 
-async fn closed(mut access: watch::Receiver<Access>, subscription: Option<String>) -> Close {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Events,
+    Socket,
+}
+
+async fn closed(
+    mut access: watch::Receiver<Access>,
+    subscription: Option<String>,
+    kind: Kind,
+) -> Close {
     loop {
         {
             let current = access.borrow_and_update();
-            if current.stopping {
+            if current.stopping || (current.draining && kind == Kind::Socket) {
                 return Close::Shutdown;
             }
             if !current.ready
@@ -260,7 +274,7 @@ impl EventBody {
                 .max_connection_sec
                 .map(|secs| Box::pin(sleep(Duration::from_secs(secs)))),
             idle: idle.map(|period| (period, Box::pin(sleep(period)))),
-            closed: Box::pin(closed(access, subscription)),
+            closed: Box::pin(closed(access, subscription, Kind::Events)),
             remaining: rule.budget(),
             terminal: None,
             _slots: slots,
@@ -278,6 +292,11 @@ impl EventBody {
             let _ = terminal.set(cause.reason());
         }
         self.body = None;
+        if matches!(cause, Close::Shutdown) {
+            // Broken off, not ended: an event stream carries no mark of its own end, so a clean one here would
+            // pass half an answer off as the whole.
+            return Poll::Ready(Some(Err("the gateway is stopping".into())));
+        }
         Poll::Ready(None)
     }
 }
@@ -543,7 +562,7 @@ impl Tunnel {
                     Err(_) => break Err(Close::Backend),
                 },
                 _ = &mut handshake => break Err(Close::BackendTimeout),
-                reason = closed(access.clone(), subscription.clone()) => break Err(reason),
+                reason = closed(access.clone(), subscription.clone(), Kind::Socket) => break Err(reason),
                 _ = &mut lifetime => break Err(Close::Lifetime),
                 _ = idle_since(idle.clone(), rule.stream_idle_timeout_sec) => break Err(Close::Idle),
                 message = client_rx.next() => {
@@ -612,7 +631,7 @@ impl Tunnel {
             .await
         };
         let reason = tokio::select! {
-            reason = closed(access, subscription) => reason,
+            reason = closed(access, subscription, Kind::Socket) => reason,
             _ = &mut lifetime => Close::Lifetime,
             _ = idle_since(idle, rule.stream_idle_timeout_sec) => Close::Idle,
             reason = from_client => reason,

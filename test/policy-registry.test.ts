@@ -177,7 +177,8 @@ describe("the derived unit lists equal their pre-registry values", () => {
         description:
           "Request and response validation against this API's own definition. Blocking by default — " +
           "this is the one unit whose absence is not 'off', it is 'at the defaults'. Downgrading " +
-          "requires a reason and is listed in the governance report.",
+          "requires a reason and is listed in the governance report. Only JSON and SOAP bodies are checked: " +
+      "an upload or a form is forwarded as it is, once its content type is among the accepted ones.",
         defaultValue: { request: "blocking", response: "disabled" },
       },
       rewrite: {

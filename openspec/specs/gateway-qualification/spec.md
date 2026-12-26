@@ -456,6 +456,18 @@ The gateway SHALL activate supported REST, SOAP 1.1 and 1.2 document/literal, MC
 - **AND** it SHALL use a sole media declaration for a missing content type and keep structural validation when there is no matching media schema
 - **AND** status and header validation and the route's allowed media types SHALL still apply independently
 
+#### Scenario: A declared body is not JSON
+
+- **GIVEN** an operation that declares a media type other than JSON for its request or an answer, with a schema or without one
+- **WHEN** a body of that type arrives while validation is on
+- **THEN** the gateway SHALL forward it as it was sent, under the body ceiling and without buffering it, because it holds only JSON to a schema
+- **AND** JSON SHALL be `application/json`, `text/json`, every `+json` type, and the ranges `*/*` and `application/*`, under which the caller names the type and its choice must not be a way past the schema
+- **AND** a type the operation does not declare SHALL still be held to JSON structure
+- **AND** a required body SHALL be refused with HTTP 400 when the request has neither a body nor a Content-Type; an empty body that names its type is a body
+- **AND** such a type SHALL still have to be among the route's accepted types (`validate.always.contentType`), which are JSON alone unless its owner names others
+- **AND** the control plane SHALL carry the declaration into the artifact also when it has no schema or is written as Swagger 2.0 form fields, since a body left out of the contract is refused as undeclared, and SHALL say on import that such a body is not checked
+- **AND** an operation of which nothing is checked SHALL be `no-schema`
+
 ### Requirement: Apply supported REST admission and shaping policies
 
 The gateway SHALL apply supported CORS, network allowlists, preconditions, Basic client
@@ -649,7 +661,7 @@ admitting stream limits through a snapshot change and enforce subscription revoc
 #### Scenario: A WebSocket session closes with the code and reason the gateway writes
 
 - **WHEN** a WebSocket tunnel ends
-- **THEN** the client SHALL be closed with `1000 idle` at the idle limit, `1000 max-connection` at the lifetime, `1000 shutdown` on gateway shutdown, `1000 byte-budget` at the byte budget, `1000 backend` when the backend closes after the upgrade, `1011 backend-timeout` when the backend handshake outlives its deadline, `1013 backpressure` when the client's pending messages overflow, and `1008` on revocation
+- **THEN** the client SHALL be closed with `1000 idle` at the idle limit, `1000 max-connection` at the lifetime, `1000 shutdown` as soon as the gateway is told to stop, `1000 byte-budget` at the byte budget, `1000 backend` when the backend closes after the upgrade, `1011 backend-timeout` when the backend handshake outlives its deadline, `1013 backpressure` when the client's pending messages overflow, and `1008` on revocation
 - **AND** the gateway SHALL close the backend without a status code, and SHALL send nothing to a client that has already closed
 - **AND** the terminal access line SHALL record the side that ended the stream in its `note`, `backend` or `client`
 - **AND** the idle and lifetime timers SHALL run from the `101`, through the backend handshake, and client ping and pong frames SHALL NOT count as activity

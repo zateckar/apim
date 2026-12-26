@@ -289,6 +289,11 @@ pub(crate) const DEFAULT_REPORT_BYTES: usize = 768 << 10;
 /// How long one poll may take before it is abandoned: ten seconds.
 pub(crate) const POLL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long the first poll may take when a saved document is there to serve instead: two seconds. A control
+/// plane that is gone without refusing the connection otherwise costs a restart the whole [`POLL_TIMEOUT`]
+/// with every request a 503. One that is only slow is asked again at once, with the ordinary limit.
+pub(crate) const FIRST_POLL_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// How long one artifact or client-identity fetch may take: thirty seconds, which
 /// is longer than the poll's, because a bundle is fetched whole and a slow link would
 /// otherwise block the activation it belongs to.
@@ -879,9 +884,20 @@ pub struct ResponseContract {
 pub enum BodyValidators {
     Soap(Arc<Validation>),
     Json {
-        entries: Vec<(String, Arc<Validation>)>,
+        /// `None` is a declared type that is not JSON: its body is an upload or a download, and is forwarded unread.
+        entries: Vec<(String, Option<Arc<Validation>>)>,
         structure: Arc<Validation>,
     },
+}
+
+/// Whether a declared media type is held to its schema as JSON. A range that covers JSON is: under `*/*` or
+/// `application/*` the caller names the type, and one it chose must not be a way past the schema.
+fn reads_as_json(declared: &str) -> bool {
+    let declared = declared.to_ascii_lowercase();
+    matches!(
+        declared.as_str(),
+        "application/json" | "text/json" | "*/*" | "application/*"
+    ) || declared.ends_with("+json")
 }
 
 impl BodyValidators {
@@ -896,8 +912,12 @@ impl BodyValidators {
         let entries = content
             .iter()
             .map(|(media, id)| {
-                let validator = Validation::json(defs, id, depth, array)?.with_last_wins(last_wins);
-                Ok((media.clone(), Arc::new(validator)))
+                let media = media.split(';').next().unwrap_or_default().trim();
+                let validator = reads_as_json(media)
+                    .then(|| Validation::json(defs, id, depth, array))
+                    .transpose()?
+                    .map(|validator| Arc::new(validator.with_last_wins(last_wins)));
+                Ok((media.to_owned(), validator))
             })
             .collect::<Result<_, &'static str>>()?;
         let structure =
@@ -905,9 +925,11 @@ impl BodyValidators {
         Ok(Self::Json { entries, structure })
     }
 
-    pub fn select(&self, headers: &HeaderMap) -> &Arc<Validation> {
+    /// What the body has to pass, or `None` for a declared type that is not JSON. A type the operation does not
+    /// declare is still held to JSON structure, so relabelling a body is not a way around its schema.
+    pub fn select(&self, headers: &HeaderMap) -> Option<&Arc<Validation>> {
         let (entries, structure) = match self {
-            Self::Soap(validator) => return validator,
+            Self::Soap(validator) => return Some(validator),
             Self::Json { entries, structure } => (entries, structure),
         };
         let media = crate::media_type(headers).unwrap_or_default();
@@ -934,13 +956,13 @@ impl BodyValidators {
                 })
             });
         if let Some((_, validator)) = selected {
-            validator
+            validator.as_ref()
         } else if let [(_, validator)] = entries.as_slice()
             && media.is_empty()
         {
-            validator
+            validator.as_ref()
         } else {
-            structure
+            Some(structure)
         }
     }
 }
@@ -2521,6 +2543,8 @@ pub struct Control {
     /// Set once the control plane has answered a poll with a body, so a failure after that point is
     /// a document refused, and a failure before it is only the control plane being unreachable.
     answered: bool,
+    /// The first poll's own limit, taken by that poll (see [`Control::hurry_first_poll`]).
+    first_poll: Option<Duration>,
     artifacts: HashMap<String, Arc<ArtifactEntry>>,
     route_concurrency: HashMap<String, Arc<AtomicUsize>>,
     route_streams: HashMap<String, Weak<AtomicUsize>>,
@@ -2598,6 +2622,7 @@ impl Control {
             simulation: None,
             simulation_result: None,
             answered: false,
+            first_poll: None,
         }
     }
 
@@ -2633,6 +2658,14 @@ impl Control {
     pub fn with_telemetry(mut self, telemetry: Arc<Telemetry>, warnings: Arc<Warnings>) -> Self {
         self.telemetry = Some((telemetry, warnings));
         self
+    }
+
+    /// Before the first poll: with a document saved, that poll has [`FIRST_POLL_TIMEOUT`]. Without one there is
+    /// nothing to serve sooner, and abandoning a slow answer would only put the first activation off.
+    pub fn hurry_first_poll(&mut self) -> bool {
+        let saved = self.cache.as_ref().is_some_and(SnapshotCache::exists);
+        self.first_poll = saved.then_some(FIRST_POLL_TIMEOUT);
+        saved
     }
 
     pub async fn restore(&mut self) -> Result<Option<Snapshot>, ControlError> {
@@ -2975,13 +3008,14 @@ impl Control {
             body["instance"]["process"]["telemetrySeriesHeld"] = json!(report.held_series);
             body["telemetry"] = std::mem::take(&mut report.value);
         }
+        let limit = self.first_poll.take().unwrap_or(POLL_TIMEOUT);
         let fetched = self
             .request(
                 Method::POST,
                 "/api/gateway/poll",
                 full(body.to_string().into()),
                 128 << 20,
-                POLL_TIMEOUT,
+                limit,
             )
             .await;
         if matches!(&fetched, Err(ControlError::Retry(reason)) if reason.starts_with("413")) {
@@ -3507,6 +3541,7 @@ mod response_tests {
                 .as_ref()
                 .unwrap()
                 .select(&HeaderMap::new())
+                .unwrap()
                 .check(b"{}", true)
                 .is_ok()
         );

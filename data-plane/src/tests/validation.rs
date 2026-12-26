@@ -566,3 +566,130 @@ async fn healthz_exposes_the_validation_state_an_operator_needs() {
     assert!(health["validationWarnings"].is_object(), "{health}");
     assert!(health["validationBufferUsage"].is_object(), "{health}");
 }
+
+// ------------------------------------------------------------------------------ bodies that are not JSON
+
+const UPLOADS: &str = include_str!("../testdata/uploads.json");
+const UPLOADS_BUNDLE: &[u8] = include_bytes!("../testdata/uploads_bundle.json");
+const FILE: &str = "%PDF-1.7\u{0}\u{1} {\"not\": json";
+
+/// The uploads plane: request and response validation blocking on `/uploads`, warning on `/uploads-warning`.
+/// The origin answers in the media type `x-want` names: a JSON body that breaks its contract, or a file.
+async fn uploads() -> (Backend, Plane) {
+    let backend = Backend::full(|seen| {
+        let (media, body) = match seen.headers.get("x-want").map(HeaderValue::as_bytes) {
+            Some(b"pdf") => ("application/pdf", FILE),
+            Some(b"html") => ("text/html", "<p>down</p>"),
+            Some(b"bad") => ("application/json", r#"{"name":7}"#),
+            _ => ("application/json", r#"{"name":"a"}"#),
+        };
+        response(Status::OK, media, Bytes::from_static(body.as_bytes()))
+    })
+    .await;
+    let mut plane = plane_with_artifacts(&[UPLOADS], &[UPLOADS_BUNDLE], backend.addr).await;
+    assert!(plane.poll().await.unwrap());
+    (backend, plane)
+}
+
+async fn upload(plane: &Plane, path: &str, extra: &[(&str, &str)], body: &str) -> Answer {
+    let key = fixture_key(path.split('/').nth(1).unwrap());
+    let mut headers = vec![("x-api-key", key.as_str())];
+    headers.extend_from_slice(extra);
+    call(plane.address, "POST", &at(path), &headers, body).await
+}
+
+#[tokio::test]
+async fn a_declared_body_that_is_not_json_is_forwarded_as_it_was_sent() {
+    let (backend, plane) = uploads().await;
+    for media in [
+        "application/octet-stream",
+        "Application/Octet-Stream; v=1",
+        // Declared with a parameter, which is no part of the type.
+        "multipart/form-data; boundary=other",
+    ] {
+        let answer = upload(&plane, "/uploads/files", &[("content-type", media)], FILE).await;
+        assert_eq!(answer.status, Status::OK, "{media}: {:?}", answer.body);
+        assert_eq!(
+            backend.requests().last().unwrap().body.as_ref(),
+            FILE.as_bytes()
+        );
+    }
+    // An empty file is a body of its declared type, not a missing one.
+    let empty = [("content-type", "application/octet-stream")];
+    let answer = upload(&plane, "/uploads/raw", &empty, "").await;
+    assert_eq!(answer.status, Status::OK);
+    assert_eq!(plane.gateway.bytes.used(), 0);
+}
+
+#[tokio::test]
+async fn an_upload_is_still_bounded_by_the_routes_body_ceiling() {
+    let (backend, plane) = uploads().await;
+    let large = "x".repeat(9 << 20);
+    let media = [("content-type", "application/octet-stream")];
+    let answer = upload(&plane, "/uploads/files", &media, &large).await;
+    assert_eq!(answer.status, Status::PAYLOAD_TOO_LARGE);
+    assert!(backend.requests().is_empty());
+}
+
+/// Not a way around the schema: what the operation declares as JSON is checked beside the uploads, a type it does
+/// not declare is held to JSON structure as before, and under `*/*` the caller's own type changes nothing.
+#[tokio::test]
+async fn naming_another_type_does_not_get_a_json_body_past_its_schema() {
+    let (backend, plane) = uploads().await;
+    let wrong = r#"{"name":7}"#;
+    for (path, media, body) in [
+        ("/uploads/files", "application/json", wrong),
+        ("/uploads/files", "text/plain", "plain text"),
+        ("/uploads/any", "application/octet-stream", wrong),
+        ("/uploads/any", "text/plain", "plain text"),
+    ] {
+        let answer = upload(&plane, path, &[("content-type", media)], body).await;
+        assert_eq!(answer.status, Status::BAD_REQUEST, "{path} as {media}");
+    }
+    assert!(backend.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_required_upload_that_is_missing_is_refused() {
+    let (backend, plane) = uploads().await;
+    let answer = upload(&plane, "/uploads/raw", &[], "").await;
+    // No Content-Type and no body: nothing says an empty file was meant.
+    assert_eq!(answer.status, Status::BAD_REQUEST);
+    assert_eq!(answer.json()["detail"], "/: a request body is required");
+    assert!(backend.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_declared_answer_that_is_not_json_passes_blocking_response_validation() {
+    let (_backend, plane) = uploads().await;
+    let ask = async |want| {
+        let headers = [
+            ("content-type", "application/octet-stream"),
+            ("x-want", want),
+        ];
+        upload(&plane, "/uploads/raw", &headers, FILE).await
+    };
+    let file = ask("pdf").await;
+    assert_eq!(file.status, Status::OK);
+    assert_eq!(file.body.as_ref(), FILE.as_bytes());
+    assert_eq!(ask("bad").await.status, Status::BAD_GATEWAY);
+    // A type the status does not declare is still not an answer the contract allows.
+    assert_eq!(ask("html").await.status, Status::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn warning_mode_finds_nothing_wrong_with_an_upload() {
+    let (_backend, plane) = uploads().await;
+    let headers = [
+        ("content-type", "application/octet-stream"),
+        ("x-want", "pdf"),
+    ];
+    let answer = upload(&plane, "/uploads-warning/files", &headers, FILE).await;
+    assert_eq!(answer.status, Status::OK);
+    // Observations are counted on workers, so a JSON call that is wrong is counted first to know they have run.
+    let json = [("content-type", "application/json")];
+    upload(&plane, "/uploads-warning/files", &json, r#"{"name":7}"#).await;
+    eventually(async || plane.gateway.warning.observed.load(Relaxed) > 0).await;
+    assert_eq!(plane.gateway.warning.observed.load(Relaxed), 1);
+    assert_eq!(plane.gateway.warning.dropped.load(Relaxed), 0);
+}

@@ -210,8 +210,8 @@ const EDGE: Profile[] = [
 
   // ------------------------------------------------------------------------------ for the edge cases alone
   only("core", { timeoutMs: 45_000 }, { extra: 2 }),
-  // Request validation reads every declared body as JSON, so an upload API has to switch it off.
-  only("files", { validate: { request: "disabled", downgradeReason: "uploads are not JSON", always: { contentType: ["application/octet-stream", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data"] } } }),
+  // Validation stays on: only JSON is held to a schema, and the route names the other types it takes.
+  only("files", { validate: { request: "blocking", always: { contentType: ["application/octet-stream", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data"] } } }),
   only("xml", {}, { kind: "soap", definition: () => ({ spec: wsdl(2, `${ORIGIN_A}/soap`) }), binding: () => url(`${ORIGIN_A}/soap`), policy: () => ({ validate: strip.validate }), call: (id) => PROFILES.find((p) => p.name === "soap-plain")!.call(id, { basic: "", jwtValid: "", jwtExpired: "" }) }),
   only("jwt", { "auth.jwt": { issuerRef: "rw", requiredScopes: ["rw.read"] } }),
   only("mtls", { "auth.mtls": { allowedIssuers: ["CN=apim realworld CA"], allowedSubjectCns: ["rw-consumer"] } }),

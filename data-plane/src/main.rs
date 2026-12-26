@@ -905,6 +905,7 @@ impl Gateway {
         self.poll.set_interval(interval);
         let mut reported: Option<String> = None;
         let mut can_restore = true;
+        let mut hurried = control.hurry_first_poll();
         // The control plane learns of an activation only from the digest the next poll reports,
         // and operations and subscriptions waiting on the fleet wait for that report. So the poll
         // after an activation goes out at once instead of an interval later: one extra unchanged
@@ -976,6 +977,11 @@ impl Gateway {
                     if can_restore {
                         can_restore = false;
                         self.restore(&mut control).await;
+                        // The first poll was given little time, so a control plane that is only slow is asked
+                        // again now, with the ordinary limit, rather than an interval later.
+                        if std::mem::take(&mut hurried) {
+                            fast = Some(acknowledge);
+                        }
                     }
                 }
                 Err(ControlError::Skew(reason)) => {
@@ -2088,11 +2094,13 @@ impl Gateway {
                 )
                 .map(|key| (rule, key))
             });
-        let validator = operation
+        let contract = operation
             .validate_request
             .as_ref()
-            .filter(|_| operation.request_required || has_body)
-            .map(|body| body.select(request.headers()).as_ref())
+            .filter(|_| operation.request_required || has_body);
+        let validator = contract
+            .and_then(|body| body.select(request.headers()))
+            .map(Arc::as_ref)
             .or_else(|| {
                 if rules.rpc.is_none()
                     && has_body
@@ -2106,8 +2114,17 @@ impl Gateway {
                     None
                 }
             });
+        // A declared body that is not JSON: the contract has nothing to hold it to but its presence. An empty
+        // upload that names its type is present.
+        let unread = contract.is_some() && validator.is_none();
+        if unread && !has_body && !request.headers().contains_key(header::CONTENT_TYPE) {
+            return errors.validation(
+                Status::BAD_REQUEST,
+                Issues::single("", "required", "a request body is required"),
+            );
+        }
         let request_observation = |headers: &HeaderMap, bytes: usize| {
-            let rule = operation.warn_request.as_ref()?.select(headers);
+            let rule = operation.warn_request.as_ref()?.select(headers)?;
             let sample = config.sampler.select(
                 operation.request_sampling.as_ref()?,
                 &op.id,
@@ -2421,7 +2438,7 @@ impl Gateway {
             }
             replay = Some(body.clone());
             request.map(|_| full(body))
-        } else if operation.stream_request && has_body {
+        } else if (operation.stream_request || unread) && has_body {
             if input_length(original, prefix.len()).is_some_and(|n| n > rules.cap) {
                 return errors.problem(
                     Status::PAYLOAD_TOO_LARGE,
@@ -4010,6 +4027,15 @@ async fn serve() -> Result<(), BoxError> {
         .ok()
         .filter(|value| (1000..=600_000).contains(value))
         .ok_or("APIM_RUST_WRITE_STALL_MS must be between 1000 and 600000")?;
+    // Thirty seconds lets an answer that is being generated finish, and is what one endless event stream can add to
+    // a restart. The most is under the whole drain (`DRAIN`), which the container's stop timeout is set by.
+    let stream_drain = env::var("DP_STREAM_DRAIN_SEC")
+        .unwrap_or_else(|_| "30".into())
+        .parse::<u64>()
+        .ok()
+        .filter(|&value| value <= 240)
+        .map(Duration::from_secs)
+        .ok_or("DP_STREAM_DRAIN_SEC must be between 0 and 240")?;
     let (log, log_task) = access_log::Log::spawn(
         env::var_os("DP_ACCESS_LOG_PATH")
             .filter(|path| !path.is_empty())
@@ -4192,20 +4218,27 @@ async fn serve() -> Result<(), BoxError> {
     }
     drop(listener);
     drop(unix);
+    eprintln!("stopping: finishing the requests in flight");
+    // A second signal is somebody who does not want to wait (runtime-configuration, "A second signal
+    // arrives during the wind-down").
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        eprintln!("stopping: signalled again, exiting without finishing");
+        std::process::exit(1);
+    });
     // Stopped before the drain, as the aborted task was: no new document activates mid-drain.
     let _ = stop_poll.send(());
     let _ = tokio::task::spawn_blocking(move || poll.join()).await;
-    gateway
-        .stream_access
-        .send_modify(|access| access.stopping = true);
     shutdown.send_replace(true);
-    let _ = timeout(Duration::from_secs(245), async {
-        while peers.join_next().await.is_some() {}
-        while gateway.streams.load(Relaxed) != 0 {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await;
+    if !wind_down(&gateway, &mut peers, stream_drain, DRAIN).await {
+        eprintln!(
+            "stopping: requests were still open after {} s and are cut",
+            DRAIN.as_secs()
+        );
+    }
     peers.shutdown().await;
     // The journal is written by its own thread. What it still holds belongs on disk before the process ends.
     let usage = gateway.telemetry.clone();
@@ -4213,6 +4246,40 @@ async fn serve() -> Result<(), BoxError> {
     drop(gateway);
     let _ = log_task.await;
     Ok(())
+}
+
+/// How long a stopping gateway waits for what it has: the longest route timeout and five seconds.
+const DRAIN: Duration = Duration::from_secs(245);
+
+/// Waits for the exchanges in flight, at most `limit`, and says whether they all finished. Event streams get
+/// `streams` of it to end by themselves and are then broken off; WebSockets are closed at once. Both used to be
+/// cut the moment the signal arrived, so every rolling restart truncated the answers being generated.
+async fn wind_down(
+    gateway: &Gateway,
+    peers: &mut JoinSet<()>,
+    streams: Duration,
+    limit: Duration,
+) -> bool {
+    let finished = async {
+        while peers.join_next().await.is_some() {}
+        while gateway.streams.load(Relaxed) != 0 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    tokio::pin!(finished);
+    gateway
+        .stream_access
+        .send_modify(|access| access.draining = true);
+    timeout(limit, async {
+        if timeout(streams, &mut finished).await.is_err() {
+            gateway
+                .stream_access
+                .send_modify(|access| access.stopping = true);
+            finished.await;
+        }
+    })
+    .await
+    .is_ok()
 }
 
 async fn serve_peer<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(

@@ -117,6 +117,11 @@ impl SnapshotCache {
         })))
     }
 
+    /// Whether anything is saved. Not whether it can be served: only `read` and what follows it say that.
+    pub fn exists(&self) -> bool {
+        self.0.path.exists()
+    }
+
     pub async fn read(&self) -> io::Result<Option<Vec<u8>>> {
         let this = self.clone();
         tokio::task::spawn_blocking(move || {

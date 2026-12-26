@@ -77,7 +77,7 @@ impl Gateway {
             rules
                 .body
                 .as_ref()
-                .map(|body| (warning, body.select(&parts.headers)))
+                .and_then(|body| Some((warning, body.select(&parts.headers)?)))
         });
         let body = if let Some((false, validator)) = validator {
             let coding = encoding(&parts.headers).ok_or(Failure::Encoding)?;

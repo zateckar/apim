@@ -1025,6 +1025,9 @@ and keep enough capacity for the remaining instances. Instance rate
 limits reduce fleet capacity while a replica is out of rotation. The data-plane Compose file sets a
 255-second container stop timeout. Apply at least the same timeout to other deployments, such as
 `docker stop --timeout 255`, so the replica has time to serve in-flight requests and flush its logs.
+Event streams get up to `DP_STREAM_DRAIN_SEC` (30) seconds of that time to end by themselves and are then broken
+off; WebSockets are closed at once. A gateway that is the only one in its environment answers nothing while it waits,
+so set it to 0 there if a quick restart matters more than the streams.
 Long-lived streams should reconnect and resume from an application checkpoint after a rollout.
 
 API and policy changes propagate from the control plane without reloading NGINX. When you need to

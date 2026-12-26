@@ -320,14 +320,22 @@ a signal to PID 1 when no handler is installed for it, so a plane without one is
 
 - GIVEN a gateway with buffered access-log lines and open passthrough streams
 - WHEN it winds down
-- THEN it SHALL stop accepting, wait a bounded time for requests in flight, then stop polling,
-  close its streams and **flush and close the access log last**
+- THEN it SHALL stop accepting, stop polling, so that no new document activates while it drains, wait a
+  bounded time for what is in flight, and **flush and close the access log last**
+- AND an event stream SHALL have `DP_STREAM_DRAIN_SEC` of that time to end by itself, 30 seconds by default and
+  from 0 to 240, because an answer that is being generated has an end worth waiting for
+- AND an event stream still open after that SHALL be broken off, not ended: the format carries no mark of its own
+  end, so a clean one would pass part of an answer off as the whole
+- AND a WebSocket SHALL be closed at once with `1000 shutdown`: it has no end to wait for, and its close frame
+  tells the client to connect again
+- AND the wait SHALL end as soon as nothing is open
 - AND the drain budget SHALL be the maximum route timeout plus five seconds, with a further five
   seconds of process grace for cleanup
 - AND the data-plane Compose deployment SHALL give the process at least 255 seconds to stop
 - AND the wait for in-flight work SHALL be bounded rather than graceful-until-done, because a
   passthrough stream may stay open for as long as its own ceilings allow and the log's final
   flush must not wait for it
+- AND a drain that runs out SHALL be said on standard error
 
 #### Scenario: The control plane winds down
 
@@ -507,6 +515,16 @@ of it is — and hold no copy of the control plane's configuration.
 - WHEN `/readyz` is called
 - THEN it SHALL answer `503`
 - AND `/healthz` SHALL still answer `200` with the health body
+
+#### Scenario: The instance restarts while the control plane does not answer
+
+- GIVEN a configuration saved at `GATEWAY_CONFIG_CACHE`, and a control plane that neither answers nor refuses the
+  connection, as one whose host is gone
+- WHEN the instance starts
+- THEN its first poll SHALL be abandoned after two seconds instead of the ordinary ten, and the saved configuration
+  SHALL serve
+- AND the control plane SHALL be asked again at once with the ordinary limit, so one that is only slow is still heard
+- AND with nothing saved the first poll SHALL have the ordinary limit, because there is nothing to serve sooner
 
 ### Requirement: Isolate metric storage and fence recovery
 

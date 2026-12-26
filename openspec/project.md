@@ -1204,6 +1204,7 @@ names it and the setting that replaced it.
 | `APIM_RUST_BODY_BUFFER_REUSE` | `1` | bounded reuse of allocation capacity for blocking validation of known-length bodies; `0` disables it |
 | `APIM_RUST_GZIP_DIRECT_OUTPUT` | `0` | canary option to decode gzip into the blocking validation buffer |
 | `APIM_RUST_VALIDATION_WAIT_MS` | `2000` | longest wait in milliseconds for a new request's blocking validation reservation while the shared budget is full, from 0 to 120000; `0` refuses at once. Responses always wait until the exchange deadline |
+| `DP_STREAM_DRAIN_SEC` | `30` | how long a stopping gateway lets open event streams end by themselves before it breaks them off, from 0 to 240 |
 | `APIM_RUST_WRITE_STALL_MS` | `30000` | how long an ingress connection, or an HTTP/2 stream carrying a validated response, may accept no response byte before it is closed or reset, from 1000 to 600000 |
 | `DP_TLS_CERT_FILE`, `DP_TLS_KEY_FILE` | *(none)* | PEM chain and private key, both required to enable direct TLS 1.3 ingress |
 | `DP_TLS_CLIENT_CA_FILE` | *(none)* | PEM CA bundle that verifies client certificates at the direct TLS handshake; with it, a verified certificate reaches `auth.mtls` on that connection |

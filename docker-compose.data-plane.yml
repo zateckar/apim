@@ -40,6 +40,9 @@ services:
       APIM_RUST_HTTP2_STREAM_WINDOW_KIB: ${APIM_RUST_HTTP2_STREAM_WINDOW_KIB:-512}
       APIM_RUST_VALIDATION_WAIT_MS: ${APIM_RUST_VALIDATION_WAIT_MS:-2000}
       APIM_RUST_WRITE_STALL_MS: ${APIM_RUST_WRITE_STALL_MS:-30000}
+      # How long a stopping gateway lets open event streams end by themselves. 0 cuts them at once, which is the
+      # quickest restart for a gateway that has no second one to take its traffic.
+      DP_STREAM_DRAIN_SEC: ${DP_STREAM_DRAIN_SEC:-30}
       # The control-plane connection's key exchange alone: hybrid-preferred, classical or
       # hybrid-only, and any other value refuses startup. The listener's and the origins' are the
       # "TLS key exchange" gateway setting, set on the portal.

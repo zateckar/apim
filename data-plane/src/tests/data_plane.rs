@@ -587,6 +587,73 @@ async fn fail_static_a_restarted_instance_serves_from_the_cache_with_the_control
     let _ = std::fs::remove_file(&path);
 }
 
+/// A control plane that is gone without refusing the connection: the address is still routed and nothing answers.
+/// The restart used to wait out the whole poll, ten seconds of 503s, before it looked at what it had saved.
+#[tokio::test]
+async fn a_silent_control_plane_does_not_hold_up_a_restart_that_has_a_saved_configuration() {
+    let backend = Backend::echo().await;
+    let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Answers the first poll, which fills the cache, and then takes every request and says nothing.
+    let (address, _server) = local_http({
+        let polls = polls.clone();
+        let document = json!({"wireVersion": 8, "config": fixture(BASELINE, backend.addr)});
+        move |_, _| {
+            let nth = polls.fetch_add(1, Relaxed);
+            let document = document.to_string();
+            async move {
+                if nth > 0 {
+                    std::future::pending::<()>().await;
+                }
+                response(Status::OK, "application/json", document.into())
+            }
+        }
+    })
+    .await;
+    let url = format!("http://{address}");
+    let path = scratch_path("silent-control-plane.json");
+    let _ = std::fs::remove_file(&path);
+    let control = || {
+        let cache = snapshot_cache::SnapshotCache::new(
+            path.clone(),
+            &url,
+            "data-plane",
+            CONTROL_AUTH.as_bytes(),
+        );
+        Control::new(
+            url.clone(),
+            HeaderValue::from_static(CONTROL_AUTH),
+            "data-plane".into(),
+            "data-plane".into(),
+            ControlClient::Http(client()),
+        )
+        .with_cache(Some(cache.unwrap()))
+    };
+    let mut first = control();
+    assert!(!first.hurry_first_poll(), "nothing is saved yet");
+    let warm = test_gateway("data-plane").build();
+    assert!(poll_once(&warm, &mut first).await.unwrap());
+    drop(first);
+
+    let restarted = test_gateway("data-plane").build_arc();
+    let started = Instant::now();
+    let poller = tokio::spawn({
+        let (restarted, control) = (restarted.clone(), control());
+        async move { restarted.poll(control, Duration::from_secs(60)).await }
+    });
+    while restarted.active.load().is_none() {
+        assert!(started.elapsed() < Duration::from_secs(6), "still waiting");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(restarted.serving_from_cache.load(Relaxed));
+    // Only slow, for all the gateway knows: it is asked again at once, not an interval later, and that poll has the
+    // ordinary limit, or a control plane that needs three seconds would never be heard.
+    eventually(async || polls.load(Relaxed) == 3).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(polls.load(Relaxed), 3);
+    poller.abort();
+    let _ = std::fs::remove_file(&path);
+}
+
 #[tokio::test]
 async fn a_revoked_instance_token_fails_closed_every_request_becomes_503() {
     let backend = Backend::echo().await;

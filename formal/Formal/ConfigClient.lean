@@ -41,7 +41,10 @@ serve; `test/artifacts.test.ts` holds that an `unchanged` answer clears it. Also
 restoring the snapshot saved on disk. The Rust loop does that only after a failed poll, and only
 before anything has been activated in this process (`can_restore` in `main.rs`). The table then
 holds a document that no send of this run delivered, so the theorems about the newest answered
-document speak to polls alone.
+document speak to polls alone. With a document saved, that first poll is given up after two seconds
+rather than ten (`Control::hurry_first_poll`). A poll given up is a `keep` whatever its limit, and the loop
+still ends it before it sends the next, so `send`'s guard holds unchanged; an answer that comes
+later has no poll to be processed by.
 
 ## Deltas (incremental-config)
 

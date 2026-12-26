@@ -11,7 +11,8 @@ lab=$PWD/.secrets/rw
 engine=$(command -v podman || command -v docker)
 project=${RW_PROJECT:-apim}
 say() { echo "$(date -u +%FT%TZ) $*"; }
-name() { echo "$project-$1-1"; }
+# By its labels: compose on podman leaves a replaced container the name "<old id>_apim-gateway-1".
+name() { "$engine" ps -a --filter "label=com.docker.compose.project=$project" --filter "label=com.docker.compose.service=$1" --format '{{.Names}}' | head -1; }
 # A gateway may take 255 s to finish what it has: its windows are seven minutes for that.
 restart() { "$engine" restart -t 255 "$(name "$1")" >/dev/null; }
 

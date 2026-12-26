@@ -6,6 +6,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 lab=$PWD/.secrets/rw
 engine=$(command -v podman || command -v docker)
 project=${RW_PROJECT:-apim}
+# By its labels: compose on podman leaves a replaced container the name "<old id>_apim-gateway-1".
+name() { "$engine" ps -a --filter "label=com.docker.compose.project=$project" --filter "label=com.docker.compose.service=$1" --format '{{.Names}}' | head -1; }
 mkdir -p "$lab/watch"
 umask 077
 words=$(mktemp); trap 'rm -f "$words"' EXIT
@@ -18,15 +20,17 @@ words=$(mktemp); trap 'rm -f "$words"' EXIT
 } | tr -d '\r' | awk 'length >= 10' | sort -u >"$words"
 
 found='{}'
-for name in $("$engine" ps --format '{{.Names}}' | grep -E "^$project-(control-plane|gateway|ingress|edge|dev-[0-9]|test-1|prod-1)"); do
-  # The count and the head of the first line it stands in, never the secret.
+for service in control-plane gateway ingress edge dev-2 dev-3 test-1 prod-1; do
+  name=$(name $service)
+  [[ -n $name ]] || continue
+  # How many lines hold one, never which.
   lines=$("$engine" logs --since 25h "$name" 2>&1 | grep -cFf "$words" || true)
-  found=$(jq -c --arg n "$name" --argjson c "${lines:-0}" '.[$n] = $c' <<<"$found")
+  found=$(jq -c --arg n "$service" --argjson c "${lines:-0}" '.[$n] = $c' <<<"$found")
 done
 
 restore=null
-cp=$project-control-plane-1
-if "$engine" inspect "$cp" >/dev/null 2>&1; then
+cp=$(name control-plane)
+if [[ -n $cp ]]; then
   restore=$("$engine" exec "$cp" sh -c 'dir=${BACKUP_DIR:-/data/backups}; new=$(ls -t "$dir"/*.sqlite | head -1); [ -n "$new" ] && bun run scripts/restore-drill.ts "$new" /data/kek.key' 2>&1 | tail -1 || true)
   restore=$(jq -c '. + {ok: true}' <<<"$restore" 2>/dev/null || jq -nc --arg e "$restore" '{ok: false, error: $e[0:300]}')
 fi

@@ -54,7 +54,7 @@ def container(name):
                 h = json.loads(text)
                 look["gateway"] = {"stale": h["stale"], "lastError": h["lastError"], "inFlight": h["process"]["inFlight"], "peak": h["process"]["peakInFlight"],
                                    "served": h["process"]["served"], "streams": h["streams"]["open"], "reserved": h["validationBufferUsage"]["reservedBytes"],
-                                   "logErrors": h["accessLog"]["errors"], "cacheWriteFailed": h["cacheWriteFailed"], "unsupported": h["unsupportedRoutes"],
+                                   "logErrors": h["accessLog"]["errors"], "cacheWriteFailed": h["cacheWriteFailed"], "unsupported": h.get("unsupportedRoutes", 0),
                                    "digest": h["configDigest"][7:19]}
                 break
         else:
@@ -104,8 +104,9 @@ def driver(now):
 def main():
     os.makedirs(OUT, exist_ok=True)
     now = dt.datetime.now(dt.timezone.utc).timestamp()
-    names = [n for n in run(ENGINE, "ps", "-a", "--format", "{{.Names}}").split() if n.startswith(f"{PROJECT}-") or n == "rw-soak"]
-    look = {"t": round(now), "containers": {n: container(n) for n in names}, "diskPct": round(100 * (1 - shutil.disk_usage("/").free / shutil.disk_usage("/").total), 1)}
+    # Compose on podman leaves a replaced container the name "<old id>_apim-gateway-1".
+    names = {re.sub(r"^[0-9a-f]{12}_", "", n): n for n in run(ENGINE, "ps", "-a", "--format", "{{.Names}}").split()}
+    look = {"t": round(now), "containers": {n: container(full) for n, full in names.items() if n.startswith(f"{PROJECT}-") or n == "rw-soak"}, "diskPct": round(100 * (1 - shutil.disk_usage("/").free / shutil.disk_usage("/").total), 1)}
 
     path = f"{OUT}/samples.jsonl"
     samples = [json.loads(l) for l in read(path).splitlines() if l.startswith("{")]

@@ -1321,6 +1321,19 @@ impl Gateway {
         if path.contains(['\\']) || path.contains("//") || path.split('/').any(climbs) {
             return problem(Status::BAD_REQUEST, "Unsupported path encoding", request_id);
         }
+        // RFC 9112 §3.2: two hosts could route on one and forward the other. HTTP/1.0 may leave the header
+        // out, and a trusted proxy forwards such a caller as HTTP/1.1, so its request is not refused for that.
+        match request.headers().get_all(header::HOST).iter().count() {
+            1 => {}
+            0 if trusted_peer || request.version() == hyper::Version::HTTP_10 => {}
+            _ => {
+                return problem(
+                    Status::BAD_REQUEST,
+                    "a request must carry exactly one Host header",
+                    request_id,
+                );
+            }
+        }
         let authority = request
             .headers()
             .get(header::HOST)

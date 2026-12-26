@@ -20,6 +20,12 @@ Conventions, enforced by [`test/changelog.test.ts`](test/changelog.test.ts):
   bullet arrives as its brackets. This preamble is not an entry, so it may use whatever it likes.
 - Newest version first.
 
+## 1.5.7 - 26.12.2026
+
+### Fixed
+
+- A gateway met directly, without the ingress, answers 400 to a request with several `Host` headers, or with none over HTTP/1.1.
+
 ## 1.5.6 - 24.12.2026
 
 The ingress no longer says what it runs on. Take the new `docker-compose.ingress.yml` and the whole of `config/ingress`,

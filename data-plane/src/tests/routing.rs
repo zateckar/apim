@@ -478,6 +478,36 @@ async fn a_path_parameter_is_decoded_while_the_path_is_split_before_decoding() {
     assert_eq!(body, "GET /backend/pets/a%2Fb pet=a/b", "{body}");
 }
 
+/// RFC 9112 §3.2: the gateway's own listener is met without an NGINX in front to refuse these.
+#[tokio::test]
+async fn a_request_names_exactly_one_host() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let route = route_with_operations(
+        slow_backend().await,
+        "/rest",
+        "rest",
+        json!({"timeoutMs": 5000}),
+        json!([{"id": "getPet", "method": "GET", "template": "/pets/{petId}", "schemaState": "no-schema"}]),
+    );
+    let address = gateway_at(compile(vec![route]).await).await;
+    for (head, wanted) in [
+        ("HTTP/1.1\r\nHost: a.test\r\n", "200"),
+        ("HTTP/1.1\r\n", "400"),
+        ("HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n", "400"),
+        ("HTTP/1.0\r\nHost: a.test\r\nHost: a.test\r\n", "400"),
+        ("HTTP/1.0\r\n", "200"),
+    ] {
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        socket
+            .write_all(format!("GET /rest/pets/1 {head}Connection: close\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        socket.read_to_string(&mut answer).await.unwrap();
+        assert_eq!(answer.split(' ').nth(1), Some(wanted), "{head:?}: {answer}");
+    }
+}
+
 /// Review 2026-12-23 §M16: a servlet container drops `;parameters` before it resolves dot segments, and other
 /// servers decode `%2f` or read `\` as a separator. Any of them would have left the published base path.
 #[tokio::test]

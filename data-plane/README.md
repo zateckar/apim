@@ -223,6 +223,9 @@ and beside the `server` block, at `http` level:
 include /etc/nginx/clients/crl.conf;    # written by scripts/client-crl.sh
 ```
 
+Put that `include` before the first `map` block. It sets `map_hash_bucket_size`, which NGINX refuses with
+`directive is duplicate` once a `map` has been read.
+
 Do not use `ssl_crl` for this. NGINX then refuses every client of an authority as soon as that
 authority's CRL expires, so an outage of the CRL server would become an outage of the clients.
 

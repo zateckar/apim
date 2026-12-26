@@ -339,7 +339,10 @@ The platform SHALL serve exactly two paths of its own.
 - GIVEN a request whose origin-form target lacks an HTTP authority
 - WHEN it addresses `/healthz` or `/readyz`
 - THEN the gateway SHALL return the normal health or readiness result
-- AND a request without an authority to any other path SHALL return `400` before route matching
+- AND an HTTP/1.1 or HTTP/2 request without an authority to any other path SHALL return `400` before route
+  matching, and so SHALL a request that carries more than one `Host` header
+- AND an HTTP/1.0 request without `Host`, or one a trusted proxy forwards without it, SHALL be routed as
+  one that names no host, so only a wildcard-host route answers it
 
 #### Scenario: A published route would shadow a reserved path
 

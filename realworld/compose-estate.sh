@@ -261,7 +261,7 @@ EOF
 mint() { # environment name
   [[ -s .secrets/$2 ]] && return
   docker compose "${files[@]}" run --rm --no-deps -T control-plane \
-    bun run scripts/mint-instance.ts "$1" "$2" </dev/null >".secrets/$2"
+    mint-instance "$1" "$2" </dev/null >".secrets/$2"
   chown 1000 ".secrets/$2"; chmod 600 ".secrets/$2"
 }
 

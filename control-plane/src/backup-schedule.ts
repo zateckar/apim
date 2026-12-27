@@ -73,7 +73,8 @@ export function startBackups(app: App, deadlineMs = DEADLINE_MS) {
     const point = new Date().toISOString();
     const name = "apim-" + point.replaceAll(":", "-") + "-" + randomUUID() + ".sqlite";
     try {
-      job = Bun.spawn([process.execPath, join(import.meta.dir, "../../scripts/backup.ts"),
+      // This program again, as its `backup` command: compiled, it is the executable itself.
+      job = Bun.spawn([process.execPath, ...(Bun.isStandaloneExecutable ? [] : [join(import.meta.dir, "main.ts")]), "backup",
         dbPath, kekPath, join(backupDir, name), ...(backupReplicaDir ? [join(backupReplicaDir, name)] : [])],
         { stdout: "pipe", stderr: "ignore", stdin: "ignore", timeout: deadlineMs, killSignal: "SIGKILL" });
       const [code, output] = await Promise.all([job.exited, new Response(job.stdout).text()]);

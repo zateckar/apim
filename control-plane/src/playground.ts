@@ -113,8 +113,11 @@ function assertRequestShape(request: PlaygroundRequest): void {
   const text = (value: unknown) => value === undefined || value === null || typeof value === "string";
   for (const field of ["query", "headers"] as const) {
     const list: unknown = request[field] ?? [];
-    const fits = (entry: { name?: unknown; value?: unknown } | null) =>
-      typeof entry === "object" && entry !== null && text(entry.name) && text(entry.value);
+    const fits = (entry: unknown) => {
+      if (typeof entry !== "object" || entry === null) return false;
+      const { name, value } = entry as { name?: unknown; value?: unknown };
+      return text(name) && text(value);
+    };
     if (!Array.isArray(list) || !list.every(fits)) {
       throw badRequest(`${field}: expected a list of { name, value }, both text`);
     }

@@ -27,6 +27,11 @@ if (!GATEWAY_BIN) {
   );
 }
 
+/** The compiled control plane when the runner has one (docker/qualification.Dockerfile), else its source. */
+const CONTROL_PLANE = process.env.APIM_CONTROL_PLANE_BIN
+  ? [process.env.APIM_CONTROL_PLANE_BIN]
+  : ["bun", "run", "control-plane/src/main.ts"];
+
 export function tempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), `apim-lc-${prefix}-`));
 }
@@ -208,7 +213,7 @@ export class ControlPlane {
   }
 
   private static launch(dir: string, port: number, publicUrl: string, env?: Record<string, string>) {
-    return Proc.spawn("cp", ["bun", "run", "control-plane/src/server.ts"], {
+    return Proc.spawn("cp", CONTROL_PLANE, {
       AUTH_PROVIDERS: "dev",
       PORT: String(port),
       PUBLIC_URL: publicUrl,

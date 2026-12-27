@@ -12,6 +12,7 @@ import {
   DEFAULT_VALIDATION_CEILINGS,
   DEFAULT_XML_LIMITS,
   validateIntegrations,
+  type EgressCheck,
   type Integrations,
 } from "./egress.ts";
 import type { LeanIxConfig } from "./leanix.ts";
@@ -602,6 +603,23 @@ export function gatewayUrlsFor(config: CpConfig, environment: string): GatewayUr
   return out;
 }
 
+/** `check`, or after a second the answer a name that does not resolve gets. */
+async function resolvedInTime(check: Promise<EgressCheck>, where: string): Promise<EgressCheck> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<EgressCheck>((resolve) => {
+    timer = setTimeout(resolve, 1000, {
+      errors: [`${where}: its name did not resolve within a second, so its address is not checked yet`],
+      address: null,
+      unresolved: true,
+    });
+  });
+  try {
+    return await Promise.race([check, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Design section 5.3 applies to the playground's target as much as to a spec import, even though
  * no part of the composed URL came from a caller. Checked at boot because a playground that can
@@ -615,16 +633,19 @@ export function gatewayUrlsFor(config: CpConfig, environment: string): GatewayUr
  */
 export async function assertGatewayUrlsAllowed(config: CpConfig): Promise<void> {
   const problems: string[] = [];
-  for (const target of config.targets) {
-    for (const gateway of parseGatewayUrls(target, `target "${target.environment}"`)) {
-      const { errors, unresolved } = await checkEgressAt(
-        gateway.url,
-        `${target.environment} gateway "${gateway.label}"`,
-        { integrations: config.integrations },
-      );
-      if (unresolved) console.warn(`[config] ${errors[0]}; the playground checks it on each request`);
-      else problems.push(...errors);
-    }
+  // Together and for a second at most: a resolver that does not answer held the start for five seconds
+  // a name, and an answer that comes too late says no more here than none.
+  const checks = await Promise.all(
+    config.targets.flatMap((target) =>
+      parseGatewayUrls(target, `target "${target.environment}"`).map((gateway) => {
+        const where = `${target.environment} gateway "${gateway.label}"`;
+        return resolvedInTime(checkEgressAt(gateway.url, where, { integrations: config.integrations }), where);
+      }),
+    ),
+  );
+  for (const { errors, unresolved } of checks) {
+    if (unresolved) console.warn(`[config] ${errors[0]}; the playground checks it on each request`);
+    else problems.push(...errors);
   }
   if (problems.length > 0) {
     throw new Error(

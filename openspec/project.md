@@ -143,7 +143,8 @@ Modules named by more than one capability spec:
 | Capability | What it governs |
 |---|---|
 | `spec-governance` | The rule that binds all of this. Read it first. |
-| `runtime-configuration` | Configuration, boot validation, ceilings, the two configuration files |
+| `typed-code` | No untyped value in what ships; data from outside is `unknown` until checked |
+| `runtime-configuration` | Configuration, boot validation, ceilings, the two configuration files, the control plane's compiled image and its commands |
 | `auth-and-access` | Providers, sessions, the one authorization rule, audit, refusal shape |
 | `portal-shell-navigation` | The shell, the two address shapes, the sidebar, the topbar |
 | `frontend-visual-system` | Tokens, tone vocabulary, and the rules `ui/test/hygiene.test.ts` enforces |
@@ -1170,8 +1171,8 @@ Refusals checked at boot, before anything serves:
 - `OIDC_REDIRECT_URI`'s origin must equal `PUBLIC_URL`'s, or the callback sets the session cookie
   on an origin that is never sent back and the user completes sign-in and arrives signed out.
 - `OIDC_ISSUER`, `ELK_URL` and every `gatewayUrls` entry are checked against the **denied ranges**
-  at boot, on the string, without a request. A `gatewayUrls` host that does not resolve yet is logged and
-  checked when the playground uses it. An administrator's deny rules are deliberately not
+  at boot, on the string, without a request. A `gatewayUrls` host that does not resolve within a second is
+  logged and checked when the playground uses it. An administrator's deny rules are deliberately not
   consulted here: these three are operator-set, and a rule created in the portal must not be able to
   prevent the next restart.
 - Every target's environment must be in `PROMOTION_CHAIN`.

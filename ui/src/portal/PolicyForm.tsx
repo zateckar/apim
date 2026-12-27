@@ -1,12 +1,32 @@
 import { Fragment, useState } from "react";
 import {
   DEFAULT_TIMEOUT_MS,
+  type PolicyDocument,
   STREAM_IDLE_PRESET_SEC,
   DISABLED_KEY,
   disabledUnits,
   MAX_TIMEOUT_MS,
+  type BasicAuthUnit,
+  type CacheUnit,
+  type CircuitBreakerUnit,
+  type ConcurrencyUnit,
+  type CorsUnit,
+  type ErrorFormatUnit,
+  type HeaderRulesUnit,
+  type IntrospectionAuthUnit,
+  type JwtAuthUnit,
+  type KafkaProduceUnit,
+  type MtlsAuthUnit,
+  type PassthroughUnit,
   type PolicyPhase,
+  type QuotaUnit,
+  type RateLimitUnit,
+  type RetriesUnit,
+  type RewriteUnit,
+  type SubscriptionKeyUnit,
+  type TransformUnit,
   type UnitCatalogueEntry,
+  type ValidateUnit,
 } from "../../../shared/policy";
 import { Field, Link, Modal, Notice } from "../components";
 import { aResourceNoun } from "../lib/routes";
@@ -862,7 +882,7 @@ export interface UnitFormProps {
   /** The unit's key in the closed vocabulary, `rateLimit`, `auth.jwt`, `timeoutMs`… */
   unitKey: string;
   /** The unit's current value, exactly as it sits in the policy document. */
-  value: any;
+  value: unknown;
   /** The unit's next value, exactly as it should sit in the policy document. */
   onChange: (next: unknown) => void;
   /** Gateways running in the environment, for the "in total" arithmetic in the notes. */
@@ -877,9 +897,31 @@ export interface UnitFormProps {
   kind?: string;
 }
 
+/**
+ * The backend authentication unit's fields across its six types. The unit is a union on `type`, and
+ * a single object reading every type's fields needs each one optional — the form only draws the
+ * fields of the type that is chosen.
+ */
+interface BackendAuthFields {
+  type?: string;
+  credentialRef?: string;
+  in?: string;
+  name?: string;
+  tokenProviderRef?: string;
+  scope?: string;
+  schemeRef?: string;
+  serviceShortcut?: string;
+}
+
+/*
+ * Each branch below reads `raw` once, as its own unit's entry of `PolicyDocument`: the document is
+ * held as `unknown` by the caller, and this is the one place it takes the shape of the unit it
+ * draws. A single shape for every unit does not exist — `scope`, `type` and `on` mean different
+ * things in different units — so the cast is per unit, not per form.
+ */
 export function UnitForm({
   unitKey,
-  value,
+  value: raw,
   onChange,
   instances,
   certificates,
@@ -891,6 +933,7 @@ export function UnitForm({
   const num = (next: string) => Number(next);
 
   if (unitKey === "auth.subscriptionKey") {
+    const value = raw as PolicyDocument["auth.subscriptionKey"];
     return (
       <>
         <Field label="The key is sent in">
@@ -935,6 +978,7 @@ export function UnitForm({
   }
 
   if (unitKey === "auth.basic") {
+    const value = raw as PolicyDocument["auth.basic"];
     return (
       <>
         <CredentialPicker
@@ -957,6 +1001,7 @@ export function UnitForm({
   }
 
   if (unitKey === "auth.jwt") {
+    const value = raw as PolicyDocument["auth.jwt"];
     return (
       <>
         <IssuerPicker
@@ -993,6 +1038,7 @@ export function UnitForm({
   }
 
   if (unitKey === "auth.introspection") {
+    const value = raw as PolicyDocument["auth.introspection"];
     return (
       <>
         <IssuerPicker
@@ -1014,6 +1060,7 @@ export function UnitForm({
   }
 
   if (unitKey === "auth.mtls") {
+    const value = raw as PolicyDocument["auth.mtls"];
     return (
       <>
         <Field label="Accept certificates issued by (one per line)">
@@ -1048,6 +1095,7 @@ export function UnitForm({
   }
 
   if (unitKey === "ipAllow") {
+    const value = raw as PolicyDocument["ipAllow"];
     const ranges: string[] = Array.isArray(value) ? value : [];
     return (
       <>
@@ -1069,6 +1117,7 @@ export function UnitForm({
   }
 
   if (unitKey === "cors") {
+    const value = raw as PolicyDocument["cors"];
     const origins: string[] = Array.isArray(value?.origins) ? value.origins : [];
     const methods: string[] = Array.isArray(value?.methods) ? value.methods : [];
     return (
@@ -1131,12 +1180,13 @@ export function UnitForm({
   }
 
   if (unitKey === "preconditions") {
+    const value = raw as PolicyDocument["preconditions"];
     const rules = Array.isArray(value) ? value : [];
-    if (rules.length !== 1 || !rules[0]?.requireHeader) {
+    const rule = rules[0];
+    const check = rule?.requireHeader;
+    if (rules.length !== 1 || !rule || !check) {
       return <JsonUnit value={value} onChange={onChange} note={`This unit has ${rules.length} rules.`} />;
     }
-    const rule = rules[0];
-    const check = rule.requireHeader;
     const mode = check.pattern !== undefined ? "pattern" : check.equals !== undefined ? "equals" : "present";
     const expected = check.pattern ?? check.equals ?? "";
     const rebuild = (next: Partial<{ name: string; mode: string; expected: string; status: number; reason: string }>) => {
@@ -1186,6 +1236,7 @@ export function UnitForm({
   }
 
   if (unitKey === "validate") {
+    const value = raw as PolicyDocument["validate"];
     const request = value?.request ?? "blocking";
     const response = value?.response ?? "disabled";
     const setRequest = (next: string) => {
@@ -1232,6 +1283,7 @@ export function UnitForm({
   }
 
   if (unitKey === "rewrite") {
+    const value = raw as PolicyDocument["rewrite"];
     return (
       <Field label="Strip the route base path before calling the backend">
         <select
@@ -1246,10 +1298,12 @@ export function UnitForm({
   }
 
   if (unitKey === "headers.request" || unitKey === "headers.response") {
+    const value = raw as PolicyDocument["headers.request"];
     return <HeaderRulesForm direction={unitKey === "headers.request" ? "request" : "response"} value={value} onChange={onChange} />;
   }
 
   if (unitKey === "transform") {
+    const value = raw as PolicyDocument["transform"];
     return (
       <>
         {kind === "soap" && (
@@ -1279,6 +1333,7 @@ export function UnitForm({
   }
 
   if (unitKey === "kafkaProduce") {
+    const value = raw as PolicyDocument["kafkaProduce"];
     return (
       <>
         <Field
@@ -1299,6 +1354,7 @@ export function UnitForm({
   }
 
   if (unitKey === "cache") {
+    const value = raw as PolicyDocument["cache"];
     return (
       <>
         <DurationField
@@ -1335,6 +1391,7 @@ export function UnitForm({
   }
 
   if (unitKey === "rateLimit" || unitKey === "quota") {
+    const value = raw as PolicyDocument["rateLimit"] | PolicyDocument["quota"];
     const calls = value?.calls ?? (unitKey === "rateLimit" ? 5 : 100_000);
     const periodSec = value?.periodSec ?? (unitKey === "rateLimit" ? 60 : 2_592_000);
     return (
@@ -1401,7 +1458,7 @@ export function UnitForm({
           units={MILLISECOND_UNITS}
           min={1}
           max={MAX_TIMEOUT_MS}
-          value={typeof value === "number" ? value : DEFAULT_TIMEOUT_MS}
+          value={typeof raw === "number" ? raw : DEFAULT_TIMEOUT_MS}
           onChange={onChange}
         />
         <p className="muted">
@@ -1415,6 +1472,7 @@ export function UnitForm({
   }
 
   if (unitKey === "retries") {
+    const value = raw as PolicyDocument["retries"];
     const on: string[] = Array.isArray(value?.on) ? value.on : [];
     return (
       <>
@@ -1466,6 +1524,7 @@ export function UnitForm({
   }
 
   if (unitKey === "circuitBreaker") {
+    const value = raw as PolicyDocument["circuitBreaker"];
     const failures = value?.failures ?? 5;
     const windowSec = value?.windowSec ?? 60;
     const openSec = value?.openSec ?? 30;
@@ -1511,6 +1570,7 @@ export function UnitForm({
   }
 
   if (unitKey === "concurrency") {
+    const value = raw as PolicyDocument["concurrency"];
     const maxInFlight = value?.maxInFlight ?? 64;
     return (
       <>
@@ -1544,6 +1604,8 @@ export function UnitForm({
    * writes through to the same Save.
    */
   if (unitKey === "backendAuth") {
+    // One field set across the six types: each type reads only its own fields, so each is optional here.
+    const value = raw as BackendAuthFields | undefined;
     const type = value?.type ?? "none";
     return (
       <>
@@ -1662,6 +1724,7 @@ export function UnitForm({
   }
 
   if (unitKey === "passthrough") {
+    const value = raw as PolicyDocument["passthrough"];
     const websocket = value?.websocket === true;
     const sse = value?.sse === true;
     return (
@@ -1722,6 +1785,7 @@ export function UnitForm({
   }
 
   if (unitKey === "errorFormat") {
+    const value = raw as PolicyDocument["errorFormat"];
     return (
       <>
         <Field label="How a gateway rejection is rendered">
@@ -1738,7 +1802,7 @@ export function UnitForm({
     );
   }
 
-  return <JsonUnit value={value} onChange={onChange} />;
+  return <JsonUnit value={raw} onChange={onChange} />;
 }
 
 // ------------------------------------------------------------------ header rules

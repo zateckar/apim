@@ -2,7 +2,7 @@ import { readLocal, savePreference } from "../lib/storage";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { Session } from "../App";
-import { ApiError, api, signOut } from "../api";
+import { ApiError, api, signOut, type OperationView } from "../api";
 import {
   type EnvironmentSlot,
   EnvironmentSlotProvider,
@@ -106,7 +106,7 @@ export function Portal({ session: s, path }: { session: Session; path: string })
   const tick = useTicker(converging);
   const operations = useAsync(
     () =>
-      api.get<{ items: any[] }>(
+      api.get<{ items: OperationView[] }>(
         `/api/operations?applicationId=${encodeURIComponent(applicationId)}`,
       ),
     [applicationId, tick],

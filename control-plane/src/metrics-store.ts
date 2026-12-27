@@ -23,7 +23,7 @@ export const metricsPartial = (core: DB) => {
 const READ_DEADLINE_MS = 30_000;
 
 class TrafficReader {
-  private worker = new Worker(new URL("./traffic-worker.ts", import.meta.url).href);
+  private worker: Worker;
   private seq = 0;
   private pending = new Map<number, { resolve: (r: TrafficResult) => void; reject: (e: Error) => void }>();
   /**
@@ -38,6 +38,8 @@ class TrafficReader {
     this.deadline = this.pending.size ? setTimeout(() => this.stop(), READ_DEADLINE_MS) : undefined;
   }
   constructor(private store: Store) {
+    // Here and not at the field: the compiler finds a worker's file only in code it can follow.
+    this.worker = new Worker(new URL("./traffic-worker.ts", import.meta.url).href);
     this.worker.onmessage = ({ data }) => {
       const job = this.pending.get(data.id);
       if (!job) return;

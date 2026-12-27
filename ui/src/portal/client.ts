@@ -1,13 +1,14 @@
 import { answer, refusal } from "../api";
 
-async function bodyOf(response: Response): Promise<any> {
+async function bodyOf(response: Response): Promise<unknown> {
   const text = await response.text();
   if (!response.ok) throw refusal(response, text);
   return answer(response, text) ?? undefined;
 }
 
 const pendingKeys = new Map<string, string>();
-export async function command<T = any>(
+/** A write's answer. The caller names the shape it reads; the control plane answers every write with one. */
+export async function command<T = void>(
   path: string,
   body: unknown,
   etag?: string,
@@ -28,9 +29,9 @@ export async function command<T = any>(
   // The key is kept on every failure, so a retry of a write that did land is recognised as one.
   const value = await bodyOf(response);
   pendingKeys.delete(fingerprint);
-  return value;
+  return value as T;
 }
-export async function listAll<T = any>(path: string): Promise<{ items: T[] }> {
+export async function listAll<T>(path: string): Promise<{ items: T[] }> {
   const items: T[] = [];
   let cursor: string | null = null;
   do {
@@ -38,7 +39,8 @@ export async function listAll<T = any>(path: string): Promise<{ items: T[] }> {
     url.searchParams.set("limit", "100");
     if (cursor) url.searchParams.set("cursor", cursor);
     const response = await fetch(url, { credentials: "same-origin" });
-    const data = await bodyOf(response);
+    // Every paged list answers with its page and the cursor to the next one.
+    const data = (await bodyOf(response)) as { items: T[]; nextCursor?: string | null };
     items.push(...data.items);
     cursor = data.nextCursor ?? null;
   } while (cursor);

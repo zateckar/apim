@@ -82,7 +82,7 @@ describe("the workspace's Logs and History", () => {
     const html = renderToStaticMarkup(
       <OperationList
         linked={false}
-        items={[{ id: "op_1", kind: "configure", state: "complete", resourceId: "res_1", resourceKind: "a2a", resourceName: "Shelter", applicationId: "app", createdAt: "2026-12-11T10:00:00Z", updatedAt: "2026-12-11T10:00:00Z" }]}
+        items={[{ id: "op_1", kind: "configure", state: "complete", resourceId: "res_1", resourceKind: "a2a", resourceName: "Shelter", applicationId: "app", actor: "alice", environment: "dev", error: null, attempts: 1, result: null, createdAt: "2026-12-11T10:00:00Z", updatedAt: "2026-12-11T10:00:00Z" }]}
       />,
     );
     expect(html).not.toContain('href="/app/a2a/res_1"');

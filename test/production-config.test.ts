@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { assertGatewayUrlsAllowed, type CpConfig, loadConfig } from "../control-plane/src/config.ts";
-import { checkEgress } from "../control-plane/src/egress.ts";
+import { checkEgress, setResolverForTests } from "../control-plane/src/egress.ts";
 
 /** `config/production` is what a deployment copies, so it has to load and to deny what it says it denies. */
 const root = new URL("../config/production/", import.meta.url).pathname.replace(/^\/([A-Z]:)/, "$1");
@@ -47,5 +47,20 @@ describe("the production configuration samples", () => {
     expect(warned.mock.calls.flat().join()).toContain('dev gateway "dev-1"');
     warned.mockRestore();
     await expect(assertGatewayUrlsAllowed(withGateway("http://127.0.0.1:8081"))).rejects.toThrow(/denied range/);
+  });
+
+  test("a resolver that does not answer holds the start for a second, not for each gateway in turn", async () => {
+    const warned = spyOn(console, "warn").mockImplementation(() => {});
+    setResolverForTests(() => new Promise(() => {}));
+    try {
+      const urls = [1, 2, 3].map((n) => ({ label: `dev-${n}`, url: `http://gateway-${n}.internal:8081` }));
+      const started = performance.now();
+      await assertGatewayUrlsAllowed({ ...config, targets: [{ ...config.targets[0]!, config: { gatewayUrls: urls } }] });
+      expect(performance.now() - started).toBeLessThan(2500);
+      expect(warned.mock.calls.flat().filter((line) => String(line).includes("within a second"))).toHaveLength(3);
+    } finally {
+      setResolverForTests(null);
+      warned.mockRestore();
+    }
   });
 });

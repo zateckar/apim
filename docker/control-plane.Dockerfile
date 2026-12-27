@@ -1,4 +1,5 @@
-# The control plane: the API, the SQLite database, the job runner and the SPA it serves.
+# The control plane: the API, the SQLite database, the job runner and the SPA it serves, as one
+# compiled program in an image that holds nothing else (runtime-configuration).
 #
 # `oven/bun:1.5.0-alpine`, pinned exactly rather than to a floating minor `[P1-21]`. The same
 # version is pinned everywhere else Bun runs, and `test/pins.test.ts` fails when one place is left behind. A
@@ -24,21 +25,31 @@ COPY ui/ ./ui/
 RUN cd ui && bun run build
 
 
-# ---------------------------------------------------------------- stage 2: the runtime
-FROM oven/bun:1.5.0-alpine AS runtime
+# ---------------------------------------------------------------- stage 2: the program
+# Debian's Bun, not Alpine's: the program is compiled for the C library of the image it runs in.
+FROM oven/bun:1.5.0 AS program
 
-# `curl` for the healthcheck. Nothing else: the control plane has no runtime dependencies, which is
-# the property the whole design is built on and the reason this image is as small as it is.
-RUN apk add --no-cache curl
+WORKDIR /build
+# The compiler checks the types it builds from, and an error stops the build (typed-code).
+COPY package.json bun.lock bunfig.toml tsconfig.json ./
+RUN bun install --frozen-lockfile
+COPY shared/ ./shared/
+COPY control-plane/ ./control-plane/
+COPY scripts/ ./scripts/
+RUN bun compile control-plane/src/main.ts --trim --asset control-plane/migrations --outfile /out/app/control-plane
+# The last stage has no shell to make these with. The numbers are the owner existing volumes have.
+RUN mkdir -p /out/data /out/metrics /out/etc/apim && chown -R 1000:1000 /out/data /out/metrics
+
+
+# ---------------------------------------------------------------- stage 3: the image
+# A C library, CA certificates and time zones: no shell, no package manager, no `curl`. What a
+# deployment runs beside the server is a command of the program — `healthcheck`, `mint-instance`,
+# `backup`, `restore-drill`, `archive-audit`.
+FROM gcr.io/distroless/base-nossl-debian13@sha256:aab9cf53da97798026be648b5437aedac7ea65ef03cdc43b2a5f362e07f4f603
 
 WORKDIR /app
 
-COPY package.json bunfig.toml tsconfig.json ./
-COPY shared/ ./shared/
-COPY control-plane/ ./control-plane/
-# `scripts/` stays, because `scripts/mint-instance.ts` runs in this image: a deployment with no
-# browser still has to be able to enrol a gateway.
-COPY scripts/ ./scripts/
+COPY --from=program /out/ /
 COPY --from=ui /build/ui/dist/ ./ui/dist/
 
 # The repository's own configuration, as a sample rather than a default. Its denied ranges omit
@@ -62,21 +73,18 @@ ENV NODE_USE_SYSTEM_CA=1 \
 # plane that guessed would either be unreachable or wide open, and an image that guessed would
 # make that guess for every deployment at once.
 
-# No `--init` and no `STOPSIGNAL`: the entrypoint `exec`s, so SIGTERM reaches the runtime
-# directly, and what was missing was a handler rather than an init. It is in `shared/shutdown.ts`, and
-# here it is what flushes the telemetry and quota buffers and closes the database instead of leaving a
-# WAL behind.
-
-RUN mkdir -p /data /metrics /etc/apim && chown -R bun:bun /metrics /data /app
+# No `--init` and no `STOPSIGNAL`: the program is PID 1 and handles SIGTERM itself. It is in
+# `shared/shutdown.ts`, and here it is what flushes the telemetry and quota buffers and closes the
+# database instead of leaving a WAL behind.
 
 EXPOSE 8080
 VOLUME ["/data"]
 
 # `/readyz` rather than `/healthz`: it reads the schema version out of SQLite, so it answers the
 # question a load balancer is actually asking — can this process serve — rather than only "is the
-# socket open".
+# socket open". The command asks the port PORT names.
 HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:8080/readyz || exit 1
+  CMD ["/app/control-plane", "healthcheck"]
 
-USER bun
-CMD ["bun", "run", "control-plane/src/server.ts"]
+USER 1000:1000
+ENTRYPOINT ["/app/control-plane"]

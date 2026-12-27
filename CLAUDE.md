@@ -49,7 +49,7 @@ shared/         policy vocabulary · config contract · gateway settings · tele
 control-plane/  API, SQLite, migrations, promotion, jobs, telemetry and quota aggregation,
                 config build, gateway settings, artifact compiler, discovery, catalog search,
                 certificates, trust anchors, the playground, the dashboard, authentication and
-                the directory
+                the directory. `src/main.ts` is the image's one compiled program and its commands
 data-plane/ the gateway: the config contract, poll, route table, the request pipeline, validation,
                 rate limit, quota, backend pool and breaker, response cache, stream registry, counters and
                 trust store, in Rust (Tokio, hyper, rustls); its own `cargo test`
@@ -135,6 +135,7 @@ the test owns. Point it elsewhere with `E2E_BASE_URL`, `E2E_USER` and `E2E_PASSW
 
 - **No runtime dependencies in `control-plane/`.** Bun's standard library and
   `shared/` only. The UI may take browser dependencies.
+- **No `any` in what ships.** Data from outside is `unknown` until it is checked (typed-code).
 - **No Azure.** No ARM shapes, no policy XML, no APIM revision semantics, no Key Vault. The six
   external systems (Kafka, SkoNET, email, LdapWS, FixMe, LeanIX) and ELK log search are native
   interfaces with mock implementations behind them; the UI marks simulated results as simulated.

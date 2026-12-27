@@ -68,10 +68,10 @@ export function disabledUnits(doc: Record<string, unknown>): string[] {
 export function activeDocument<T extends Record<string, unknown>>(doc: T): T {
   const off = disabledUnits(doc);
   if (off.length === 0 && doc[DISABLED_KEY] === undefined) return doc;
-  const out = { ...doc } as Record<string, unknown>;
-  delete out[DISABLED_KEY];
-  for (const key of off) delete out[key];
-  return out as T;
+  // Built without them rather than deleted from: a `delete` leaves every document that passed here without a
+  // fixed shape, and the compiled control plane then reads all of them the slow way (typed-code).
+  const left = new Set([DISABLED_KEY, ...off]);
+  return Object.fromEntries(Object.entries(doc).filter(([key]) => !left.has(key))) as T;
 }
 
 // ---------------------------------------------------------------------------- unit value types

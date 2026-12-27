@@ -69,7 +69,7 @@ function restSource(ctx: Ctx, rest: ResourceRow): RestSource {
  */
 function readSelection(raw: unknown, rest: RestSource, restName: string): string[] | null {
   if (raw === undefined || raw === null) return null;
-  if (!Array.isArray(raw) || raw.some((entry) => typeof entry !== "string")) {
+  if (!Array.isArray(raw) || !raw.every((entry): entry is string => typeof entry === "string")) {
     throw badRequest("operationIds: expected an array of operation ids");
   }
   const ids = [...new Set(raw.map((entry) => entry.trim()).filter(Boolean))].sort();

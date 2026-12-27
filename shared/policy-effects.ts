@@ -15,12 +15,16 @@ import { canonicalJson } from "./canonical.ts";
 import { ipv4ToInt } from "./net.ts";
 import type {
   BackendAuthUnit,
+  BasicAuthUnit,
   HeaderRulesUnit,
+  IntrospectionAuthUnit,
+  IpAllowUnit,
   JwtAuthUnit,
+  MtlsAuthUnit,
   PolicyUnitKey,
-  ReshapeRule,
   RewriteUnit,
   SubscriptionKeyUnit,
+  TransformUnit,
   ValidateUnit,
 } from "./policy.ts";
 import { referencedHeadersDeep, referencedQueriesDeep } from "./template.ts";
@@ -54,7 +58,8 @@ export interface Atom {
 }
 
 export interface UnitEffects {
-  split(value: any): Atom[];
+  /** Given the unit's own value: each entry below names its type, and `EFFECTS` is what pairs them. */
+  split(value: unknown): Atom[];
   join(atoms: Atom[]): unknown;
   /** The stricter of two values for one target, or `null` when no request could satisfy both. */
   tighten?(target: string, held: unknown, own: unknown): unknown;
@@ -122,9 +127,9 @@ function intersect(a: string[], b: string[]): string[] | null {
 // -------------------------------------------------------------------------- whole-value units
 
 /** A unit that is one decision: two rules of it always meet. */
-function single(label: string, more?: (value: any) => Partial<Atom>, tighten?: UnitEffects["tighten"]): UnitEffects {
+function single<V>(label: string, more?: (value: V) => Partial<Atom>, tighten?: UnitEffects["tighten"]): UnitEffects {
   return {
-    split: (value) => [atom("", label, value, more?.(value))],
+    split: (value: V) => [atom("", label, value, more?.(value))],
     join: (atoms) => atoms[0]!.value,
     ...(tighten ? { tighten } : {}),
   };
@@ -250,7 +255,7 @@ const jwt: UnitEffects = {
 const introspection: UnitEffects = {
   whole: true,
   anchor: tokenAnchor,
-  split: (value) => [
+  split: (value: IntrospectionAuthUnit) => [
     atom("issuer", "token issuer", value.issuerRef, credential("introspection", AUTHORIZATION, value.forwardCredentials)),
     ...scopeAtoms(value.requiredScopes),
     ...(value.cacheTtlSec === undefined ? [] : [atom("cacheTtlSec", "how long an answer is kept", value.cacheTtlSec)]),
@@ -283,8 +288,8 @@ const CERTIFICATE_LISTS = {
 
 const mtls: UnitEffects = {
   whole: true,
-  split: (value) =>
-    Object.entries(CERTIFICATE_LISTS)
+  split: (value: MtlsAuthUnit) =>
+    (Object.entries(CERTIFICATE_LISTS) as Array<[keyof typeof CERTIFICATE_LISTS, string]>)
       .filter(([field]) => strings(value[field]).length > 0)
       .map(([field, label]) => atom(field, label, value[field])),
   join(atoms) {
@@ -320,7 +325,7 @@ function ranges(cidrs: string[]): string[] {
 }
 
 const ipAllow: UnitEffects = {
-  split: (value) => [atom("", "allowed addresses", value, { key: keyOf(ranges(value)) })],
+  split: (value: IpAllowUnit) => [atom("", "allowed addresses", value, { key: keyOf(ranges(value)) })],
   join: (atoms) => atoms[0]!.value,
   tighten(_target, held, own) {
     const both = (held as string[]).flatMap((a) =>
@@ -442,10 +447,10 @@ const isEdit = (target: string) => target.startsWith("edit ");
 
 const transform: UnitEffects = {
   anchor: (target) => (isEdit(target) ? "part" : undefined),
-  split(value) {
+  split(value: TransformUnit) {
     const atoms: Atom[] = [];
     if (value.response !== undefined) atoms.push(atom("response", "converting the answer", value.response));
-    const rule = value.reshape as ReshapeRule | undefined;
+    const rule = value.reshape;
     if (rule === undefined) return atoms;
     atoms.push(atom("part", "the part of the answer that is edited", defined({ select: rule.select, onStatus: rule.onStatus })));
     const edits = new Map<string, PointerEdit>();
@@ -609,7 +614,7 @@ const preconditions: UnitEffects = {
 
 export const EFFECTS: Record<PolicyUnitKey, UnitEffects> = {
   "auth.subscriptionKey": single("subscription key", subscriptionKeyEffects),
-  "auth.basic": single("basic authentication", (value) => ({
+  "auth.basic": single("basic authentication", (value: BasicAuthUnit) => ({
     key: keyOf({ ...value, realm: value.realm ?? "api" }),
     ...credential("basic", AUTHORIZATION, value.forwardCredentials),
   })),

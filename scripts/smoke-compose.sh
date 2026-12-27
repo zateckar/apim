@@ -58,7 +58,7 @@ chmod -R a+rX "$work"
 echo "--- control plane, a minted token, then everything"
 touch "$work/dev-1"   # compose checks every bind source, the gateway's included
 "${compose[@]}" up -d --wait control-plane
-"${compose[@]}" run --rm --no-deps -T control-plane bun run scripts/mint-instance.ts dev dev-1 > "$work/dev-1"
+"${compose[@]}" run --rm --no-deps -T control-plane mint-instance dev dev-1 > "$work/dev-1"
 chmod a+r "$work/dev-1"
 "${compose[@]}" up -d --wait --wait-timeout 120
 
@@ -68,7 +68,7 @@ docker run --rm --network apim-smoke_apim \
   --add-host portal.apim.test:172.30.250.2 --add-host api.apim.test:172.30.250.2 \
   -v "$work/tls/tls.crt:/ca.pem:ro" -v "$PWD/scripts/smoke-compose.ts:/app/scripts/smoke-compose.ts:ro" \
   -e NODE_EXTRA_CA_CERTS=/ca.pem -e SMOKE_PASSWORD="$password" \
-  "ghcr.io/zateckar/apim/control-plane:$APIM_VERSION" bun run scripts/smoke-compose.ts
+  oven/bun:1.5.0-alpine bun run /app/scripts/smoke-compose.ts
 
 echo "--- the ingress answers for a gateway that is gone"
 "${compose[@]}" stop gateway

@@ -385,11 +385,9 @@ async function settings(
   }
   if (!backend)
     throw badRequest(`backendUrl is required for ${environment.toUpperCase()}`);
-  backend = { ...backend };
-  if (body.clientCertRef !== undefined) {
-    if (body.clientCertRef) backend.clientCertRef = body.clientCertRef;
-    else delete backend.clientCertRef;
-  }
+  // Set to nothing rather than deleted: it is stored as JSON either way, and a deletion here makes the
+  // compiler treat every object of the program as one that may lose a field (typed-code).
+  if (body.clientCertRef !== undefined) backend = { ...backend, clientCertRef: body.clientCertRef || undefined };
   if (backend.clientCertRef) {
     assertClientCertificate(ctx, String(backend.clientCertRef), environment, body.applicationId ?? "");
     assertIdentityOverHttps(backend.pool as ReadonlyArray<{ url: string }>, String(backend.clientCertRef));

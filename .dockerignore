@@ -39,5 +39,5 @@ tools/
 !test/x509.ts
 *.log
 
-# `scripts/` is deliberately absent from this list: `scripts/mint-instance.ts` runs inside the
-# control-plane image, because a deployment with no browser still has to enrol a gateway.
+# `scripts/` is deliberately absent from this list: minting a gateway, the backup and the restore drill
+# are compiled into the control plane, because its image has nothing else to run them with.

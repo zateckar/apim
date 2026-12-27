@@ -31,7 +31,7 @@ done
 restore=null
 cp=$(name control-plane)
 if [[ -n $cp ]]; then
-  restore=$("$engine" exec "$cp" sh -c 'dir=${BACKUP_DIR:-/data/backups}; new=$(ls -t "$dir"/*.sqlite | head -1); [ -n "$new" ] && bun run scripts/restore-drill.ts "$new" /data/kek.key' 2>&1 | tail -1 || true)
+  restore=$("$engine" exec "$cp" /app/control-plane restore-drill 2>&1 | tail -1 || true)
   restore=$(jq -c '. + {ok: true}' <<<"$restore" 2>/dev/null || jq -nc --arg e "$restore" '{ok: false, error: $e[0:300]}')
 fi
 jq -nc --arg at "$(date -u +%FT%TZ)" --argjson words "$(wc -l <"$words")" --argjson secrets "$found" --argjson restore "$restore" \

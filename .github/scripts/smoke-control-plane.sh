@@ -12,6 +12,8 @@
 #   4. The container's directory holds exactly one account. A `.dockerignore` regression that
 #      shipped a developer's `.data/apim.sqlite` would fail here and nowhere else `[P1-23]` — and
 #      that database carries every subscription key and certificate this repository has minted.
+#   5. What a deployment runs in the image works there, where there is no shell to run it with: the
+#      health check, a backup, the restore drill of it and the audit archive.
 set -euo pipefail
 
 IMAGE="${1:?usage: smoke-control-plane.sh <image>}"
@@ -75,5 +77,22 @@ test "$count" = "1" || { echo "expected exactly one account in a fresh image, fo
 
 echo "--- the SPA is served"
 curl -fsS http://localhost:18080/ | grep -qi '<title>'
+
+echo "--- the image's own health check, a backup, its restore drill and the audit archive"
+for _ in $(seq 1 40); do
+  health=$(docker inspect -f '{{.State.Health.Status}}' "$NAME")
+  if [[ $health == healthy ]]; then break; fi
+  sleep 1
+done
+test "$health" = healthy || { echo "the health check says $health"; exit 1; }
+cp=(docker exec "$NAME" /app/control-plane)
+"${cp[@]}" backup /data/apim.sqlite /data/kek.key /data/smoke.sqlite
+"${cp[@]}" restore-drill /data/smoke.sqlite /data/kek.key
+"${cp[@]}" archive-audit /data/apim.sqlite /data/audit.ndjson
+
+echo "--- stops when asked, and has no shell"
+docker stop -t 20 "$NAME" >/dev/null
+test "$(docker inspect -f '{{.State.ExitCode}}' "$NAME")" = 0
+if docker run --rm --entrypoint /bin/sh "$IMAGE" -c true 2>/dev/null; then echo "the image has a shell"; exit 1; fi
 
 echo "OK"

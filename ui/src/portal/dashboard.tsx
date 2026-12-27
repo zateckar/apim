@@ -1,7 +1,7 @@
 import { readLocal, savePreference } from "../lib/storage";
 import { useRef, useState, type ReactNode } from "react";
 import type { Session } from "../App";
-import { api, type AttentionRow, type Dashboard } from "../api";
+import { api, type AttentionRow, type Dashboard, type OperationView } from "../api";
 import {
   ReadNotice,
   AttentionList,
@@ -77,7 +77,7 @@ export function Dashboard({
   tick,
 }: {
   session: Session;
-  operations: any[] | null;
+  operations: OperationView[] | null;
   /** True until the shell's first read of the operations has answered: "0 in progress" before
    *  then would be a claim nobody has checked. */
   operationsLoading: boolean;

@@ -3,6 +3,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ApiError, answer, onSessionLost, refusal } from "../src/api";
+import type { OperationState } from "../../shared/types.ts";
 import { OperationList, ReadNotice } from "../src/components";
 import { answered, failed, unread } from "../src/lib/async-state";
 import { sameSentence } from "../src/lib/attention";
@@ -113,14 +114,14 @@ describe("a refused response", () => {
 });
 
 describe("cancelling a change", () => {
-  const row = (state: string, error: string | null = null) => ({
+  const row = (state: OperationState, error: string | null = null) => ({
     id: "op1", kind: "configure", resourceId: "r", resourceName: "Orders", resourceKind: "rest",
-    applicationId: "a", environment: "dev", state, error, createdAt: "2026-12-23T10:00:00Z", updatedAt: "2026-12-23T10:00:00Z",
+    applicationId: "a", actor: "alice", environment: "dev", state, error, attempts: 0, result: null, createdAt: "2026-12-23T10:00:00Z", updatedAt: "2026-12-23T10:00:00Z",
   });
   test("is offered until the change is applied, and only where the list can be read again", () => {
     for (const state of ["queued", "retrying", "blocked"] as const) expect(canCancelOperation(state)).toBe(true);
     for (const state of ["applying", "waiting-for-gateways", "complete", "superseded"] as const) expect(canCancelOperation(state)).toBe(false);
-    const html = (state: string, onChanged?: () => void) => renderToStaticMarkup(<OperationList items={[row(state)]} onChanged={onChanged} />);
+    const html = (state: OperationState, onChanged?: () => void) => renderToStaticMarkup(<OperationList items={[row(state)]} onChanged={onChanged} />);
     expect(html("blocked", () => {})).toContain("Cancel change…");
     expect(html("complete", () => {})).not.toContain("Cancel change…");
     expect(html("blocked")).not.toContain("Cancel change…");

@@ -7,7 +7,15 @@ import { RevisionsPanel } from "../views/RevisionsPanel";
 import { useEffect, useState, useId } from "react";
 import { EditorView } from "@codemirror/view";
 import type { Session } from "../App";
-import { ApiError, api, type Locality } from "../api";
+import {
+  ApiError,
+  api,
+  type CertificateRow,
+  type CredentialRow,
+  type EditorAnswer,
+  type Locality,
+  type OperationView,
+} from "../api";
 import {
   ReadNotice,
   WorkspaceTabs,
@@ -61,6 +69,45 @@ export { GatewayPicker } from "./gateway-picker";
 interface PoolEntry {
   url: string;
   weight?: number;
+}
+
+/** What `POST /api/publish` takes from the publish wizard (`PublishInput` in operations.ts, as the wizard sends it). */
+interface PublishBody {
+  applicationId: string;
+  name: string;
+  kind: string;
+  apiVersion: string;
+  description: string;
+  docsUrl: string | null;
+  backendUrl: string;
+  domain: string;
+  subdomain: string | null;
+  basePath: string;
+  gateways: string[];
+  discoverUrl?: string;
+  specUrl?: string;
+  spec?: unknown;
+}
+
+/** The answer to a write that starts an operation: the operation, which names the API it changes. */
+interface OperationAnswer {
+  resourceId: string;
+}
+
+/** What `POST /api/resources/:id/configure` takes from the workspace's Save (`PublishInput`, as Save sends it). */
+interface ConfigureBody {
+  environment: string;
+  description: string;
+  docsUrl: string;
+  domain: string;
+  subdomain: string | null;
+  basePath: string;
+  gateways: string[];
+  clientCertRef?: string | null;
+  pool?: PoolEntry[];
+  rule?: string;
+  policy?: unknown;
+  spec?: unknown;
 }
 
 /**
@@ -345,7 +392,7 @@ export function Publish({ session: s }: { session: Session }) {
             return;
           }
           void w.run(async () => {
-            const body: any = {
+            const body: PublishBody = {
               applicationId: s.application,
               name,
               kind,
@@ -365,7 +412,7 @@ export function Publish({ session: s }: { session: Session }) {
                 kind === "mcp" || kind === "a2a" ? "discoverUrl" : "specUrl"
               ] = url;
             else body.spec = kind === "soap" ? spec : parse(spec);
-            const result = await command("/api/publish", body);
+            const result = await command<OperationAnswer>("/api/publish", body);
             setPublished(result.resourceId);
           });
         }}
@@ -543,7 +590,7 @@ export function Editor({
   /** The panel to open on, from `/apis/:id/:tab`. `?tab=` is read when the address carries none. */
   tab?: string;
   session: Session;
-  operations: any[] | null;
+  operations: OperationView[] | null;
   operationsLoading: boolean;
   reloadOperations: () => void;
   tick: number;
@@ -552,7 +599,7 @@ export function Editor({
 }) {
   const data = useAsync(
     () =>
-      api.get<any>(`/api/resources/${id}/editor?environment=${s.environment}`),
+      api.get<EditorAnswer>(`/api/resources/${id}/editor?environment=${s.environment}`),
     [id, s.environment],
     `${id}:${s.environment}`,
   );
@@ -624,7 +671,7 @@ export function Editor({
  * capability list into a flag and a sentence, while `lib/capabilities` is the vocabulary every
  * other screen speaks. Converting here rather than re-deriving keeps one source for the reason.
  */
-function editPermission(d: any): Permission {
+function editPermission(d: EditorAnswer): Permission {
   return d.resource.canEdit
     ? ALLOWED
     : { enabled: false, reason: d.resource.editReason ?? "Only the owning application may change this." };
@@ -911,19 +958,19 @@ export function addressMove(
 }
 
 /** What was stored, in the shape the editor holds it. */
-function storedEdits(d: any, localities: Locality[]): WorkspaceEdits {
+function storedEdits(d: EditorAnswer, localities: Locality[]): WorkspaceEdits {
   return {
     description: d.resource.description ?? "",
     docsUrl: d.resource.docsUrl ?? "",
     domain: d.resource.domain ?? "",
     subdomain: d.resource.subdomain ?? "",
     pool: (d.settings?.backend?.pool ?? []).map((entry: PoolEntry) => ({ ...entry })),
-    rule: (d.settings?.backend?.pool?.length ?? 0) < 2 ? "failover" : d.settings.backend.rule ?? "failover",
+    rule: (d.settings?.backend?.pool?.length ?? 0) < 2 ? "failover" : d.settings?.backend?.rule ?? "failover",
     // Where it answers today. Falling back to every gateway rather than to none: a row published
     // before an environment could hold more than one is on all of them, and an empty list here
     // would read as "on nothing" and refuse the next save.
     gateways: (d.settings?.gateways ?? []).length
-      ? [...d.settings.gateways]
+      ? [...(d.settings?.gateways ?? [])]
       : localities.map((l) => l.name),
     policy: JSON.stringify(d.settings?.policy ?? {}, null, 2),
     certificate: d.settings?.backend?.clientCertRef ?? "",
@@ -941,11 +988,11 @@ function EditorForm({
   reloadOperations,
   tick,
 }: {
-  data: any;
+  data: EditorAnswer;
   session: Session;
   tab?: string;
   refresh: () => void;
-  operations: any[] | null;
+  operations: OperationView[] | null;
   operationsLoading: boolean;
   reloadOperations: () => void;
   tick: number;
@@ -1008,7 +1055,7 @@ function EditorForm({
   const certificates = useAsync(
     () =>
       d.resource.canEdit
-        ? api.get<{ items: any[] }>(
+        ? api.get<{ items: CertificateRow[] }>(
             `/api/certificates?environment=${s.environment}`,
           )
         : Promise.resolve({ items: [] }),
@@ -1023,7 +1070,7 @@ function EditorForm({
   const credentials = useAsync(
     () =>
       d.resource.canEdit
-        ? api.get<{ items: any[]; registered: any }>(
+        ? api.get<{ items: CredentialRow[]; registered: CredentialCatalogue["registered"] }>(
             `/api/credentials?environment=${s.environment}`,
           )
         : Promise.resolve({ items: [], registered: EMPTY_CATALOGUE.registered }),
@@ -1033,14 +1080,13 @@ function EditorForm({
   const catalogue: CredentialCatalogue = {
     applicationId: d.resource.applicationId,
     own: (credentials.data?.items ?? []).filter(
-      (row: any) => row.applicationId === d.resource.applicationId,
+      (row) => row.applicationId === d.resource.applicationId,
     ),
     registered: credentials.data?.registered ?? EMPTY_CATALOGUE.registered,
   };
   const next = s.meta.chain[s.meta.chain.indexOf(s.environment) + 1];
   const first = s.meta.chain[0]!;
-  const versions: Array<{ id: string; apiVersion: string; lifecycle: string }> =
-    d.versions ?? [];
+  const versions: EditorAnswer["versions"] = d.versions ?? [];
   const lifecycle = versions.find((v) => v.id === d.resource.id)?.lifecycle;
   /**
    * The address, derived from the taxonomy rather than typed, and always ending in the version —
@@ -1095,7 +1141,7 @@ function EditorForm({
 
   function save() {
     void w.run(async () => {
-      const body: any = {
+      const body: ConfigureBody = {
         environment: s.environment,
         description,
         // `""` is how the link is taken off — absent would mean "the form does not
@@ -1203,11 +1249,11 @@ function EditorForm({
             {d.resource.domain
               ? `${d.resource.domain}${d.resource.subdomain ? ` / ${d.resource.subdomain}` : ""}`
               : "No domain yet"}{" "}
-            · Products: {d.products.map((p: any) => p.name).join(", ") || "None"}
-            {lifecycle && lifecycleChip(lifecycle as any) && (
+            · Products: {d.products.map((p) => p.name).join(", ") || "None"}
+            {lifecycle && lifecycleChip(lifecycle) && (
               <>
                 {" "}
-                <StatusChip chip={lifecycleChip(lifecycle as any)} />
+                <StatusChip chip={lifecycleChip(lifecycle)} />
               </>
             )}
           </p>
@@ -1584,7 +1630,7 @@ function EditorForm({
         {tab === "policies" && !hidden && d.policy && (
           <AppliedRules
             policy={d.policy}
-            units={s.meta.policyUnits as any}
+            units={s.meta.policyUnits}
             environment={s.environment}
             resourceId={d.resource.id}
             resourceName={`${d.resource.name} ${d.resource.apiVersion}`}
@@ -1608,7 +1654,7 @@ function EditorForm({
               value={policy}
               onChange={setPolicy}
               disabled={!d.resource.canEdit || !d.published}
-              units={(proxy ? proxyUnitOffer(s.meta.policyUnits as any[], policy) : s.meta.policyUnits) as any}
+              units={proxy ? proxyUnitOffer(s.meta.policyUnits, policy) : s.meta.policyUnits}
               kind={d.resource.kind}
               instances={environmentMeta?.liveInstances ?? 1}
               poolSize={members}
@@ -1796,7 +1842,7 @@ function NewVersion({
   unsaved,
   close,
 }: {
-  data: any;
+  data: EditorAnswer;
   session: Session;
   spec: string;
   unsaved: string[];
@@ -1815,7 +1861,7 @@ function NewVersion({
     [query],
     query,
   );
-  const existing: string[] = (d.versions ?? []).map((v: any) => v.apiVersion);
+  const existing: string[] = (d.versions ?? []).map((v) => v.apiVersion);
   // Both versions answer at once, so the new one needs its own path. With a domain that is the
   // taxonomy plus the version; without one (an API published before domains) it is the old rule.
   const pathFor = (version: string) =>
@@ -1843,7 +1889,7 @@ function NewVersion({
     ? [selectedProduct, ...owned] : owned;
   /** The name of the product both versions would share, or `null` when they would not. */
   const sameProduct: string | null =
-    (d.products ?? []).find((p: any) => p.id === productId)?.name ?? null;
+    (d.products ?? []).find((p) => p.id === productId)?.name ?? null;
   const refusal = versionRefusal(d.resource.name, identifier, existing);
   return (
     <Modal title={`New version of ${d.resource.name}`} close={close}>
@@ -1854,7 +1900,11 @@ function NewVersion({
           void w.run(async () => {
             const definition = replacement ? await replacement.text() : spec;
             if (!definition.trim()) throw new Error("Choose a non-empty definition file.");
-            const result = await command("/api/publish", {
+            // Read when Publish is pressed, not when the dialog opens: a reader the settings were redacted
+            // for has none, and that failure belongs to the press.
+            const settings = d.settings!;
+            const backend = settings.backend!;
+            const result = await command<OperationAnswer>("/api/publish", {
               applicationId: d.resource.applicationId,
               name: d.resource.name,
               kind: d.resource.kind,
@@ -1863,17 +1913,17 @@ function NewVersion({
               productId,
               description: d.resource.description ?? "",
               docsUrl: d.resource.docsUrl ?? null,
-              host: d.settings.host,
+              host: settings.host,
               // A version is the same API in the same part of the catalog.
               domain: d.resource.domain,
               subdomain: d.resource.subdomain ?? null,
               basePath: path,
-              pool: d.settings.backend.pool,
-              gateways: d.settings.gateways,
-              rule: d.settings.backend.rule ?? "failover",
-              policy: d.settings.policy,
-              ...(d.settings.backend.clientCertRef
-                ? { clientCertRef: d.settings.backend.clientCertRef }
+              pool: backend.pool,
+              gateways: settings.gateways,
+              rule: backend.rule ?? "failover",
+              policy: settings.policy,
+              ...(backend.clientCertRef
+                ? { clientCertRef: backend.clientCertRef }
                 : {}),
               spec: d.resource.kind === "soap" ? definition : parse(definition),
             });

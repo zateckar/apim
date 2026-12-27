@@ -124,10 +124,7 @@ pull() {
 
 control_plane() {
   pull "$CP_IMAGE"
-  # The image default checks :8080. This host-network estate uses :18080.
-  run rw-cp --env-file "$RW/config/cp.env" -v rw-cp-data:/data -v "$RW/config:/etc/apim:ro" \
-    --health-cmd "curl -fsS -o /dev/null http://127.0.0.1:18080/readyz" \
-    --health-interval 15s --health-timeout 3s --health-start-period 20s "$CP_IMAGE"
+  run rw-cp --env-file "$RW/config/cp.env" -v rw-cp-data:/data -v "$RW/config:/etc/apim:ro" "$CP_IMAGE"
   wait_ok http://127.0.0.1:18080/readyz "control plane"
 }
 

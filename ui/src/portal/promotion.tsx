@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { Session } from "../App";
-import { api, type Locality } from "../api";
+import { api, type EditorAnswer, type Locality } from "../api";
 import { ReadNotice, type Async, Field, Modal, Notice, Skeleton, envLabel, useAction, useAsync, whenLeaving } from "../components";
 import { ConsumerImpact } from "./integrations";
 import type { Impact } from "../../../shared/integrations";
@@ -61,7 +61,7 @@ export function PromoteDialog({
   // What is already there, so a second promotion neither re-asks for a backend it has nor widens a
   // locality choice somebody already narrowed.
   const there = useAsync(
-    () => api.get<any>(`/api/resources/${resourceId}/editor?environment=${to}`),
+    () => api.get<EditorAnswer>(`/api/resources/${resourceId}/editor?environment=${to}`),
     [resourceId, to],
     `${resourceId}:${to}`,
   );

@@ -20,6 +20,17 @@ Conventions, enforced by [`test/changelog.test.ts`](test/changelog.test.ts):
   bullet arrives as its brackets. This preamble is not an entry, so it may use whatever it likes.
 - Newest version first.
 
+## 1.6.0 - 27.12.2026
+
+The portal's image is now one compiled program with nothing else in it: no shell, no `curl`, no `bun`. It is half the
+size, starts sooner and needs about half the memory. If your Compose file, jobs or monitoring run something inside that
+container, change them with the upgrade: the health check is `/app/control-plane healthcheck`, and minting a gateway
+token, a backup, the restore drill and the audit archive are commands of the same program (see the README).
+
+### Changed
+
+- The portal starts within a second when the name of a gateway cannot be looked up. It waited up to five seconds for each one.
+
 ## 1.5.8 - 26.12.2026
 
 A gateway that is told to stop now waits up to 30 seconds for open event streams. If it is the only gateway of its

@@ -2,7 +2,7 @@ import { Children, cloneElement, createContext, Fragment, isValidElement, type C
 import { Check, Copy, Refresh, X } from "./portal/icons";
 import { createPortal } from "react-dom";
 import { command } from "./portal/client";
-import { api, ApiError } from "./api";
+import { api, ApiError, type OperationView } from "./api";
 import { answered, failed, unread, type Settled } from "./lib/async-state";
 import { bySeverity, labelFor, sameSentence, severityTone, SEVERITY_LABEL, type AttentionRow } from "./lib/attention";
 import { define } from "./lib/glossary";
@@ -1260,12 +1260,12 @@ import { resourceAddress } from "./lib/routes";
  * history tab, where the link would be to the page already open.
  */
 export function OperationList({ items, linked = true, onChanged }: {
-  items: any[];
+  items: OperationView[];
   linked?: boolean;
   /** Re-reads the list. A list that cannot be re-read offers no action that would change it. */
   onChanged?: () => void;
 }) {
-  const [cancelling, setCancelling] = useState<any | null>(null);
+  const [cancelling, setCancelling] = useState<OperationView | null>(null);
   if (items.length === 0) {
     // On a resource's own History tab (`linked={false}`) publishing something else is not the
     // next step; the application's other changes are.
@@ -1326,7 +1326,7 @@ export function OperationList({ items, linked = true, onChanged }: {
  * end it (review 2026-12-23 §M4). The list is read again after a refusal too: that means the change
  * was applied, or cancelled by somebody else, while the question was open.
  */
-function CancelChange({ operation, close, onChanged }: { operation: any; close: () => void; onChanged: () => void }) {
+function CancelChange({ operation, close, onChanged }: { operation: OperationView; close: () => void; onChanged: () => void }) {
   const action = useAction();
   return (
     <Modal title="Cancel this change?" close={close}>

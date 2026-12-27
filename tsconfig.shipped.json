@@ -1,0 +1,6 @@
+{
+  // The control plane that is compiled and shipped, checked with outside data as `unknown` (typed-code).
+  "extends": "./tsconfig.json",
+  "include": ["shared/**/*.ts", "control-plane/**/*.ts", "scripts/mint-instance.ts", "scripts/backup.ts", "scripts/restore-drill.ts", "scripts/archive-audit.ts"],
+  "exclude": ["node_modules"]
+}

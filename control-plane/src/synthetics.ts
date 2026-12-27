@@ -150,6 +150,16 @@ export function availabilityOf(buckets: SyntheticsBucket[]): number | null {
 
 // ---------------------------------------------------------------------------- the ELK provider
 
+/** One monitor's part of the answer to `buildSyntheticsQuery`, as far as it is read. */
+export interface MonitorBucket {
+  key?: unknown;
+  url?: { buckets?: Array<{ key?: unknown }> };
+  last_error?: { latest?: { hits?: { hits?: Array<{ _source?: { error?: { message?: unknown } } }> } } };
+  timeline?: {
+    buckets?: Array<{ key: number; doc_count?: number; down?: { doc_count?: number }; duration?: { value?: unknown } }>;
+  };
+}
+
 export class ElkSynthetics implements SyntheticsProvider {
   readonly kind = "elk" as const;
 
@@ -168,9 +178,9 @@ export class ElkSynthetics implements SyntheticsProvider {
   ): Promise<SyntheticsSnapshot> {
     const monitors = gatewayMonitors(this.app);
     const { intervalMs } = SYNTHETICS_RANGES[range];
-    const byMonitor = new Map<string, any>();
+    const byMonitor = new Map<string, MonitorBucket>();
     if (monitors.length > 0) {
-      const body = await elkPost(
+      const body = await elkPost<{ monitors?: { buckets?: MonitorBucket[] } }>(
         this.config,
         `/${encodeURIComponent(this.index)}/_search`,
         buildSyntheticsQuery(
@@ -180,7 +190,7 @@ export class ElkSynthetics implements SyntheticsProvider {
         ),
         "the uptime index",
       );
-      for (const bucket of body?.aggregations?.monitors?.buckets ?? []) {
+      for (const bucket of body.aggregations?.monitors?.buckets ?? []) {
         byMonitor.set(String(bucket.key), bucket);
       }
     }
@@ -261,7 +271,7 @@ export function buildSyntheticsQuery(
 
 /** One monitor's aggregation bucket into this system's shape. A missing bucket is an empty strip. */
 export function reshapeMonitor(
-  raw: any,
+  raw: MonitorBucket | undefined,
   range: SyntheticsRange,
   options: { admin: boolean; now: number },
 ): { buckets: SyntheticsBucket[]; lastError: string | null; host: string | null } {
@@ -269,7 +279,7 @@ export function reshapeMonitor(
   if (!raw) {
     return { buckets: trimUnelapsed(emptySyntheticsBuckets(range, options.now), intervalMs, options.now), lastError: null, host: null };
   }
-  const buckets: SyntheticsBucket[] = (raw.timeline?.buckets ?? []).map((bucket: any) => {
+  const buckets: SyntheticsBucket[] = (raw.timeline?.buckets ?? []).map((bucket) => {
     const total = bucket.doc_count ?? 0;
     const down = bucket.down?.doc_count ?? 0;
     const avg = bucket.duration?.value;
@@ -282,13 +292,14 @@ export function reshapeMonitor(
       avgDurationMs: typeof avg === "number" && Number.isFinite(avg) ? Math.round(avg / 1000) : null,
     };
   });
+  const url = raw.url?.buckets?.[0]?.key;
   const message = raw.last_error?.latest?.hits?.hits?.[0]?._source?.error?.message;
   return {
     buckets: trimUnelapsed(buckets, intervalMs, options.now),
     // Only for administrators: a check's error text quotes the URL it failed against, which is
     // internal topology rather than something a subscription bought.
     lastError: options.admin && typeof message === "string" ? message : null,
-    host: hostOf(raw.url?.buckets?.[0]?.key ?? null),
+    host: hostOf(typeof url === "string" ? url : null),
   };
 }
 

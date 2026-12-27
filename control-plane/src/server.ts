@@ -285,7 +285,8 @@ export function startServer(app: App, router = createRouter(), hostname?: string
   return server;
 }
 
-if (import.meta.main) {
+/** The whole process: checks, the writer's lock, the listener, the runners and the way down. */
+export async function serve(): Promise<void> {
   const recovery = recoveryInputs();
   if (recovery) {
     // No listener, migrations on the source, external calls, workers or standby takeover.
@@ -374,3 +375,5 @@ if (import.meta.main) {
     );
   }
 }
+
+if (import.meta.main) await serve();

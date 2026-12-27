@@ -6,9 +6,10 @@ import type { ModelDiff } from "../../shared/diff.ts";
 import type { SettingDef, SettingScope, SettingSource, SettingValue } from "../../shared/gateway-settings.ts";
 import type { NginxLimits } from "../../shared/nginx.ts";
 import type { OwnerMay } from "../../shared/policy-resolve.ts";
+import type { UnitCatalogueEntry } from "../../shared/policy.ts";
 import type { HistogramBucket, LogEntry } from "../../shared/logs.ts";
 import type { FormOperation, FormSubscription, PlaygroundGateway } from "../../shared/playground.ts";
-import type { SubscriptionState } from "../../shared/types.ts";
+import type { IntegrationEventState, Lifecycle, OperationState, ResourceKind, SubscriptionState } from "../../shared/types.ts";
 
 /*
  * The server's own declarations, re-exported under the names the screens already import from here.
@@ -109,6 +110,9 @@ const STATUS_TITLE: Record<number, string> = {
   504: "Gateway Timeout",
 };
 
+/** A `problem+json` body, as far as this client reads it. */
+type Problem = { title?: string; detail?: string; code?: string; [field: string]: unknown };
+
 /**
  * A refused response as an error, and the one place that notices the session has gone.
  *
@@ -121,13 +125,14 @@ const STATUS_TITLE: Record<number, string> = {
  * document in its banner during the outage it exists for (§H8).
  */
 export function refusal(response: Pick<Response, "status" | "statusText">, text: string): ApiError {
-  let data: any = null;
+  let data: unknown = null;
   try {
     data = text ? JSON.parse(text) : null;
   } catch {
     data = null;
   }
-  const problem = data && typeof data === "object" ? data : {};
+  // Whatever the body was, only the fields a refusal reads are taken from it; anything else stays in `problem`.
+  const problem = (data && typeof data === "object" ? data : {}) as Problem;
   const plain = data === null && text.trim() !== "" && text.length <= 300 && !text.trim().startsWith("<");
   const error = new ApiError(
     response.status,
@@ -228,14 +233,8 @@ export interface Meta {
   /** The stages with a Kafka cluster, in chain order — TEST and PROD; there is no DEV one. */
   kafkaChain: string[];
   kinds: string[];
-  policyUnits: Array<{
-    key: string;
-    title: string;
-    group: string;
-    description: string;
-    defaultValue: unknown;
-    appliesToKinds?: string[];
-  }>;
+  /** The closed policy vocabulary, served rather than bundled (`UNIT_CATALOGUE` in `shared/policy.ts`). */
+  policyUnits: UnitCatalogueEntry[];
   authProviders: string[];
   publicUrl: string;
   telemetryRetentionHours: number;
@@ -1388,3 +1387,119 @@ export interface LogHistogram {
 // `ComponentStatus`, `HealthItem`, `EnvironmentVerdict`, `EnvironmentRollup`, `HealthSnapshot`,
 // `SyntheticsBucket`, `SyntheticsMonitor` and `SyntheticsSnapshot` are `shared/health.ts`'s own
 // declarations, re-exported above under the names these screens already import.
+
+// ------------------------------------------------------------------ the workspace, activity and approvals
+
+/** `GET /api/resources/:id/editor`. Everything an API workspace is drawn from (operations.ts). */
+export interface EditorAnswer {
+  resource: {
+    id: string;
+    name: string;
+    kind: ResourceKind;
+    applicationId: string;
+    applicationName: string;
+    apiVersion: string;
+    suspended: boolean;
+    description: string | null;
+    docsUrl: string | null;
+    domain: string | null;
+    subdomain: string | null;
+    /** The topic a Kafka HTTP proxy is generated from; set, the workspace is the proxy's page. */
+    kafkaTopic: string | null;
+    platformRole: string | null;
+    etag: string;
+    canEdit: boolean;
+    /** One sentence on why `canEdit` is false; null when it is true. */
+    editReason: string | null;
+  };
+  environment: string;
+  /** Null until the API is published in this environment. */
+  settings: EditorSettings | null;
+  published: boolean;
+  /** The Kafka stages this proxy is published in, for its stage switcher. */
+  stages: string[];
+  kafka: { topic: string; topicId: string | null; certificateValid: boolean } | null;
+  /** Null until published, and redacted for a reader who does not own the API. */
+  policy: EffectivePolicyView | null;
+  /** The saved definition text; null when no revision is served here. */
+  definition: string | null;
+  validation: Array<{ id: string; method: string; template: string; selector?: string; schemaState: string }>;
+  products: Array<{ id: string; name: string; lifecycle: string }>;
+  versions: Array<{ id: string; apiVersion: string; lifecycle: Lifecycle }>;
+}
+
+/**
+ * The served configuration of one API in one environment. A reader who does not own the API gets
+ * only the address and the gateways: `backend`, `policy` and `redacted` say which of the rest is held back.
+ */
+export interface EditorSettings {
+  host: string;
+  basePath: string;
+  gateways: string[];
+  backend?: {
+    pool: Array<{ url: string; weight?: number }>;
+    rule?: string;
+    clientCertRef?: string | null;
+  };
+  policy?: Record<string, unknown>;
+  redacted?: true;
+}
+
+/** `GET /api/operations`: one change in the activity list, as `operationView` answers it. */
+export interface OperationView {
+  id: string;
+  applicationId: string;
+  actor: string;
+  kind: string;
+  resourceId: string;
+  /** Null when the resource has been deleted since the change was made. */
+  resourceName?: string | null;
+  resourceKind: string | null;
+  environment: string;
+  state: OperationState;
+  error: string | null;
+  attempts: number;
+  createdAt: string;
+  updatedAt: string;
+  result: unknown;
+}
+
+/** `GET /api/credentials`: one credential the application holds in an environment (credentials.ts). */
+export interface CredentialRow {
+  id: string;
+  applicationId: string;
+  environment: string;
+  name: string;
+  kind: string;
+  principal: string | null;
+  note: string | null;
+  ref: string;
+  createdBy: string;
+  createdAt: string;
+  rotatedAt: string | null;
+  /** Where the credential is named: one entry per policy unit that refers to it. */
+  usedBy: Array<{ resourceId: string | null; resourceName: string; unitKey: string }>;
+}
+
+/** `GET /api/integration-events`: one event, with the access request it decides when it is SkoNET's (integrations.ts). */
+export interface IntegrationEventView {
+  id: string;
+  application_id: string;
+  integration: string;
+  kind: string;
+  subject: string;
+  state: IntegrationEventState;
+  attempts: number;
+  created_at: string;
+  updated_at: string;
+  approval: {
+    environment: string;
+    name: string;
+    state: SubscriptionState;
+    principal?: string | null;
+    authType?: string | null;
+    operations?: string[];
+  } | null;
+  payload: { consumer?: string; purpose?: string | null; [field: string]: unknown };
+  result: unknown;
+}

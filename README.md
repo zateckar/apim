@@ -111,6 +111,20 @@ The images share no runtime state, are versioned independently, and run as a non
 every setting from the environment and from mounted files, carry a `HEALTHCHECK`, and start with
 **no repository checkout**.
 
+**The control-plane image is one compiled program** on a distroless base: no shell, no `curl`, no `bun`. What a
+deployment runs beside the server is a command of the program, `/app/control-plane`:
+
+| | |
+|---|---|
+| `healthcheck` | Exit 0 when `/readyz` answers. The image's own health check |
+| `mint-instance <environment> <name>` | A gateway token on stdout |
+| `backup <DB_PATH> <KEK_PATH> <destination> [replica]` | One verified database copy |
+| `restore-drill [<snapshot> <KEK_PATH>]` | Restore a copy and check it; by default the newest in `BACKUP_DIR` |
+| `archive-audit <DB_PATH> <new.ndjson>` | The whole audit log, verified |
+
+Before 1.6.0 these were `bun run scripts/…` and a `curl` health check: a Compose file or a job that still says so
+has to change with the upgrade.
+
 NGINX, Bun and Rust are each pinned to one exact version everywhere they are named: Dockerfiles, workflows,
 scripts and the ingress. [`test/pins.test.ts`](test/pins.test.ts) fails when one place is left behind, so an
 upgrade changes them all.
@@ -179,7 +193,7 @@ docker compose -f docker-compose.control-plane.yml up -d
 ```
 
 ```bash
-mkdir -p .secrets && docker compose -f docker-compose.control-plane.yml run --rm --no-deps control-plane bun run scripts/mint-instance.ts dev dev-1 > .secrets/dev-1
+mkdir -p .secrets && docker compose -f docker-compose.control-plane.yml run --rm --no-deps control-plane mint-instance dev dev-1 > .secrets/dev-1
 ```
 
 ```bash
@@ -575,7 +589,7 @@ the same thing: from the portal (Gateways → the environment's target → mint 
 once), or from a shell on the control-plane host, for a deployment with no browser:
 
 ```bash
-docker compose -f docker-compose.control-plane.yml run --rm --no-deps control-plane bun run scripts/mint-instance.ts dev dev-1 > .secrets/dev-1
+docker compose -f docker-compose.control-plane.yml run --rm --no-deps control-plane mint-instance dev dev-1 > .secrets/dev-1
 ```
 
 The token goes to stdout **alone**; everything else goes to stderr, so the redirect above writes a
@@ -736,11 +750,9 @@ committed pages can still be in `apim.sqlite-wal` while the portal is serving. A
 # On a host that runs the portal from source; the paths are DB_PATH and KEK_PATH.
 bun run scripts/backup.ts .data/apim.sqlite .data/kek.key backups/apim-$(date -u +%Y%m%dT%H%M%SZ).sqlite
 
-# In the compose deployment, the image has the same script; the copy lands on the data volume.
-docker compose -f docker-compose.control-plane.yml exec control-plane \
-    bun run scripts/backup.ts /data/apim.sqlite /data/kek.key /data/backup.sqlite
-docker compose -f docker-compose.control-plane.yml cp control-plane:/data/backup.sqlite ./backups/
-docker compose -f docker-compose.control-plane.yml exec control-plane rm /data/backup.sqlite
+# In the compose deployment, the image has the same command. UID 1000 has to be able to write to ./backups.
+docker compose -f docker-compose.control-plane.yml run --rm --no-deps -v "$PWD/backups:/backups" control-plane \
+    backup /data/apim.sqlite /data/kek.key /backups/apim-$(date -u +%Y%m%dT%H%M%SZ).sqlite
 ```
 
 To schedule backups, mount a private writable directory and set `BACKUP_DIR` to it. Optionally
@@ -759,7 +771,8 @@ the old writer before starting a replacement and reconcile revocations before ad
 
 Every backup performs a disposable database restore. Allow temporary disk space for a second
 copy. The destination filesystem must support hard links. To rehearse again against a stored copy,
-run `bun run scripts/restore-drill.ts backups/apim.sqlite .data/kek.key`. The JSON report includes
+run `bun run scripts/restore-drill.ts backups/apim.sqlite .data/kek.key`, or `/app/control-plane restore-drill` in
+the running container for the newest scheduled one. The JSON report includes
 elapsed milliseconds, schema version, verified ciphertext count and checked unpruned revision count.
 The drill decodes retained definitions, validates model and operation index JSON and checks recorded
 source lengths. Schedule the backup command
@@ -1300,9 +1313,8 @@ Measure again after changing any of the six values above, or the number of route
 | `.github/workflows/resilience.yml` | Runs nightly recovery and failure checks and a 30-minute disposable workload with replica replacement |
 
 The images workflow pushes candidates with provenance and a software bill of materials. It pulls
-both by digest, smoke-tests each container, starts the compose deployment with both behind the TLS ingress, and runs the lifecycle suite with the candidate control
-plane sources and gateway binary behind NGINX. The harness uses Debian Bun with the same version
-as the Alpine control plane. Only a passing pair and passing CI checks allow release tags to move.
+both by digest, smoke-tests each container, starts the compose deployment with both behind the TLS ingress, and runs the lifecycle suite with the candidate's compiled
+control plane and gateway binary behind NGINX. Only a passing pair and passing CI checks allow release tags to move.
 The summary records both digests. Deploy the pair by digest. Registry tag updates are separate
 operations, so a failed publication can leave tags pointing to different releases.
 

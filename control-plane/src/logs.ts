@@ -122,6 +122,30 @@ export const ELK_FIELDS = {
   backendStatus: "backendStatus",
 } as const;
 
+interface ElkHit {
+  _id?: unknown;
+  _source?: unknown;
+}
+
+/** What is read of a search answer: all of it optional, because the cluster and its mapping are not ours. */
+export interface ElkAnswer<Aggregations = unknown> {
+  _shards?: { failed?: unknown };
+  hits?: { hits?: ElkHit[]; total?: { value?: unknown; relation?: unknown } };
+  aggregations?: Aggregations;
+}
+
+interface OverTime {
+  over_time?: {
+    buckets?: Array<{
+      key: number;
+      doc_count?: number;
+      client_error?: { doc_count?: number };
+      server_error?: { doc_count?: number };
+      latency?: { values?: Record<string, unknown> };
+    }>;
+  };
+}
+
 export type ElkFields = { readonly [K in keyof typeof ELK_FIELDS]: string };
 
 /** The field map under the shipper's prefix. */
@@ -143,8 +167,8 @@ export function indexPath(index: string): string {
 }
 
 /** `_shards.failed` in words, or `null` when every shard answered. */
-export function shardFailure(what: string, body: unknown): string | null {
-  const failed = (body as { _shards?: { failed?: unknown } } | undefined)?._shards?.failed;
+export function shardFailure(what: string, body: Pick<ElkAnswer, "_shards"> | undefined): string | null {
+  const failed = body?._shards?.failed;
   return typeof failed === "number" && failed > 0
     ? `${failed} shard(s) of ${what} failed — the results may be incomplete`
     : null;
@@ -204,7 +228,9 @@ export function elkHeaders(config: LogsConfig): Record<string, string> {
  * read a different index on the same cluster and had a copy of this; `what` names the index in the
  * error, because "the log index" and "the uptime index" send a reader to different places.
  */
-export async function elkPost(config: LogsConfig, path: string, body: unknown, what: string): Promise<any> {
+export async function elkPost<Aggregations = unknown>(
+  config: LogsConfig, path: string, body: unknown, what: string,
+): Promise<ElkAnswer<Aggregations>> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
   try {
@@ -220,7 +246,7 @@ export async function elkPost(config: LogsConfig, path: string, body: unknown, w
     if (!response.ok) {
       throw new Error(`${what} answered ${response.status}: ${text.slice(0, 400) || response.statusText}`);
     }
-    return JSON.parse(text);
+    return JSON.parse(text) as ElkAnswer<Aggregations>;
   } catch (err) {
     if ((err as Error).name === "AbortError") {
       throw new Error(`${what} did not answer within ${config.timeoutMs} ms`);
@@ -240,8 +266,8 @@ export class ElkLogSearch implements LogSearchProvider {
     this.F = fieldsFor(config.fieldPrefix);
   }
 
-  private post(body: unknown): Promise<any> {
-    return elkPost(this.config, `/${indexPath(this.config.index)}/_search`, body, "the log index");
+  private post<Aggregations = unknown>(body: unknown): Promise<ElkAnswer<Aggregations>> {
+    return elkPost<Aggregations>(this.config, `/${indexPath(this.config.index)}/_search`, body, "the log index");
   }
 
   /** The filter clauses every query shares. Values are always passed as terms, never interpolated. */
@@ -288,10 +314,10 @@ export class ElkLogSearch implements LogSearchProvider {
       sort: [{ [this.F.timestamp]: "desc" }],
       query: { bool: { filter: this.filters(query) } },
     });
-    const hits = body?.hits?.hits ?? [];
-    const total = body?.hits?.total;
+    const hits = body.hits?.hits ?? [];
+    const total = body.hits?.total;
     return {
-      items: hits.map((hit: any) => fromElkHit(hit, this.F, this.config.fieldPrefix)),
+      items: hits.map((hit) => fromElkHit(hit, this.F, this.config.fieldPrefix)),
       total: typeof total?.value === "number" ? total.value : hits.length,
       totalIsLowerBound: total?.relation === "gte",
       simulated: false,
@@ -310,7 +336,7 @@ export class ElkLogSearch implements LogSearchProvider {
       };
     }
     const F = this.F;
-    const body = await this.post({
+    const body = await this.post<OverTime>({
       size: 0,
       query: { bool: { filter: this.filters(query) } },
       aggs: {
@@ -329,12 +355,12 @@ export class ElkLogSearch implements LogSearchProvider {
         },
       },
     });
-    const raw = body?.aggregations?.over_time?.buckets ?? [];
+    const raw = body.aggregations?.over_time?.buckets ?? [];
     return {
       intervalSec,
       simulated: false,
       partial: shardFailure("the log index", body),
-      buckets: raw.map((bucket: any): HistogramBucket => {
+      buckets: raw.map((bucket): HistogramBucket => {
         const total = bucket.doc_count ?? 0;
         const clientError = bucket.client_error?.doc_count ?? 0;
         const serverError = bucket.server_error?.doc_count ?? 0;
@@ -399,8 +425,8 @@ export function readPath(source: unknown, path: string): unknown {
   return undefined;
 }
 
-function fromElkHit(hit: any, F: ElkFields, prefix: string): LogEntry {
-  const source = hit?._source ?? {};
+function fromElkHit(hit: ElkHit, F: ElkFields, prefix: string): LogEntry {
+  const source = hit._source ?? {};
   const read = (path: string): unknown => readPath(source, path);
   const str = (path: string): string | null => {
     const value = read(path);
@@ -414,7 +440,7 @@ function fromElkHit(hit: any, F: ElkFields, prefix: string): LogEntry {
     return Number.isFinite(value) ? value : null;
   };
   return {
-    id: String(hit?._id ?? crypto.randomUUID()),
+    id: String(hit._id ?? crypto.randomUUID()),
     // `@timestamp` is the shipper's; the line's own `ts` is the same instant when ingest did not
     // copy it across.
     at: str(F.timestamp) ?? str(`${prefix}ts`) ?? new Date(0).toISOString(),

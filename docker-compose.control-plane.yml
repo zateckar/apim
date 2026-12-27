@@ -17,7 +17,7 @@
 #   cp .env.example .env && $EDITOR .env      # the bootstrap admin's first password
 #   docker compose -f docker-compose.control-plane.yml up -d
 #   mkdir -p .secrets && docker compose -f docker-compose.control-plane.yml run --rm --no-deps \
-#       control-plane bun run scripts/mint-instance.ts dev dev-1 > .secrets/dev-1
+#       control-plane mint-instance dev dev-1 > .secrets/dev-1
 #   chmod 600 .secrets/dev-1
 #
 # Then http://localhost:8080, sign in as the bootstrap administrator, and choose a password — the
@@ -297,13 +297,13 @@ services:
       # loopback; ./config is the local stack's and does not. Copy the sample, put your own names in
       # and point APIM_CONFIG_DIR at the copy. Without a checkout, take it out of the image:
       #
-      #   docker run --rm ghcr.io/zateckar/apim/control-plane:main \
-      #       tar -C /app/config.sample/production -c . | tar -x -C apim-config
+      #   id=$(docker create ghcr.io/zateckar/apim/control-plane:main)
+      #   docker cp $id:/app/config.sample/production apim-config && docker rm $id
       - ${APIM_CONFIG_DIR:-./config/production}:/etc/apim:ro
     networks:
       - apim
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]
+      test: ["CMD", "/app/control-plane", "healthcheck"]
       interval: 15s
       timeout: 3s
       retries: 3

@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import type { Session } from "./App";
+import type { OperationView } from "./api";
 import { EmptyState, Link, Panel, Redirect } from "./components";
 import type { Match } from "./lib/routes";
 import { Publish, Editor } from "./portal/apis";
@@ -49,7 +50,7 @@ export interface ScreenContext {
   /** The session, with `application` already resolved to the one the address named. */
   session: Session;
   /** Operations for the selected application, polled once by the shell and shared. */
-  operations: any[] | null;
+  operations: OperationView[] | null;
   /** True until the shell's first read of those operations has answered, so a screen can tell
    *  "nothing yet" from "not asked yet". */
   operationsLoading: boolean;

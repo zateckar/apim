@@ -67,6 +67,12 @@ interface FilesystemHit {
   system?: { filesystem?: { mount_point?: string; available?: number; total?: number; used?: { bytes?: number } } };
 }
 
+/** The two searches below, as far as they are read. */
+interface CapacityAnswer {
+  hits?: { hits?: Array<{ _source?: FilesystemHit }> };
+  aggregations?: { brokers?: { buckets?: Array<{ key: unknown; hosts?: { buckets?: Array<{ key?: unknown }> } }> } };
+}
+
 /** A broker's address without its port: `kafka-1.example:9092` and the REST Proxy's `kafka-1.example` match. */
 function hostOf(address: string): string {
   return address.replace(/:\d+$/, "");
@@ -90,7 +96,7 @@ async function read(app: App, environment: string): Promise<CapacityReading> {
       signal: deadline,
     });
     if (!response.ok) throw new Error(`ELK answered ${response.status}`);
-    return (await response.json()) as Record<string, any>;
+    return (await response.json()) as CapacityAnswer;
   };
   const recent = { range: { "@timestamp": { gte: `now-${FRESH_MS / 60_000}m` } } };
 
@@ -110,8 +116,8 @@ async function read(app: App, environment: string): Promise<CapacityReading> {
     },
   });
   const hostByBroker = new Map<string, string>();
-  for (const bucket of mapping?.aggregations?.brokers?.buckets ?? []) {
-    const host = bucket?.hosts?.buckets?.[0]?.key;
+  for (const bucket of mapping.aggregations?.brokers?.buckets ?? []) {
+    const host = bucket.hosts?.buckets?.[0]?.key;
     if (typeof host === "string" && host) hostByBroker.set(hostOf(String(bucket.key)), host);
   }
   const metricHosts = brokers.map((b) => hostByBroker.get(hostOf(b.host)));
@@ -151,7 +157,7 @@ async function read(app: App, environment: string): Promise<CapacityReading> {
     const outcome = answers[index]!;
     if ("error" in outcome) return unavailable(environment, `${outcome.error.message} for ${metricHost}`);
     const answer = outcome.answer;
-    const hits = ((answer as { hits?: { hits?: Array<{ _source?: FilesystemHit }> } }).hits?.hits ?? []);
+    const hits = answer.hits?.hits ?? [];
     // The newest reading of each filesystem, and of those the ones holding a log directory — the
     // longest mount point that is a prefix of it, as the kernel resolves a path. One filesystem
     // holding two directories is counted once.

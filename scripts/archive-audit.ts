@@ -59,8 +59,11 @@ export function archiveAudit(source: string, destination: string) {
     rmSync(dir, { recursive: true, force: true });
   }
 }
-if (import.meta.main) {
-  const [source, destination] = Bun.argv.slice(2);
-  if (!source || !destination) throw Error("Usage: bun scripts/archive-audit.ts DB_PATH new.ndjson");
+
+/** `apim-control-plane archive-audit` in the image. */
+export function archive([source, destination]: string[]): void {
+  if (!source || !destination) throw Error("usage: archive-audit <DB_PATH> <new.ndjson>");
   console.log(JSON.stringify(archiveAudit(source, destination)));
 }
+
+if (import.meta.main) archive(process.argv.slice(2));

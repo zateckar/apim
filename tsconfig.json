@@ -14,5 +14,5 @@
     "types": ["bun"]
   },
   "include": ["shared/**/*.ts", "control-plane/**/*.ts", "test/**/*.ts", "lifecycle/**/*.ts", "tools/**/*.ts", "scripts/**/*.ts", "e2e/**/*.ts", "playwright.config.ts"],
-  "exclude": ["node_modules", "ui", ".data"]
+  "exclude": ["node_modules", "ui", ".data", "control-plane/types"]
 }

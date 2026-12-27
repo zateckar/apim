@@ -139,7 +139,10 @@ export class LeanIxClient {
           "... on Application { leanixId { externalId } } } }",
         variables: { id },
       },
-    })) as { data?: { factSheet?: any }; errors?: Array<{ message?: string }> };
+    })) as {
+      data?: { factSheet?: { id?: unknown; displayName?: unknown; description?: unknown; leanixId?: { externalId?: unknown } | null } | null };
+      errors?: Array<{ message?: string }>;
+    };
     if (body.errors?.length) {
       throw new LeanIxError(`LeanIX GraphQL: ${body.errors.map((e) => e.message).join("; ")}`, 502);
     }

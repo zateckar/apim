@@ -39,6 +39,34 @@ The gateway Compose file SHALL run the `data-plane` image, which is the only gat
 - **AND** the activated routes SHALL refuse unsupported traffic without sending it to the origin
 - **AND** requests admitted by a fully supported prior snapshot SHALL finish under that snapshot
 
+### Requirement: The control plane image is one compiled program
+
+The control plane image SHALL hold one compiled program, the built interface, the sample configuration and a
+base with a C library, CA certificates and time zones. It SHALL NOT hold a shell, a package manager, a
+JavaScript runtime or the sources.
+
+#### Scenario: A deployment runs something beside the server
+
+- WHEN the image is started with `healthcheck`, `mint-instance`, `backup`, `restore-drill` or `archive-audit`
+- THEN the program SHALL do that one thing with the arguments after it and exit, non-zero when it failed
+- AND with no argument it SHALL serve, and with any other it SHALL exit 2 and name the commands there are
+
+#### Scenario: The health check
+
+- WHEN the image's health check, or `/app/control-plane healthcheck`, runs
+- THEN it SHALL ask `/readyz` on `PORT` and exit 0 only when the answer is a success
+
+#### Scenario: The newest backup is rehearsed
+
+- WHEN `restore-drill` runs without arguments
+- THEN it SHALL restore the newest snapshot in `BACKUP_DIR` with `KEK_PATH`, because nothing in the image
+  could look for it
+
+#### Scenario: An existing volume meets the image
+
+- GIVEN volumes written by an earlier image
+- THEN the program SHALL run as UID and GID 1000, which own them
+
 ### Requirement: Configuration is explicit, with no fallback chains
 
 Configuration SHALL be read once at boot into a single typed object per plane, and a value that
@@ -211,6 +239,13 @@ what this capability owns is that the check happens before the first request rat
 - THEN startup SHALL succeed and log a warning naming the environment and the label
 - AND the playground SHALL check the address against the denied ranges on each request, because a
   gateway starts after the control plane it polls and its name may exist only while it runs
+
+#### Scenario: The resolver does not answer
+
+- GIVEN any number of `config.gatewayUrls` entries and a resolver that does not answer
+- WHEN the control plane starts
+- THEN it SHALL look the names up together, wait one second at most for all of them, and treat a name without
+  an answer by then as one that does not resolve yet
 
 #### Scenario: An administrator's deny rule cannot prevent a restart
 

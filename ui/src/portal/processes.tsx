@@ -2,7 +2,7 @@ import {useInventoryPage} from "./InventoryPages";
 import { useState } from "react";
 import * as I from "./icons";
 import type { Session } from "../App";
-import { api } from "../api";
+import { api, type IntegrationEventView, type OperationView, type Subscription } from "../api";
 import {
   ReadNotice,
   Unread,
@@ -45,7 +45,7 @@ import { NewHttpProxyDialog } from "./kafka";
 import { PLATFORM_APPLICATION_ID } from "../../../shared/kafka-proxy";
 import type { OperationState } from "../../../shared/types";
 
-export function Activity({ items, loading = false, onChanged }: { items: any[] | null; loading?: boolean; onChanged?: () => void }) {
+export function Activity({ items, loading = false, onChanged }: { items: OperationView[] | null; loading?: boolean; onChanged?: () => void }) {
   const [scope, setScope] = useState<"all" | "active">("all");
   // The shell owns the error and retry. Filter counts need a successful inventory too.
   if (!items) return loading ? <Skeleton rows={4} /> : null;
@@ -93,7 +93,7 @@ export function Subscriptions({
 }) {
   const w = useAction();
   const [keyId, setKeyId] = useState<string | null>(null),
-    [withdraw, setWithdraw] = useState<any>(null),
+    [withdraw, setWithdraw] = useState<Subscription | null>(null),
     // The predecessor's search ("API or subscription id…") and state filter. The environment is the
     // shell's own switcher here, so it is not asked a second time.
     [search, setSearch] = useState(""),
@@ -111,7 +111,7 @@ export function Subscriptions({
     async () => ({
       query,
       ...(await api.get<{
-        items: any[];
+        items: Subscription[];
         total: number;
         matched: number;
         nextCursor: string | null;
@@ -234,7 +234,7 @@ export function Subscriptions({
               </div>
               {/* The purpose is the one field of arbitrary length, so it is the one that is
                   clipped — with the whole of it on hover and in the row's own screen. */}
-              <small className="subscription-purpose" title={r.purpose}>
+              <small className="subscription-purpose" title={r.purpose ?? undefined}>
                 {r.purpose}
               </small>
               {/* What a row with no action is waiting on is its status chip's to say; a sentence
@@ -342,6 +342,9 @@ export function Subscriptions({
 // ------------------------------------------------------------------------------------ Approvals
 
 /** A SkoNET request whose decision is still open — the outbox event *and* the access row agree. */
+/** An integration event whose access request is still there to decide on. */
+type ApprovalEvent = IntegrationEventView & { approval: NonNullable<IntegrationEventView["approval"]> };
+
 export function awaitingDecision(event: { state: string; approval: { state: string } }): boolean {
   return event.state === "awaiting-decision" && event.approval.state === "pending";
 }
@@ -376,7 +379,7 @@ export function Approvals({
 }) {
   const data = useAsync(
       () =>
-        api.get<{ items: any[] }>(
+        api.get<{ items: IntegrationEventView[] }>(
           `/api/integration-events?integration=skonet&applicationId=${encodeURIComponent(s.application)}`,
         ),
       [s.application, tick],
@@ -384,15 +387,15 @@ export function Approvals({
     ),
     w = useAction();
   const [environment, setEnvironment] = useState("all");
-  const [selected, setSelected] = useState<any>(null),
+  const [selected, setSelected] = useState<ApprovalEvent | null>(null),
     [reason, setReason] = useState("");
   // An event whose access row has gone (`approval: null`) has nothing to decide and nothing to name.
-  const all = data.data?.items.filter((e) => e.integration === "skonet" && e.approval) ?? [];
+  const all = data.data?.items.filter((e): e is ApprovalEvent => e.integration === "skonet" && e.approval !== null) ?? [];
   const shown = environment === "all" ? all : all.filter((e) => e.approval.environment === environment);
   const awaiting = shown.filter(awaitingDecision);
   const decided = shown.filter((e) => !awaitingDecision(e));
   if (!data.data) return <Unread read={data} rows={4} />;
-  const row = (e: any) => {
+  const row = (e: ApprovalEvent) => {
     const open = awaitingDecision(e);
     return (
       <div className={open ? "native-row is-awaiting" : "native-row"} key={e.id}>
@@ -404,7 +407,7 @@ export function Approvals({
             <StatusChip chip={open ? integrationEventChip(e.state) : e.kind === "kafka.request" ? kafkaGrantChip(e.approval.state) : subscriptionChip(e.approval.state)} />
           </div>
           <small>
-            {s.applicationName(e.payload.consumer)} · asked {formatDateTime(e.created_at)}
+            {s.applicationName(e.payload.consumer ?? "")} · asked {formatDateTime(e.created_at)}
           </small>
           {/* The purpose once: in the review dialog for a request still waiting, where it is
               decided on, and on the row for one already decided (ui-review D5). */}
@@ -481,7 +484,7 @@ export function Approvals({
             </div>
             <div className="kv">
               <span className="k">Requested by</span>
-              <span className="v">{s.applicationName(selected.payload.consumer)}</span>
+              <span className="v">{s.applicationName(selected.payload.consumer ?? "")}</span>
             </div>
             <div className="kv">
               <span className="k">Environment</span>

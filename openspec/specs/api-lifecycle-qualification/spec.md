@@ -39,7 +39,7 @@ The nightly qualification SHALL exercise the disposable database, control and da
 
 ### Requirement: Qualify both image candidates by digest
 
-The images workflow SHALL promote only the digests whose containers passed smoke checks and whose payloads passed the lifecycle together.
+The images workflow SHALL promote only the digests whose containers passed smoke checks and whose payloads passed the lifecycle together. The control plane under test SHALL be the compiled program copied out of the candidate, not the sources.
 
 #### Scenario: Either plane fails qualification
 

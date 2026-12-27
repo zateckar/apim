@@ -499,6 +499,32 @@ describe("interaction hygiene", () => {
   });
 });
 
+test("no explicit any in the interface: a type the compiler cannot check is a check that never runs", () => {
+  // An `any` annotation, cast, generic default or union member switches the compiler off for the value
+  // it touches, so none may be written in `ui/src`. The patterns are the places a type can sit, and each
+  // needs the word to end where a type would: the English word in a string or in JSX text does not match.
+  const EXPLICIT_ANY = [
+    /:\s*any\b(?![ \t]+[A-Za-z])/g,
+    /\bas any\b(?![ \t]+[A-Za-z])/g,
+    /<any\s*[,>]/g,
+    /,\s*any\s*>/g,
+    /=\s*any\s*>/g,
+    /\bany\[\]/g,
+    /[|&]\s*any\b(?![ \t]+[A-Za-z])/g,
+  ];
+  const offenders: string[] = [];
+  for (const file of [...files(SRC, ".ts"), ...files(SRC, ".tsx")]) {
+    const text = withoutComments(readFileSync(file, "utf8"));
+    for (const pattern of EXPLICIT_ANY) {
+      for (const match of text.matchAll(pattern)) {
+        const line = text.slice(0, match.index!).split("\n").length;
+        offenders.push(`${relative(SRC, file)}:${line} "${match[0].trim()}"`);
+      }
+    }
+  }
+  expect(offenders).toEqual([]);
+});
+
 test("mixed resource controls use neutral labels, including accessible names", () => {
   for (const file of ["views/TrustView.tsx", "portal/components/VersionEnvPicker.tsx", "views/LogsPanel.tsx", "portal/dashboard.tsx"]) {
     const source = withoutComments(readFileSync(join(SRC, file), "utf8"));

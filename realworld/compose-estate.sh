@@ -35,7 +35,7 @@
 #                        "speakers misfits" also those that hang and break; the certificates are pki-servers.sh's, in .secrets/rw/pki/servers
 # RW_ORIGIN_PORT         the portal's host has backends for the others too: its origins answer on this port at /origins/. The portal takes no
 #                        backend at its own name, and inside its network that name is the ingress, so RW_ORIGIN_PEERS has the host's address,
-#                        and RW_ORIGIN_AUDIT_URL the same peer's /a. RW_ORIGIN_OWN says how many peers, from the first, are no guests
+#                        and RW_ORIGIN_AUDIT_URL the same peer's /a. RW_ORIGIN_OWN says how many peers, from the first, are no guests; one there twice takes twice as much
 # RW_CPUS                the CPUs the ingress and gateway share; everything else is kept off them (RW_REST_CPUS)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."

@@ -250,13 +250,15 @@ export const pool = (members: Array<{ url: string; weight?: number }>, rule: "fa
 /**
  * Where backends are, seen from a gateway: on the peers (RW_ORIGIN_PEERS), each behind its own HTTPS front. The first
  * RW_ORIGIN_OWN of them, one unless said, are machines of the estate's own and take the most; the others are guests on
- * somebody's machine and take turns. One API in so many keeps the backends beside the gateway, to compare. A gateway
- * whose own machine is the peer reaches it by the public address, as it would any other.
+ * somebody's machine and take turns. A machine that is there twice takes twice as much. One API in so many keeps the backends
+ * beside the gateway, to compare. A gateway whose own machine is the peer reaches it by the public address, as it would any other.
  */
 const OWN = ORIGIN_PEERS.slice(0, Number(process.env.RW_ORIGIN_OWN ?? 1)), GUESTS = ORIGIN_PEERS.slice(OWN.length);
 const PLACES = [...(GUESTS.length ? GUESTS.flatMap((peer) => [...OWN, peer]) : OWN), undefined];
 /** What these do to a connection, the front of another machine would answer for them. */
 const BESIDE = new Set(["rest-reset"]);
+/** Judged by how long the backend took, to a quarter of a second. A guest's may do nothing for longer than that: it has a small share of a CPU. */
+const TIMED = new Set(["rest-timeout"]);
 
 const HERE: BuildContext = { environment: "dev", clientCertId: "" };
 /** The other machines with backends; of an estate on one machine, none. */
@@ -273,7 +275,10 @@ export function placeOf(name: string, profile: Pick<Profile, "name" | "edgeOnly"
 export function placed<T extends Record<string, unknown>>(name: string, profile: Pick<Profile, "name" | "edgeOnly">, binding: T): T {
   if (profile.edgeOnly || BESIDE.has(profile.name)) return binding;
   const nth = Math.floor(fraction(name, "place") * PLACES.length);
-  const at = (step: number) => PLACES[(nth + step) % PLACES.length];
+  const at = (step: number) => {
+    const place = PLACES[(nth + step) % PLACES.length];
+    return place && TIMED.has(profile.name) && !OWN.includes(place) ? OWN[nth % OWN.length] : place;
+  };
   const moved = (url: string): string => {
     // The heavy documents go to no guest.
     for (const [origin, path, place] of [[ORIGIN_A, "a", at(0)], [ORIGIN_B, "b", at(1)], [ORIGIN_BULK, "bulk", OWN.includes(at(0)!) ? at(0) : undefined]] as const) {

@@ -17,7 +17,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import type { Expect } from "./profiles.ts";
 
 /** Where they run; the machines the other backends are on, unless said. The first has the misfits too. */
-export const HOSTS = (process.env.RW_SERVER_HOSTS ?? (process.env.RW_ORIGIN_PEERS ?? "").split(",").filter(Boolean).map((peer) => new URL(peer).hostname).join(",")).split(",").filter(Boolean);
+export const HOSTS = [...new Set((process.env.RW_SERVER_HOSTS ?? (process.env.RW_ORIGIN_PEERS ?? "").split(",").filter(Boolean).map((peer) => new URL(peer).hostname).join(",")).split(",").filter(Boolean))];
 if (!HOSTS.length) HOSTS.push("rw-servers");
 
 // ------------------------------------------------------------------------------------------- those that speak properly

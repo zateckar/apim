@@ -154,18 +154,32 @@ describe("where the backends are", () => {
     }
   });
   test("two machines of our own carry most of it, and all the heavy documents", () => {
-    const { plain, heavy, pools, audits } = run(`
+    const { plain, heavy, timed, pools, audits } = run(`
       import { placed, placeOf, PROFILES } from "./realworld/profiles.ts";
       import { ORIGIN_AUDITS } from "./realworld/wire.ts";
       const of = (name) => PROFILES.find((p) => p.name === name), tally = (p) => { const n = {}; for (let i = 0; i < 1400; i++) { const at = placeOf("rw-" + i, p) ?? "beside"; n[at] = (n[at] ?? 0) + 1; } return n; };
       const pools = Array.from({ length: 200 }, (_, i) => placed("rw-" + i, of("rest-breaker-pool"), of("rest-breaker-pool").binding({})).pool.map((m) => new URL(m.url).host));
-      console.log(JSON.stringify({ plain: tally(of("rest-plain")), heavy: tally(of("json-500k")), pools, audits: ORIGIN_AUDITS }));`,
+      console.log(JSON.stringify({ plain: tally(of("rest-plain")), heavy: tally(of("json-500k")), timed: tally(of("rest-timeout")), pools, audits: ORIGIN_AUDITS }));`,
       "https://one:8443/origins,https://192.0.2.7:9443/origins,https://two:8443/origins,https://three:8443/origins", "2");
     expect(Object.keys(plain).sort()).toEqual(["192.0.2.7", "beside", "one", "three", "two"]);
     for (const own of ["one", "192.0.2.7"]) for (const guest of ["two", "three"]) expect(plain[own]).toBeGreaterThan(plain[guest] * 1.5);
     expect(Object.keys(heavy).sort()).toEqual(["192.0.2.7", "beside", "one"]);
+    // A guest's backend may be late by more than the time this one is judged by.
+    expect(Object.keys(timed).sort()).toEqual(["192.0.2.7", "beside", "one"]);
     for (const [a, b] of pools as string[][]) expect(a).not.toBe(b);
     expect(audits).toHaveLength(5);
+  });
+  test("a machine named twice takes twice as much, and its servers are counted once", () => {
+    const { plain, pools, hosts } = run(`
+      import { placed, placeOf, PROFILES } from "./realworld/profiles.ts";
+      import { HOSTS } from "./realworld/servers.ts";
+      const of = (name) => PROFILES.find((p) => p.name === name), tally = (p) => { const n = {}; for (let i = 0; i < 2200; i++) { const at = placeOf("rw-" + i, p) ?? "beside"; n[at] = (n[at] ?? 0) + 1; } return n; };
+      const pools = Array.from({ length: 200 }, (_, i) => placed("rw-" + i, of("rest-breaker-pool"), of("rest-breaker-pool").binding({})).pool.map((m) => new URL(m.url).host));
+      console.log(JSON.stringify({ plain: tally(of("rest-plain")), pools, hosts: HOSTS }));`,
+      "https://one:8443/origins,https://192.0.2.7:9443/origins,https://one:8443/origins,https://four:8443/origins,https://two:8443/origins,https://three:8443/origins", "4");
+    expect(plain.one).toBeGreaterThan(plain.four * 1.5);
+    expect(hosts).toEqual(["one", "192.0.2.7", "four", "two", "three"]);
+    for (const [a, b] of pools as string[][]) expect(a).not.toBe(b);
   });
   test("without another machine nothing moves", () => {
     expect(run(`import { placed, PROFILES } from "./realworld/profiles.ts"; const p = PROFILES[0]; console.log(JSON.stringify([placed("rw-1", p, p.binding({})), p.binding({})]));`, "")).toEqual([{ urls: ["http://rw-origin-a:19083"] }, { urls: ["http://rw-origin-a:19083"] }]);

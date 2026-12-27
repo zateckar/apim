@@ -23,6 +23,8 @@
  * after `estate.ts edge` published the APIs they need. What fails while an interruption was planned (planned.ts) is
  * counted as planned, unless the answer itself was wrong.
  *
+ * RW_LIVE=<file> gets what is happening now, every two seconds, for realworld/console (live.ts).
+ *
  * `--churn` runs realworld/churn.ts beside the load: revisions, releases, promotions, policy and
  * backend changes, key rotation, deprecation and deletion, while traffic flows. An API being changed
  * is "in flux" for a bounded window; a mismatch on it inside that window is counted apart, and the
@@ -36,6 +38,7 @@ import { hashOf } from "./bulk.ts";
 import { Histogram } from "./client.ts";
 import { startEdge } from "./edge.ts";
 import { planned } from "./planned.ts";
+import { live as liveReport, type Outcome } from "./live.ts";
 import { deliveries, ORIGIN_AUDITS } from "./wire.ts";
 import { KEY_HEADER, ORIGIN_PEERS, PROFILES, type Call, type Credentials, type Profile } from "./profiles.ts";
 import { runChurn, type Flux } from "./churn.ts";
@@ -85,9 +88,13 @@ const minutes = new Map<number, number>();
 const audits: Array<{ id: string; api: string }> = [];
 /** This window's, for the log line. */
 const recent = { failures: [] as string[], started: Date.now(), plain: new Histogram(), totals: { count: 0, pass: 0, fail: 0, refused: 0, planned: 0, errors: 0, flux: 0 } };
+function noted(what: string) {
+  liveReport.failed(what);
+  if (recent.failures.length < 20) recent.failures.push(`${new Date().toISOString()} ${what}`);
+}
 function failed(stat: Stat, what: string) {
   if (stat.samples.length < 8) stat.samples.push(what);
-  if (recent.failures.length < 20) recent.failures.push(`${new Date().toISOString()} ${what}`);
+  noted(what);
 }
 const sumOf = () => [...stats.values()].reduce(
   (a, s) => ({ count: a.count + s.count, pass: a.pass + s.pass, fail: a.fail + s.fail, refused: a.refused + s.refused, planned: a.planned + s.planned, errors: a.errors + s.errors, flux: a.flux + s.flux }),
@@ -138,6 +145,9 @@ function check(call: Call, response: Response, text: string, units: number): str
   return null;
 }
 
+/** What a call is to somebody who watches: by its protocol, or by what is hard about it. */
+const kindOf = (profile: Profile, call: Call) => call.read === "ndjson" || call.read === "sse" ? "stream" : call.expect.hash || /-(500k|5m|20m)$/.test(profile.name) ? "large" : profile.kind;
+
 async function exchange(api: EstateApi, profile: Profile, key: string, id: string, creds: Credentials, flux: Flux) {
   const call = profile.call(id, creds, api.units);
   const stat = statOf(profile.name);
@@ -147,6 +157,7 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
   if (minutes.size > 120) minutes.delete(minutes.keys().next().value!);
   const started = performance.now();
   const startedAt = Date.now();
+  let outcome: Outcome = "ok";
   const gateway = Math.random() < FIRST_SHARE ? GATEWAY : GATEWAYS[Math.floor(Math.random() * GATEWAYS.length)]!;
   try {
     const response = await fetch(`${gateway}${api.basePath}${call.path}`, {
@@ -188,19 +199,26 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
     // A gateway that stops ends its event streams at once, in good order: such an answer is short, not wrong.
     } else if ((response.status >= 500 || /event-stream|ndjson/.test(response.headers.get("content-type") ?? "")) && planned(gateway, startedAt)) {
       stat.planned++;
+      outcome = "planned";
     } else if (refusedProperly(profile.kind, response, text)) {
       stat.refused++;
+      outcome = "refused";
     } else if ((api.unsettled || flux.inFlux(api.id)) && response.status < 500) {
       stat.flux++;
+      outcome = "flux";
     } else {
       stat.fail++;
+      outcome = "failed";
       failed(stat, `${api.name} via ${gateway} id=${id}: ${problem}`);
     }
   } catch (err) {
     stat.latency.add(performance.now() - started);
-    if (planned(gateway, startedAt)) { stat.planned++; return; }
+    if (planned(gateway, startedAt)) { stat.planned++; outcome = "planned"; return; }
     stat.errors++;
+    outcome = "failed";
     failed(stat, `${api.name} via ${gateway} id=${id}: ${(err as Error).name}: ${(err as Error).message}`);
+  } finally {
+    liveReport.called(gateway, startedAt, outcome, profile.name, kindOf(profile, call));
   }
 }
 
@@ -244,7 +262,7 @@ async function main() {
   const stop = { stopped: false };
   const churn = churnOn ? runChurn(state, flux, stop, () => (live = targets(state)), () => creds, minutes) : Promise.resolve(null);
 
-  const edge = EDGE_RPS > 0 ? startEdge(state, EDGE_RPS, () => creds, stop, (what) => recent.failures.length < 20 && recent.failures.push(`${new Date().toISOString()} ${what}`)) : undefined;
+  const edge = EDGE_RPS > 0 ? startEdge(state, EDGE_RPS, () => creds, stop, noted) : undefined;
 
   console.log(`[load] ${RUN}: ${live.length} APIs in ${ENVIRONMENT} via ${GATEWAY}, ${RPS} rps for ${DURATION}s, in flight ≤ ${MAX_IN_FLIGHT}${churnOn ? ", with churn" : ""}`);
   const started = performance.now();
@@ -253,6 +271,7 @@ async function main() {
   let inFlight = 0;
   let seq = 0;
   const pending = new Set<Promise<void>>();
+  liveReport.every(() => ({ run: RUN, rps: RPS + EDGE_RPS, inFlight, apis: live.length }));
   const interval = 1000 / RPS;
   let nextAt = started;
   let lastReport = started;

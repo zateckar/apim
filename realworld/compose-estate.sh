@@ -25,6 +25,8 @@
 # RW_PROJECT, RW_HOSTS   where both halves run on one machine: the second project's name, and "<portal>:host-gateway"
 # RW_GUEST=1             a host that belongs to another application: the second half's containers get at most half a CPU and
 #                        1 GB between them, yield the CPU to anything else, and are the first to go when memory is short
+# RW_CONSOLE=1           this host of gateways also shows the soak, at /console/ (console/server.ts): .secrets/rw/console/console.json
+#                        names the machines; the user is "soak", the password in .secrets/rw/console-password
 # RW_CPUS                the CPUs the ingress and gateway share; everything else is kept off them (RW_REST_CPUS)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -160,6 +162,36 @@ $(origins)
 EOF
 }
 
+refused_without() { echo "if (\$ssl_client_verify != SUCCESS) { return 403 '{\"type\":\"about:blank\",\"title\":\"Forbidden\",\"status\":403,\"detail\":\"a certificate of the estate is needed\"}'; }"; }
+# The console: a page behind a password, and one address for the report of the host whose ingress has no /live.json.
+console_locations() {
+  [[ -n ${RW_CONSOLE:-} ]] || return 0
+  printf 'soak:%s\n' "$(secret console-password | openssl passwd -apr1 -stdin)" >"$lab/tls/console.htpasswd"
+  chmod 600 "$lab/console-password"
+  cat <<EOF
+    location = /console { return 308 \$scheme://\$http_host/console/; }
+    location = /console/report { js_header_filter server_header.name; $(refused_without) set \$to http://rw-console:8090; proxy_pass \$to; }
+    location /console/ { js_header_filter server_header.name; auth_basic "Soak test"; auth_basic_user_file /tls/console.htpasswd; set \$to http://rw-console:8090; proxy_pass \$to; }
+EOF
+}
+console_service() {
+  [[ -n ${RW_CONSOLE:-} ]] || return 0
+  cat <<EOF
+  rw-console:
+    image: docker.io/oven/bun:1.5.0
+    restart: unless-stopped
+    working_dir: /repo
+    command: bun realworld/console/server.ts
+    volumes: ["$PWD/realworld:/repo/realworld:ro", "$lab/console:/console", "$lab/watch:/watch:ro", "$lab/pki:/pki:ro"]
+    environment: { RW_CONSOLE_SETTINGS: /console/console.json, RW_CONSOLE_DB: /console/console.db, RW_CONSOLE_PKI: /pki }
+    networks: [apim]
+    cpus: 0.3
+    mem_limit: 256m
+    memswap_limit: 256m
+    logging: { driver: json-file, options: { max-size: 5m, max-file: "2" } }
+EOF
+}
+
 # The gateways of a second host, in one project, from the deployment's own compose file.
 gateways() {
   extra_pki
@@ -253,6 +285,9 @@ http {
     location = /.ingress-refusal { internal; client_max_body_size 0; js_header_filter server_header.name; default_type application/problem+json; return 400 '{"type":"about:blank","title":"Request Refused","status":\$status}'; }
     # What soak/watch.py saw on this host, for soak/status.sh on the other.
     location = /watch.json { js_header_filter server_header.name; default_type application/json; alias /watch/watch.json; }
+    # What console/agent.py sees every few seconds, for the console.
+    location = /live.json { js_header_filter server_header.name; $(refused_without) default_type application/json; alias /watch/live.json; }
+$(console_locations)
 $locations    location /origins/a/ { js_header_filter server_header.name; set \$to http://rw-origin-a:19083; rewrite ^/origins/a(/.*)\$ \$1 break; proxy_pass \$to; }
     location /origins/b/ { js_header_filter server_header.name; set \$to http://rw-origin-b:19083; rewrite ^/origins/b(/.*)\$ \$1 break; proxy_pass \$to; }
   }
@@ -271,6 +306,7 @@ $services  edge:
 $(cap 0.08 48)
 $(quiet)
 $(origins)
+$(console_service)
 networks: { apim: { ipam: { config: [{ subnet: 172.30.251.0/24, ip_range: 172.30.251.128/25 }] } } }
 volumes:
 $volumes
@@ -310,6 +346,8 @@ gateways)
   second=(-f "$lab/gateways.yml" --project-directory . --env-file "$lab/gateways.env")
   docker compose "${second[@]}" pull -q
   up "${second[@]}"
+  # A changed edge.conf changes nothing in the project, so no container was replaced for it; and nobody notices a reload.
+  docker compose "${second[@]}" exec -T edge sh -c '. /docker-entrypoint.d/15-local-resolvers.envsh; /docker-entrypoint.d/20-envsubst-on-templates.sh >/dev/null 2>&1; nginx -t -q && nginx -s reload' </dev/null
   docker compose "${second[@]}" ps --format '{{.Service}} {{.Image}} {{.Status}}' ;;
 compose) shift; docker compose "${files[@]}" "$@" ;;
 run)
@@ -320,5 +358,5 @@ run)
     -e RW_PUBLIC_URL="https://$PORTAL_HOST$port" -e RW_CP_URL="https://$PORTAL_HOST" \
     $(env | grep -E '^RW_[A-Z_]+=' | grep -vE '^RW_(RUN_ARGS|CPUS|REST_CPUS|PORT|MINT|GATEWAYS)=' | sed 's/^/-e /') \
     -e RW_GATEWAY_URL="${RW_GATEWAY_URL:-https://$API_HOST}" docker.io/oven/bun:1.5.0 bun "$@" ;;
-*) sed -n '2,25p' "$0"; exit 2 ;;
+*) sed -n '2,30p' "$0"; exit 2 ;;
 esac

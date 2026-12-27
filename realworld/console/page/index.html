@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gateway soak test</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%230e3a2f'/%3E%3Ccircle cx='4.5' cy='8' r='2' fill='%23a5efc4'/%3E%3Ccircle cx='11.5' cy='4.5' r='1.6' fill='%23a5efc4'/%3E%3Ccircle cx='11.5' cy='11.5' r='1.6' fill='%23a5efc4'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" type="module"></script>
+</head>
+<body>
+<header class="top">
+  <div class="verdict" id="verdict" role="status" aria-live="polite">
+    <span class="lamp" id="lamp" aria-hidden="true"></span>
+    <h1 id="headline">Reading the machines</h1>
+  </div>
+  <p class="summary" id="summary"></p>
+  <ul class="problems" id="problems"></ul>
+</header>
+
+<main>
+  <section class="map" aria-label="The machines and the traffic between them">
+    <div class="board" id="board"><canvas id="traffic" aria-hidden="true"></canvas></div>
+    <ul class="key">
+      <li><i class="k-call"></i>A call of the load</li>
+      <li><i class="k-edge"></i>An edge case</li>
+      <li><i class="k-poll"></i>A gateway asks the portal for changes</li>
+      <li><i class="k-fail"></i>A call that failed</li>
+      <li class="aside" id="motion">Each dot is one real call, about ten seconds after it was made.</li>
+    </ul>
+  </section>
+
+  <section class="found">
+    <div class="head">
+      <h2>Results</h2>
+      <div class="ranges" role="group" aria-label="Time shown" id="ranges"></div>
+    </div>
+    <div class="columns">
+      <div>
+        <div id="charts"></div>
+        <details id="table"><summary>Show the numbers as a table</summary><div class="scroll"></div></details>
+      </div>
+      <div class="now" id="now"></div>
+    </div>
+  </section>
+
+  <section id="failures"></section>
+
+  <section class="machines" id="machines">
+    <div class="head">
+      <h2>Machines</h2>
+      <div class="ranges" role="group" aria-label="Machine" id="tabs"></div>
+    </div>
+    <div id="machine"></div>
+  </section>
+
+  <section class="columns thirds" id="more"></section>
+</main>
+<div class="tip" id="tip" hidden></div>
+</body>
+</html>

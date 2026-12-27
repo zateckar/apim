@@ -46,7 +46,7 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 [Service]
 WorkingDirectory=$PWD
-Environment=RW_RPS=8 RW_EDGE_RPS=1 RW_DURATION_SEC=0 RW_LOG=/rw/soak.jsonl RW_WINDOW_SEC=300 RW_CHURN_INTERVAL_MS=60000 RW_PLANNED=/rw/planned.json "RW_RUN_ARGS=--name rw-soak --replace --memory 900m"
+Environment=RW_RPS=8 RW_EDGE_RPS=1 RW_DURATION_SEC=0 RW_LOG=/rw/soak.jsonl RW_LIVE=/rw/live.json RW_WINDOW_SEC=300 RW_CHURN_INTERVAL_MS=60000 RW_PLANNED=/rw/planned.json "RW_RUN_ARGS=--name rw-soak --replace --memory 900m"
 ExecStart=/bin/bash -c '. /root/rw.env; exec bash realworld/compose-estate.sh run realworld/load.ts --churn'
 ExecStop=/usr/bin/podman stop -t 60 rw-soak
 Restart=always
@@ -60,4 +60,5 @@ systemctl daemon-reload
 # shellcheck disable=SC2086
 systemctl enable -q --now $timers
 [[ -n ${RW_GATEWAYS:-} ]] || systemctl enable -q rw-soak
+bash realworld/console/install-agent.sh
 systemctl list-timers --no-pager 'rw-soak-*'

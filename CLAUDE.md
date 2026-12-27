@@ -71,7 +71,8 @@ lifecycle/       bun test in a container — every lifecycle step through the ma
                 gateway behind NGINX (`bash scripts/lifecycle.sh`)
 realworld/      the 1310-API estate on a test VM — deploy, publish, subscribe, verifying load, churn and
                 gateway-management checks, all through the management API (`realworld/deploy-estate.sh`);
-                `realworld/soak/` keeps it running for good: planned restarts, a watcher and its alarms
+                `realworld/soak/` keeps it running for good: planned restarts, a watcher and its alarms;
+                `realworld/console/` is the page that shows it: the machines, the traffic between them, the results
 e2e/            Playwright — read-only smoke tests against a running stack
 formal/         Lean 4 — the lifecycle state machines, modelled and proved (`lake build`)
 reports/        gateway-capacity.md, the one kept measurement; anything else here is ignored

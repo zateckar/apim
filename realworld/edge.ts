@@ -18,6 +18,7 @@ import { connect as connectTcp } from "node:net";
 import { document, hashOf } from "./bulk.ts";
 import { AUDIENCE, credentials, ISSUER, signJwt } from "./creds.ts";
 import { loadState, PKI, type EstateApi, type State } from "./estate.ts";
+import { live } from "./live.ts";
 import { planned } from "./planned.ts";
 import { KEY_HEADER, ORIGIN_HEADER, type Credentials } from "./profiles.ts";
 import { CA, deliveries, openssl, request, tlsFetch, Wire, type Answer } from "./wire.ts";
@@ -934,6 +935,7 @@ export function startEdge(state: State, rps: number, creds: () => Credentials, s
       if (job.item.burst) bursting = true;
       if (!job.item.long) running++;
       void runCase(job.item, job.t, state, creds()).then((outcome) => {
+        live.called(job.t.base, now, outcome.planned ? "planned" : outcome.problem ? "failed" : "ok", job.item.name);
         const entry = (tally[job.item.name] ??= { n: 0, failed: 0, planned: 0 });
         entry.n++;
         if (outcome.planned) entry.planned++;

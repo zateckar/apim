@@ -41,6 +41,7 @@ import { admin, context, ENVIRONMENTS, person, PKI, publishOne, release, saveSta
 import { comboPolicy } from "./edge-profiles.ts";
 import { openSocket } from "./edge.ts";
 import { SOAP_NS } from "./origin.ts";
+import { live } from "./live.ts";
 import { planned } from "./planned.ts";
 import { anyUnits } from "./units.ts";
 import { Wire, request } from "./wire.ts";
@@ -147,6 +148,8 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
   const partner = await person(state, "rw-partner");
   const by: Record<string, { n: number; failed: number; skipped: number; apiMsMax: number; propagation: Histogram; propagationMsMax: number; errors: string[] }> = {};
   const note = (r: ActionResult) => {
+    live.changed({ action: r.action, api: r.api, ok: r.ok, skipped: r.skipped, reachedMs: r.propagationMs, error: r.error });
+    if (!r.ok) live.failed(`churn/${r.action} ${r.api ?? ""}: ${r.error}`);
     const entry = (by[r.action] ??= { n: 0, failed: 0, skipped: 0, apiMsMax: 0, propagation: new Histogram(), propagationMsMax: 0, errors: [] });
     entry.n++;
     if (r.skipped) entry.skipped++;
@@ -676,6 +679,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
   while (!stop.stopped) {
     const action = order[i++ % order.length]!;
     const t0 = Date.now();
+    live.begins(action);
     try {
       const outcome = await actions[action]!();
       note({ action, ok: true, ...outcome });

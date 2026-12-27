@@ -21,7 +21,7 @@ do {
 } while (cursor);
 let deleted = 0;
 for (const item of all) {
-  if (!/^rw-\d{4}-/.test(item.name) || published.has(item.id)) continue;
+  if (!/^rw-(\d{4}|x)-/.test(item.name) || published.has(item.id)) continue;
   // The REST source of a generated MCP server whose generation never finished.
   const orphanSource = item.name.endsWith("-src") && !publishedNames.has(item.name.slice(0, -4));
   if (!orphanSource) {

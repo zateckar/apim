@@ -89,7 +89,8 @@ describe("options together", () => {
       const units = Object.entries(document(set)).map(([unitKey, value]) => ({ unitKey, value }));
       expect(optionsIn(units)).toEqual(expect.arrayContaining(set.filter((id) => !id.startsWith("auth.subscriptionKey"))));
     }
-    expect(optionsIn([{ unitKey: "headers.response", value: { set: { "x-rw-combo": "yes", "x-rw-mix": "m" } } }])).toEqual(["headers.response"]);
+    expect(optionsIn([{ unitKey: "headers.response", value: { set: { "x-rw-combo": "yes", "x-rw-transport": "hidden", "x-rw-mix": "m" } } }])).toEqual(["headers.response"]);
+    expect(optionsIn([{ unitKey: "headers.response", value: { set: { "x-rw-combo": "yes", "x-rw-mix": "m" } } }])).toBeUndefined();
     expect(optionsIn([{ unitKey: "timeoutMs", value: 7 }])).toBeUndefined();
   });
 });

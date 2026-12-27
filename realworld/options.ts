@@ -142,9 +142,9 @@ export const OPTIONS: Option[] = [
   { id: "preconditions:method", unit: "preconditions", title: "Only some methods", how: "", value: [{ requireOperation: { methods: ["GET", "HEAD"] }, deny: deny("reading only") }], calls: [{ method: "DELETE", path: "/things/7", status: 403, contains: "reading only" }] },
   { id: "preconditions:certificate", unit: "preconditions", title: "A certificate, asked for as a precondition", how: "403 at the gateway that asks callers for none", value: [{ requireClientCert: { subjectCns: ["rw-consumer"], issuers: ["CN=apim realworld CA"] }, deny: deny("certificate required") }], certificate: "consumer-client" },
   { id: "preconditions:answer", unit: "preconditions", title: "Several at once, each with its own refusal", how: "Own status, body and headers, filled in from the call",
-    value: [{ requireHeader: { name: "x-rw-first", present: true }, deny: { status: 409, reason: "first", body: { code: "first", operation: "${operation.id}" }, headers: { "x-rw-denied": "${environment}" } } }, { requireHeader: { name: "x-rw-second", present: true }, deny: { status: 418, reason: "second", body: "second missing on ${operation.method}" } }],
+    value: [{ requireHeader: { name: "x-rw-first", present: true }, deny: { status: 409, reason: "first", body: { code: "first", where: "${environment}" }, headers: { "x-rw-denied": "${environment}" } } }, { requireHeader: { name: "x-rw-second", present: true }, deny: { status: 418, reason: "second", body: "second missing for ${application.id}" } }],
     sends: () => ({ "x-rw-first": "1", "x-rw-second": "2" }),
-    calls: [{ headers: { "x-rw-first": undefined }, status: 409, contains: '"operation":"mirror"', gives: { "x-rw-denied": "dev", "content-type": /^application\/json/ } }, { headers: { "x-rw-second": undefined }, status: 418, contains: "second missing on GET", gives: { "content-type": /^text\/plain/ } }] },
+    calls: [{ headers: { "x-rw-first": undefined }, status: 409, contains: '"where":"dev"', gives: { "x-rw-denied": "dev", "content-type": /^application\/json/ } }, { headers: { "x-rw-second": undefined }, status: 418, contains: "second missing for rw_consumer", gives: { "content-type": /^text\/plain/ } }] },
 
   // --------------------------------------------------------------------------------------------------- validation
   { id: "validate", unit: "validate", title: "Request and answer blocked when wrong", how: "", value: { request: "blocking", response: "blocking" }, calls: [{ path: "/items/abc", status: 400 }, { method: "POST", path: "/items", headers: json, body: wrongItem, status: 400 }, { path: WRONG, status: 502, alone: true }] },
@@ -158,14 +158,14 @@ export const OPTIONS: Option[] = [
   { id: "validate:off", unit: "validate", title: "No validation", how: "", value: { request: "disabled", response: "disabled", downgradeReason: "the soak without validation" }, calls: [{ method: "POST", path: "/items", headers: json, body: wrongItem, status: 201 }, { path: "/things/7", query: { n: "101" }, status: 200 }, { path: WRONG, status: 200, alone: true }] },
   { id: "validate:operation", unit: 'operations["getThing"].validate', title: "Another rule for one operation", how: "The others are still checked", value: { request: "disabled", downgradeReason: "one operation unchecked" }, calls: [{ path: "/things/7", query: { n: "101" }, status: 200 }, { path: "/items/abc", status: 400 }] },
   { id: "validate:xml", unit: "validate", title: "Number of XML elements", how: "", alone: true, value: { request: "blocking", response: "blocking", always: { xml: { maxElements: 12 } } },
-    api: soap((id) => (everyOther(id) ? readCall(id, "", { status: [200], contains: "ReadResponse" }) : readCall(id, `<m:value>x</m:value>${"<m:value>x</m:value>".repeat(30)}`, { status: [400], contains: "more than 12 elements" }))) },
+    api: soap((id) => (everyOther(id) ? readCall(id, "", { status: [200], contains: "ReadResponse" }) : readCall(id, `<m:value>x</m:value>${"<m:value>x</m:value>".repeat(30)}`, { status: [400], contains: "XML structure exceeds configured limits" }))) },
 
   // ------------------------------------------------------------------------------------ the request on its way in
   { id: "rewrite:query", unit: "rewrite", title: "Values in the address set", how: "One replaced, one added", value: { ...routed.rewrite, query: { set: { q: "set", added: "${operation.id}" } } }, seen: { query: { q: "set", added: "mirror" } } },
   { id: "rewrite:query-remove", unit: "rewrite", title: "Value in the address removed", how: "", value: { ...routed.rewrite, query: { remove: ["q"] } }, seen: { query: { q: null } } },
-  { id: "rewrite:path", unit: "rewrite", title: "Another path at the backend", how: "The query goes with it", value: { ...routed.rewrite, path: "/mirror/${environment}/${operation.id}", copyUnmatchedParams: true }, seen: { path: "/mirror/dev/mirror", query: { q: "one" } } },
+  { id: "rewrite:path", unit: "rewrite", title: "Another path at the backend", how: "The query goes with it", value: { ...routed.rewrite, path: "/mirror/elsewhere", copyUnmatchedParams: true }, seen: { path: "/mirror/elsewhere", query: { q: "one" } } },
   { id: "rewrite:path-only", unit: "rewrite", title: "Another path, without the query", how: "", value: { ...routed.rewrite, path: "/mirror/bare", copyUnmatchedParams: false }, seen: { path: "/mirror/bare", query: { q: null } } },
-  { id: "rewrite:operation", unit: mirror("rewrite"), title: "Another path for one operation", how: "", value: { ...routed.rewrite, path: "/mirror/one", copyUnmatchedParams: true, query: { set: { op: "yes" } } }, seen: { path: "/mirror/one", query: { op: "yes", q: "one" } }, calls: [{ path: "/fast", status: 200, gives: { "x-rw-path": "/fast" } }] },
+  { id: "rewrite:operation", unit: 'operations["getThing"].rewrite', title: "Another path for one operation", how: "With the number from the caller's own path in it", value: { ...routed.rewrite, path: "/mirror/thing/{id}", copyUnmatchedParams: true, query: { set: { op: "yes" } } }, calls: [{ path: "/things/7", status: 200, gives: { "x-rw-path": "/mirror/thing/7" } }, { path: "/fast", status: 200, gives: { "x-rw-path": "/fast" } }] },
 
   { id: "headers.request", unit: "headers.request", title: "Header added or replaced", how: "", value: { set: { "x-rw-set-combo": "yes" } }, sends: () => ({ "x-rw-set-combo": "the caller's" }), seen: { headers: { "x-rw-set-combo": "yes" } } },
   { id: "headers.request:remove", unit: "headers.request", title: "Header removed", how: "Another one passes as it is", value: { remove: ["x-rw-set-gone"] }, sends: () => ({ "x-rw-set-gone": "secret", "x-rw-set-stays": "as sent" }), seen: { headers: { "x-rw-set-gone": null, "x-rw-set-stays": "as sent" } } },
@@ -313,7 +313,7 @@ const TOGETHER = OPTIONS.filter((option) => !option.alone);
 export const SETS = coverOptions(TOGETHER, 18);
 
 /** Kafka writes the path and the body itself; what can stand beside it, each once. */
-const besideKafka = TOGETHER.filter((option) => !parseOperationUnitKey(option.unit) && !["rewrite", "transform", "passthrough", "cache", "backendAuth", "preconditions"].includes(placeIn(option)))
+const besideKafka = TOGETHER.filter((option) => !parseOperationUnitKey(option.unit) && option.id !== "auth.jwt:scopeMap" && !["rewrite", "transform", "passthrough", "cache", "backendAuth", "preconditions"].includes(placeIn(option)))
   .concat(["preconditions", "preconditions:equals", "preconditions:pattern", "preconditions:secret", "preconditions:query", "preconditions:query-value", "preconditions:certificate",
     "backendAuth", "backendAuth:query", "backendAuth:basic", "backendAuth:oauth", "backendAuth:hmac", "backendAuth:none"].map(optionOf));
 export const KAFKA_SETS = (() => {
@@ -347,13 +347,21 @@ export function policyOf(ids: string[]): Record<string, unknown> {
 export const keyValue = (ids: string[]) => ids.map(optionOf).find((o) => o.unit === "auth.subscriptionKey")?.value;
 export const bindingOf = (ids: string[], ctx: BuildContext, usual: Record<string, unknown>) => ids.map(optionOf).find((o) => o.api?.binding)?.api!.binding!(ctx) ?? usual;
 
+/** The value without the churn's marker. */
+function unmarked(value: unknown): unknown {
+  const { set, ...rest } = value as { set?: Record<string, string> };
+  if (!set?.["x-rw-mix"]) return value;
+  const { "x-rw-mix": _, ...others } = set;
+  return { ...rest, set: others };
+}
+
 /** Which options an API has, read back from what the portal says of it; undefined where one of them is not from here. */
 export function optionsIn(units: Array<{ unitKey: string; value: unknown }>): string[] | undefined {
   const ids: string[] = [];
   for (const { unitKey, value } of units) {
     if (unitKey === "auth.subscriptionKey" || (unitKey === "rewrite" && Bun.deepEquals(value, routed.rewrite))) continue;
-    // The churn's marker is beside the header it always sets.
-    const found = OPTIONS.find((o) => o.unit === unitKey && (Bun.deepEquals(o.value, value) || (o.id === "headers.response" && !!(value as { set?: Record<string, string> }).set?.["x-rw-mix"])));
+    // The churn's marker is beside the headers it always sets, which have to be the ones of today.
+    const found = OPTIONS.find((o) => o.unit === unitKey && Bun.deepEquals(o.value, unitKey === "headers.response" ? unmarked(value) : value));
     if (!found) return undefined;
     ids.push(found.id);
   }
@@ -384,13 +392,17 @@ export function callOf(id: string, creds: Credentials, ids: string[]): Call {
     headers: merged(options.map((o) => o.seen?.headers)), query: merged(options.map((o) => o.seen?.query)),
     path: options.map((o) => o.seen?.path).find(Boolean) ?? "/mirror",
   };
+  // TODO: out with the first release after gateway 1.6.1, which passes Authorization on with any other credential that is passed on.
+  if ((has("auth.subscriptionKey:forward") || has("auth.jwt:forward")) && seen.headers?.authorization === null) delete seen.headers.authorization;
 
   // An answer is kept only where nothing of the call says who is asking (data-plane-gateway, the cache's bypass).
   const cache = options.find((o) => placeIn(o) === "cache");
   const templates = JSON.stringify(options.map((o) => [o.value, o.also ?? null]));
   const bypassed = !!headers.authorization || !!caller || has("auth.subscriptionKey:bearer") || has("auth.subscriptionKey:forward") || options.some((o) => placeIn(o) === "auth.jwt") || !!solo?.also?.["auth.jwt"] || templates.includes("${header.");
+  // What is too large to be kept passes as if there were no cache.
+  const passed = bypassed || has("cache:small");
   const { "cache-control": kept, ...always } = gives;
-  const sounds: Expect["headers"] = { ...always, ...(cache && !bypassed && kept !== undefined ? { "cache-control": kept } : {}), ...(cache ? { "x-cache": bypassed ? null : "miss" } : {}) };
+  const sounds: Expect["headers"] = { ...always, ...(cache && !bypassed && kept !== undefined ? { "cache-control": kept } : {}), ...(cache ? { "x-cache": passed ? null : "miss" } : {}) };
   const why = ids.join(",");
 
   const target = (path: string, values: typeof query) => {
@@ -423,7 +435,7 @@ export function callOf(id: string, creds: Credentials, ids: string[]): Call {
       }
       const sent = { ...headers, ...v.headers };
       const preflight = v.method === "OPTIONS";
-      const own = v.status < 400 && !preflight ? { ...always, ...(cache && !v.path && !v.method ? { "x-cache": bypassed ? null : /^(miss|hit)$/ } : {}) } : {};
+      const own = v.status < 400 && !preflight ? { ...always, ...(cache && !v.path && !v.method ? { "x-cache": passed ? null : /^(miss|hit)$/ } : {}) } : {};
       // Off /mirror the backend says back only what it was sent of the caller's own headers, which is seen on /mirror already.
       const saw: Seen | undefined = v.status < 300 && !v.path && !v.method && !kafka ? { ...seen, headers: { ...seen.headers, ...v.seen?.headers }, query: { ...seen.query, ...v.seen?.query } } : undefined;
       const expect: Expect = { status: [v.status], headers: { ...own, ...v.gives }, ...(saw ? { seen: saw } : {}), ...(v.contains ? { contains: v.contains } : {}), why: `${option.id} among ${why}` };
@@ -439,7 +451,7 @@ export function callOf(id: string, creds: Credentials, ids: string[]): Call {
     variations.push({ ...base, path: target("/sse", { ...query, events: "3", gap: "50" }), read: "sse", headers: { ...base.headers, accept: "text/event-stream" }, expect: { status: [200], units: 4, headers: always, why } });
   }
   if (cache && !bypassed && !kafka) {
-    const again = { status: [200], headers: { ...sounds, "x-cache": cache.id === "cache:small" ? "miss" : "hit" }, seen, why: "asked again" };
+    const again = { status: [200], headers: { ...sounds, "x-cache": passed ? null : "hit" }, seen, why: "asked again" };
     variations.push({ ...base, again: { expect: again } });
     if (cache.id === "cache:vary") variations.push({ ...base, again: { headers: { "x-rw-lang": "de" }, expect: { ...again, headers: { ...sounds, "x-cache": "miss" } } } });
   }

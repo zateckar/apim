@@ -140,7 +140,7 @@ export function check(e: Expect, response: Response, text: string, units: number
       const got = response.headers.get(name);
       if (!meets(got, want)) return `header ${name}=${got ?? "(absent)"}, expected ${want ?? "none"} (${e.why ?? ""})`;
     }
-    if (e.contains && !text.includes(e.contains)) return `body lacks ${JSON.stringify(e.contains)}: ${text.slice(0, 160).replace(/\s+/g, " ")}`;
+    if (e.contains && !text.includes(e.contains)) return `body lacks ${JSON.stringify(e.contains)}: ${text.slice(0, 600).replace(/\s+/g, " ")}`;
     if (e.units !== undefined && response.status === 200 && units !== e.units) return `stream delivered ${units} units, expected ${e.units}`;
     if (e.seen) return misseen(e.seen, text, e.why);
   }

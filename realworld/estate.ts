@@ -235,7 +235,8 @@ export async function release(client: Client, id: string, revision: number, envi
   return client.post<{ state: string; releaseId: string }>(`/api/resources/${id}/releases`, { revision, environment, planId });
 }
 
-const specCache = new Map<string, unknown>();
+/** By the function that writes it, as APIs of one profile may differ in it; the numbered ones by how large they are. */
+const specCache = new Map<unknown, unknown>();
 
 export async function publishOne(client: Client, state: State, item: ReturnType<typeof plan>[number] & { nth?: number }): Promise<EstateApi> {
   const { profile, name, domain, operations } = item;
@@ -264,7 +265,7 @@ export async function publishOne(client: Client, state: State, item: ReturnType<
     id = server.id;
     revision = server.revision;
   } else {
-    const cacheKey = `${profile.kind}:${operations}:${profile.definition ? profile.name : "rest"}`;
+    const cacheKey = operations || !profile.definition ? `${profile.kind}:${operations}:${profile.definition ? profile.name : "rest"}` : profile.definition;
     let definition = specCache.get(cacheKey) as Record<string, unknown> | undefined;
     if (!definition) {
       definition = profile.definition ? profile.definition(operations) : { spec: restSpec("Real-world enterprise REST", operations) };

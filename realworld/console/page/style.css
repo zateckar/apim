@@ -1,4 +1,4 @@
-/* The console of the soak. The map is a track diagram: a green panel, the machines as stations, one dot for each call.
+/* The console of the soak. The map is a track diagram: the machines as stations, each with a colour of its own, one dot for each call.
    Everything under it stays quiet. Bahnschrift is DIN 1451, the lettering of rail and road signs, and Windows has it. */
 :root {
   color-scheme: light dark;
@@ -14,16 +14,22 @@
   --warn-back: light-dark(#f8edd3, #40331a);
   --quiet: light-dark(#93a69c, #73897e);
 
-  --panel: #0e3a2f;
-  --station: #174c3e;
-  --node: #0b2f26;
-  --track: #4d8f7b;
-  --panel-ink: #eaf6f0;
-  --panel-soft: #a9cdbf;
-  --call: #a5efc4;
-  --edge: #8cc8ff;
-  --amber: #ffc95c;
-  --fail: #ff9484;
+  --panel: light-dark(#ffffff, #192125);
+  --station: light-dark(#f1f4f5, #222b30);
+  --node: light-dark(#ffffff, #141b1e);
+  --node-rule: light-dark(#d5dde0, #36434a);
+  --panel-ink: light-dark(#14211f, #e9f0f2);
+  --panel-soft: light-dark(#4d5d63, #a7b5bb);
+  --amber: light-dark(#b87400, #f1bd55);
+  --fail: light-dark(#c22a1f, #ff7a68);
+  /* One for each machine, in the order of the configuration. Measured: any two stay apart, and apart from amber and red,
+     in both themes and for the colour-blind (OKLab distance 15, or 8 as they see it), at 3:1 or more on a station. */
+  --vm1: light-dark(#0f7a55, #35c4a4);
+  --vm2: light-dark(#2393c7, #8fdcff);
+  --vm3: light-dark(#1d39b8, #5b76ff);
+  --vm4: light-dark(#9a45e6, #c79bff);
+  --vm5: light-dark(#ee3f93, #e83f95);
+  --vm6: light-dark(#4a3a20, #8f7348);
 
   font: 400 15px/1.5 Bahnschrift, "DIN Alternate", "Barlow", "Roboto", "Segoe UI", system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
@@ -60,7 +66,13 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 /* The lines run on the machines' cards and behind everything that stands on them. */
 .board { position: relative; isolation: isolate; display: grid; gap: 8px; padding: 48px 0 0 48px; }
 .board canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }
-.station { background: var(--station); border-radius: 10px; padding: 12px 16px; display: grid; grid-template-columns: 252px 86px 236px minmax(120px, 1fr) 216px 26px 176px; align-items: center; }
+.station { --mine: var(--panel-soft); background: var(--station); border-left: 6px solid var(--mine); border-radius: 10px; padding: 12px 16px 12px 14px; display: grid; grid-template-columns: 252px 86px 236px minmax(120px, 1fr) 216px 26px 176px; align-items: center; }
+.station[data-vm="1"] { --mine: var(--vm1); }
+.station[data-vm="2"] { --mine: var(--vm2); }
+.station[data-vm="3"] { --mine: var(--vm3); }
+.station[data-vm="4"] { --mine: var(--vm4); }
+.station[data-vm="5"] { --mine: var(--vm5); }
+.station[data-vm="6"] { --mine: var(--vm6); }
 .station > * { position: relative; z-index: 2; min-width: 0; }
 .station > .gateways { grid-column: 3; }
 .station > .backends { grid-column: 5; }
@@ -73,34 +85,34 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .who button b { font-size: 19px; font-weight: 600; line-height: 1.2; }
 .who button:hover b { text-decoration: underline; text-underline-offset: 3px; }
 .who button span { color: var(--panel-soft); font-size: 13.5px; }
-.station :focus-visible { outline-color: var(--call); }
-.node { background: var(--node); border-radius: 7px; padding: 7px 11px; line-height: 1.3; font-size: 14px; min-width: 0; display: grid; grid-template-columns: 1fr auto; gap: 0 10px; }
+.node { background: var(--node); border: 1px solid var(--node-rule); border-radius: 7px; padding: 7px 11px; line-height: 1.3; font-size: 14px; min-width: 0; display: grid; grid-template-columns: 1fr auto; gap: 0 10px; }
+.gateways .node, .backends .node { border-left: 5px solid var(--mine); }
 .node b { font-weight: 600; }
 .node span { font-size: 13.5px; }
 .node small { font-size: 12.5px; color: var(--panel-soft); grid-column: 1 / -1; }
 .node small:empty { display: none; }
 .node[data-level=warn] { box-shadow: inset 0 0 0 2px var(--amber); }
 .node[data-level=bad] { box-shadow: inset 0 0 0 2px var(--fail); }
-.node .change { color: var(--call); font-size: 13px; grid-column: 1 / -1; min-height: 2.6em; }
+.node .change { color: var(--panel-ink); font-size: 13px; grid-column: 1 / -1; min-height: 2.6em; }
 .meters { display: grid; gap: 4px; font-size: 12.5px; color: var(--panel-soft); }
 .meter { display: grid; grid-template-columns: 52px 1fr 36px; gap: 8px; align-items: center; }
-.meter i { height: 5px; border-radius: 3px; background: var(--node); overflow: hidden; }
-.meter i::after { content: ""; display: block; height: 100%; transform: translateX(calc(var(--part, 0%) - 100%)); background: var(--call); border-radius: 3px; transition: transform .6s; }
+.meter i { height: 5px; border-radius: 3px; background: var(--node-rule); overflow: hidden; }
+.meter i::after { content: ""; display: block; height: 100%; transform: translateX(calc(var(--part, 0%) - 100%)); background: var(--mine); border-radius: 3px; transition: transform .6s; }
 .meter[data-level=warn] i::after { background: var(--amber); }
 .meter span:last-of-type { color: var(--panel-ink); text-align: right; }
-.meter[data-level=warn] span:last-of-type { color: var(--amber); }
+.meter[data-level=warn] span:last-of-type { color: var(--warn); font-weight: 600; }
 .guest { font-size: 13px; color: var(--panel-soft); display: flex; gap: 7px; align-items: baseline; }
-.guest::before { content: "✓"; color: var(--call); font-weight: 700; }
-.guest[data-ok=no] { color: var(--fail); }
+.guest::before { content: "✓"; color: var(--panel-ink); font-weight: 700; }
+.guest[data-ok=no] { color: var(--bad); }
 .guest[data-ok=no]::before { content: "✕"; color: var(--fail); }
 .key { display: flex; flex-wrap: wrap; gap: 4px 22px; margin-top: 16px; font-size: 13.5px; color: var(--panel-soft); }
 .key li { display: flex; align-items: center; gap: 8px; }
 .key .aside { margin-left: auto; }
-.key i { width: 9px; height: 9px; border-radius: 50%; background: var(--call); flex: none; }
-.key .k-edge { background: var(--edge); border-radius: 1px; transform: rotate(45deg); }
-.key .k-heavy { width: 22px; height: 6px; border-radius: 0; background: repeating-linear-gradient(90deg, var(--call) 0 3px, transparent 3px 8px) center / 100% 2px no-repeat, var(--track); }
-.key .k-ask { width: 6px; height: 6px; background: var(--panel-soft); }
-.key .k-change { background: var(--panel-ink); }
+.key i { width: 9px; height: 9px; border-radius: 50%; background: var(--panel-soft); flex: none; }
+.key .k-edge { border-radius: 1px; transform: rotate(45deg); }
+.key .k-heavy { width: 22px; height: 6px; border-radius: 0; background: repeating-linear-gradient(90deg, var(--panel-ink) 0 3px, transparent 3px 8px) center / 100% 2px no-repeat, color-mix(in srgb, var(--panel-soft) 40%, transparent); }
+.key .k-ask { width: 5px; height: 5px; }
+.key .k-change { width: 11px; height: 11px; background: none; border: 2.5px solid var(--panel-soft); }
 .key .k-fail { background: none; width: auto; height: auto; }
 .key .k-fail::before { content: "✕"; font-style: normal; font-weight: 700; color: var(--fail); }
 

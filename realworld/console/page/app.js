@@ -71,6 +71,7 @@ let ahead = 0;
 // One row for each machine, and everything that runs on it is inside its row: what sends the calls, its gateways, its
 // backends, its health. So a call goes from left to right, and lines run only in the two gaps between those columns. What
 // the gateways ask the portal goes the other way round: out on their right, up, over the first row, and in on its left.
+// Each machine has a colour, and a line has that of its gateway's machine all the way: so it can be followed among the rest.
 
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 const map = { stations: new Map(), gateways: new Map(), byAddress: new Map(), hosts: new Map(), driver: null, portal: null };
@@ -110,13 +111,14 @@ function buildMap(hosts) {
     if (host.driver) map.driver = box("Test driver");
     if (host.portal) map.portal = { ...box("Portal"), change: h("div", { class: "change" }) };
     map.portal?.node.append(map.portal.change);
-    const row = h("article", { class: "station", "aria-label": host.id },
+    const row = h("article", { class: "station", "data-vm": hosts.indexOf(host) + 1, "aria-label": host.id },
       h("div", { class: "who" }, open, guest, host.driver && map.driver.node, host.portal && map.portal.node, heavy?.node),
       h("div", { class: "gateways" }, gateways.length ? gateways.map((g) => g.node) : h("p", { class: "guest" }, "No gateway")),
       h("div", { class: "backends" }, backends.node), h("div", { class: "meters" }, meters.cpu.row, meters.mem.row, meters.disk.row));
     board.append(row);
-    map.stations.set(host.id, { id: host.id, row, meters, backends, guest, heavy, gateways });
+    map.stations.set(host.id, { id: host.id, vm: hosts.indexOf(host) + 1, row, meters, backends, guest, heavy, gateways });
   }
+  paint();
 }
 
 /** Calls a second over the last minute: one look at a gateway with a call every two seconds says ten or none. */
@@ -239,14 +241,13 @@ const lane = (x1, y1, x, x2, y2) => (Math.abs(y2 - y1) < 2 ? `M${x1} ${y1}L${x2}
 
 /** The lines, where one of them has moved, come or gone. */
 function rails(dpr) {
-  const now = JSON.stringify([canvas.width, canvas.height, dpr, lines.map((l) => [l.way.d, l.width?.toFixed(1), l.faint?.toFixed(2)])]);
+  const now = JSON.stringify([canvas.width, canvas.height, dpr, lines.map((l) => [l.way.d, l.colour, l.width?.toFixed(1), l.faint?.toFixed(2)])]);
   if (now === railed) return;
   railed = now;
   under.width = canvas.width; under.height = canvas.height;
   rail.setTransform(dpr, 0, 0, dpr, 0, 0);
-  for (const { way: { line }, width = 1, faint = 1, asks } of lines) {
-    rail.strokeStyle = asks ? colours.ask : colours.track; rail.lineWidth = width; rail.globalAlpha = asks ? 0.45 : faint; rail.stroke(line);
-  }
+  // Paler than what moves on them, which has the same colour.
+  for (const { way: { line }, colour, width = 1, faint = 1 } of lines) { rail.strokeStyle = colour; rail.lineWidth = width; rail.globalAlpha = 0.75 * faint; rail.stroke(line); }
 }
 
 function layout() {
@@ -272,7 +273,7 @@ function layout() {
         const { r, b } = at(g.node);
         // The lower a gateway, the farther out its lane all the way round: one lies within the other, and none crosses another.
         const i = all.indexOf(g), x = r + 12 + i * beside, out = 5 + (most - i) * around, y = portal.t + 9 + ((portal.b - portal.t - 18) * i) / most;
-        lines.push({ way: way(bend([r, b - 9], [x, b - 9], [x, out], [out, out], [out, y], [portal.l, y])), asks: true });
+        lines.push({ way: way(bend([r, b - 9], [x, b - 9], [x, out], [out, out], [out, y], [portal.l, y])), colour: g.colour });
         g.toPortal = way(bend([r - HID, b - 9], [x, b - 9], [x, out], [out, out], [out, y], [portal.l + HID, y]));
       }
       g.toGateway = null;
@@ -284,14 +285,14 @@ function layout() {
       const y = driver.t + 9 + ((driver.b - driver.t - 18) * i) / last, x = node.l - 15 - i * step;
       g.at = [node.l, node.y + own];
       g.toGateway = way(lane(driver.r - HID, y, x, node.l + HID, node.y + own));
-      lines.push({ way: way(lane(driver.r, y, x, node.l, node.y + own)), width: 1.3 + 1.7 * Math.log10(1 + (state.flows[g.settings.address]?.perSec ?? 0)) });
+      lines.push({ way: way(lane(driver.r, y, x, node.l, node.y + own)), colour: g.colour, width: 1.3 + 1.7 * Math.log10(1 + (state.flows[g.settings.address]?.perSec ?? 0)) });
       g.toBackends = new Map([...behind].map(([id, far]) => { const from = node.r + 14 + most * beside, mid = (from + far.l) / 2; return [id, way(`M${node.r} ${node.y}L${from} ${node.y}C${mid} ${node.y} ${mid} ${far.y} ${far.l} ${far.y}`)]; }));
       g.routes = new Map([...g.toBackends].map(([id, { d }]) => [id, way(`${g.toGateway.d}L${d.slice(1)}h${HID}`)]));
       const sent = [...(g.to?.values() ?? [])].reduce((a, b) => a + b, 0);
-      for (const [id, n] of g.to ?? []) lines.push({ way: g.toBackends.get(id), width: 1 + (3 * n) / sent, faint: 0.45 + (0.55 * n) / sent });
+      for (const [id, n] of g.to ?? []) lines.push({ way: g.toBackends.get(id), colour: g.colour, width: 1 + (3 * n) / sent, faint: 0.45 + (0.55 * n) / sent });
       if (station.heavy && first && station.heavyPerSec > 0) {
         const from = at(station.heavy.node), x = node.l - 15;
-        for (const line of [way(lane(from.r, from.y, x, node.l, node.y + 8)), g.toBackends.get(station.id)]) lines.push({ way: line, width: 6, flows: true });
+        for (const line of [way(lane(from.r, from.y, x, node.l, node.y + 8)), g.toBackends.get(station.id)]) lines.push({ way: line, colour: g.colour, width: 7, faint: 0.45, flows: true });
       }
     }
   }
@@ -311,8 +312,15 @@ function travel(calls, addresses) {
   }
 }
 
-const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-const colours = { track: css("--track"), call: css("--call"), edge: css("--edge"), fail: css("--fail"), amber: css("--amber"), ask: css("--panel-soft"), change: css("--panel-ink") };
+// A canvas knows no variables, and a variable alone does not say which theme it is for: an element that wears it does.
+const worn = h("i", { hidden: true }), colours = {};
+document.body.append(worn);
+const css = (name) => { worn.style.color = `var(${name})`; return getComputedStyle(worn).color; };
+function paint() {
+  Object.assign(colours, { fail: css("--fail"), amber: css("--amber"), ground: css("--station") });
+  for (const { vm, gateways } of map.stations.values()) for (const g of gateways) g.colour = css(vm > 6 ? "--panel-soft" : `--vm${vm}`);
+}
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { paint(); if (state) layout(); });
 /** One movement from end to end, whatever it passes: gathers speed, keeps it, and slows down. */
 const SOFT = 0.22;
 const glide = (t) => (t < SOFT ? (t * t) / (2 * SOFT) : t > 1 - SOFT ? 1 - SOFT - ((1 - t) * (1 - t)) / (2 * SOFT) : t - SOFT / 2) / (1 - SOFT);
@@ -325,10 +333,11 @@ function mark(x, y, trip, over) {
     pen.moveTo(x - 5, y - 5); pen.lineTo(x + 5, y + 5); pen.moveTo(x + 5, y - 5); pen.lineTo(x - 5, y + 5); pen.stroke();
     return;
   }
-  pen.fillStyle = over && trip.outcome !== "ok" ? colours.amber : trip.edge ? colours.edge : colours.call;
+  pen.fillStyle = over && trip.outcome !== "ok" ? colours.amber : trip.gateway.colour; pen.strokeStyle = colours.ground; pen.lineWidth = 3;
   pen.beginPath();
-  if (trip.edge) { pen.moveTo(x, y - 5); pen.lineTo(x + 5, y); pen.lineTo(x, y + 5); pen.lineTo(x - 5, y); } else pen.arc(x, y, 3.6, 0, 7);
-  pen.fill();
+  if (trip.edge) { pen.moveTo(x, y - 6); pen.lineTo(x + 6, y); pen.lineTo(x, y + 6); pen.lineTo(x - 6, y); pen.closePath(); } else pen.arc(x, y, 4, 0, 7);
+  // A rim of the background, so that it stands out from its own line and from another dot.
+  pen.stroke(); pen.fill();
 }
 
 function frame(now) {
@@ -336,16 +345,17 @@ function frame(now) {
   if (document.hidden || !state || !map.drawn) return;
   pen.clearRect(0, 0, canvas.width, canvas.height);
   // Too many to be shown one by one: a stream of them.
-  pen.strokeStyle = colours.call; pen.lineWidth = 2; pen.setLineDash([3, 9]); pen.lineDashOffset = still.matches ? 0 : -(now * 0.09) % 12;
-  for (const l of lines) if (l.flows) pen.stroke(l.way.line);
+  pen.lineWidth = 2.5; pen.setLineDash([3, 9]); pen.lineDashOffset = still.matches ? 0 : -(now * 0.09) % 12;
+  for (const l of lines) if (l.flows) { pen.strokeStyle = l.colour; pen.stroke(l.way.line); }
   pen.setLineDash([]);
   polls = polls.filter(({ gateway, changed, from }) => {
     const path = gateway.toPortal, t = (now - from) / (path ? takes(path) : 1);
     if (t < 0) return true;
     if (t >= 2 || !path) return false;
     const back = t >= 1, [x, y] = along(path, back ? 1 - glide(t - 1) : glide(t), back ? 2 : -2);
-    pen.fillStyle = back && changed ? colours.change : colours.ask;
-    pen.beginPath(); pen.arc(x, y, back && changed ? 5 : 3, 0, 7); pen.fill();
+    pen.beginPath();
+    if (back && changed) { pen.fillStyle = colours.ground; pen.strokeStyle = gateway.colour; pen.lineWidth = 2.5; pen.arc(x, y, 5, 0, 7); pen.fill(); pen.stroke(); }
+    else { pen.fillStyle = gateway.colour; pen.arc(x, y, 2.6, 0, 7); pen.fill(); }
     return true;
   });
   trips = trips.filter((trip) => {

@@ -387,7 +387,8 @@ export function callOf(id: string, creds: Credentials, ids: string[]): Call {
   const caller = options.find((o) => o.certificate);
   const headers: Values = merged(options.map((o) => o.sends?.(creds)));
   const query: Record<string, string | string[] | undefined> = { rid: id, q: "one", ...merged<string>(options.map((o) => o.query)) };
-  const gives: NonNullable<Expect["headers"]> = merged(options.map((o) => o.gives));
+  // Kafka's backend does not say which path or transport it was reached by.
+  const gives: NonNullable<Expect["headers"]> = Object.fromEntries(Object.entries(merged(options.map((o) => o.gives))).filter(([name]) => !kafka || !["x-rw-path", "x-rw-transport", "x-rw-client-cert"].includes(name)));
   const seen: Seen = {
     headers: merged(options.map((o) => o.seen?.headers)), query: merged(options.map((o) => o.seen?.query)),
     path: options.map((o) => o.seen?.path).find(Boolean) ?? "/mirror",
@@ -418,7 +419,7 @@ export function callOf(id: string, creds: Credentials, ids: string[]): Call {
     return status === first ? undefined : { status: status >= 400 ? [first, status] : [first], why: "no certificate reaches this gateway" };
   };
   const base: Call = kafka
-    ? { method: "POST", path: target("/topics/rw-events", { q: "one", ...merged(options.map((o) => o.query)) }), headers: defined({ ...json, ...headers }), body: JSON.stringify({ id }), expect: { status: [200], headers: Object.fromEntries(Object.entries(always).filter(([key]) => !["x-rw-path", "x-rw-transport", "x-rw-client-cert"].includes(key))), contains: `"data":{"id":"${id}"}`, why } }
+    ? { method: "POST", path: target("/topics/rw-events", { q: "one", ...merged(options.map((o) => o.query)) }), headers: defined({ ...json, ...headers }), body: JSON.stringify({ id }), expect: { status: [200], headers: always, contains: `"data":{"id":"${id}"}`, why } }
     : { method: "GET", path: target("/mirror", query), headers: defined(headers), expect: { status: [200], headers: sounds, seen, ...(options.some((o) => o.contains) ? { contains: options.find((o) => o.contains)!.contains! } : {}), why } };
   Object.assign(base, name, { key: options.find((o) => o.key)?.key, certificate: caller?.certificate, without: without(200) });
 

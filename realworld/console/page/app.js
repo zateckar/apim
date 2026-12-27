@@ -136,7 +136,7 @@ function updateMap() {
       node.lastChild.textContent = !container?.running ? "stopped" : !look ? "no answer" : perSecond(settings.name, look) >= 0.05 ? `${rate(perSecond(settings.name, look))} calls/s` : settings.stage === "dev" ? "idle" : "only changes";
       polled(settings.name, host.id, look?.lastPollAt);
     }
-    const origins = host.containers.filter((c) => /-rw-origin-/.test(c.name));
+    const origins = host.containers.filter((c) => /-rw-(origin|servers|misfits)-/.test(c.name));
     const up = origins.filter((c) => c.running).length;
     station.backends.dataset.level = up < origins.length ? "bad" : "ok";
     station.backends.lastChild.textContent = origins.length ? (up < origins.length ? `${up} of ${origins.length} run` : `${origins.length} run`) : "";

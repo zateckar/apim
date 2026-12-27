@@ -75,9 +75,9 @@ def grown(samples, name, key, now, slack):
     return (was, is_) if is_ > was * 1.5 + slack else None
 
 
-def driver(now):
-    """The load driver's own lines, where it runs."""
-    path = f"{LAB}/soak.jsonl"
+def driver(now, file, who):
+    """A load driver's own lines, where one runs: the soak's, and the heavy load's (heavy.sh)."""
+    path = f"{LAB}/{file}"
     if not os.path.exists(path):
         return []
     lines = [json.loads(l) for l in (read(path + ".1") + read(path)).splitlines()[-600:] if l.startswith("{")]
@@ -85,11 +85,11 @@ def driver(now):
         return []
     alarms, last = [], lines[-1]
     if now - epoch(last["at"]) > 15 * 60:
-        alarms.append(f"the driver has written nothing since {last['at'][:16]}")
+        alarms.append(f"{who} has written nothing since {last['at'][:16]}")
     recent = [l for l in lines if now - epoch(l["at"]) < 24 * HOUR]
     lost = sum(l["fail"] + l["errors"] + len(l["notOnce"]) for l in recent)
     if lost:
-        alarms.append(f"{lost} calls failed in the last 24 hours")
+        alarms.append(f"{lost} calls of {who} failed in the last 24 hours")
     broken = sum(l["edge"].get("windowFailed", 0) for l in recent if l.get("edge"))
     if broken:
         alarms.append(f"{broken} edge cases failed in the last 24 hours")
@@ -97,7 +97,7 @@ def driver(now):
     was = [v for t, v in speeds if t < now - 6 * HOUR]
     is_ = [v for t, v in speeds if t > now - 2 * HOUR]
     if len(was) > 48 and len(is_) > 12 and statistics.median(is_) > 2 * statistics.median(was) + 100:
-        alarms.append(f"plain calls take {statistics.median(is_):.0f} ms at the 95th percentile, {statistics.median(was):.0f} ms before")
+        alarms.append(f"plain calls of {who} take {statistics.median(is_):.0f} ms at the 95th percentile, {statistics.median(was):.0f} ms before")
     return alarms
 
 
@@ -106,7 +106,7 @@ def main():
     now = dt.datetime.now(dt.timezone.utc).timestamp()
     # Compose on podman leaves a replaced container the name "<old id>_apim-gateway-1".
     names = {re.sub(r"^[0-9a-f]{12}_", "", n): n for n in run(ENGINE, "ps", "-a", "--format", "{{.Names}}").split()}
-    look = {"t": round(now), "containers": {n: container(full) for n, full in names.items() if n.startswith(f"{PROJECT}-") or n == "rw-soak"}, "diskPct": round(100 * (1 - shutil.disk_usage("/").free / shutil.disk_usage("/").total), 1)}
+    look = {"t": round(now), "containers": {n: container(full) for n, full in names.items() if n.startswith(f"{PROJECT}-") or n in ("rw-soak", "rw-heavy")}, "diskPct": round(100 * (1 - shutil.disk_usage("/").free / shutil.disk_usage("/").total), 1)}
 
     path = f"{OUT}/samples.jsonl"
     samples = [json.loads(l) for l in read(path).splitlines() if l.startswith("{")]
@@ -158,7 +158,7 @@ def main():
         alarms += [f"{lines} lines of {n}'s log hold a secret" for n, lines in daily["secrets"].items() if lines]
         if daily["restore"] and not daily["restore"]["ok"]:
             alarms.append(f"the newest backup does not restore: {daily['restore']['error']}")
-    alarms += driver(now)
+    alarms += driver(now, "soak.jsonl", "the driver") + driver(now, "heavy.jsonl", "the heavy driver")
     with open(f"{OUT}/watch.new", "w") as f:
         json.dump({"host": os.uname().nodename, "at": dt.datetime.now(dt.timezone.utc).isoformat()[:19] + "Z", "alarms": alarms, "daily": daily, **look}, f)
     os.chmod(f"{OUT}/watch.new", 0o644)

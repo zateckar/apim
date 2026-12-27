@@ -3,7 +3,8 @@
 # variables: the watcher, the daily checks and the nightly interruptions, and where RW_GATEWAYS is not set the driver
 # and rw-soak-status as well. Run again after a pull.
 #
-#   bash realworld/soak/install.sh
+#   bash realworld/soak/install.sh          all of it
+#   bash realworld/soak/install.sh watch    the watcher alone: a host with a gateway or a heavy driver that nothing interrupts by plan
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 . /root/rw.env
@@ -33,9 +34,11 @@ EOF
 }
 timers=
 job watch '*:4/10 UTC' 5min 'python3 realworld/soak/watch.py'
+if [[ ${1:-} != watch ]]; then
 job daily '*-*-* 04:30 UTC' 30min 'bash realworld/soak/daily.sh'
 job night '*-*-* 02:00 UTC' 2h 'bash realworld/soak/night.sh'
-if [[ -z ${RW_GATEWAYS:-} ]]; then
+fi
+if [[ ${1:-} != watch && -z ${RW_GATEWAYS:-} ]]; then
   bash realworld/soak/night.sh plan
   ln -sf "$PWD/realworld/soak/status.sh" /usr/local/bin/rw-soak-status
   unit rw-soak.service <<EOF
@@ -59,6 +62,6 @@ fi
 systemctl daemon-reload
 # shellcheck disable=SC2086
 systemctl enable -q --now $timers
-[[ -n ${RW_GATEWAYS:-} ]] || systemctl enable -q rw-soak
+[[ ${1:-} == watch || -n ${RW_GATEWAYS:-} ]] || systemctl enable -q rw-soak
 bash realworld/console/install-agent.sh
 systemctl list-timers --no-pager 'rw-soak-*'

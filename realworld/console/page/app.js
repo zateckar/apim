@@ -77,7 +77,7 @@ const map = { stations: new Map(), gateways: new Map(), byAddress: new Map(), ho
 
 const meter = (name) => {
   const value = h("span"), row = h("div", { class: "meter" }, h("span", {}, name), h("i"), value);
-  return { row, set(part, text, warn) { row.style.setProperty("--part", `${Math.min(100, Math.max(1, part))}%`); value.textContent = text; row.dataset.level = warn ? "warn" : "ok"; } };
+  return { row, set(part, text, warn) { row.style.setProperty("--part", `${Math.min(100, Math.max(1, part))}%`); say(value, text); row.dataset.level = warn ? "warn" : "ok"; } };
 };
 const flow = (bytes) => (bytes >= 1e6 ? `${rate(bytes / 1e6)} MB/s` : `${rate(bytes / 1e3)} kB/s`);
 const flows = (it) => (it?.inBps === null || it?.inBps === undefined ? "" : `${flow(it.inBps)} in, ${flow(it.outBps)} out`);
@@ -129,6 +129,8 @@ function perSecond(name, look) {
   return span < 10 ? look.rps ?? 0 : (look.served - seen[0].served) / span;
 }
 
+/** Only what is new: every other write has the page laid out again for nothing. */
+const say = (node, text) => { if (node.textContent !== text) node.textContent = text; };
 function updateMap() {
   if (map.stations.size !== state.hosts.length) buildMap(state.hosts);
   let follow = 0;
@@ -149,8 +151,8 @@ function updateMap() {
       if (g.node.dataset.level === "ok") follow++;
       g.perSec = look ? perSecond(g.settings.name, look) : 0;
       polled(g, look);
-      g.calls.textContent = !container?.running ? "stopped" : !look ? "no answer" : g.perSec >= 0.05 ? `${rate(g.perSec)} calls/s` : g.settings.stage === "dev" ? "idle" : "only changes";
-      g.under.textContent = flows(container);
+      say(g.calls, !container?.running ? "stopped" : !look ? "no answer" : g.perSec >= 0.05 ? `${rate(g.perSec)} calls/s` : g.settings.stage === "dev" ? "idle" : "only changes");
+      say(g.under, flows(container));
       // Of the last five minutes, for the lines to the backends; the driver names no machine where it is the gateway's own.
       g.to = new Map();
       if (g.settings.stage === "dev") for (const [name, n] of Object.entries(state.flows[g.settings.address]?.to ?? {})) {
@@ -160,38 +162,39 @@ function updateMap() {
     }
     const { n = 0, up = 0, perSec = null } = host.backends ?? {};
     station.backends.node.dataset.level = up < n ? "bad" : "ok";
-    station.backends.node.firstChild.textContent = up < n ? `${up} of ${n} backends` : count(n, "backend");
-    station.backends.calls.textContent = perSec === null ? "" : `${rate(perSec)} calls/s`;
-    station.backends.under.textContent = flows(host.backends);
+    say(station.backends.node.firstChild, up < n ? `${up} of ${n} backends` : count(n, "backend"));
+    say(station.backends.calls, perSec === null ? "" : `${rate(perSec)} calls/s`);
+    say(station.backends.under, flows(host.backends));
     station.heavyPerSec = host.heavy?.perSec ?? 0;
     if (station.heavy && host.heavy) {
       const { perSec: speed, checked, failed, refused } = host.heavy;
       station.heavy.node.dataset.level = failed ? "warn" : "ok";
       station.heavy.node.title = `Its own driver on this machine, on APIs of its own. ${count(checked, "answer")} checked since it began, ${number(refused)} of them proper refusals.`;
-      station.heavy.calls.textContent = `${number(speed)} calls/s`;
-      station.heavy.under.textContent = `its own driver, to ${station.gateways[0]?.settings.name} alone: ${number(checked)} checked, ${failed ? `${number(failed)} wrong` : "none wrong"}`;
+      say(station.heavy.calls, `${number(speed)} calls/s`);
+      say(station.heavy.under, `its own driver, to ${station.gateways[0]?.settings.name} alone: ${number(checked)} checked, ${failed ? `${number(failed)} wrong` : "none wrong"}`);
     }
     station.guest.hidden = !host.app;
     if (host.app) {
       station.guest.dataset.ok = host.app.ok ? "yes" : "no";
-      station.guest.textContent = host.app.ok ? `${host.app.name} answers in ${speed(host.app.ms)}` : `${host.app.name} does not answer`;
+      say(station.guest, host.app.ok ? `${host.app.name} answers in ${speed(host.app.ms)}` : `${host.app.name} does not answer`);
     }
   }
   const driver = state.driver;
   if (driver && map.driver) {
     map.driver.node.dataset.level = driver.ageMs > 60_000 ? "bad" : "ok";
-    map.driver.calls.textContent = `${rate(driver.perSec)} calls/s`;
-    map.driver.under.textContent = "to every gateway for development, each answer checked";
+    say(map.driver.calls, `${rate(driver.perSec)} calls/s`);
+    say(map.driver.under, "to every gateway for development, each answer checked");
   }
   if (map.portal) {
-    map.portal.under.textContent = follow === map.gateways.size ? `All ${follow} gateways follow it` : `${follow} of ${map.gateways.size} gateways follow it`;
-    map.portal.change.textContent = driver?.changing ? `Now: ${CHANGES[driver.changing.action]?.[0] ?? driver.changing.action}` : "Nothing is being changed right now";
+    say(map.portal.under, follow === map.gateways.size ? `All ${follow} gateways follow it` : `${follow} of ${map.gateways.size} gateways follow it`);
+    say(map.portal.change, driver?.changing ? `Now: ${CHANGES[driver.changing.action]?.[0] ?? driver.changing.action}` : "Nothing is being changed right now");
   }
 }
 
 // The lines, and the calls on them. Positions are read from the layout, so it may be any width.
-const canvas = $("traffic"), pen = canvas.getContext("2d");
-let trips = [], polls = [], lines = [], scars = [], laidOut = 0;
+// The lines have a canvas of their own, drawn again only when one is new: with all of them in every picture, pictures came late.
+const canvas = $("traffic"), pen = canvas.getContext("2d"), under = $("tracks"), rail = under.getContext("2d");
+let trips = [], polls = [], lines = [], scars = [], railed = "";
 
 /** A gateway has asked the portal again; `changed` when it came back with another configuration. */
 function polled(g, look) {
@@ -208,17 +211,19 @@ function way(d) {
   let known = ways.get(d);
   if (known) return known;
   const path = s("path", { d }), length = path.getTotalLength(), n = Math.max(2, Math.ceil(length / 4)), points = [];
-  for (let i = 0; i <= n; i++) { const p = path.getPointAtLength((length * i) / n); points.push([p.x, p.y]); }
+  for (let i = 0; i <= n; i++) { const p = path.getPointAtLength((length * i) / n); points.push([p.x, p.y, 0, 0]); }
+  // Which way is aside at each point, from both its neighbours: so nothing jerks in a bend.
+  points.forEach((p, i) => { const [ax, ay] = points[Math.max(0, i - 1)], [bx, by] = points[Math.min(n, i + 1)], l = Math.hypot(bx - ax, by - ay) || 1; p[2] = -(by - ay) / l; p[3] = (bx - ax) / l; });
   // Another width of the window has other lines.
   if (ways.size > 400) ways.clear();
-  ways.set(d, known = { line: new Path2D(d), points });
+  ways.set(d, known = { d, line: new Path2D(d), points, length });
   return known;
 }
 /** The point at `t` of a line, moved `side` pixels off it: calls keep to one side out and to the other back. */
 function along({ points }, t, side) {
-  const at = Math.max(0, Math.min(1, t)) * (points.length - 1), i = Math.min(points.length - 2, Math.floor(at)), [ax, ay] = points[i], [bx, by] = points[i + 1];
-  const length = Math.hypot(bx - ax, by - ay) || 1;
-  return [ax + (bx - ax) * (at - i) - ((by - ay) / length) * side, ay + (by - ay) * (at - i) + ((bx - ax) / length) * side];
+  const at = Math.max(0, Math.min(1, t)) * (points.length - 1), i = Math.min(points.length - 2, Math.floor(at)), a = points[i], b = points[i + 1];
+  const between = (k) => a[k] + (b[k] - a[k]) * (at - i);
+  return [between(0) + between(2) * side, between(1) + between(3) * side];
 }
 /** Straight from point to point, with round corners. */
 function bend(...points) {
@@ -232,6 +237,18 @@ function bend(...points) {
 /** Across, down a lane of its own, and across again. */
 const lane = (x1, y1, x, x2, y2) => (Math.abs(y2 - y1) < 2 ? `M${x1} ${y1}L${x2} ${y2}` : bend([x1, y1], [x, y1], [x, y2], [x2, y2]));
 
+/** The lines, where one of them has moved, come or gone. */
+function rails(dpr) {
+  const now = JSON.stringify([canvas.width, canvas.height, dpr, lines.map((l) => [l.way.d, l.width?.toFixed(1), l.faint?.toFixed(2)])]);
+  if (now === railed) return;
+  railed = now;
+  under.width = canvas.width; under.height = canvas.height;
+  rail.setTransform(dpr, 0, 0, dpr, 0, 0);
+  for (const { way: { line }, width = 1, faint = 1, asks } of lines) {
+    rail.strokeStyle = asks ? colours.ask : colours.track; rail.lineWidth = width; rail.globalAlpha = asks ? 0.45 : faint; rail.stroke(line);
+  }
+}
+
 function layout() {
   const frame = $("board").getBoundingClientRect(), dpr = devicePixelRatio || 1;
   if (canvas.width !== Math.round(frame.width * dpr) || canvas.height !== Math.round(frame.height * dpr)) { canvas.width = Math.round(frame.width * dpr); canvas.height = Math.round(frame.height * dpr); }
@@ -241,6 +258,8 @@ function layout() {
   // Where the columns stand under one another there is no gap for a line; the boxes have every number.
   map.drawn = !!map.driver && getComputedStyle(canvas).display !== "none";
   if (!map.drawn) { trips = []; polls = []; return; }
+  // What moves begins and ends behind a box, and passes behind the gateway's.
+  const HID = 8;
   const stations = [...map.stations.values()], driver = at(map.driver.node);
   const called = stations.flatMap((st) => st.gateways).filter((g) => g.settings.stage === "dev");
   const behind = new Map(stations.map((st) => [st.id, at(st.backends.node)]));
@@ -253,7 +272,8 @@ function layout() {
         const { r, b } = at(g.node);
         // The lower a gateway, the farther out its lane all the way round: one lies within the other, and none crosses another.
         const i = all.indexOf(g), x = r + 12 + i * beside, out = 5 + (most - i) * around, y = portal.t + 9 + ((portal.b - portal.t - 18) * i) / most;
-        lines.push({ way: g.toPortal = way(bend([r, b - 9], [x, b - 9], [x, out], [out, out], [out, y], [portal.l, y])), asks: true });
+        lines.push({ way: way(bend([r, b - 9], [x, b - 9], [x, out], [out, out], [out, y], [portal.l, y])), asks: true });
+        g.toPortal = way(bend([r - HID, b - 9], [x, b - 9], [x, out], [out, out], [out, y], [portal.l + HID, y]));
       }
       g.toGateway = null;
       if (g.settings.stage !== "dev") continue;
@@ -261,9 +281,12 @@ function layout() {
       const own = station.heavy && first ? -8 : 0;
       // The farther down a gateway is, the lower its line leaves the driver and the farther left it goes down: none crosses another.
       const step = Math.min(9, (node.l - driver.r - 30) / last);
-      g.toGateway = way(lane(driver.r, driver.t + 9 + ((driver.b - driver.t - 18) * i) / last, node.l - 15 - i * step, node.l, node.y + own));
-      lines.push({ way: g.toGateway, width: 1.3 + 1.7 * Math.log10(1 + (state.flows[g.settings.address]?.perSec ?? 0)) });
+      const y = driver.t + 9 + ((driver.b - driver.t - 18) * i) / last, x = node.l - 15 - i * step;
+      g.at = [node.l, node.y + own];
+      g.toGateway = way(lane(driver.r - HID, y, x, node.l + HID, node.y + own));
+      lines.push({ way: way(lane(driver.r, y, x, node.l, node.y + own)), width: 1.3 + 1.7 * Math.log10(1 + (state.flows[g.settings.address]?.perSec ?? 0)) });
       g.toBackends = new Map([...behind].map(([id, far]) => { const from = node.r + 14 + most * beside, mid = (from + far.l) / 2; return [id, way(`M${node.r} ${node.y}L${from} ${node.y}C${mid} ${node.y} ${mid} ${far.y} ${far.l} ${far.y}`)]; }));
+      g.routes = new Map([...g.toBackends].map(([id, { d }]) => [id, way(`${g.toGateway.d}L${d.slice(1)}h${HID}`)]));
       const sent = [...(g.to?.values() ?? [])].reduce((a, b) => a + b, 0);
       for (const [id, n] of g.to ?? []) lines.push({ way: g.toBackends.get(id), width: 1 + (3 * n) / sent, faint: 0.45 + (0.55 * n) / sent });
       if (station.heavy && first && station.heavyPerSec > 0) {
@@ -272,7 +295,9 @@ function layout() {
       }
     }
   }
+  rails(dpr);
 }
+new ResizeObserver(() => { if (state) layout(); }).observe($("board"));
 
 function travel(calls, addresses) {
   if (still.matches || document.hidden || !map.drawn) return;
@@ -286,10 +311,13 @@ function travel(calls, addresses) {
   }
 }
 
-const OUT = 900, ON = 800, ASK = 1700;
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const colours = { track: css("--track"), call: css("--call"), edge: css("--edge"), fail: css("--fail"), amber: css("--amber"), ask: css("--panel-soft"), change: css("--panel-ink") };
-const ease = (t) => t * t * (3 - 2 * t);
+/** One movement from end to end, whatever it passes: gathers speed, keeps it, and slows down. */
+const SOFT = 0.22;
+const glide = (t) => (t < SOFT ? (t * t) / (2 * SOFT) : t > 1 - SOFT ? 1 - SOFT - ((1 - t) * (1 - t)) / (2 * SOFT) : t - SOFT / 2) / (1 - SOFT);
+/** Milliseconds one way: a longer way takes longer, and is gone a little faster. */
+const takes = ({ length }) => 700 + length * 1.05;
 
 function mark(x, y, trip, over) {
   if (over && trip.outcome === "failed") {
@@ -305,27 +333,17 @@ function mark(x, y, trip, over) {
 
 function frame(now) {
   requestAnimationFrame(frame);
-  if (document.hidden || !state) return;
-  // The layout is read twice a second, not at every picture.
-  if (now - laidOut > 500) { laidOut = now; layout(); }
+  if (document.hidden || !state || !map.drawn) return;
   pen.clearRect(0, 0, canvas.width, canvas.height);
-  if (!map.drawn) return;
-  pen.strokeStyle = colours.ask; pen.lineWidth = 1; pen.globalAlpha = 0.45;
-  for (const l of lines) if (l.asks) pen.stroke(l.way.line);
-  for (const { way: { line }, width, faint = 1, flows: heavy, asks } of lines) {
-    if (asks) continue;
-    pen.strokeStyle = colours.track; pen.lineWidth = width; pen.globalAlpha = faint; pen.stroke(line);
-    if (!heavy) continue;
-    // Too many to be shown one by one: a stream of them.
-    pen.globalAlpha = 1; pen.strokeStyle = colours.call; pen.lineWidth = 2; pen.setLineDash([3, 9]); pen.lineDashOffset = still.matches ? 0 : -(now / 12) % 12;
-    pen.stroke(line); pen.setLineDash([]);
-  }
-  pen.globalAlpha = 1;
+  // Too many to be shown one by one: a stream of them.
+  pen.strokeStyle = colours.call; pen.lineWidth = 2; pen.setLineDash([3, 9]); pen.lineDashOffset = still.matches ? 0 : -(now * 0.09) % 12;
+  for (const l of lines) if (l.flows) pen.stroke(l.way.line);
+  pen.setLineDash([]);
   polls = polls.filter(({ gateway, changed, from }) => {
-    const t = (now - from) / ASK;
+    const path = gateway.toPortal, t = (now - from) / (path ? takes(path) : 1);
     if (t < 0) return true;
-    if (t >= 2 || !gateway.toPortal) return false;
-    const back = t >= 1, [x, y] = along(gateway.toPortal, back ? 1 - ease(t - 1) : ease(t), back ? 2 : -2);
+    if (t >= 2 || !path) return false;
+    const back = t >= 1, [x, y] = along(path, back ? 1 - glide(t - 1) : glide(t), back ? 2 : -2);
     pen.fillStyle = back && changed ? colours.change : colours.ask;
     pen.beginPath(); pen.arc(x, y, back && changed ? 5 : 3, 0, 7); pen.fill();
     return true;
@@ -333,21 +351,19 @@ function frame(now) {
   trips = trips.filter((trip) => {
     let t = now - trip.from;
     if (t < 0) return true;
-    const { toGateway, toBackends } = trip.gateway, on = trip.to && toBackends?.get(trip.to), far = on ? ON : 0;
-    if (!toGateway) return false;
-    if (t < OUT) { mark(...along(toGateway, ease(t / OUT), -3), trip); return true; }
-    if ((t -= OUT) < far) { mark(...along(on, t / far, -3), trip); return true; }
-    if ((t -= far) < trip.hold) return true;
-    if ((t -= trip.hold) < far) { mark(...along(on, 1 - t / far, 3), trip, true); return true; }
-    if ((t -= far) < OUT) { mark(...along(toGateway, 1 - ease(t / OUT), 3), trip, true); return true; }
+    const { routes, toGateway } = trip.gateway, path = routes?.get(trip.to) ?? toGateway;
+    if (!path) return false;
+    const each = takes(path);
+    if (t < each) { mark(...along(path, glide(t / each), -3), trip); return true; }
+    if ((t -= each) < trip.hold) return true;
+    if ((t -= trip.hold) < each) { mark(...along(path, 1 - glide(t / each), 3), trip, true); return true; }
     if (trip.outcome === "failed") scars.push({ gateway: trip.gateway, from: now });
     return false;
   });
   // Where one failed stays marked for half a minute.
   scars = scars.filter(({ gateway, from }) => {
-    if (now - from > 30_000 || !gateway.toGateway) return false;
-    const [x, y] = gateway.toGateway.points.at(-1);
-    pen.strokeStyle = colours.fail; pen.lineWidth = 2; pen.beginPath(); pen.arc(x - 9, y, 7, 0, 7); pen.stroke();
+    if (now - from > 30_000 || !gateway.at) return false;
+    pen.strokeStyle = colours.fail; pen.lineWidth = 2; pen.beginPath(); pen.arc(gateway.at[0] - 9, gateway.at[1], 7, 0, 7); pen.stroke();
     return true;
   });
 }
@@ -618,7 +634,7 @@ function told(now) {
   state = now;
   ahead = now.now - Date.now();
   updateTop(); updateMap(); updateNow(); drawMachine(); updateMore();
-  if (first) layout();
+  layout();
   if (now.driver) travel(now.calls, now.driver.addresses);
 }
 

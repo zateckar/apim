@@ -85,7 +85,7 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .meters { display: grid; gap: 4px; font-size: 12.5px; color: var(--panel-soft); }
 .meter { display: grid; grid-template-columns: 52px 1fr 36px; gap: 8px; align-items: center; }
 .meter i { height: 5px; border-radius: 3px; background: var(--node); overflow: hidden; }
-.meter i::after { content: ""; display: block; height: 100%; width: var(--part, 0%); background: var(--call); border-radius: 3px; transition: width .6s; }
+.meter i::after { content: ""; display: block; height: 100%; transform: translateX(calc(var(--part, 0%) - 100%)); background: var(--call); border-radius: 3px; transition: transform .6s; }
 .meter[data-level=warn] i::after { background: var(--amber); }
 .meter span:last-of-type { color: var(--panel-ink); text-align: right; }
 .meter[data-level=warn] span:last-of-type { color: var(--amber); }

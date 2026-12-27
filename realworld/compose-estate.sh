@@ -8,6 +8,8 @@
 #   bash realworld/compose-estate.sh gateways          this host's gateways and origins beside a portal elsewhere:
 #                                                      GATEWAY_CP_URL, RW_GATEWAYS="dev-2 test-1 prod-1", and
 #                                                      .secrets/rw/pki and .secrets/<gateway> copied from there
+#   bash realworld/compose-estate.sh edge              writes that host's files again and has its NGINX read them: no container is
+#                                                      replaced, as podman replaces every one of them at each `gateways`
 #   bash realworld/compose-estate.sh run <bun args…>   the harness, on the deployment's network
 #   bash realworld/compose-estate.sh compose <args…>   docker compose with the portal project's files
 #
@@ -328,6 +330,11 @@ up() { # compose arguments
   docker compose "$@" up -d --wait
 }
 
+# NGINX's own configuration is made from the mounted template when its container starts, and here once more.
+read_edge() {
+  docker compose "${second[@]}" exec -T edge sh -c '. /docker-entrypoint.d/15-local-resolvers.envsh; /docker-entrypoint.d/20-envsubst-on-templates.sh >/dev/null 2>&1; nginx -t -q && nginx -s reload' </dev/null
+}
+
 case ${1:-} in
 portal)
   old=$(md5sum <"$lab/config/integrations.json" 2>/dev/null || true)
@@ -346,9 +353,14 @@ gateways)
   second=(-f "$lab/gateways.yml" --project-directory . --env-file "$lab/gateways.env")
   docker compose "${second[@]}" pull -q
   up "${second[@]}"
-  # A changed edge.conf changes nothing in the project, so no container was replaced for it; and nobody notices a reload.
-  docker compose "${second[@]}" exec -T edge sh -c '. /docker-entrypoint.d/15-local-resolvers.envsh; /docker-entrypoint.d/20-envsubst-on-templates.sh >/dev/null 2>&1; nginx -t -q && nginx -s reload' </dev/null
+  # A changed edge.conf changes nothing in the project, so docker replaced no container for it.
+  read_edge
   docker compose "${second[@]}" ps --format '{{.Service}} {{.Image}} {{.Status}}' ;;
+edge)
+  : "${GATEWAY_CP_URL:?the address of the portal}" "${RW_GATEWAYS:?the gateways of this host}"
+  gateways
+  second=(-f "$lab/gateways.yml" --project-directory . --env-file "$lab/gateways.env")
+  read_edge ;;
 compose) shift; docker compose "${files[@]}" "$@" ;;
 run)
   shift
@@ -358,5 +370,5 @@ run)
     -e RW_PUBLIC_URL="https://$PORTAL_HOST$port" -e RW_CP_URL="https://$PORTAL_HOST" \
     $(env | grep -E '^RW_[A-Z_]+=' | grep -vE '^RW_(RUN_ARGS|CPUS|REST_CPUS|PORT|MINT|GATEWAYS)=' | sed 's/^/-e /') \
     -e RW_GATEWAY_URL="${RW_GATEWAY_URL:-https://$API_HOST}" docker.io/oven/bun:1.5.0 bun "$@" ;;
-*) sed -n '2,30p' "$0"; exit 2 ;;
+*) sed -n '2,32p' "$0"; exit 2 ;;
 esac

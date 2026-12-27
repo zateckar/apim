@@ -519,7 +519,8 @@ export const CASES: Case[] = [
         for (const char of ITEM) { wire.send(char); await Bun.sleep(250); }
         expect((await wire.next())?.status === 201, "an upload of eight seconds was not accepted");
       } finally { wire.close(); }
-      expect(await deliveries(c.id) === 1, "it was not delivered once");
+      const times = await deliveries(c.id);
+      expect(times === 1, `it was delivered ${times} times`);
     },
   },
   {

@@ -10,6 +10,7 @@
 #                                                      .secrets/rw/pki and .secrets/<gateway> copied from there
 #   bash realworld/compose-estate.sh edge              writes that host's files again and has its NGINX read them: no container is
 #                                                      replaced, as podman replaces every one of them at each `gateways`
+#   bash realworld/compose-estate.sh console           replaces the console's container and no other
 #   bash realworld/compose-estate.sh run <bun args…>   the harness, on the deployment's network
 #   bash realworld/compose-estate.sh compose <args…>   docker compose with the portal project's files
 #
@@ -184,7 +185,7 @@ console_service() {
     restart: unless-stopped
     working_dir: /repo
     command: bun realworld/console/server.ts
-    volumes: ["$PWD/realworld:/repo/realworld:ro", "$lab/console:/console", "$lab/watch:/watch:ro", "$lab/pki:/pki:ro"]
+    volumes: ["$PWD/realworld:/repo/realworld:ro", "$PWD/shared:/repo/shared:ro", "$lab/console:/console", "$lab/watch:/watch:ro", "$lab/pki:/pki:ro"]
     environment: { RW_CONSOLE_SETTINGS: /console/console.json, RW_CONSOLE_DB: /console/console.db, RW_CONSOLE_PKI: /pki }
     networks: [apim]
     cpus: 0.3
@@ -361,6 +362,12 @@ edge)
   gateways
   second=(-f "$lab/gateways.yml" --project-directory . --env-file "$lab/gateways.env")
   read_edge ;;
+# The console's container alone, where what it is given has changed.
+console)
+  : "${GATEWAY_CP_URL:?the address of the portal}" "${RW_GATEWAYS:?the gateways of this host}"
+  gateways
+  second=(-f "$lab/gateways.yml" --project-directory . --env-file "$lab/gateways.env")
+  docker compose "${second[@]}" up -d --no-deps rw-console ;;
 compose) shift; docker compose "${files[@]}" "$@" ;;
 run)
   shift
@@ -370,5 +377,5 @@ run)
     -e RW_PUBLIC_URL="https://$PORTAL_HOST$port" -e RW_CP_URL="https://$PORTAL_HOST" \
     $(env | grep -E '^RW_[A-Z_]+=' | grep -vE '^RW_(RUN_ARGS|CPUS|REST_CPUS|PORT|MINT|GATEWAYS)=' | sed 's/^/-e /') \
     -e RW_GATEWAY_URL="${RW_GATEWAY_URL:-https://$API_HOST}" docker.io/oven/bun:1.5.0 bun "$@" ;;
-*) sed -n '2,32p' "$0"; exit 2 ;;
+*) sed -n '2,33p' "$0"; exit 2 ;;
 esac

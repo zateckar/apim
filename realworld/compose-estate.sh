@@ -23,6 +23,8 @@
 # INGRESS_BIND_ADDRESS   the host's own address where podman's netavark is older than 1.5: it takes 0.0.0.0 literally
 # RW_EDGE_HOST           the name of the second host, for the certificate
 # RW_PROJECT, RW_HOSTS   where both halves run on one machine: the second project's name, and "<portal>:host-gateway"
+# RW_GUEST=1             a host that belongs to another application: the second half's containers get at most half a CPU and
+#                        1 GB between them, yield the CPU to anything else, and are the first to go when memory is short
 # RW_CPUS                the CPUs the ingress and gateway share; everything else is kept off them (RW_REST_CPUS)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -37,6 +39,12 @@ files=(-f docker-compose.control-plane.yml -f docker-compose.data-plane.yml -f d
 
 secret() { [[ -s $lab/$1 ]] || head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 28 >"$lab/$1"; cat "$lab/$1"; }
 cpus() { [[ -z ${1:-} ]] || echo "    cpuset: \"$1\""; }
+
+# What one container may take on a host that is somebody else's: CPUs, and megabytes with no swap on top.
+cap() {
+  [[ -z ${RW_GUEST:-} ]] || printf '    cpus: %s\n    cpu_shares: 64\n    mem_limit: %sm\n    memswap_limit: %sm\n    oom_score_adj: 900\n' "$1" "$2" "$2"
+}
+quiet() { [[ -z ${RW_GUEST:-} ]] || echo '    logging: { driver: json-file, options: { max-size: 5m, max-file: "2" } }'; }
 
 # The certificates of the edge cases, and the CRL: where the CA's key is; elsewhere they are copied with the rest.
 extra_pki() { [[ -f $lab/pki/clients-crl.conf ]] || bash realworld/pki-extra.sh "$lab/pki"; }
@@ -107,6 +115,8 @@ origins() {
   rw-origin-a:
 $origin
 $(cpus "${RW_REST_CPUS:-}")
+$(cap 0.08 128)
+$(quiet)
     environment: { RW_HTTP_PORT: "19083", RW_FRONT_PORT: "19085", RW_MORE: "1", RW_ORIGIN_NAME: rw-origin-a, RW_TLS_DIR: /pki }
   rw-origin-a-tls:
     image: docker.io/library/nginx:1.30.9-alpine
@@ -114,13 +124,19 @@ $(cpus "${RW_REST_CPUS:-}")
     network_mode: service:rw-origin-a
     volumes: ["$lab/origin-nginx.conf:/etc/nginx/nginx.conf:ro", "$lab/origin-tls-nginx.conf:/etc/nginx/extra/tls.conf:ro", "$lab/pki:/pki:ro"]
 $(cpus "${RW_REST_CPUS:-}")
+$(cap 0.04 48)
+$(quiet)
   rw-origin-bulk:
 ${origin/origin.ts/bulk.ts}
 $(cpus "${RW_REST_CPUS:-}")
+$(cap 0.05 128)
+$(quiet)
     environment: { RW_BULK_PROCESSES: "${RW_BULK_PROCESSES:-4}" }
   rw-origin-b:
 $origin
 $(cpus "${RW_REST_CPUS:-}")
+$(cap 0.05 96)
+$(quiet)
     environment: { RW_HTTP_PORT: "19083", RW_ORIGIN_NAME: rw-origin-b, RW_TLS_DIR: /pki }
 EOF
 }
@@ -169,6 +185,7 @@ gateways() {
     services+="  $name:
     extends: { file: $PWD/docker-compose.data-plane.yml, service: gateway }
 $more
+$(cap 0.20 448)
 $hosts    volumes:
       - state-$name:/var/lib/apim
       - $lab/gateway-tls:/tls:ro
@@ -250,6 +267,8 @@ $services  edge:
     environment: { NGINX_ENTRYPOINT_LOCAL_RESOLVERS: "1", NGINX_ENVSUBST_OUTPUT_DIR: /etc/nginx, NGINX_ENVSUBST_FILTER: "^NGINX_LOCAL_RESOLVERS\$\$" }
     volumes: ["$lab/edge.conf:/etc/nginx/templates/nginx.conf.template:ro", "$PWD/config/ingress/server-header.js:/etc/nginx/njs/server-header.js:ro", "$lab/tls:/tls:ro", "$lab/pki:/pki:ro", "$lab/watch:/watch:ro"]
     networks: { apim: { ipv4_address: 172.30.251.2 } }
+$(cap 0.08 96)
+$(quiet)
 $(origins)
 networks: { apim: { ipam: { config: [{ subnet: 172.30.251.0/24, ip_range: 172.30.251.128/25 }] } } }
 volumes:

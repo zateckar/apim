@@ -18,6 +18,7 @@
  */
 import { bulkSpec, bulkWsdl, document, SIZES, type Format, type Size } from "./bulk.ts";
 import { faultFor, fraction, issue, latencyFor, SOAP_NS } from "./origin.ts";
+import { HOSTS } from "./servers.ts";
 
 export const ORIGIN_A = process.env.RW_ORIGIN_A ?? "http://rw-origin-a:19083";
 export const ORIGIN_B = process.env.RW_ORIGIN_B ?? "http://rw-origin-b:19083";
@@ -256,12 +257,14 @@ const PLACES = ORIGIN_PEERS.length ? [...(ORIGIN_PEERS.length > 1 ? ORIGIN_PEERS
 const BESIDE = new Set(["rest-reset"]);
 
 const HERE: BuildContext = { environment: "dev", clientCertId: "" };
+/** The other machines with backends; of an estate on one machine, none. */
+const ELSEWHERE = new Set([...ORIGIN_PEERS.map((peer) => new URL(peer).hostname), ...HOSTS.filter((host) => host.includes("."))]);
 /** The host that answers this API's calls, or the second of its pool where `second`; undefined beside the gateway. */
 export function placeOf(name: string, profile: Pick<Profile, "name" | "edgeOnly" | "binding">, second = false): string | undefined {
-  const { urls = [], pool: members = [] } = placed(name, profile, profile.binding(HERE)) as { urls?: string[]; pool?: Array<{ url: string }> };
+  const { urls = [], pool: members = [] } = placed(name, profile, profile.binding(HERE, Number(/^rw-x-.*-(\d+)$/.exec(name)?.[1] ?? 0))) as { urls?: string[]; pool?: Array<{ url: string }> };
   const all = [...urls, ...members.map((m) => m.url)];
   const url = (second ? all[1] : undefined) ?? all[0];
-  return url && ORIGIN_PEERS.some((peer) => url.startsWith(`${peer}/`)) ? new URL(url).hostname : undefined;
+  return url && ELSEWHERE.has(new URL(url).hostname) ? new URL(url).hostname : undefined;
 }
 
 /** A binding with its backends where the API of this name has them. The two of a pool are on two machines. */

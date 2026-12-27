@@ -5,11 +5,12 @@ import { BOUNDS, bucketOf, GROUPS, overview, pairsOf, placeOf, timeFrom, type Co
 import { CASES } from "../realworld/edge.ts";
 import { OPTIONS, SETS } from "../realworld/options.ts";
 import { PROFILES, type Credentials } from "../realworld/profiles.ts";
+import { SERVERS } from "../realworld/servers.ts";
 import "../realworld/edge-profiles.ts";
 
 const named = GROUPS.flatMap((g) => g.cases.flatMap((c) => c.of));
-// A call to an API with one policy option goes by the option's name.
-const steady = [...PROFILES.filter((p) => !p.edgeOnly && p.name !== "policy").map((p) => p.name), ...OPTIONS.map((o) => `policy/${o.id}`)];
+// A call to an API with one policy option goes by the option's name, and one to a server of its own by the server's.
+const steady = [...PROFILES.filter((p) => !p.edgeOnly && !["policy", "server"].includes(p.name)).map((p) => p.name), ...OPTIONS.map((o) => `policy/${o.id}`), ...SERVERS.map((s) => `server/${s.id}`)];
 const churn = readFileSync(`${import.meta.dir}/../realworld/churn.ts`, "utf8");
 const actions = [...churn.matchAll(/^    async (\w+)\(\) \{$/gm)].map((m) => m[1]!);
 

@@ -55,6 +55,12 @@ class Context {
     expect(api, `the estate has no API with ${id}; run estate.ts edge`);
     return api;
   }
+  /** The API in front of one of servers.ts. */
+  server(id: string): EstateApi {
+    const api = this.state.apis.find((a) => a.profile === "server" && a.units?.[0] === id && !a.gone && a.productId);
+    expect(api, `the estate has no API with the server ${id}; run estate.ts edge`);
+    return api;
+  }
   key(api: EstateApi) { return this.state.keys[api.productId!]!.dev!.primaryKey; }
   partnerKey(api: EstateApi) { return this.state.partner![api.productId!]!.primaryKey; }
   path(api: EstateApi, path: string) { return `${this.t.prefix}${api.basePath}${path}`; }
@@ -887,6 +893,25 @@ export const CASES: Case[] = [
       const turned = answers.filter((a) => turnedAway(a) && /for this operation/.test(a.text)).length;
       expect(turned === 3, `6 of 9 owed to one operation: ${answers.map((a) => a.status)} ${short(answers.at(-1)!.text)}`);
       expect((await together(c, api, 9, "/mirror")).every((a) => a.status === 200), "another operation was held to that limit");
+    },
+  },
+
+  {
+    // Connections the backend has closed, or is about to: none may cost a call.
+    name: "backend/kept-connections", everySec: 300,
+    run: async (c) => {
+      const calls: number[] = [];
+      for (let i = 0; i < 10; i++) {
+        const answer = await c.ask(c.server("three-calls"), "/tls");
+        expect(answer.status === 200, `call ${i + 1} of ten, three to a connection → ${answer.status}: ${short(answer.text)}`);
+        calls.push(Number(answer.headers.get("x-rw-calls")));
+      }
+      expect(Math.max(...calls) <= 3 && Math.max(...calls) > 1, `the calls had places ${calls} on their connections, of three`);
+      for (const rest of [0, 940, 980, 995, 1000, 1005, 1020, 1060, 1500]) {
+        await Bun.sleep(rest);
+        const answer = await c.ask(c.server("one-second"), "/tls");
+        expect(answer.status === 200, `after ${rest} ms on a connection that closes after a second → ${answer.status}: ${short(answer.text)}`);
+      }
     },
   },
 

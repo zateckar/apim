@@ -16,11 +16,12 @@
  * one authorization rule is exercised by every call rather than bypassed by an admin session.
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { randomBytes, X509Certificate } from "node:crypto";
 import { domainPrefix } from "../shared/domains.ts";
 import { ApiError, Client, endpointFromEnv, percentile, pool, waitFor } from "./client.ts";
 import { EDGE_PLAN } from "./edge-profiles.ts";
 import { keyValue, optionsIn } from "./options.ts";
+import { serverOf } from "./servers.ts";
 import {
   CONSUMER_APP,
   DOMAINS,
@@ -369,6 +370,19 @@ export async function subscribeOne(publisher: Client, consumer: Client, productI
   return { subscriptionId: subscription.id, ...keys };
 }
 
+type Exception = { id: string; resourceId: string; environment: string; live: boolean; expiresInDays: number };
+export const exceptionsOf = async (root: Client, id: string) => (await root.get<{ items: Exception[] }>("/api/trust/exceptions")).items.filter((e) => e.resourceId === id && e.environment === "dev" && e.live);
+/** Gives an API in front of one of servers.ts the exception from verifying its backend that it is there to show, or a new one where the last ends within `days`. */
+export async function except(root: Client, api: EstateApi, days = 15) {
+  const wanted = ["server", "exception"].includes(api.profile) ? serverOf(api.units?.[0])?.except : undefined;
+  if (!wanted) return;
+  const there = await exceptionsOf(root, api.id);
+  if (there.some((e) => e.expiresInDays > days)) return;
+  const pin = wanted.cert ? { pinThumbprint: new X509Certificate(readFileSync(`${PKI}/servers/${wanted.cert}.pem`)).fingerprint256 } : {};
+  await root.post("/api/trust/exceptions", { resourceId: api.id, environment: "dev", mode: wanted.mode, ...pin, reason: "the soak shows what an exception lets through", days: 30 });
+  for (const { id } of there) await root.del(`/api/trust/exceptions/${id}`);
+}
+
 /** The APIs the edge cases and the wider steady load need, beside the numbered 1310; one that is there gets its policy again. */
 async function edge(state: State) {
   const publisher = await person(state, "rw-publisher");
@@ -393,12 +407,13 @@ async function edge(state: State) {
       if (there) {
         const ctx = context(state, "dev");
         await replaceUnits(publisher, there.id, item.profile.policy(ctx, item.nth));
-        if (item.profile.options) { there.units = item.profile.options(item.nth); delete there.unsettled; await publisher.put(`/api/resources/${there.id}/binding`, { environment: "dev", ...placed(there.name, item.profile, item.profile.binding(ctx, item.nth)) }); await placeKey(there); }
+        if (item.profile.options) { there.units = item.profile.options(item.nth); delete there.unsettled; await publisher.put(`/api/resources/${there.id}/binding`, { environment: "dev", ...placed(there.name, item.profile, item.profile.binding(ctx, item.nth)) }); await placeKey(there); await except(root, there); }
         return;
       }
       const api = await publishOne(publisher, state, item);
       state.apis.push(api);
       await placeKey(api);
+      await except(root, api);
       saveState(state);
     } catch (err) {
       failures.push(`${item.name}: ${(err as Error).message}`);

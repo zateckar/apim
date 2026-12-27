@@ -25,6 +25,7 @@
  *   credential  the key a backend is called with is rotated while it is in use
  *   renewcert   the certificate a backend is shown is renewed while it is in use
  *   globalrule  an administrator gives every API a header, turns it off, on, and removes it
+ *   exception   an administrator's leave not to verify one backend is withdrawn, and given again
  *   refused     changes that must be refused, and change nothing
  *   reads       what the portal's screens read, and its call counts against the driver's
  *   mcp         the REST API behind a generated MCP server gains a parameter; the server is
@@ -36,7 +37,7 @@
  */
 import { readFileSync } from "node:fs";
 import { Client, Histogram } from "./client.ts";
-import { admin, context, ENVIRONMENTS, person, PKI, publishOne, release, saveState, replaceUnits, setUnits, subscribeOne, unitsAt, type EstateApi, type State } from "./estate.ts";
+import { admin, context, ENVIRONMENTS, except, exceptionsOf, person, PKI, publishOne, release, saveState, replaceUnits, setUnits, subscribeOne, unitsAt, type EstateApi, type State } from "./estate.ts";
 import { anyOptions, optionsIn, policyOf } from "./options.ts";
 import { openSocket } from "./edge.ts";
 import { SOAP_NS } from "./origin.ts";
@@ -604,6 +605,19 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
         await seen("the global header removed", false);
       }
     },
+    async exception() {
+      // Those of the steady load are renewed here as they come near their end: none may be longer than 30 days.
+      for (const other of state.apis.filter((a) => a.profile === "server" && !a.gone)) await except(root, other);
+      const api = pick("exception")!;
+      const t0 = Date.now();
+      const there = await exceptionsOf(root, api.id);
+      for (const { id } of there) await root.del(`/api/trust/exceptions/${id}`);
+      const apiMs = Date.now() - t0;
+      const propagationMs = await propagated(`the exception withdrawn from ${api.name}`, () => gw(api, "/tls"), (r) => r.status === 502);
+      await except(root, api);
+      await propagated(`the exception for ${api.name}`, () => gw(api, "/tls"), (r) => r.status === 200);
+      return { api: api.name, apiMs, propagationMs };
+    },
     async refused() {
       const api = pick("rest-plain")!;
       const t0 = Date.now();
@@ -670,7 +684,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
   };
 
   // As many retired as added: with one fewer, twenty extra APIs were soon reached and `version` never ran again.
-  const order = (process.env.RW_CHURN_ACTIONS ?? "policy,publish,revision,mix,backend,outage,soap,rotate,credential,mcp,refused,policy,settings,mix,publish,promote,rollback,version,backend,reads,retire,outage,retire,revoke,mix,renewcert,retire,globalrule").split(",");
+  const order = (process.env.RW_CHURN_ACTIONS ?? "policy,publish,revision,mix,backend,outage,soap,rotate,credential,mcp,refused,policy,settings,mix,publish,promote,rollback,version,backend,reads,retire,outage,retire,revoke,mix,renewcert,retire,globalrule,exception").split(",");
   let i = 0;
   while (!stop.stopped) {
     const action = order[i++ % order.length]!;

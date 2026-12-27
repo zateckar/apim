@@ -11,6 +11,7 @@
 #   bash realworld/compose-estate.sh edge              writes that host's files again and has its NGINX read them: no container is
 #                                                      replaced, as podman replaces every one of them at each `gateways`
 #   bash realworld/compose-estate.sh console           replaces the console's container and no other
+#   bash realworld/compose-estate.sh servers           replaces the backends of realworld/servers.ts and no other container
 #   bash realworld/compose-estate.sh run <bun args…>   the harness, on the deployment's network
 #   bash realworld/compose-estate.sh compose <args…>   docker compose with the portal project's files
 #
@@ -26,10 +27,12 @@
 # INGRESS_BIND_ADDRESS   the host's own address where podman's netavark is older than 1.5: it takes 0.0.0.0 literally
 # RW_EDGE_HOST           the name of the second host, for the certificate
 # RW_PROJECT, RW_HOSTS   where both halves run on one machine: the second project's name, and "<portal>:host-gateway"
-# RW_GUEST=1             a host that belongs to another application: the second half's containers get at most half a CPU and
+# RW_GUEST=1             a host that belongs to another application: the second half's containers get about half a CPU and
 #                        1 GB between them, yield the CPU to anything else, and are the first to go when memory is short
 # RW_CONSOLE=1           this host of gateways also shows the soak, at /console/ (console/server.ts): .secrets/rw/console/console.json
 #                        names the machines; the user is "soak", the password in .secrets/rw/console-password
+# RW_SERVERS             which backends of realworld/servers.ts this host has, each on a port of its own from 20001: "speakers" is NGINX,
+#                        "speakers misfits" also those that hang and break; the certificates are pki-servers.sh's, in .secrets/rw/pki/servers
 # RW_CPUS                the CPUs the ingress and gateway share; everything else is kept off them (RW_REST_CPUS)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -195,6 +198,35 @@ console_service() {
 EOF
 }
 
+servers_service() {
+  [[ -n ${RW_SERVERS:-} ]] || return 0
+  docker run --rm -v "$PWD:/repo:ro" -w /repo docker.io/oven/bun:1.5.0 bun realworld/servers.ts nginx >"$lab/servers.conf"
+  cat <<EOF
+  rw-servers:
+    image: docker.io/library/nginx:1.30.9-alpine
+    restart: unless-stopped
+    ports: ["${INGRESS_BIND_ADDRESS:-0.0.0.0}:20001-20039:20001-20039"]
+    volumes: ["$lab/servers.conf:/etc/nginx/nginx.conf:ro", "$lab/pki:/pki:ro"]
+    networks: [apim]
+$(cap 0.04 32)
+$(quiet)
+EOF
+  [[ $RW_SERVERS == *misfits* ]] || return 0
+  cat <<EOF
+  rw-misfits:
+    image: docker.io/oven/bun:1.5.0
+    restart: unless-stopped
+    working_dir: /repo
+    command: bun realworld/servers.ts misfits
+    ports: ["${INGRESS_BIND_ADDRESS:-0.0.0.0}:20101-20115:20101-20115"]
+    volumes: ["$PWD:/repo:ro"]
+    networks: [apim]
+    mem_limit: 128m
+    memswap_limit: 128m
+    logging: { driver: json-file, options: { max-size: 5m, max-file: "2" } }
+EOF
+}
+
 # The gateways of a second host, in one project, from the deployment's own compose file.
 gateways() {
   extra_pki
@@ -311,6 +343,7 @@ $(cap 0.08 48)
 $(quiet)
 $(origins)
 $(console_service)
+$(servers_service)
 networks: { apim: { ipam: { config: [{ subnet: 172.30.251.0/24, ip_range: 172.30.251.128/25 }] } } }
 volumes:
 $volumes
@@ -369,6 +402,13 @@ console)
   gateways
   second=(-f "$lab/gateways.yml" --project-directory . --env-file "$lab/gateways.env")
   docker compose "${second[@]}" up -d --no-deps rw-console ;;
+servers)
+  : "${GATEWAY_CP_URL:?the address of the portal}" "${RW_GATEWAYS:?the gateways of this host}" "${RW_SERVERS:?which of them}"
+  gateways
+  second=(-f "$lab/gateways.yml" --project-directory . --env-file "$lab/gateways.env")
+  docker compose "${second[@]}" up -d --no-deps --force-recreate rw-servers $([[ $RW_SERVERS != *misfits* ]] || echo rw-misfits)
+  sleep 2
+  docker compose "${second[@]}" logs --tail 5 rw-servers ;;
 compose) shift; docker compose "${files[@]}" "$@" ;;
 run)
   shift
@@ -378,5 +418,5 @@ run)
     -e RW_PUBLIC_URL="https://$PORTAL_HOST$port" -e RW_CP_URL="https://$PORTAL_HOST" \
     $(env | grep -E '^RW_[A-Z_]+=' | grep -vE '^RW_(RUN_ARGS|CPUS|REST_CPUS|PORT|MINT|GATEWAYS)=' | sed 's/^/-e /') \
     -e RW_GATEWAY_URL="${RW_GATEWAY_URL:-https://$API_HOST}" docker.io/oven/bun:1.5.0 bun "$@" ;;
-*) sed -n '2,33p' "$0"; exit 2 ;;
+*) sed -n '2,36p' "$0"; exit 2 ;;
 esac

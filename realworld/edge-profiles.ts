@@ -12,6 +12,7 @@ import {
   url, wsdl, type Profile,
 } from "./profiles.ts";
 import { bindingOf, callOf, KAFKA_SETS, OPTIONS, policyOf, SETS } from "./options.ts";
+import { serverOf, SERVERS, urlsOf } from "./servers.ts";
 import { cover, NAMES } from "./units.ts";
 
 const host = new URL(ORIGIN_A).hostname;
@@ -218,6 +219,23 @@ const EDGE: Profile[] = [
   only("rate-operation", { 'operations["fast"].rateLimit': { calls: 6, periodSec: 10, per: "instance", by: "subscription", scope: "route" } }),
   only("mtls-san", { "auth.mtls": { allowedIssuers: ["CN=apim realworld CA"], allowedSans: ["consumer.rw.example"] } }),
   only("cert-san", { preconditions: [{ requireClientCert: { sans: ["consumer.rw.example"] }, deny: { status: 403, reason: "another certificate" } }] }),
+
+  // ------------------------------------------------------- an API for each server that speaks in its own way (servers.ts)
+  {
+    ...rest("server", SERVERS.length, ORIGIN_A, (id, _, units = []) => {
+      const { id: name, owed, twice } = serverOf(units[0]) ?? SERVERS[0]!;
+      const expect = { ...owed, ...(owed.status.includes(200) ? { contains: `"title":"${id}"` } : {}) };
+      return get("/tls", expect, { as: `server/${name}`, ...(twice ? { again: { expect } } : {}) });
+    }),
+    options: (nth) => [SERVERS[nth]!.id],
+    policy: (_, nth = 0) => ({ ...strip, ...SERVERS[nth]!.units }),
+    binding: (ctx, nth = 0) => {
+      const server = SERVERS[nth]!, urls = urlsOf(server);
+      return urls.length > 1 || server.shows ? { pool: urls.map((url) => ({ url })), rule: server.rule ?? "failover", ...(server.shows ? { clientCertRef: ctx.clientCertId } : {}) } : { urls };
+    },
+  },
+  // The churn takes its exception away and gives it another (`exception`), so nobody else calls it.
+  only("exception", {}, { options: () => ["except-insecure"], binding: () => ({ urls: urlsOf(serverOf("except-insecure")!) }), call: () => get("/tls", { status: [200] }) }),
 ];
 PROFILES.push(...EDGE);
 

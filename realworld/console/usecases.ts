@@ -8,10 +8,13 @@
  *
  *   "policy/cors:any" the calls to the API that has this one policy option (options.ts)
  *
+ *   "server/tls13-aes128" the calls to the API in front of that server (servers.ts), whatever answer they are owed
+ *
  * test/soak-usecases.test.ts holds it against the three: whatever runs is in one use case, once.
  */
 import { UNIT_CATALOGUE } from "../../shared/policy.ts";
 import { FAMILIES, optionOf, OPTIONS, pairOf, placeIn, POSSIBLE } from "../options.ts";
+import { SERVERS } from "../servers.ts";
 
 export interface UseCase { title: string; how: string; of: string[] }
 /** `policy`: one policy with its options, listed apart from the use cases. */
@@ -243,10 +246,18 @@ export const GROUPS: UseCaseGroup[] = [
       use("Gateway's certificate renewed", "", "churn/renewcert"),
       use("New SOAP operation", "", "churn/soap"),
       use("New parameter of an MCP tool", "", "churn/mcp"),
+      use("Exception from checking a backend", "Withdrawn: 502 at once; given again: served", "churn/exception"),
       use("Forbidden changes", "Thirteen mistakes and trespasses, all refused", "churn/refused"),
       use("Every screen of the portal", "Read, and its count of calls held against the driver's", "churn/reads"),
     ],
   },
+  ...[...new Set(SERVERS.map((server) => server.group))].map((group): UseCaseGroup => ({
+    title: group,
+    cases: [
+      ...SERVERS.filter((server) => server.group === group).map((server) => use(server.title, server.how, `server/${server.id}`)),
+      ...(group === "How backends speak HTTP" ? [use("Connections the backend has just closed", "Used again without losing a call", "edge/backend/kept-connections")] : []),
+    ],
+  })),
   ...FAMILIES.map((family): UseCaseGroup => ({
     title: nameOf(family), policy: true,
     cases: OPTIONS.filter((option) => placeIn(option) === family).map((option) => use(option.title, option.how, `policy/${option.id}`)),

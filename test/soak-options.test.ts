@@ -7,6 +7,7 @@ import { anyOptions, apart, callOf, compatible, ELSEWHERE, KAFKA_SETS, keyValue,
 import { EDGE_PLAN } from "../realworld/edge-profiles.ts";
 import { PROFILES, type Credentials } from "../realworld/profiles.ts";
 import { validateDocument, validateUnit } from "../shared/policy.ts";
+import { MISFITS, serveMisfits, SERVERS, SPEAKERS } from "../realworld/servers.ts";
 
 const creds: Credentials = { basic: btoa("rw-user:x"), jwtValid: "valid", jwtExpired: "expired", tokens: { readOnly: "read", otherAudience: "other" } };
 const key = { in: "header", name: "x-api-key" };
@@ -154,5 +155,34 @@ describe("where the backends are", () => {
   });
   test("without another machine nothing moves", () => {
     expect(run(`import { placed, PROFILES } from "./realworld/profiles.ts"; const p = PROFILES[0]; console.log(JSON.stringify([placed("rw-1", p, p.binding({})), p.binding({})]));`, "")).toEqual([{ urls: ["http://rw-origin-a:19083"] }, { urls: ["http://rw-origin-a:19083"] }]);
+  });
+});
+
+describe("the servers that speak in their own way", () => {
+  test("each API calls ones that exist, and each server is called", () => {
+    const known = new Set([...Object.keys(SPEAKERS), ...Object.keys(MISFITS)]);
+    const called = new Set(SERVERS.flatMap((s) => s.to));
+    expect([...called].filter((name) => !known.has(name) && !/^(https?:\/\/|:)/.test(name))).toEqual([]);
+    expect([...known].filter((name) => !called.has(name))).toEqual([]);
+    const ports = [...Object.values(SPEAKERS), ...Object.values(MISFITS)].map((s) => s.port);
+    expect(new Set(ports).size).toBe(ports.length);
+    // What compose-estate.sh publishes.
+    expect([Math.max(...Object.values(SPEAKERS).map((s) => s.port)), Math.max(...Object.values(MISFITS).map((s) => s.port))]).toEqual([20039, 20115]);
+    expect(new Set(SERVERS.map((s) => s.id)).size).toBe(SERVERS.length);
+  });
+  test("every certificate that is served is made", () => {
+    const made = readFileSync(`${import.meta.dir}/../realworld/pki-servers.sh`, "utf8");
+    for (const { cert = "ec" } of Object.values(SPEAKERS)) if (cert) expect(made).toMatch(new RegExp(`^\\s*(issue ${cert} |.*-out ${cert}\\.pem|.*>${cert}\\.pem)`, "m"));
+  });
+  test("the misfits do as they say", async () => {
+    const ports = Object.fromEntries(Object.entries(MISFITS).map(([name, m]) => [name, m.port]));
+    serveMisfits();
+    const ask = (name: string, ms = 1500) => fetch(`http://127.0.0.1:${ports[name]}/tls`, { headers: { "x-rw-id": "me" }, signal: AbortSignal.timeout(ms) }).then(async (r) => `${r.status} ${await r.text()}`).catch((error) => (error as Error).name === "TimeoutError" ? "late" : "broken");
+    const said = '200 {"id":1,"title":"me","rows":[]}';
+    const answers = Object.fromEntries(await Promise.all(Object.keys(MISFITS).filter((name) => name !== "restarts").map(async (name) => [name, await ask(name)])));
+    expect(answers).toEqual({
+      silent: "late", "slow-start": said, "endless-headers": "late", "slow-body": said, "endless-body": "late", stalls: "late", "hangs-up": "broken", resets: "broken", "resets-midway": "broken", http10: said,
+      "http2-only": "broken", "another-protocol": "broken", busy: '503 {"error":"busy"}', throttles: '429 {"error":"too many"}',
+    });
   });
 });

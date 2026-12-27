@@ -106,6 +106,16 @@ function buildMap(hosts) {
   }
 }
 
+/** Calls a second over the last minute: one look at a gateway with a call every two seconds says ten or none. */
+const counted = new Map();
+function perSecond(name, look) {
+  const now = Date.now(), seen = (counted.get(name) ?? []).filter((c) => now - c.at < 60_000 && c.served <= look.served);
+  if (seen.at(-1)?.served !== look.served || !seen.length) seen.push({ at: now, served: look.served });
+  counted.set(name, seen);
+  const span = (now - seen[0].at) / 1000;
+  return span < 10 ? look.rps ?? 0 : (look.served - seen[0].served) / span;
+}
+
 function updateMap() {
   if (map.stations.size !== state.hosts.length) buildMap(state.hosts);
   for (const host of state.hosts) {
@@ -122,7 +132,7 @@ function updateMap() {
     for (const { node, settings } of station.gateways) {
       const container = host.containers.find((c) => c.name === settings.container), look = container?.gateway;
       node.dataset.level = !container?.running || !look ? "bad" : look.stale || look.lastError ? "warn" : "ok";
-      node.lastChild.textContent = !container?.running ? "stopped" : !look ? "no answer" : look.rps >= 0.05 ? `${rate(look.rps)} calls/s` : settings.stage === "dev" ? "idle" : "only changes";
+      node.lastChild.textContent = !container?.running ? "stopped" : !look ? "no answer" : perSecond(settings.name, look) >= 0.05 ? `${rate(perSecond(settings.name, look))} calls/s` : settings.stage === "dev" ? "idle" : "only changes";
       polled(settings.name, host.id, look?.lastPollAt);
     }
     const origins = host.containers.filter((c) => /-rw-origin-/.test(c.name));
@@ -304,8 +314,8 @@ function updateNow() {
 
 const TICKS = [5, 15, 30, 60, 180, 360, 720, 1440, 2880, 10_080, 20_160].map((m) => m * 60_000);
 /** One plot over the shown time: bars that stack, or a line. `points`: { at, …values }. */
-function chart({ title, note, points, from, to, step, bars, line, format, floor = 1, height = 84, tip }) {
-  const width = 860, left = 58, bottom = 18, top = 8, right = 6;
+function chart({ title, note, points, from, to, step, bars, line, format, floor = 1, height = 84, width = 860, tip }) {
+  const left = 58, bottom = 18, top = 8, right = 6;
   const value = (p) => (bars ? bars.reduce((sum, b) => sum + (p[b.key] ?? 0), 0) : p[line]);
   const top2 = Math.max(floor, ...points.map((p) => value(p) ?? 0));
   const unit = 10 ** Math.floor(Math.log10(top2)), max = [1, 2, 2.5, 5, 10].map((m) => m * unit).find((m) => m >= top2);
@@ -315,7 +325,7 @@ function chart({ title, note, points, from, to, step, bars, line, format, floor 
     if (v && v !== max) { svg.append(s("line", { class: "grid", x1: left, x2: width - right, y1: y(v), y2: y(v) })); continue; }
     svg.append(s("line", { class: "grid", x1: left, x2: width - right, y1: y(v), y2: y(v) }), s("text", { x: left - 8, y: y(v) + 4, "text-anchor": "end" }, format(v)));
   }
-  const span = to - from, tick = TICKS.find((t) => span / t <= 8) ?? TICKS.at(-1), zone = new Date(to).getTimezoneOffset() * 60_000;
+  const span = to - from, tick = TICKS.find((t) => span / t <= width / 105) ?? TICKS.at(-1), zone = new Date(to).getTimezoneOffset() * 60_000;
   for (let at = Math.ceil((from - zone) / tick) * tick + zone; at <= to; at += tick) if (x(at) > left + 14 && x(at) < width - 16) svg.append(s("text", { x: x(at), y: height - 2, "text-anchor": "middle" }, tick >= 86_400_000 ? day(at) : clock(at)));
   if (bars) {
     const wide = Math.max(1.5, ((width - left - right) * step) / span - 2);
@@ -409,7 +419,7 @@ function drawMachine() {
       host.app?.containers.length && ["Running since", host.app.containers.map((c) => `${c.name} ${c.running ? day(Date.parse(c.started)) : "stopped"}`).join(", ")],
       ["Reported", `${lasted(host.ageMs)} ago`],
     ].filter(Boolean);
-    const time = { from: history?.from ?? 0, to: history?.to ?? 1, step: Math.max(60_000, (hours * 3_600_000) / 240), height: 110 };
+    const time = { from: history?.from ?? 0, to: history?.to ?? 1, step: Math.max(60_000, (hours * 3_600_000) / 240), height: 96, width: 430 };
     if (points.length) time.from = Math.max(time.from, points[0].at);
     const percent = (v) => `${Math.round(v)} %`;
     return h("div", { class: "machine" },

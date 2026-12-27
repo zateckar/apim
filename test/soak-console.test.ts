@@ -42,8 +42,8 @@ describe("what is wrong now", () => {
     const found = wrong([host(look({ containers: [{ ...c, mb: 470, gateway: { ...c.gateway!, stale: true } }] }), { clockMs: -71_800 })]);
     expect(found).toEqual(["warn: gateway dev-2 on second does not follow the portal: its configuration is old", "warn: apim-dev-2-1 on second uses 470 MB of the 480 it may have", "warn: the clock of second is 72 seconds slow"]);
   });
-  test("losses are named once: by the driver's count, not by the watcher's as well", () => {
-    expect(wrong([host(look({ watch: { at: "", alarms: ["12 calls failed in the last 24 hours", "the disk is 95 % full"] } }))], [], { calls: 1, edge: 0 })).toEqual(["bad: 1 call failed in the last 15 minutes", "warn: second: the disk is 95 % full"]);
+  test("what the console sees for itself is not named by the watcher as well", () => {
+    expect(wrong([host(look({ watch: { at: "", alarms: ["12 calls failed in the last 24 hours", "rw-soak is not running", "the disk is 95 % full"] } }))], [], { calls: 1, edge: 0 })).toEqual(["bad: 1 call failed in the last 15 minutes", "warn: second: the disk is 95 % full"]);
   });
   test("a change that failed", () => {
     expect(problems(NOW, [host()], driver, [], { calls: 0, edge: 0, changes: 2 }).map((p) => p.text)).toEqual(["2 changes to the estate failed in the last 15 minutes"]);

@@ -79,8 +79,8 @@ export function problems(now: number, hosts: HostState[], driver: { report: Live
     if (host.diskFreeGb < 2 || host.diskFreeGb / host.diskGb < 0.06) add("warn", `the disk of ${id} has ${host.diskFreeGb} GB left`, id);
     if (host.memFreeMb < Math.max(150, host.memMb * 0.06)) add("warn", `${id} has ${host.memFreeMb} MB of memory left`, id);
     if (Math.abs(clockMs) > 3000) add("warn", `the clock of ${id} is ${ago(Math.abs(clockMs))} ${clockMs < 0 ? "slow" : "fast"}`, id);
-    // Losses are counted here from the driver's own lines, so the watcher's count of them would say everything twice.
-    for (const alarm of look.watch?.alarms ?? []) if (!/in the last 24 hours$/.test(alarm)) add("warn", `${id}: ${alarm}`, id);
+    // The watcher looks every ten minutes. What is seen here at every look, and the losses, it would say twice, or when it is over.
+    for (const alarm of look.watch?.alarms ?? []) if (!/in the last 24 hours$|is not running$|does not (answer|follow)|^the driver has written nothing/.test(alarm)) add("warn", `${id}: ${alarm}`, id);
   }
   if (!driver.report) add("bad", "the test driver has not reported yet");
   else if (now - driver.receivedAt > 60_000 || driver.receivedAt - driver.report.at > 60_000) add("bad", `the test driver has reported nothing for ${ago(now - Math.min(driver.receivedAt, driver.report.at))}`);

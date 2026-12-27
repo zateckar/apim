@@ -1,13 +1,15 @@
 /** The console's overview of what the soak tests (realworld/console/usecases.ts) against what the soak really runs. */
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { BOUNDS, bucketOf, GROUPS, overview, placeOf, timeFrom, type Counted } from "../realworld/console/usecases.ts";
+import { BOUNDS, bucketOf, GROUPS, overview, pairsOf, placeOf, timeFrom, type Counted } from "../realworld/console/usecases.ts";
 import { CASES } from "../realworld/edge.ts";
+import { OPTIONS, SETS } from "../realworld/options.ts";
 import { PROFILES, type Credentials } from "../realworld/profiles.ts";
 import "../realworld/edge-profiles.ts";
 
 const named = GROUPS.flatMap((g) => g.cases.flatMap((c) => c.of));
-const steady = PROFILES.filter((p) => !p.edgeOnly).map((p) => p.name);
+// A call to an API with one policy option goes by the option's name.
+const steady = [...PROFILES.filter((p) => !p.edgeOnly && p.name !== "policy").map((p) => p.name), ...OPTIONS.map((o) => `policy/${o.id}`)];
 const churn = readFileSync(`${import.meta.dir}/../realworld/churn.ts`, "utf8");
 const actions = [...churn.matchAll(/^    async (\w+)\(\) \{$/gm)].map((m) => m[1]!);
 
@@ -21,23 +23,34 @@ describe("every use case is one the soak runs, and the other way round", () => {
   });
   test("nothing is named that does not run, and nothing twice", () => {
     const known = new Set([...steady, ...CASES.map((c) => `edge/${c.name}`), ...actions.map((a) => `churn/${a}`)]);
-    expect(named.filter((name) => !known.has(name.replace(/:\d+$/, "")))).toEqual([]);
+    expect(named.filter((name) => !known.has(name.replace(/:\d{3}$/, "")))).toEqual([]);
     expect(named.filter((name, i) => named.indexOf(name) !== i)).toEqual([]);
-    const titles = GROUPS.flatMap((g) => g.cases.map((c) => c.title));
-    expect(titles.filter((title, i) => titles.indexOf(title) !== i)).toEqual([]);
+    for (const titles of [GROUPS.filter((g) => !g.policy).flatMap((g) => g.cases.map((c) => c.title)), ...GROUPS.filter((g) => g.policy).map((g) => g.cases.map((c) => c.title)), GROUPS.map((g) => g.title)]) expect(titles.filter((title, i) => titles.indexOf(title) !== i)).toEqual([]);
   });
   test("an answer that is named is one the profile can be owed", () => {
     const creds = { basic: "", jwtValid: "", jwtExpired: "" } as Credentials;
-    for (const name of named.filter((n) => n.includes(":"))) {
+    for (const name of named.filter((n) => /:\d{3}$/.test(n))) {
       const [profile, status] = name.split(":");
       const of = PROFILES.find((p) => p.name === profile)!;
       // Some documents are megabytes: their profile says so in the source, and is not drawn a thousand times here.
       if (/^(json|soap)-(500k|5m|20m|2k)$/.test(profile!)) { expect(["400", "502"]).toContain(status!); continue; }
       const owed = new Set<number>();
-      for (let i = 0; i < 4000 && !owed.has(Number(status)); i++) for (const s of of.call(`t${i}`, creds, ["validate", "auth.basic", "preconditions", "timeoutMs"]).expect.status) owed.add(s);
+      for (let i = 0; i < 4000 && !owed.has(Number(status)); i++) for (const s of of.call(`t${i}`, creds, of.options?.(i % of.extra!)).expect.status) owed.add(s);
       expect(`${name} ${owed.has(Number(status))}`).toBe(`${name} true`);
     }
   });
+});
+
+test("policies that met are counted by pairs, and what cannot meet is not asked for", () => {
+  const none = pairsOf([]), some = pairsOf([{ options: "ipAllow timeoutMs", n: 3, failed: 1 }, { options: "gone timeoutMs", n: 5, failed: 0 }]), all = pairsOf(SETS.map((set) => ({ options: set.join(" "), n: 1, failed: 0 })));
+  expect(none.met).toBe(0);
+  expect(some.met).toBe(1);
+  const cell = some.cells.find((c) => c[3])!;
+  expect([some.policies[cell[0]], some.policies[cell[1]], ...cell.slice(2)]).toEqual(["Timeout", "IP allowlist", 6, 1, 3, 1]);
+  // Kafka's own sets are apart.
+  expect(all.possible - all.met).toBeLessThan(80);
+  const at = (name: string) => none.policies.indexOf(name);
+  expect(none.cells.some(([a, b]) => a === at("Streaming") && b === at("Response cache"))).toBeFalse();
 });
 
 describe("what was counted", () => {

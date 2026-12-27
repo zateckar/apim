@@ -40,7 +40,7 @@ import { startEdge } from "./edge.ts";
 import { planned } from "./planned.ts";
 import { live as liveReport, type Outcome } from "./live.ts";
 import { deliveries, ORIGIN_AUDITS } from "./wire.ts";
-import { KEY_HEADER, ORIGIN_PEERS, PROFILES, type Call, type Credentials, type Profile } from "./profiles.ts";
+import { KEY_HEADER, KEY_QUERY, ORIGIN_PEERS, PROFILES, type Call, type Credentials, type Expect, type Profile } from "./profiles.ts";
 import { runChurn, type Flux } from "./churn.ts";
 
 const GATEWAYS = (process.env.RW_GATEWAY_URL ?? "https://localhost/dev").split(",");
@@ -129,24 +129,53 @@ function refusedProperly(kind: string, response: Response, text: string): boolea
   try { return typeof JSON.parse(text) === "object"; } catch { return false; }
 }
 
-function check(call: Call, response: Response, text: string, units: number): string | null {
-  const e = call.expect;
+const meets = (got: string | null | undefined, want: string | RegExp | null) => (want === null ? got === null || got === undefined : typeof want === "string" ? got === want : typeof got === "string" && want.test(got));
+
+/** What is wrong with an answer, if anything. */
+export function check(e: Expect, response: Response, text: string, units: number): string | null {
   if (!e.status.includes(response.status)) return `status ${response.status}, expected ${e.status.join("|")} (${e.why ?? ""}) body=${text.slice(0, 160).replace(/\s+/g, " ")}`;
   // Evidence is only asked of the answers that reached the origin.
   if (response.status < 300 || e.status.length === 1) {
     for (const [name, want] of Object.entries(e.headers ?? {})) {
       const got = response.headers.get(name);
-      const okHeader = typeof want === "string" ? got === want : got !== null && want.test(got);
-      if (!okHeader) return `header ${name}=${got ?? "(absent)"}, expected ${want}`;
+      if (!meets(got, want)) return `header ${name}=${got ?? "(absent)"}, expected ${want ?? "none"} (${e.why ?? ""})`;
     }
     if (e.contains && !text.includes(e.contains)) return `body lacks ${JSON.stringify(e.contains)}: ${text.slice(0, 160).replace(/\s+/g, " ")}`;
     if (e.units !== undefined && response.status === 200 && units !== e.units) return `stream delivered ${units} units, expected ${e.units}`;
+    if (e.seen) return misseen(e.seen, text, e.why);
+  }
+  return null;
+}
+
+/** What the backend was sent, by its own word (/mirror), against what it should have been. */
+function misseen(seen: NonNullable<Expect["seen"]>, text: string, why = ""): string | null {
+  let told: { path: string; headers: Record<string, string> };
+  try { told = JSON.parse(text); } catch { return `the backend did not say what it was sent: ${text.slice(0, 160)}`; }
+  const at = new URL(told.path, "http://backend");
+  if (seen.path && at.pathname !== seen.path) return `the backend was asked for ${at.pathname}, expected ${seen.path} (${why})`;
+  for (const [name, want] of Object.entries(seen.headers ?? {})) if (!meets(told.headers[name.toLowerCase()], want)) return `the backend was sent ${name}=${told.headers[name.toLowerCase()] ?? "(none)"}, expected ${want ?? "none"} (${why})`;
+  for (const [name, want] of Object.entries(seen.query ?? {})) {
+    const got = at.searchParams.has(name) ? at.searchParams.getAll(name).join(",") : null;
+    if (!meets(got, want)) return `the backend was sent ?${name}=${got ?? "(none)"}, expected ${want ?? "none"} (${why})`;
   }
   return null;
 }
 
 /** What a call is to somebody who watches: by its protocol, or by what is hard about it. */
-const kindOf = (profile: Profile, call: Call) => call.read === "ndjson" || call.read === "sse" ? "stream" : call.expect.hash || /-(500k|5m|20m)$/.test(profile.name) ? "large" : profile.kind;
+const kindOf = (profile: Profile, api: EstateApi, call: Call) => call.read === "ndjson" || call.read === "sse" ? "stream" : call.expect.hash || /-(500k|5m|20m)$/.test(profile.name) ? "large" : api.kind;
+
+const certificates = new Map<string, { cert: string; key: string }>();
+function certificate(name: string) {
+  const known = certificates.get(name) ?? { cert: readFileSync(`${PKI}/${name}.pem`, "utf8"), key: readFileSync(`${PKI}/${name}.key`, "utf8") };
+  certificates.set(name, known);
+  return known;
+}
+/** The subscription key where this call has it. */
+function keyed(call: Call, key: string): { path: string; headers: Record<string, string> } {
+  if (call.key === "query") return { path: `${call.path}${call.path.includes("?") ? "&" : "?"}${KEY_QUERY}=${key}`, headers: {} };
+  if (call.key === "bearer") return { path: call.path, headers: { authorization: `Bearer ${key}` } };
+  return { path: call.path, headers: { [KEY_HEADER]: call.key === "wrong" ? "0".repeat(32) : key } };
+}
 
 async function exchange(api: EstateApi, profile: Profile, key: string, id: string, creds: Credentials, flux: Flux) {
   const call = profile.call(id, creds, api.units);
@@ -158,18 +187,23 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
   const started = performance.now();
   const startedAt = Date.now();
   let outcome: Outcome = "ok";
-  let owed = call.expect.status[0]!;
   const gateway = Math.random() < FIRST_SHARE ? GATEWAY : GATEWAYS[Math.floor(Math.random() * GATEWAYS.length)]!;
+  // The first gateway is behind the NGINX that asks its callers for no certificate.
+  const asked = gateway !== GATEWAY;
+  const wanted = asked ? call.expect : call.without ?? call.expect;
+  let owed = wanted.status[0]!;
+  const { path, headers } = keyed(call, key);
+  const ask = (more?: Record<string, string>) => fetch(`${gateway}${api.basePath}${path}`, {
+    method: call.method,
+    headers: { "x-rw-id": id, ...headers, ...call.headers, ...more },
+    body: call.body as unknown as BodyInit | undefined,
+    redirect: "manual",
+    signal: AbortSignal.timeout(call.read && call.read !== "text" ? 90_000 : 60_000),
+    // @ts-ignore Bun's fetch extension
+    tls: CA ? { ca: CA, ...(call.certificate && asked ? certificate(call.certificate) : {}) } : undefined,
+  });
   try {
-    const response = await fetch(`${gateway}${api.basePath}${call.path}`, {
-      method: call.method,
-      headers: { "x-rw-id": id, [KEY_HEADER]: key, ...call.headers },
-      body: call.body,
-      redirect: "manual",
-      signal: AbortSignal.timeout(call.read && call.read !== "text" ? 90_000 : 60_000),
-      // @ts-ignore Bun's fetch extension
-      tls: CA ? { ca: CA } : undefined,
-    });
+    let response = await ask();
     let text = "";
     let units = 0;
     let hash: string | undefined;
@@ -188,7 +222,13 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
     // One plain kind of call, by which one window's speed can be compared with another's.
     if (profile.name === "rest-plain") recent.plain.add(ms);
     stat.statuses[response.status] = (stat.statuses[response.status] ?? 0) + 1;
-    const problem = check(call, response, text, units) ?? (hash !== undefined && hash !== call.expect.hash ? "the answer's bytes are not the ones owed" : null);
+    let problem = check(wanted, response, text, units);
+    if (!problem && call.again && wanted === call.expect) {
+      response = await ask(call.again.headers);
+      text = await response.text();
+      problem = check(call.again.expect, response, text, 0);
+    }
+    problem ??= (hash !== undefined && hash !== call.expect.hash ? "the answer's bytes are not the ones owed" : null);
     if (!problem) {
       stat.pass++;
       // Where one of several was allowed, the one that came.
@@ -203,7 +243,7 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
     } else if ((response.status >= 500 || /event-stream|ndjson/.test(response.headers.get("content-type") ?? "")) && planned(gateway, startedAt)) {
       stat.planned++;
       outcome = "planned";
-    } else if (refusedProperly(profile.kind, response, text)) {
+    } else if (refusedProperly(api.kind, response, text)) {
       stat.refused++;
       outcome = "refused";
     } else if ((api.unsettled || flux.inFlux(api.id)) && response.status < 500) {
@@ -221,7 +261,8 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
     outcome = "failed";
     failed(stat, `${api.name} via ${gateway} id=${id}: ${(err as Error).name}: ${(err as Error).message}`);
   } finally {
-    liveReport.called(gateway, startedAt, outcome, owed < 300 ? profile.name : `${profile.name}:${owed}`, kindOf(profile, call));
+    const name = call.as ?? profile.name;
+    liveReport.called(gateway, startedAt, outcome, owed < 300 ? name : `${name}:${owed}`, kindOf(profile, api, call), call.with);
   }
 }
 

@@ -21,7 +21,7 @@ import { loadState, PKI, type EstateApi, type State } from "./estate.ts";
 import { live } from "./live.ts";
 import { planned } from "./planned.ts";
 import { KEY_HEADER, ORIGIN_HEADER, type Credentials } from "./profiles.ts";
-import { CA, deliveries, openssl, request, tlsFetch, Wire, type Answer } from "./wire.ts";
+import { CA, deliveries, mint, openssl, request, tlsFetch, Wire, type Answer } from "./wire.ts";
 
 type Way = "ingress" | "edge" | "direct";
 export interface Target { way: Way; base: string; host: string; port: number; prefix: string }
@@ -47,6 +47,12 @@ class Context {
   api(profile: string, nth = 0): EstateApi {
     const api = this.state.apis.filter((a) => a.profile === profile && !a.gone && a.productId)[nth];
     expect(api, `the estate has no ${profile} API; run estate.ts edge`);
+    return api;
+  }
+  /** The API that has one policy option and nothing else (options.ts). */
+  option(id: string): EstateApi {
+    const api = this.state.apis.find((a) => a.profile === "policy" && a.units?.[0] === id && !a.gone && a.productId);
+    expect(api, `the estate has no API with ${id}; run estate.ts edge`);
     return api;
   }
   key(api: EstateApi) { return this.state.keys[api.productId!]!.dev!.primaryKey; }
@@ -791,6 +797,96 @@ export const CASES: Case[] = [
       const answer = await c.ask(c.api("a2a"), "/.well-known/agent-card.json");
       expect(answer.status === 200 && /"skills"/.test(answer.text), `→ ${answer.status} ${short(answer.text)}`);
       expect(!answer.text.includes("rw-origin"), "the card sends consumers past the gateway");
+    },
+  },
+
+  // ----------------------------------------------------------------------- policy options a steady load cannot hold
+  {
+    // NGINX has no variable for the other names of a certificate, so behind it nobody can be let in by one.
+    name: "policy/alternative-name", at: ["edge", "direct"], everySec: 300,
+    run: async (c) => {
+      const named = await mint(PKI, "rw-consumer", "DNS:consumer.rw.example"), other = await mint(PKI, "rw-consumer", "DNS:other.rw.example");
+      for (const profile of ["mtls-san", "cert-san"]) {
+        const api = c.api(profile);
+        for (const [what, { certPem, keyPem }, wanted] of [["the right name", named, c.t.way === "direct" ? 200 : 403], ["another name", other, 403]] as const) {
+          const answer = await c.once(request("GET", c.path(api, "/fast"), c.headers(api)), { cert: certPem, key: keyPem });
+          expect(answer?.status === wanted, `${what} at ${profile} → ${answer?.status}, expected ${wanted}: ${short(answer?.body ?? "")}`);
+        }
+      }
+    },
+  },
+  {
+    name: "policy/clock-skew",
+    run: async (c) => {
+      const ended = (sec: number) => signJwt(PKI, claims({ exp: Math.floor(Date.now() / 1000) - sec }));
+      const wide = c.option("auth.jwt:skew"), usual = c.api("jwt");
+      const recent = await c.ask(wide, "/fast", { headers: { "x-rw-set-jwt": `Bearer ${await ended(200)}` } });
+      expect(recent.status === 200, `a token that ended 200 s ago, with 300 s allowed → ${recent.status} ${short(recent.text)}`);
+      refusedAs(await c.ask(wide, "/fast", { headers: { "x-rw-set-jwt": `Bearer ${await ended(400)}` } }), 401);
+      refusedAs(await c.ask(usual, "/fast", { headers: { authorization: `Bearer ${await ended(200)}` } }), 401);
+    },
+  },
+  {
+    name: "policy/stream-count", everySec: 180,
+    run: async (c) => {
+      const api = c.api("stream-count"), accept = { accept: "text/event-stream" };
+      const open = [0, 1].map((i) => c.ask(api, "/sse?events=20&gap=150", { headers: { ...accept, "x-rw-id": `${c.id}-${i}` } }));
+      await Bun.sleep(1200);
+      const third = await c.ask(api, "/sse?events=1&gap=1", { headers: accept });
+      expect(turnedAway(third) && /concurrent-connection ceiling/.test(third.text), `a third stream of two → ${third.status} ${short(third.text)}`);
+      expect((await Promise.all(open)).every((a) => a.status === 200 && a.text.includes("event: end")), "a stream did not arrive whole beside the one that was refused");
+      expect((await c.ask(api, "/sse?events=1&gap=1", { headers: accept })).status === 200, "a freed place was not given to the next stream");
+    },
+  },
+  ...([
+    ["policy/stream-lifetime", "/sse?events=40&gap=500", 5000, 9000, (text) => text.includes("event 7")],
+    ["policy/stream-idle", "/sse?events=3&gap=8000", 2500, 6500, (text) => text.includes("event 0") && !text.includes("event 1")],
+    ["policy/stream-bytes", "/sse?events=2000&gap=2", 0, 5000, (text) => text.length > 1500 && text.length <= 3100],
+  ] as Array<[string, string, number, number, (text: string) => boolean]>).map(([name, path, least, most, right]): Case => ({
+    name, everySec: 180,
+    run: async (c) => {
+      const answer = await c.ask(c.api("stream-short"), path, { headers: { accept: "text/event-stream" } });
+      expect(answer.status === 200 && !answer.text.includes("event: end"), `the stream was not ended: ${answer.status}`);
+      expect(right(answer.text) && answer.ms >= least && answer.ms <= most, `ended after ${answer.ms} ms and ${answer.text.length} bytes: ${short(answer.text.slice(-80))}`);
+    },
+  })),
+  {
+    name: "policy/websocket-limits", everySec: 180,
+    run: async (c) => {
+      const api = c.api("ws-short"), open = () => Socket.open(`${c.t.base}${api.basePath}/ws`, c.key(api));
+      const [quiet, busy] = await Promise.all([open(), open()]);
+      for (const socket of [quiet, busy]) { socket.ws.send("open"); await socket.take(1); }
+      const third = await c.once(request("GET", c.path(api, "/ws"), [["Host", host(c)], [KEY_HEADER, c.key(api)], ["Connection", "Upgrade"], ["Upgrade", "websocket"], ["Sec-WebSocket-Version", "13"], ["Sec-WebSocket-Key", randomBytes(16).toString("base64")]]));
+      expect(third?.status === 503, `a third WebSocket of two → ${third?.status}`);
+      const chatter = setInterval(() => { if (!busy.closed) busy.ws.send("tick"); }, 1000);
+      const ends = await Promise.all([quiet.ended(), busy.ended()]).finally(() => clearInterval(chatter));
+      expect(ends[0]?.code === 1000 && ends[0].reason === "idle", `a silent WebSocket was closed with ${ends[0]?.code} ${ends[0]?.reason}`);
+      expect(ends[1]?.code === 1000 && ends[1].reason === "max-connection", `a busy WebSocket was closed with ${ends[1]?.code} ${ends[1]?.reason}`);
+      const large = await open();
+      large.ws.send("x".repeat(6000));
+      const end = await large.ended();
+      expect(end?.code === 1000 && end.reason === "byte-budget", `6,000 bytes of 5,000 were closed with ${end?.code} ${end?.reason}`);
+    },
+  },
+  {
+    // One count over both APIs of the product.
+    name: "burst/product-rate-limit", burst: true, everySec: 600,
+    run: async (c) => {
+      await Bun.sleep(10_000 - (Date.now() % 10_000) + 700);
+      const answers = (await Promise.all([0, 1].map((nth) => together(c, c.api("rate-product", nth), 15, "/fast")))).flat();
+      const passed = answers.filter((a) => a.status === 200).length;
+      expect(passed === 20 && answers.filter(turnedAway).length === 10, `20 of 30 over two APIs owed, ${passed} passed: ${answers.map((a) => a.status)}`);
+    },
+  },
+  {
+    name: "burst/operation-rate-limit", burst: true, everySec: 600,
+    run: async (c) => {
+      const api = c.api("rate-operation");
+      await Bun.sleep(10_000 - (Date.now() % 10_000) + 700);
+      const answers = await together(c, api, 9, "/fast");
+      const turned = answers.filter((a) => turnedAway(a) && /for this operation/.test(a.text)).length;
+      expect(turned === 3, `6 of 9 owed to one operation: ${answers.map((a) => a.status)} ${short(answers.at(-1)!.text)}`);
+      expect((await together(c, api, 9, "/mirror")).every((a) => a.status === 200), "another operation was held to that limit");
     },
   },
 

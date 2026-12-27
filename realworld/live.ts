@@ -6,8 +6,8 @@
 import { renameSync, writeFileSync } from "node:fs";
 
 export type Outcome = "ok" | "refused" | "planned" | "flux" | "failed";
-/** Its number, when it began, how many milliseconds it took, which address, whether an edge case, how it ended, and what it was: the case, or the profile and, where it is no success, the answer it was owed ("rest-jwt:401"). */
-export type LiveCall = [seq: number, at: number, ms: number, address: number, edge: 0 | 1, outcome: Outcome, what: string];
+/** Its number, when it began, how many milliseconds it took, which address, whether an edge case, how it ended, and what it was: the case, or the profile and, where it is no success, the answer it was owed ("rest-jwt:401"); and the policy options it met together, if it was about those. */
+export type LiveCall = [seq: number, at: number, ms: number, address: number, edge: 0 | 1, outcome: Outcome, what: string, together?: string];
 export interface LiveChange { action: string; at: number; ms?: number; api?: string; reachedMs?: number; ok?: boolean; skipped?: boolean; error?: string }
 export interface LiveReport {
   at: number;
@@ -42,7 +42,7 @@ export class Live {
   private readonly failures: LiveReport["failures"] = [];
 
   /** One exchange, or one edge case, that began at `at` and is over. */
-  called(address: string, at: number, outcome: Outcome, what: string, kind?: string) {
+  called(address: string, at: number, outcome: Outcome, what: string, kind?: string, together?: string[]) {
     let index = this.addresses.indexOf(address);
     if (index < 0) index = this.addresses.push(address) - 1;
     const sum = (this.totals[address] ??= { ok: 0, refused: 0, planned: 0, flux: 0, failed: 0 });
@@ -56,7 +56,7 @@ export class Live {
       entry.n++;
       if (outcome === "failed") entry.failed++;
     }
-    if (FILE) this.calls.push([++this.seq, at, Date.now() - at, index, kind ? 0 : 1, outcome, what]);
+    if (FILE) this.calls.push([++this.seq, at, Date.now() - at, index, kind ? 0 : 1, outcome, what, together?.join(" ")]);
   }
 
   failed(text: string) {

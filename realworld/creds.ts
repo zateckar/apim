@@ -34,5 +34,9 @@ export async function credentials(pkiDir: string, basicSecret: string, skewMs = 
     basic: btoa(`rw-user:${basicSecret}`),
     jwtValid: await signJwt(pkiDir, { ...base, iat: now, nbf: now - 60, exp: now + 6 * 3600 }),
     jwtExpired: await signJwt(pkiDir, { ...base, iat: now - 7200, nbf: now - 7200, exp: now - 3600 }),
+    tokens: {
+      readOnly: await signJwt(pkiDir, { ...base, scope: "rw.read", iat: now, nbf: now - 60, exp: now + 6 * 3600 }),
+      otherAudience: await signJwt(pkiDir, { ...base, aud: "api://rw-other", iat: now, nbf: now - 60, exp: now + 6 * 3600 }),
+    },
   };
 }

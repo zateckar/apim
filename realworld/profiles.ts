@@ -39,6 +39,8 @@ const REMOTE_NAME = process.env.RW_ORIGIN_REMOTE_NAME ?? "rw-origin-a";
 export const PUBLISHER_APP = "rw_platform";
 export const CONSUMER_APP = "rw_consumer";
 export const KEY_HEADER = "x-api-key";
+/** Where an administrator lets the key be in the address. */
+export const KEY_QUERY = "rw-key";
 /** The one web origin every `cors` unit here allows. */
 export const ORIGIN_HEADER = "https://app.rw.example";
 
@@ -55,12 +57,25 @@ export interface Call {
   expect: Expect;
   /** A write whose delivery count at the origin is audited afterwards: exactly once. */
   auditOnce?: boolean;
+  /** How the subscription key is sent; in its own header unless said. */
+  key?: "header" | "query" | "bearer" | "wrong";
+  /** The certificate the caller shows, where the gateway asks for one; what the others owe is `without`. */
+  certificate?: string;
+  without?: Expect;
+  /** The same call once more at the same gateway, with these headers, and what is owed then. */
+  again?: { headers?: Record<string, string>; expect: Expect };
+  /** What the console counts it as, where that is not its profile. */
+  as?: string;
+  /** The policy options it met together (options.ts). */
+  with?: string[];
 }
 
 export interface Expect {
   status: number[];
-  /** Header → exact value, or a pattern. */
-  headers?: Record<string, string | RegExp>;
+  /** Header → exact value, or a pattern; null where there must be none. */
+  headers?: Record<string, string | RegExp | null>;
+  /** What the backend's /mirror says it was sent: null where there must be none. */
+  seen?: { headers?: Record<string, string | RegExp | null>; query?: Record<string, string | RegExp | null>; path?: string };
   /** A substring the body must contain. */
   contains?: string;
   /** For streams: how many data units must arrive. */
@@ -75,6 +90,8 @@ export interface Credentials {
   basic: string;
   jwtValid: string;
   jwtExpired: string;
+  /** Tokens for the policy options: without the right to write, and for another audience. */
+  tokens?: { readOnly: string; otherAudience: string };
 }
 
 export interface Profile {
@@ -88,8 +105,12 @@ export interface Profile {
   edgeOnly?: boolean;
   /** Units, in addition to the subscription key every API carries; `nth` is which of the profile's APIs it is. */
   policy: (ctx: BuildContext, nth?: number) => Record<string, unknown>;
-  binding: (ctx: BuildContext) => Record<string, unknown>;
-  /** One call for request id `id`; `units` are the API's own where the churn exchanges them. */
+  binding: (ctx: BuildContext, nth?: number) => Record<string, unknown>;
+  /** What is different about its nth API. */
+  at?: (nth: number) => Partial<Pick<Profile, "kind" | "definition" | "binding">>;
+  /** The policy options (options.ts) of its nth API. */
+  options?: (nth: number) => string[];
+  /** One call for request id `id`; `units` are the API's options. */
   call: (id: string, creds: Credentials, units?: string[]) => Call;
   /** The spec as `{ spec }`, or a discovery URL as `{ discoverUrl }`. */
   definition?: (operations: number) => Record<string, unknown>;
@@ -214,6 +235,7 @@ export function wsdl(operations: number, address: string, extra: string[] = []):
   <service name="RwService"><port name="RwPort" binding="tns:RwBinding"><soap:address location="${address}"/></port></service></definitions>`;
 }
 
+export const SOAP_NS_12 = "http://www.w3.org/2003/05/soap-envelope";
 export const soapRequest = (operation: string, inner: string) =>
   `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="${SOAP_NS}"><s:Body><m:${operation}Request>${inner}</m:${operation}Request></s:Body></s:Envelope>`;
 

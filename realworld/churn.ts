@@ -34,17 +34,15 @@
  * token stream and MCP passthrough — and probe it with that profile's own request, so a change is
  * seen through the protocol the API speaks rather than through a REST GET.
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { Client, Histogram } from "./client.ts";
-import { admin, context, ENVIRONMENTS, person, PKI, publishOne, release, saveState, setUnits, subscribeOne, type EstateApi, type State } from "./estate.ts";
-import { comboPolicy } from "./edge-profiles.ts";
+import { admin, context, ENVIRONMENTS, person, PKI, publishOne, release, saveState, replaceUnits, setUnits, subscribeOne, unitsAt, type EstateApi, type State } from "./estate.ts";
+import { anyOptions, optionsIn, policyOf } from "./options.ts";
 import { openSocket } from "./edge.ts";
 import { SOAP_NS } from "./origin.ts";
 import { live } from "./live.ts";
 import { planned } from "./planned.ts";
-import { anyUnits } from "./units.ts";
-import { Wire, request } from "./wire.ts";
+import { mint, Wire, request } from "./wire.ts";
 import { DOMAINS, KEY_HEADER, ORIGIN_A, ORIGIN_B, ORIGIN_PEERS, PROFILES, PUBLISHER_APP, restSpec, soapRequest, wsdl, type Credentials } from "./profiles.ts";
 
 const GATEWAYS = (process.env.RW_GATEWAY_URL ?? "https://localhost/dev").split(",");
@@ -123,24 +121,6 @@ async function propagated(what: string, probe: () => Promise<Response>, accept: 
   throw new Error(`${what} did not propagate in ${PROPAGATION_TIMEOUT} ms; last answer ${last}`);
 }
 
-/** A new certificate of the estate's CA for `cn`, by openssl, as an owner's authority would issue one: it ends after any before it, as a renewal must. */
-async function mint(cn: string) {
-  const dir = mkdtempSync(`${tmpdir()}/rw-`);
-  const serial = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("").replace(/^./, "5").toUpperCase();
-  const run = async (...args: string[]) => {
-    const child = Bun.spawn(["openssl", ...args], { stdout: "ignore", stderr: "pipe" });
-    if (await child.exited) throw new Error(`openssl ${args[0]}: ${await new Response(child.stderr).text()}`);
-  };
-  try {
-    writeFileSync(`${dir}/ext`, "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n");
-    await run("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", `${dir}/key`, "-subj", `/CN=${cn}`, "-out", `${dir}/csr`);
-    await run("x509", "-req", "-in", `${dir}/csr`, "-CA", `${PKI}/ca.pem`, "-CAkey", `${PKI}/ca.key`, "-set_serial", `0x${serial}`, "-sha256", "-days", "3700", "-extfile", `${dir}/ext`, "-out", `${dir}/crt`);
-    return { certPem: readFileSync(`${dir}/crt`, "utf8"), keyPem: readFileSync(`${dir}/key`, "utf8"), serial };
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-
 export async function runChurn(state: State, flux: Flux, stop: { stopped: boolean }, refresh: () => void, creds: () => Credentials = () => ({ basic: "", jwtValid: "", jwtExpired: "" }), minutes = new Map<number, number>()) {
   const publisher = await person(state, "rw-publisher");
   const consumer = await person(state, "rw-consumer");
@@ -194,16 +174,11 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
   };
   const anyOf = (...profiles: string[]) => pick(profiles[Math.floor(Math.random() * profiles.length)]!) ?? pick(profiles[0]!)!;
 
-  /** The units a combo API has at the portal, but for the two that every one of them keeps. */
-  const unitsOf = async (api: EstateApi) => {
-    const { units } = await publisher.get<{ units: Array<{ unitKey: string }> }>(`/api/resources/${api.id}/policy?environment=dev`);
-    return units.map((u) => u.unitKey).filter((unit) => unit !== "auth.subscriptionKey" && unit !== "rewrite");
-  };
   // A driver that ended in the middle of an exchange never wrote down what became of it.
   for (const api of state.apis.filter((a) => a.profile === "combo" && !a.gone)) {
     try {
-      api.units = await unitsOf(api);
-      delete api.unsettled;
+      const options = optionsIn(await unitsAt(publisher, api.id));
+      if (options) { api.units = options; delete api.unsettled; } else api.unsettled = true;
     } catch {
       api.unsettled = true;
     }
@@ -525,9 +500,9 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       if (!api) return { apiMs: 0, skipped: true };
       const marker = `mix-${salt}-${++n}`;
       const old = api.units ?? [];
-      // The marker's own unit is always among them, so the new set can be told from the old.
-      const next = [...new Set(["headers.response", ...anyUnits(3 + Math.floor(Math.random() * 10))])];
-      const policy: Record<string, unknown> = { ...comboPolicy(next), "headers.response": { set: { "x-rw-combo": "yes", "x-rw-mix": marker } } };
+      // The marker's own option is always among them, so the new set can be told from the old.
+      const next = anyOptions(4 + Math.floor(Math.random() * 12));
+      const usual = policyOf(next), policy = { ...usual, "headers.response": { set: { ...(usual["headers.response"] as { set: Record<string, string> }).set, "x-rw-mix": marker } } };
       flux.enter(api.id);
       // Until every gateway has the change, a call may only count on what is in both.
       api.units = old.filter((unit) => next.includes(unit));
@@ -535,15 +510,14 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       saveState(state);
       try {
         const t0 = Date.now();
-        // What the portal has, not what the last exchange meant it to have.
-        for (const unit of (await unitsOf(api)).filter((unit) => !next.includes(unit))) await publisher.del(`/api/resources/${api.id}/policy/units/${encodeURIComponent(unit)}?environment=dev`);
-        await setUnits(publisher, api.id, "dev", policy);
+        // From what the portal has, not from what the last exchange meant it to have.
+        await replaceUnits(publisher, api.id, policy);
         const apiMs = Date.now() - t0;
         const profile = PROFILES.find((p) => p.name === "combo")!;
         const probe = () => {
           for (;;) {
             const c = profile.call(`${marker}-${Math.random()}`, creds(), next);
-            if (c.path.startsWith("/items/") && c.expect.status[0] === 200) return call(`${devGateway()}${api.basePath}${c.path}`, { headers: { [KEY_HEADER]: keyOf(api), ...c.headers } });
+            if (c.expect.seen && c.method === "GET" && !c.again) return call(`${devGateway()}${api.basePath}${c.path}`, { headers: { [KEY_HEADER]: keyOf(api), ...c.headers } });
           }
         };
         const propagationMs = await propagated(`${next.join(",")} on ${api.name}`, probe, (r) => r.status === 200 && r.headers.get("x-rw-mix") === marker);
@@ -594,7 +568,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
     },
     async renewcert() {
       const api = pick("rest-backend-mtls")!;
-      const { certPem, keyPem, serial } = await mint("apim-gateway-client");
+      const { certPem, keyPem, serial } = await mint(PKI, "apim-gateway-client");
       const t0 = Date.now();
       await publisher.post(`/api/certificates/${state.certificates.dev}/renew`, { certPem, keyPem });
       const apiMs = Date.now() - t0;
@@ -604,9 +578,11 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
     async globalrule() {
       const marker = `global-${salt}-${++n}`;
       const sample = ["rest-plain", "soap-plain", "rest-latency", "mcp-passthrough"].flatMap((profile) => pick(profile) ?? []);
-      const seen = async (what: string, on: boolean) => Math.max(...(await Promise.all(sample.map((api) => propagated(`${what} on ${api.name}`, () => speak(api), (r) => (r.headers.get("x-rw-global") === marker) === on)))));
+      // In turn a header of every answer, and one of every request, which the backend says back.
+      const [unit, name, shown] = n % 2 ? ["headers.response", "x-rw-global", "x-rw-global"] as const : ["headers.request", "x-rw-set-global", "x-rw-saw-x-rw-set-global"] as const;
+      const seen = async (what: string, on: boolean, at = sample) => Math.max(...(await Promise.all(at.map((api) => propagated(`${what} on ${api.name}`, () => speak(api), (r) => (r.headers.get(shown) === marker) === on)))));
       const t0 = Date.now();
-      const { rule } = await root.post<{ rule: { id: string } }>("/api/policy/global/rules?environment=dev", { unit: "headers.response", value: { set: { "x-rw-global": marker } }, confirm: true });
+      const { rule } = await root.post<{ rule: { id: string } }>("/api/policy/global/rules?environment=dev", { unit, value: { set: { [name]: marker } }, confirm: true });
       const apiMs = Date.now() - t0;
       const address = `/api/policy/global/rules/${rule.id}?environment=dev`;
       try {
@@ -615,6 +591,13 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
         await seen("the global header turned off", false);
         await root.put(address, { enabled: true, confirm: true });
         await seen("the global header turned on again", true);
+        const [other, ...rest] = sample;
+        const exception = `/api/policy/global/rules/${rule.id}/exceptions/${other!.id}?environment=dev`;
+        await root.put(exception, { kind: "off", reason: "the soak excepts one API", confirm: true });
+        await seen("the exception from the global header", false, [other!]);
+        await seen("the global header beside an exception", true, rest);
+        await root.del(`${exception}&confirm=1`);
+        await seen("the exception withdrawn", true, [other!]);
         return { apiMs, propagationMs };
       } finally {
         await root.del(`${address}&confirm=1`);
@@ -630,6 +613,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
         ["a spec that is not one", publisher.request("POST", `${at}/revisions`, { spec: { openapi: "3.0.3", paths: "none" } }), [400, 422]],
         ["a unit nobody knows", publisher.request("PUT", unit("rateLimitt"), { value: { calls: 1 } }), [400, 404]],
         ["a unit out of range", publisher.request("PUT", unit("timeoutMs"), { value: -1 }), [400]],
+        ["a write that may be sent twice", publisher.request("PUT", unit("retries"), { value: { attempts: 1, on: ["503"], idempotentOnly: false } }), [400]],
         ["a cache beside a stream", publisher.request("PUT", `/api/resources/${(pick("sse") ?? api).id}/policy/units/cache?environment=dev`, { value: { ttlSec: 5 } }), [400]],
         ["a backend on the deny list", publisher.request("PUT", `${at}/binding`, { environment: "dev", urls: ["http://169.254.169.254/latest"] }), [400, 403, 409, 422]],
         ["another application's API", partner.request("PUT", unit("timeoutMs"), { value: 1000 }), [403]],

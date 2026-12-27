@@ -14,7 +14,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import type { Window } from "../planned.ts";
 import type { LiveCall, LiveReport } from "../live.ts";
-import { bucketOf, BOUNDS, overview, type Counted } from "./usecases.ts";
+import { bucketOf, BOUNDS, overview, pairsOf, type Counted } from "./usecases.ts";
 import { comingUp, failuresOf, grouped, parts, percentile, problems, verdict, type Failure, type HostSettings, type HostState, type Look, type SoakLine } from "./logic.ts";
 
 const PORT = Number(process.env.PORT ?? 8090);
@@ -41,6 +41,7 @@ CREATE INDEX IF NOT EXISTS failures_at ON failures (at);
 CREATE TABLE IF NOT EXISTS changes (at INTEGER PRIMARY KEY, action TEXT NOT NULL, api TEXT, ms INTEGER, reachedMs INTEGER, ok INTEGER, skipped INTEGER, error TEXT);
 CREATE TABLE IF NOT EXISTS loads (host TEXT NOT NULL, at INTEGER NOT NULL, cpu REAL, mem REAL, disk REAL, rps REAL, PRIMARY KEY (host, at)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS tests (span INTEGER NOT NULL, at INTEGER NOT NULL, what TEXT NOT NULL, n INTEGER NOT NULL, failed INTEGER NOT NULL, planned INTEGER NOT NULL, refused INTEGER NOT NULL, last INTEGER NOT NULL, lastFailed INTEGER, ${TIMES.map((t) => `${t} INTEGER NOT NULL`).join(", ")}, PRIMARY KEY (span, at, what)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sets (span INTEGER NOT NULL, at INTEGER NOT NULL, options TEXT NOT NULL, n INTEGER NOT NULL, failed INTEGER NOT NULL, PRIMARY KEY (span, at, options)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS marks (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;`);
 const put = {
   window: db.prepare("INSERT OR IGNORE INTO windows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
@@ -50,6 +51,7 @@ const put = {
   load: db.prepare("INSERT OR REPLACE INTO loads VALUES (?, ?, ?, ?, ?, ?)"),
   test: db.prepare(`INSERT INTO tests VALUES (${new Array(9 + TIMES.length).fill("?").join(", ")}) ON CONFLICT DO UPDATE SET n = n + excluded.n, failed = failed + excluded.failed, planned = planned + excluded.planned, refused = refused + excluded.refused,
     last = max(last, excluded.last), lastFailed = coalesce(max(lastFailed, excluded.lastFailed), excluded.lastFailed, lastFailed), ${TIMES.map((t) => `${t} = ${t} + excluded.${t}`).join(", ")}`),
+  set: db.prepare("INSERT INTO sets VALUES (?, ?, ?, 1, ?) ON CONFLICT DO UPDATE SET n = n + 1, failed = failed + excluded.failed"),
   mark: db.prepare("INSERT OR REPLACE INTO marks VALUES (?, ?)"),
 };
 const newest = () => (db.query("SELECT iso FROM windows ORDER BY at DESC LIMIT 1").get() as { iso: string } | null)?.iso ?? "";
@@ -65,8 +67,8 @@ const record = db.transaction((lines: SoakLine[], driver: LiveReport | null | un
 
 function prune() {
   const before = Date.now() - KEEP_DAYS * 24 * HOUR;
-  for (const table of ["windows", "failures", "changes", "loads", "tests"]) db.run(`DELETE FROM ${table} WHERE at < ?`, [before]);
-  db.run("DELETE FROM tests WHERE span = ? AND at < ?", [HOUR, Date.now() - KEEP_HOURS_DAYS * DAY]);
+  for (const table of ["windows", "failures", "changes", "loads", "tests", "sets"]) db.run(`DELETE FROM ${table} WHERE at < ?`, [before]);
+  for (const table of ["tests", "sets"]) db.run(`DELETE FROM ${table} WHERE span = ? AND at < ?`, [HOUR, Date.now() - KEEP_HOURS_DAYS * DAY]);
 }
 
 // ----------------------------------------------------------------------------------------------------------- present
@@ -109,10 +111,13 @@ function received(state: HostState, look: Look, sentAt: number) {
 /** Adds calls to the hour and the day in which they ended, each under what it was. */
 const count = db.transaction((fresh: LiveCall[], run: string, seq: number) => {
   const sums = new Map<string, { span: number; at: number; what: string; n: number; failed: number; planned: number; refused: number; last: number; lastFailed: number | null; times: number[] }>();
-  for (const [, began, ms, , edge, outcome, name] of fresh) {
+  for (const [, began, ms, , edge, outcome, name, together] of fresh) {
     const ended = began + ms, what = edge ? `edge/${name}` : name;
     for (const span of [HOUR, DAY]) {
-      const at = Math.floor(ended / span) * span, key = `${span} ${at} ${what}`;
+      const at = Math.floor(ended / span) * span;
+      // Only an answer that came says anything of the policies that met on its way.
+      if (together && (outcome === "ok" || outcome === "failed")) put.set.run(span, at, together, outcome === "failed" ? 1 : 0);
+      const key = `${span} ${at} ${what}`;
       let sum = sums.get(key);
       if (!sum) sums.set(key, sum = { span, at, what, n: 0, failed: 0, planned: 0, refused: 0, last: 0, lastFailed: null, times: TIMES.map(() => 0) });
       sum.n++;
@@ -203,7 +208,8 @@ function tested(from: number, now: number) {
     .all(span, from - span) as Array<Counted & Record<string, number>>;
   // One that was skipped with an error met a planned interruption; without one there was nothing to change.
   const changes = db.query("SELECT 'churn/' || action AS what, count(*) AS n, sum(1 - ok) AS failed, sum(skipped) AS planned, 0 AS refused, max(at) AS last, max(CASE WHEN ok = 0 THEN at END) AS lastFailed, avg(reachedMs) AS mean, max(reachedMs) AS worst FROM changes WHERE at > ? AND NOT (skipped = 1 AND error IS NULL) GROUP BY action").all(from) as Counted[];
-  return { since: Math.max(from, since), groups: overview([...rows.map((row) => ({ ...row, times: TIMES.map((t) => row[t]!) })), ...changes]) };
+  const sets = db.query("SELECT options, sum(n) AS n, sum(failed) AS failed FROM sets WHERE span = ? AND at > ? GROUP BY options").all(span, from - span) as Array<{ options: string; n: number; failed: number }>;
+  return { since: Math.max(from, since), pairs: pairsOf(sets), groups: overview([...rows.map((row) => ({ ...row, times: TIMES.map((t) => row[t]!) })), ...changes]) };
 }
 
 function history(hours: number) {

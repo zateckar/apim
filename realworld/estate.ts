@@ -19,7 +19,8 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { domainPrefix } from "../shared/domains.ts";
 import { ApiError, Client, endpointFromEnv, percentile, pool, waitFor } from "./client.ts";
-import { COMBOS, EDGE_PLAN } from "./edge-profiles.ts";
+import { EDGE_PLAN } from "./edge-profiles.ts";
+import { keyValue, optionsIn } from "./options.ts";
 import {
   CONSUMER_APP,
   DOMAINS,
@@ -48,7 +49,7 @@ export interface EstateApi {
   productId?: string;
   /** Environments it is released in, with the revision. */
   released: Record<string, number>;
-  /** The units of a `combo` API: the churn exchanges them. */
+  /** The policy options (options.ts) of an API that has some; the churn exchanges those of a `combo`. */
   units?: string[];
   /** Set while a `combo`'s units are being exchanged, and left set when that failed half-way: nothing is known of its answers until the next exchange. */
   unsettled?: boolean;
@@ -211,6 +212,19 @@ export async function setUnits(client: Client, id: string, environment: string, 
   }
 }
 
+type StoredUnits = Array<{ unitKey: string; value: unknown }>;
+export const unitsAt = async (client: Client, id: string) => (await client.get<{ units: StoredUnits }>(`/api/resources/${id}/policy?environment=dev`)).units;
+/** Gives an API exactly this policy in dev, beside its subscription key. What goes, goes first: two sets may each stand, and not one's unit with the other's. */
+export async function replaceUnits(client: Client, id: string, policy: Record<string, unknown>) {
+  const same = (unit: string, value: unknown) => Bun.deepEquals(policy[unit], value);
+  const there = await unitsAt(client, id);
+  // The list of what is switched off names units, so it goes before them.
+  for (const { unitKey, value } of there.sort((a) => (a.unitKey === "disabled" ? -1 : 0))) {
+    if (unitKey !== "auth.subscriptionKey" && !same(unitKey, value)) await client.del(`/api/resources/${id}/policy/units/${encodeURIComponent(unitKey)}?environment=dev`);
+  }
+  await setUnits(client, id, "dev", Object.fromEntries(Object.entries(policy).filter(([unit, value]) => !there.some((u) => u.unitKey === unit && same(unit, u.value)))));
+}
+
 export async function release(client: Client, id: string, revision: number, environment: string) {
   let planId: string | undefined;
   if (environment !== ENVIRONMENTS[0]) {
@@ -261,12 +275,12 @@ export async function publishOne(client: Client, state: State, item: ReturnType<
   const basePath = `${domainPrefix(dom, sub)}/${name}/v1`;
   await client.put(`/api/resources/${id}/routes`, { environment, host: "*", basePath });
   const ctx = context(state, environment);
-  await client.put(`/api/resources/${id}/binding`, { environment, ...profile.binding(ctx) });
+  await client.put(`/api/resources/${id}/binding`, { environment, ...profile.binding(ctx, item.nth) });
   await setUnits(client, id, environment, { "auth.subscriptionKey": { in: "header", name: KEY_HEADER }, ...profile.policy(ctx, item.nth) });
   await release(client, id, revision.rev, environment);
   return {
     index: item.index, id, name, profile: profile.name, kind: profile.kind, basePath, operations, released: { [environment]: revision.rev },
-    ...(profile.name === "combo" ? { units: COMBOS[(item.nth ?? 0) % COMBOS.length]! } : {}),
+    ...(profile.options ? { units: profile.options(item.nth ?? 0) } : {}),
   };
 }
 
@@ -356,13 +370,33 @@ export async function subscribeOne(publisher: Client, consumer: Client, productI
 /** The APIs the edge cases and the wider steady load need, beside the numbered 1310; one that is there gets its policy again. */
 async function edge(state: State) {
   const publisher = await person(state, "rw-publisher");
+  const root = await admin();
+  const { rules } = await root.get<{ rules: Array<{ id: string; unit: string; exceptions: Array<{ resourceId: string; value?: unknown }> }> }>("/api/policy/global?environment=dev");
+  const keyRule = rules.find((rule) => rule.unit === "auth.subscriptionKey");
+  /** Where the key is, is the administrator's to say, so another place takes an exception from the rule for all. */
+  const placeKey = async (api: EstateApi) => {
+    const value = keyValue(api.units ?? []);
+    if (!value || (value as { name: string; forwardCredentials?: boolean }).name === KEY_HEADER && !(value as { forwardCredentials?: boolean }).forwardCredentials) return;
+    if (!keyRule) throw new Error("no rule for every API says where the subscription key is");
+    if (keyRule.exceptions.some((e) => e.resourceId === api.id && Bun.deepEquals(e.value, value))) return;
+    await root.put(`/api/policy/global/rules/${keyRule.id}/exceptions/${api.id}?environment=dev`, { kind: "value", value, reason: "the soak tries every place a key can be in", confirm: true });
+  };
   const failures: string[] = [];
   await pool(EDGE_PLAN, 4, async (item) => {
     try {
       const there = state.apis.find((a) => a.name === item.name);
-      // The churn draws the units of a combination, so those are its own.
-      if (there) { if (!there.units && !there.gone) await setUnits(publisher, there.id, "dev", item.profile.policy(context(state, "dev"), item.nth)); return; }
-      state.apis.push(await publishOne(publisher, state, item));
+      if (there?.gone) return;
+      // The churn draws the options of a `combo`, so those are its own as long as this knows them all.
+      if (there && item.profile.name === "combo" && optionsIn(await unitsAt(publisher, there.id))) return;
+      if (there) {
+        const ctx = context(state, "dev");
+        await replaceUnits(publisher, there.id, item.profile.policy(ctx, item.nth));
+        if (item.profile.options) { there.units = item.profile.options(item.nth); delete there.unsettled; await publisher.put(`/api/resources/${there.id}/binding`, { environment: "dev", ...item.profile.binding(ctx, item.nth) }); await placeKey(there); }
+        return;
+      }
+      const api = await publishOne(publisher, state, item);
+      state.apis.push(api);
+      await placeKey(api);
       saveState(state);
     } catch (err) {
       failures.push(`${item.name}: ${(err as Error).message}`);

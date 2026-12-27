@@ -1,7 +1,7 @@
 /**
  * Policy units that a REST caller can observe, the pairs that cannot be attached together, and the smallest sets
- * found that hold every other pair. realworld/combos.ts checks each set once and exactly; the soak's `combo` APIs
- * (edge-profiles.ts) carry them under traffic, and the churn exchanges them.
+ * found that hold every other pair. realworld/combos.ts checks each set once and exactly. The soak goes further: every
+ * option of every unit, and every pair of those, under traffic (options.ts).
  */
 import { ORIGIN_HEADER, PUBLISHER_APP } from "./profiles.ts";
 
@@ -74,13 +74,4 @@ export function cover(names: string[], maxPerSet = 12): string[][] {
     sets.push(set);
   }
   return sets;
-}
-
-/** A random set of units that can stand together, for the churn to exchange a live API's units with. */
-export function anyUnits(size: number): string[] {
-  const set: string[] = [];
-  for (const name of [...NAMES].sort(() => Math.random() - 0.5)) {
-    if (set.length < size && !set.some((m) => forbidden(m, name))) set.push(name);
-  }
-  return set;
 }

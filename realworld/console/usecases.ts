@@ -6,13 +6,23 @@
  *   "edge/tls/1.0"    an edge case (edge.ts)
  *   "churn/rotate"    a change to the estate (churn.ts)
  *
+ *   "policy/cors:any" the calls to the API that has this one policy option (options.ts)
+ *
  * test/soak-usecases.test.ts holds it against the three: whatever runs is in one use case, once.
  */
+import { UNIT_CATALOGUE } from "../../shared/policy.ts";
+import { FAMILIES, optionOf, OPTIONS, pairOf, placeIn, POSSIBLE } from "../options.ts";
+
 export interface UseCase { title: string; how: string; of: string[] }
-export interface UseCaseGroup { title: string; cases: UseCase[] }
+/** `policy`: one policy with its options, listed apart from the use cases. */
+export interface UseCaseGroup { title: string; policy?: boolean; cases: UseCase[] }
 
 const edge = (area: string, ...names: string[]) => names.map((name) => `edge/${area}/${name}`);
 const use = (title: string, how: string, ...of: string[]): UseCase => ({ title, how, of });
+
+const refusals = (profile: string, ...of: number[]) => (of.length ? of : [400, 401, 403, 504]).map((status) => `${profile}:${status}`);
+/** A policy by the name the portal gives it. */
+const nameOf = (family: string) => UNIT_CATALOGUE.find(({ key }) => key === family)?.title ?? "Switched off";
 
 export const GROUPS: UseCaseGroup[] = [
   {
@@ -29,6 +39,8 @@ export const GROUPS: UseCaseGroup[] = [
       use("Token its issuer is asked about", "Introspection: an active token passes", "rest-introspection"),
       use("Withdrawn token", "Introspection says it is inactive: refused with 401", "rest-introspection:401"),
       use("Client certificate (mTLS)", "The right one, a stranger's, an expired, a revoked, a foreign one and none", "edge/tls/certificates"),
+      use("Certificate by its other names", "Let in by one of them, where the gateway itself reads the certificate", "edge/policy/alternative-name"),
+      use("Token that ended a moment ago", "Passes only where clocks may differ that much", "edge/policy/clock-skew"),
       use("Certificate claimed in a header", "Headers cannot stand in for a certificate", "edge/forged/certificate"),
       use("Allowed addresses only", "A caller cannot invent the address it comes from", "edge/forged/address"),
       use("Required header", "With it the call passes; without it, 403", "rest-guards", "rest-guards:403"),
@@ -172,6 +184,7 @@ export const GROUPS: UseCaseGroup[] = [
       use("Five-minute stream", "", "edge/sse/long"),
       use("WebSocket", "Text, 1 MB, 500 messages in a row, in order", "edge/ws/echo"),
       use("Five-minute WebSocket", "", "edge/ws/long"),
+      use("Stream cut off at its limit", "By number, time, silence and size, each with its reason", ...edge("policy", "stream-count", "stream-lifetime", "stream-idle", "stream-bytes", "websocket-limits")),
       use("WebSocket without a key", "Refused with 401", "edge/ws/refused"),
     ],
   },
@@ -196,8 +209,17 @@ export const GROUPS: UseCaseGroup[] = [
       use("Cached answers", "30 seconds, for each subscription", "rest-cache"),
       use("Cache of another subscriber", "Never answered from", "edge/cache/apart"),
       use("Shares of two backends", "One to three, counted", "rest-roundrobin", "edge/burst/split"),
-      use("Policies together", "Every possible pair, up to twelve at once", "combo"),
-      use("One of many policies refuses", "The right one, with its own answer", "combo:400", "combo:401", "combo:403", "combo:504"),
+    ],
+  },
+  {
+    title: "Policies together",
+    cases: [
+      use("Every pair of policy options", "All that can stand together, up to eighteen at once", "together"),
+      use("One of many policies refuses", "The right one, with its own answer", ...refusals("together")),
+      use("Policies drawn at random", "Another set every few minutes, up to fifteen at once", "combo"),
+      use("One of a random set refuses", "", ...refusals("combo")),
+      use("Policies beside Kafka", "Whatever can stand beside it", "together-kafka", ...refusals("together-kafka", 401, 403)),
+      use("Counts that are shared", "A rate limit over two APIs of a product, and one for a single operation", ...edge("burst", "product-rate-limit", "operation-rate-limit")),
     ],
   },
   {
@@ -211,7 +233,7 @@ export const GROUPS: UseCaseGroup[] = [
       use("API withdrawn", "Answers 404 everywhere, then is deleted", "churn/retire"),
       use("Policy added and removed", "", "churn/policy"),
       use("Whole set of policies swapped", "", "churn/mix"),
-      use("Rule for every API", "On, off, on and removed", "churn/globalrule"),
+      use("Rule for every API", "On, off, on, with one API excepted, and removed", "churn/globalrule"),
       use("Gateway setting changed", "", "churn/settings"),
       use("Backends exchanged", "Moved to the other one and back", "churn/backend"),
       use("Backend down for 20 seconds", "Left out, then used again", "churn/outage"),
@@ -221,10 +243,14 @@ export const GROUPS: UseCaseGroup[] = [
       use("Gateway's certificate renewed", "", "churn/renewcert"),
       use("New SOAP operation", "", "churn/soap"),
       use("New parameter of an MCP tool", "", "churn/mcp"),
-      use("Forbidden changes", "Twelve mistakes and trespasses, all refused", "churn/refused"),
+      use("Forbidden changes", "Thirteen mistakes and trespasses, all refused", "churn/refused"),
       use("Every screen of the portal", "Read, and its count of calls held against the driver's", "churn/reads"),
     ],
   },
+  ...FAMILIES.map((family): UseCaseGroup => ({
+    title: nameOf(family), policy: true,
+    cases: OPTIONS.filter((option) => placeIn(option) === family).map((option) => use(option.title, option.how, `policy/${option.id}`)),
+  })),
 ];
 
 /** The use case of each name in it, as "group/case". */
@@ -257,14 +283,53 @@ export function timeFrom(counts: number[], p: number): number | null {
 export interface Counted { what: string; n: number; failed: number; planned: number; refused: number; last: number; lastFailed: number | null; times?: number[]; mean?: number | null; worst?: number | null }
 export interface Shown { title: string; how: string; n: number; failed: number; planned: number; refused: number; last: number | null; lastFailed: number | null; of: "call" | "check" | "change"; /** The response time of calls, half of them and 95 of 100; of a change, how long until every gateway had it, on average and at most. */ usual: number | null; slow: number | null }
 
-export function overview(counted: Counted[]): Array<{ title: string; cases: Shown[] }> {
+export interface PairsShown {
+  policies: string[];
+  /** Pairs of options: how many can stand together, and how many of those have. */
+  possible: number;
+  met: number;
+  /** Two policies by their place in `policies`: the pairs of their options, those that met, the calls, and the wrong answers among them. */
+  cells: Array<[row: number, column: number, possible: number, met: number, calls: number, failed: number]>;
+}
+/** Which policies met, from the sets of options that were called together. */
+export function pairsOf(sets: Array<{ options: string; n: number; failed: number }>): PairsShown {
+  const policies = FAMILIES.filter((family) => family !== "disabled"), at = new Map(policies.map((family, i) => [family, i]));
+  const cells = new Map<string, { possible: number; met: Set<string>; calls: number; failed: number }>();
+  const cellOf = (pair: string) => {
+    const [a, b] = pair.split("|").map((id) => at.get(placeIn(optionOf(id)))!).sort((x, y) => y - x);
+    const key = `${a},${b}`;
+    let cell = cells.get(key);
+    if (!cell) cells.set(key, cell = { possible: 0, met: new Set(), calls: 0, failed: 0 });
+    return cell;
+  };
+  for (const pair of POSSIBLE) cellOf(pair).possible++;
+  for (const { options, n, failed } of sets) {
+    const ids = options.split(" ");
+    for (const [i, a] of ids.entries()) for (const b of ids.slice(i + 1)) {
+      const pair = pairOf(a, b);
+      // An older driver's set may name what is no longer in the table.
+      if (!POSSIBLE.has(pair)) continue;
+      const cell = cellOf(pair);
+      cell.met.add(pair);
+      cell.calls += n;
+      cell.failed += failed;
+    }
+  }
+  const all = [...cells];
+  return {
+    policies: policies.map(nameOf), possible: POSSIBLE.size, met: all.reduce((sum, [, cell]) => sum + cell.met.size, 0),
+    cells: all.map(([key, cell]) => [...key.split(",").map(Number) as [number, number], cell.possible, cell.met.size, cell.calls, cell.failed]),
+  };
+}
+
+export function overview(counted: Counted[]): Array<{ title: string; policy?: boolean; cases: Shown[] }> {
   const by = new Map<string, Counted[]>();
   for (const c of counted) {
     const place = placeOf(c.what);
     if (place) by.set(place, [...(by.get(place) ?? []), c]);
   }
   return GROUPS.map((group, g) => ({
-    title: group.title,
+    title: group.title, policy: group.policy,
     cases: group.cases.map(({ title, how, of }, i) => {
       const mine = by.get(`${g}/${i}`) ?? [];
       const sum = (key: "n" | "failed" | "planned" | "refused") => mine.reduce((a, c) => a + c[key], 0);

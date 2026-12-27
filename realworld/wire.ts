@@ -3,7 +3,8 @@
  * and ciphers (through openssl), and how often a request id reached a backend. The edge cases (edge.ts) are built on it.
  */
 import { lookup } from "node:dns/promises";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { connect, type TLSSocket } from "node:tls";
 import { ORIGIN_PEERS } from "./profiles.ts";
 
@@ -38,6 +39,24 @@ export async function deliveries(id: string): Promise<number> {
   let count = 0;
   for (const origin of ORIGIN_AUDITS) count += ((await (await tlsFetch(`${origin}/__audit?id=${encodeURIComponent(id)}`)).json()) as { count: number }).count;
   return count;
+}
+
+/** A new client certificate of the estate's CA for `cn`, by openssl, as an owner's authority would issue one: it ends after any before it, as a renewal must. */
+export async function mint(pki: string, cn: string, san?: string) {
+  const dir = mkdtempSync(`${tmpdir()}/rw-`);
+  const serial = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("").replace(/^./, "5").toUpperCase();
+  const run = async (...args: string[]) => {
+    const child = Bun.spawn(["openssl", ...args], { stdout: "ignore", stderr: "pipe" });
+    if (await child.exited) throw new Error(`openssl ${args[0]}: ${await new Response(child.stderr).text()}`);
+  };
+  try {
+    writeFileSync(`${dir}/ext`, `basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n${san ? `subjectAltName=${san}\n` : ""}`);
+    await run("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", `${dir}/key`, "-subj", `/CN=${cn}`, "-out", `${dir}/csr`);
+    await run("x509", "-req", "-in", `${dir}/csr`, "-CA", `${pki}/ca.pem`, "-CAkey", `${pki}/ca.key`, "-set_serial", `0x${serial}`, "-sha256", "-days", "3700", "-extfile", `${dir}/ext`, "-out", `${dir}/crt`);
+    return { certPem: readFileSync(`${dir}/crt`, "utf8"), keyPem: readFileSync(`${dir}/key`, "utf8"), serial };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 export interface Answer { status: number; headers: Headers; body: Buffer }

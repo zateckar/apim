@@ -403,32 +403,63 @@ function drawFailures() {
 // ------------------------------------------------------------------------------------------------------- use cases
 
 const lastSeen = (at) => (!at ? "" : new Date(at).toDateString() === new Date().toDateString() ? clock(at) : day(at));
+/** One group of use cases, or one policy with its options. */
+function groupTable(g, i) {
+  const change = g.cases.every((c) => c.of === "change"), timed = change || g.cases.some((c) => c.of === "call");
+  const names = [[change ? "Made" : "Tested"], ["Wrong"], ...(timed ? (change ? [["Everywhere after"], ["At most", "slow"]] : [["Response"], ["95 % within", "slow"]]) : []), ["Last", "last"]];
+  return h("table", { id: `group-${i}`, class: timed ? "group timed" : "group" }, h("caption", {}, h("h3", {}, g.title)),
+    h("thead", {}, h("tr", {}, h("th", { scope: "col", class: "what" }, h("span", { class: "unseen" }, g.policy ? "Option" : "Use case")), names.map(([name, more = ""]) => h("th", { scope: "col", class: `num ${more}` }, name)))),
+    h("tbody", {}, g.cases.map((c, j) => {
+      const aside = [c.how, c.failed && `Last wrong at ${when(c.lastFailed)}`, c.planned && `${number(c.planned)} lost to planned interruptions`, c.refused && `${number(c.refused)} asked to come back later`].filter(Boolean).join(". ");
+      return h("tr", { id: `case-${i}-${j}`, class: c.failed ? "wrong" : null }, h("th", { scope: "row" }, `${c.failed ? "✕ " : ""}${c.title}`, aside ? h("small", {}, aside) : null),
+        h("td", { class: "num" }, c.n ? number(c.n) : "not yet"), h("td", { class: "num" }, c.n ? number(c.failed) : ""),
+        timed ? [h("td", { class: "num" }, c.usual === null ? "" : speed(c.usual)), h("td", { class: "num slow" }, c.slow === null ? "" : speed(c.slow))] : null, h("td", { class: "num last" }, lastSeen(c.last)));
+    })));
+}
+
 function drawTested() {
-  const { groups, since } = history.tested, all = groups.flatMap((g, i) => g.cases.map((c, j) => ({ ...c, id: `case-${i}-${j}` })));
-  const run = all.filter((c) => c.n), wrong = run.filter((c) => c.failed);
+  const { groups, since } = history.tested, numbered = groups.map((g, i) => [g, i]), cases = numbered.filter(([g]) => !g.policy), policies = numbered.filter(([g]) => g.policy);
   const span = RANGES.find(([n]) => n === hours)[1].toLowerCase(), late = since > history.from + 300_000;
-  show("tested", [groups, since, hours], () => [
+  const wrongOnes = (of) => {
+    const wrong = of.flatMap(([g, i]) => g.cases.map((c, j) => ({ ...c, id: `case-${i}-${j}`, name: g.policy ? `${g.title}: ${c.title}` : c.title })).filter((c) => c.failed));
+    return wrong.length ? [h("span", { class: "level-bad" }, `Wrong answers in ${number(wrong.length)}: `), wrong.flatMap((c, i) => [i ? ", " : "", h("a", { href: `#${c.id}` }, c.name)])] : of.some(([g]) => g.cases.some((c) => c.n)) ? ["Every answer was the right one."] : [];
+  };
+  const all = cases.flatMap(([g]) => g.cases), run = all.filter((c) => c.n);
+  show("tested", [cases, since, hours], () => [
     h("div", { class: "head" }, h("h2", {}, "What is tested"), h("p", { class: "muted" },
-      `${number(all.length)} use cases, ${run.length === all.length ? "all" : number(run.length)} of them tested ${late ? `since ${when(since)}, when their counting began` : span === "all" ? "so far" : `in the ${span}`}. `,
-      wrong.length ? h("span", { class: "level-bad" }, `Wrong answers in ${number(wrong.length)}: `) : run.length ? "Every answer was the right one." : "",
-      wrong.flatMap((c, i) => [i ? ", " : "", h("a", { href: `#${c.id}` }, c.title)]))),
-    h("ul", { class: "index" }, groups.map((g, i) => {
+      `${number(all.length)} use cases, ${run.length === all.length ? "all" : number(run.length)} of them tested ${late ? `since ${when(since)}, when their counting began` : span === "all" ? "so far" : `in the ${span}`}. `, ...wrongOnes(cases))),
+    h("ul", { class: "index" }, cases.map(([g, i]) => {
       const failed = g.cases.filter((c) => c.failed).length;
       return h("li", {}, h("a", { href: `#group-${i}` }, g.title), h("span", {}, `${count(g.cases.length, "use case")}, ${number(g.cases.reduce((sum, c) => sum + c.n, 0))} ${g.cases.every((c) => c.of === "change") ? "changes" : "tests"}`), failed ? h("span", { class: "level-bad" }, `✕ ${number(failed)} wrong`) : null);
-    })),
-    h("div", { class: "groups" }, groups.map((g, i) => {
-      const change = g.cases.every((c) => c.of === "change"), timed = change || g.cases.some((c) => c.of === "call");
-      const names = [[change ? "Made" : "Tested"], ["Wrong"], ...(timed ? (change ? [["Everywhere after"], ["At most", "slow"]] : [["Response"], ["95 % within", "slow"]]) : []), ["Last", "last"]];
-      return h("table", { id: `group-${i}`, class: timed ? "group timed" : "group" }, h("caption", {}, h("h3", {}, g.title)),
-        h("thead", {}, h("tr", {}, h("th", { scope: "col", class: "what" }, h("span", { class: "unseen" }, "Use case")), names.map(([name, more = ""]) => h("th", { scope: "col", class: `num ${more}` }, name)))),
-        h("tbody", {}, g.cases.map((c, j) => {
-          const aside = [c.how, c.failed && `Last wrong at ${when(c.lastFailed)}`, c.planned && `${number(c.planned)} lost to planned interruptions`, c.refused && `${number(c.refused)} asked to come back later`].filter(Boolean).join(". ");
-          return h("tr", { id: `case-${i}-${j}`, class: c.failed ? "wrong" : null }, h("th", { scope: "row" }, `${c.failed ? "✕ " : ""}${c.title}`, aside ? h("small", {}, aside) : null),
-            h("td", { class: "num" }, c.n ? number(c.n) : "not yet"), h("td", { class: "num" }, c.n ? number(c.failed) : ""),
-            timed ? [h("td", { class: "num" }, c.usual === null ? "" : speed(c.usual)), h("td", { class: "num slow" }, c.slow === null ? "" : speed(c.slow))] : null, h("td", { class: "num last" }, lastSeen(c.last)));
-        })));
-    })),
+    }), h("li", {}, h("a", { href: "#policies" }, "Every policy and its options"), h("span", {}, `${number(policies.length)} policies, ${number(policies.reduce((sum, [g]) => sum + g.cases.length, 0))} options`))),
+    h("div", { class: "groups" }, cases.map(([g, i]) => groupTable(g, i))),
     h("p", { class: "muted" }, "Where a use case has no response time, one test is several requests, often with pauses between them."),
+  ]);
+  drawPolicies(policies, history.tested.pairs, wrongOnes);
+}
+
+/** Every policy against every other: which have met on one API, and in how many of their options. */
+function pairTable({ policies, cells }) {
+  const at = new Map(cells.map(([row, column, ...cell]) => [`${row},${column}`, cell]));
+  const cellOf = (row, column) => {
+    const [possible, met, calls, failed] = at.get(`${row},${column}`) ?? [0, 0, 0, 0];
+    const state = !possible ? "never" : failed ? "bad" : met === possible ? "all" : met ? "some" : "none";
+    const say = !possible ? "cannot stand together, or would do nothing" : `${number(met)} of ${count(possible, "pair")} of options met, in ${count(calls, "call")}${failed ? `, ${number(failed)} of them wrong` : ""}`;
+    return h("td", { "data-state": state, title: `${policies[row]} with ${policies[column]}: ${say}` }, h("span", { class: "unseen" }, say), failed ? "✕" : null);
+  };
+  return h("div", { class: "scroll whole" }, h("table", { class: "pairs" }, h("caption", { class: "unseen" }, "Which policies were tested together"),
+    h("thead", {}, h("tr", {}, h("td"), policies.slice(0, -1).map((name) => h("th", { scope: "col" }, h("span", {}, name))))),
+    h("tbody", {}, policies.map((name, row) => (row ? h("tr", {}, h("th", { scope: "row" }, name), policies.slice(0, row).map((_, column) => cellOf(row, column))) : null)))));
+}
+function drawPolicies(groups, pairs, wrongOnes) {
+  const options = groups.flatMap(([g]) => g.cases), run = options.filter((c) => c.n).length;
+  show("policies", [groups, pairs, hours], () => [
+    h("div", { class: "head" }, h("h2", {}, "Every policy and its options"), h("p", { class: "muted" },
+      `${number(groups.length)} policies with ${number(options.length)} options, ${run === options.length ? "each" : number(run)} tested by itself: what it lets through and what it refuses. `, ...wrongOnes(groups))),
+    h("div", { class: "together" }, h("div", {}, h("h3", {}, "Tested together"), h("p", {}, `${number(pairs.met)} of the ${number(pairs.possible)} pairs of options that can stand together have met on one API, up to eighteen options at once.`),
+      h("ul", { class: "states" }, [["all", "Every pair of their options has met"], ["some", "Some pairs have, the others are to come"], ["none", "Not yet"], ["bad", "✕ Among the policies of a call with a wrong answer"], ["never", "Cannot stand together, or would do nothing"]].map(([state, text]) => h("li", {}, h("i", { "data-state": state }), text))),
+      h("p", { class: "muted" }, "Point at a square for its numbers.")), pairTable(pairs)),
+    h("div", { class: "groups" }, groups.map(([g, i]) => groupTable(g, i))),
   ]);
 }
 

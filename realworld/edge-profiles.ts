@@ -9,9 +9,10 @@ import { ENCODINGS, MORE_PORT, RAW, RAW_PORT, type RawKind } from "./origin-more
 import { faultFor, fraction, SOAP_NS } from "./origin.ts";
 import {
   get, heavy, ISSUE, ITEM_IN, ITEM_OUT, ORIGIN_A, ORIGIN_A_TLS, ORIGIN_B, ORIGIN_HEADER, pool, PROFILES, PUBLISHER_APP, restSpec, routed, soapRequest, strip,
-  url, wsdl, type Call, type Credentials, type Expect, type Profile,
+  url, wsdl, type Profile,
 } from "./profiles.ts";
-import { cover, NAMES, UNITS } from "./units.ts";
+import { bindingOf, callOf, KAFKA_SETS, OPTIONS, policyOf, SETS } from "./options.ts";
+import { cover, NAMES } from "./units.ts";
 
 const host = new URL(ORIGIN_A).hostname;
 export const ORIGIN_RAW = process.env.RW_ORIGIN_RAW ?? `http://${host}:${RAW_PORT}`;
@@ -45,6 +46,8 @@ const edgeSpec = () => {
     "/items/{id}": { get: { ...item!.get, parameters: [inPath("id", { type: "integer", minimum: 1 }), ...strings("verbose", "rid")] } },
     "/things/{id}": { get: thing("get"), head: thing("head"), delete: thing("delete"), put: thing("put", true), patch: thing("patch", true) },
     "/mirror": { get: { operationId: "mirror", ...mirror } },
+    // The backend answers this as it does /mirror, which is not what is promised here.
+    "/mirror/wrong": { get: { operationId: "mirrorWrong", parameters: strings("rid", "q"), responses: { "200": { description: "OK", content: json(ISSUE) } } } },
     "/files": {
       post: {
         operationId: "files",
@@ -95,48 +98,16 @@ const rest = (name: string, extra: number, binding: string, call: Profile["call"
 const only = (name: string, units: Record<string, unknown>, more: Partial<Profile> = {}): Profile =>
   ({ ...rest(name, 1, ORIGIN_A, () => get("/fast", { status: [200] })), edgeOnly: true, policy: () => ({ ...strip, ...units }), ...more });
 
+/** APIs that carry policy options, and are held to what those owe. */
+const ofOptions = (name: string, extra: number, options: (nth: number) => string[]): Profile => ({
+  ...rest(name, extra, ORIGIN_A, (id, creds, units = []) => callOf(id, creds, units)), options, policy: (_, nth = 0) => policyOf(options(nth)), binding: (ctx, nth = 0) => bindingOf(options(nth), ctx, url(ORIGIN_A)),
+});
+const onKafka: Pick<Profile, "definition" | "binding"> = { definition: () => ({ spec: topics }), binding: () => url(ORIGIN_MORE) };
+
 const pick = <T>(id: string, of: readonly T[], salt: string): T => of[Math.floor(fraction(id, salt) * of.length)]!;
 const STATUSES = [204, 206, 301, 304, 400, 404, 409, 418, 422, 500, 501];
-const COMBO_UNITS: Record<string, unknown> = { ...UNITS, ipAllow: ["0.0.0.0/0"] };
-export const COMBOS = cover(NAMES);
-export const comboPolicy = (units: string[]) => ({ rewrite: routed.rewrite, ...Object.fromEntries(units.map((unit) => [unit, COMBO_UNITS[unit]])) });
-
-/** What one API carrying `units` owes a request that has everything, or everything but one thing. */
-function comboCall(id: string, creds: Credentials, units: string[]): Call {
-  const has = (unit: string) => units.includes(unit);
-  const headers: Record<string, string> = {
-    ...(has("auth.basic") ? { authorization: `Basic ${creds.basic}` } : {}),
-    ...(has("auth.introspection") ? { authorization: "Bearer rw-active-combo" } : {}),
-    ...(has("auth.jwt") ? { "x-rw-set-jwt": `Bearer ${creds.jwtValid}` } : {}),
-    ...(has("preconditions") ? { "x-rw-tenant": "t1" } : {}),
-    ...(has("cors") ? { origin: ORIGIN_HEADER } : {}),
-  };
-  const evidence: Expect["headers"] = {
-    ...(has("headers.response") ? { "x-rw-combo": "yes" } : {}),
-    ...(has("headers.request") ? { "x-rw-saw-x-rw-set-combo": "yes" } : {}),
-    ...(has("cors") ? { "access-control-allow-origin": ORIGIN_HEADER } : {}),
-    ...(has("rateLimit") ? { "x-ratelimit-limit": "100000" } : {}),
-    ...(has("quota") ? { "x-quota-limit": "10000000" } : {}),
-    ...(has("backendAuth") ? { "x-rw-saw-x-rw-backend-key": /.+/ } : {}),
-  };
-  const n = 1 + Math.floor(fraction(id, "item") * 300);
-  const full = get(`/items/${n}`, { status: [200], contains: `item ${n}`, headers: evidence, why: units.join(",") }, { headers });
-  const refused = (status: number, unit: string, change: Record<string, string | undefined>, path = full.path): Call => {
-    const sent = Object.fromEntries(Object.entries({ ...headers, ...change }).filter(([, value]) => value !== undefined)) as Record<string, string>;
-    return { ...full, path, headers: sent, expect: { status: [status], why: `${unit} refuses, among ${units.join(",")}` } };
-  };
-  const others: Call[] = [
-    ...(has("auth.basic") ? [refused(401, "auth.basic", { authorization: `Basic ${btoa("rw-user:wrong")}` })] : []),
-    ...(has("auth.introspection") ? [refused(401, "auth.introspection", { authorization: "Bearer rw-inactive-combo" })] : []),
-    ...(has("auth.jwt") ? [refused(401, "auth.jwt", { "x-rw-set-jwt": `Bearer ${creds.jwtExpired}` })] : []),
-    ...(has("preconditions") ? [refused(403, "preconditions", { "x-rw-tenant": undefined })] : []),
-    ...(has("validate") ? [refused(400, "validate", {}, "/items/abc")] : []),
-    ...(has("retries") ? [{ ...full, path: `/flaky?fail=1&transient=1&rid=${id}`, expect: { status: [200], headers: { ...evidence, "x-rw-attempt": "2" }, why: "one retry" } }] : []),
-    ...(has("timeoutMs") ? [{ ...full, path: `/latency?ms=3000&rid=${id}`, expect: { status: [504], why: "cut at 1.5 s" } }] : []),
-    ...(has("passthrough") ? [{ ...full, path: `/sse?events=3&gap=50&rid=${id}`, read: "sse" as const, headers: { ...headers, accept: "text/event-stream" }, expect: { status: [200], units: 4 } }] : []),
-  ];
-  return others.length && fraction(id, "combo") < 0.4 ? pick(id, others, "other") : full;
-}
+/** What each API of `combo` began with; the churn has exchanged most of it since. */
+const COMBOS = cover(NAMES);
 
 const EDGE: Profile[] = [
   // ------------------------------------------------------------------------------ under the steady load
@@ -206,7 +177,7 @@ const EDGE: Profile[] = [
     definition: () => ({ spec: topics }), binding: () => url(ORIGIN_MORE), policy: () => ({ kafkaProduce: { clusterId: "rw" } }),
     call: (id) => ({ method: "POST", path: "/topics/rw-events", headers: { "content-type": "application/json" }, body: JSON.stringify({ id }), expect: { status: [200], contains: `"data":{"id":"${id}"}`, why: "one record in the topic" } }),
   },
-  { ...rest("combo", COMBOS.length * 2, ORIGIN_A, (id, creds, units = []) => comboCall(id, creds, units)), policy: (_, nth = 0) => comboPolicy(COMBOS[nth % COMBOS.length]!) },
+  ofOptions("combo", COMBOS.length * 2, (nth) => COMBOS[nth % COMBOS.length]!),
 
   // ------------------------------------------------------------------------------ for the edge cases alone
   only("core", { timeoutMs: 45_000 }, { extra: 2 }),
@@ -229,9 +200,27 @@ const EDGE: Profile[] = [
     policy: () => ({ ...routed, validate: { request: "disabled", downgradeReason: "a WebSocket is not a document" }, passthrough: { websocket: true, streamIdleTimeoutSec: 60, maxConnectionSec: 1800 } }),
     call: () => get("/ws", { status: [426] }),
   }),
+
+  // --------------------------------------------------------------------- every policy, with every option (options.ts)
+  {
+    ...ofOptions("policy", OPTIONS.length, (nth) => [OPTIONS[nth]!.id]),
+    at: (nth) => { const { kind, definition } = OPTIONS[nth]!.api ?? {}; return { ...(kind ? { kind } : {}), ...(definition ? { definition } : {}), ...(OPTIONS[nth]!.id === "kafkaProduce" ? onKafka : {}) }; },
+  },
+  ofOptions("together", SETS.length, (nth) => SETS[nth]!),
+  { ...ofOptions("together-kafka", KAFKA_SETS.length, (nth) => KAFKA_SETS[nth]!), ...onKafka },
+  only("stream-count", {}, { policy: () => ({ ...routed, passthrough: { sse: true, maxConcurrentConnections: 2, streamIdleTimeoutSec: 60 } }) }),
+  only("stream-short", {}, { policy: () => ({ ...routed, passthrough: { sse: true, maxBytesPerConnection: 3000, maxConnectionSec: 6, streamIdleTimeoutSec: 3 } }) }),
+  only("ws-short", {}, {
+    binding: () => url(ORIGIN_MORE), call: () => get("/ws", { status: [426] }),
+    policy: () => ({ ...routed, validate: { request: "disabled", downgradeReason: "a WebSocket is not a document" }, passthrough: { websocket: true, maxConcurrentConnections: 2, maxBytesPerConnection: 5000, maxConnectionSec: 6, streamIdleTimeoutSec: 3 } }),
+  }),
+  only("rate-product", { rateLimit: { calls: 20, periodSec: 10, per: "instance", by: "subscription", scope: "product", emitHeaders: true } }, { extra: 2 }),
+  only("rate-operation", { 'operations["fast"].rateLimit': { calls: 6, periodSec: 10, per: "instance", by: "subscription", scope: "route" } }),
+  only("mtls-san", { "auth.mtls": { allowedIssuers: ["CN=apim realworld CA"], allowedSans: ["consumer.rw.example"] } }),
+  only("cert-san", { preconditions: [{ requireClientCert: { sans: ["consumer.rw.example"] }, deny: { status: 403, reason: "another certificate" } }] }),
 ];
 PROFILES.push(...EDGE);
 
 /** What `estate.ts edge` publishes. Numbered from 10000, so the churn's own additions (-1) stay apart. */
 export const EDGE_PLAN = EDGE.flatMap((profile, p) => Array.from({ length: profile.extra ?? 0 }, (_, nth) =>
-  ({ index: 10_000 + p * 100 + nth, name: `rw-x-${profile.name}-${nth}`, profile, nth, domain: ["Quality", null] as [string, string | null], operations: 0 })));
+  ({ index: 10_000 + p * 100 + nth, name: `rw-x-${profile.name}-${nth}`, profile: { ...profile, ...profile.at?.(nth) }, nth, domain: ["Quality", null] as [string, string | null], operations: 0 })));

@@ -40,7 +40,7 @@ def load(path, default=None):
 
 
 class Engine(http.client.HTTPConnection):
-    """Docker's API on its socket; podman speaks it too."""
+    """Docker's API on its socket; podman speaks it too. Asked with no version: Docker 29 refuses the old ones, podman knows no new ones."""
 
     def __init__(self, path):
         super().__init__("engine", timeout=10)
@@ -119,12 +119,12 @@ class Containers:
 
     def ask(self):
         known, others = [], []
-        for c in Engine.get("/v1.41/containers/json?all=1"):
+        for c in Engine.get("/containers/json?all=1"):
             # Compose on podman leaves a replaced container the name "<old id>_apim-gateway-1".
             name = re.sub(r"^[0-9a-f]{12}_", "", c["Names"][0].lstrip("/"))
             if not self.mine.match(name) and name not in self.apps:
                 continue
-            state = Engine.get(f"/v1.41/containers/{c['Id']}/json")
+            state = Engine.get(f"/containers/{c['Id']}/json")
             entry = {"name": name, "image": state["Config"]["Image"], "running": state["State"]["Running"], "started": state["State"]["StartedAt"], "restarts": state.get("RestartCount", 0)}
             if name in self.apps:
                 others.append({k: entry[k] for k in ("name", "running", "started", "restarts")})

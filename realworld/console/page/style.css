@@ -67,7 +67,7 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .station > button:hover b { text-decoration: underline; text-underline-offset: 3px; }
 .station > button span, .station .role { color: var(--panel-soft); font-size: 13.5px; }
 .station :focus-visible { outline-color: var(--call); }
-.station.main { grid-column: 1; grid-row: 1 / span 4; grid-template-rows: auto auto 1fr auto; align-content: stretch; }
+.station.main { grid-column: 1; grid-row: 1 / span var(--others, 4); grid-template-rows: auto auto 1fr auto; align-content: stretch; }
 .station.other { grid-column: 3; grid-template-columns: 1fr 172px; }
 .station.other > button, .station.other .role { grid-column: 1; }
 .station.other .meters { grid-column: 2; grid-row: 1 / span 4; align-self: start; }

@@ -78,6 +78,7 @@ const meter = (name) => {
 
 function buildMap(hosts) {
   const board = $("board");
+  board.style.setProperty("--others", String(Math.max(1, hosts.filter((host) => !host.driver).length)));
   for (const old of map.stations.values()) old.box.remove();
   map.stations.clear(); map.gateways.clear(); map.byAddress.clear(); map.hosts.clear();
   // The driver's machine on the left; the others in the order console.json has them.
@@ -101,7 +102,7 @@ function buildMap(hosts) {
       map.driver = h("div", { class: "node driver" }, h("b", {}, "Test driver"), h("small", {}, ""));
       map.portal = h("div", { class: "node portal" }, h("b", {}, "Portal"), h("small", {}, "Owns every setting; the gateways ask it every 5 seconds"), h("div", { class: "change" }));
       wires = h("div", { class: "wires" }, backends, h("div", { class: "gateways" }, nodes), map.driver, map.portal);
-    } else wires = h("div", { class: "wires" }, h("div", { class: "gateways" }, nodes), backends);
+    } else wires = h("div", { class: "wires" }, h("div", { class: "gateways" }, nodes.length ? nodes : h("p", { class: "role" }, "No gateway")), backends);
     const box = h("article", { class: `station ${host.driver ? "main" : "other"}`, "aria-label": host.id }, open, role, wires, guest, h("div", { class: "meters" }, meters.cpu.row, meters.mem.row, meters.disk.row));
     board.append(box);
     map.stations.set(host.id, { box, meters, backends, guest, gateways: host.gateways.map((g) => map.gateways.get(g.name)), driver: host.driver });
@@ -189,6 +190,7 @@ function layout() {
   // In one column the lines run down the margin, from under the driver's machine.
   const narrow = [...map.stations.values()].some((st) => !st.driver && at(st.box).t > at(map.driver).b + 40 && at(st.box).l < driver.l);
   let lane = 0;
+  const lanes = [...map.stations.values()].filter((st) => !st.driver).flatMap((st) => st.gateways).filter((g) => g.settings.stage === "dev").length;
   for (const station of map.stations.values()) {
     const behind = at(station.backends);
     for (const g of station.gateways) {
@@ -205,9 +207,11 @@ function layout() {
       if (g.settings.stage !== "dev") { g.toGateway = null; continue; }
       if (station.driver) g.toGateway = [driver.l, node.y, driver.l - 14, node.y, node.r + 14, node.y, node.r, node.y];
       else if (narrow) g.toGateway = [8, main.b, 8, node.y - 30, 4, node.y, node.l, node.y];
-      else { const y = driver.t + 14 + (driver.b - driver.t - 28) * ((lane++ + 0.5) / 5); const mid = (node.l - driver.r) / 2; g.toGateway = [driver.r, y, driver.r + mid, y, node.l - mid, node.y, node.l, node.y]; }
+      else { const y = driver.t + 14 + (driver.b - driver.t - 28) * ((lane++ + 0.5) / lanes); const mid = (node.l - driver.r) / 2; g.toGateway = [driver.r, y, driver.r + mid, y, node.l - mid, node.y, node.l, node.y]; }
       lines.push({ curve: g.toGateway });
     }
+    // Only gateways ask the portal for anything.
+    if (!station.gateways.length) { station.toPortal = null; continue; }
     const box = at(station.box);
     if (station.driver) station.toPortal = [at(station.gateways[0].node).x, at(station.gateways[0].node).b, at(station.gateways[0].node).x, at(station.gateways[0].node).b + 12, at(station.gateways[0].node).x, portal.t - 12, at(station.gateways[0].node).x, portal.t];
     else if (narrow) station.toPortal = [box.l, box.b - 16, 10, box.b - 16, 15, box.b - 60, 15, main.b];

@@ -45,6 +45,10 @@ describe("what is wrong now", () => {
   test("what the console sees for itself is not named by the watcher as well", () => {
     expect(wrong([host(look({ watch: { at: "", alarms: ["12 calls failed in the last 24 hours", "rw-soak is not running", "the disk is 95 % full"] } }))], [], { calls: 1, edge: 0 })).toEqual(["bad: 1 call failed in the last 15 minutes", "warn: second: the disk is 95 % full"]);
   });
+  test("a stopped backend is told, and the console never says that it is not running itself", () => {
+    const gone = (name: string) => ({ ...look().containers[0]!, name, running: false, gateway: null });
+    expect(wrong([host(look({ containers: [look().containers[0]!, gone("apim-rw-console-1"), gone("apim-rw-origin-b-1")] }))])).toEqual(["bad: apim-rw-origin-b-1 on second is not running"]);
+  });
   test("a change that failed", () => {
     expect(problems(NOW, [host()], driver, [], { calls: 0, edge: 0, changes: 2 }).map((p) => p.text)).toEqual(["2 changes to the estate failed in the last 15 minutes"]);
   });

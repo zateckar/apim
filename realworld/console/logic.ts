@@ -80,7 +80,8 @@ export function problems(now: number, hosts: HostState[], driver: { report: Live
       else if ((container.gateway.stale || container.gateway.lastError) && !within(planned, "portal", now, now)) add("warn", `gateway ${g.name} on ${id} does not follow the portal: ${container.gateway.lastError ?? "its configuration is old"}`, id);
     }
     for (const c of look.containers) {
-      if (!c.running && !why && !settings.gateways.some((g) => g.container === c.name)) add("bad", `${c.name} on ${id} is not running`, id);
+      // The console itself: whoever reads this has it before them, and the engine is asked only once a minute.
+      if (!c.running && !/(^|-)rw-console(-|$)/.test(c.name) && !why && !settings.gateways.some((g) => g.container === c.name)) add("bad", `${c.name} on ${id} is not running`, id);
       if (c.running && c.limitMb && c.mb && c.mb > c.limitMb * 0.92) add("warn", `${c.name} on ${id} uses ${Math.round(c.mb)} MB of the ${c.limitMb} it may have`, id);
     }
     const { host } = look;

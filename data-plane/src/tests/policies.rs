@@ -182,6 +182,10 @@ fn origin_answer(hooks: &Hooks, seen: &Seen) -> Response<Body> {
             )))])
             .chain(stream::pending()),
         ),
+        "cache-hits" if query_of(seen) == "chunked" => streamed(stream::iter(vec![
+            Ok::<_, BoxError>(Frame::data(Bytes::from_static(b"in two "))),
+            Ok(Frame::data(Bytes::from_static(b"pieces"))),
+        ])),
         "cache-hits" | "cache-vary" | "cache-reset" => json_reply(json!({"n": count}).to_string()),
         "gzip" | "gzip-cache" => {
             let accepts_gzip = seen
@@ -1078,6 +1082,52 @@ async fn a_hit_is_served_without_the_backend_and_only_safe_methods_are_stored() 
     .await;
     assert_eq!(post.status, StatusCode::OK);
     assert_eq!(to(&backend, "cache-hits").len(), 2);
+}
+
+/// The body budget is for bodies on their way through. A stored answer that kept its share held it for as
+/// long as the entry lived, and one without a declared length kept the whole inspection cap: 512 of them
+/// were the default budget, and every blocking validation after that was refused (soak, 2026-12-27).
+#[tokio::test]
+async fn a_stored_answer_holds_none_of_the_body_budget() {
+    let (plane, backend, _) = estate(&[POLICIES]).await;
+    for path in ["/cache-hits/orders", "/cache-hits/orders?chunked"] {
+        let first = plane.get(path, &[]).await;
+        assert_eq!(first.header("x-cache"), Some("miss"), "{path}");
+        let again = plane.get(path, &[]).await;
+        assert_eq!(again.header("x-cache"), Some("hit"), "{path}");
+        assert_eq!(again.body, first.body, "{path}");
+    }
+    assert_eq!(to(&backend, "cache-hits").len(), 2);
+    // The last body's share goes when the connection has written it, a moment after the caller has it.
+    for _ in 0..100 {
+        if plane.gateway.bytes.used() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(plane.gateway.bytes.used(), 0);
+}
+
+/// An answer without a declared length is admitted for the most it may be, and keeps what it turned out to be.
+#[tokio::test]
+async fn an_inspected_answer_of_unknown_length_keeps_only_its_own_size() {
+    let (plane, _backend, _) = estate(&[POLICIES]).await;
+    let cache = cache::Cache::new(10, 1 << 20);
+    let rule = cache::CacheRule::compile(&json!({"ttlSec": 60})).unwrap();
+    let request = Request::builder().uri("http://gateway/x").body(()).unwrap();
+    let key = rule.key("x", &request, None, None).unwrap();
+    let answer = streamed(stream::iter(vec![Ok::<_, BoxError>(Frame::data(
+        Bytes::from_static(b"thirteen here"),
+    ))]));
+    let answer = plane
+        .gateway
+        .cache_response(answer, &cache, &rule, key, 1 << 20, 2 << 20)
+        .await
+        .unwrap_or_else(|_| panic!("the answer fits"));
+    assert!((13..=64).contains(&plane.gateway.bytes.used()));
+    drop(answer);
+    assert_eq!(plane.gateway.bytes.used(), 0);
+    assert_eq!(cache.stats()["entries"], 1);
 }
 
 #[tokio::test]

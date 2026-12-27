@@ -349,6 +349,12 @@ async fn collect_prefixed(
         .unwrap_or_default())
 }
 
+/// The most `collect_prefixed` holds for a body it has read: its buffer grows by doubling, so a body whose
+/// length was not declared leaves at most as much again unused.
+fn collected_size(body: &Bytes) -> usize {
+    body.len().saturating_mul(2)
+}
+
 async fn read_soap_operation(
     body: &mut (impl HttpBody<Data = Bytes> + Unpin),
     version: SoapVersion,
@@ -2387,6 +2393,8 @@ impl Gateway {
                         .problem(Status::REQUEST_TIMEOUT, "Request body deadline exceeded");
                 }
             };
+            // Without a declared length the whole cap was charged; the body keeps what it can hold.
+            charge.shrink_to(collected_size(&body));
             charge.enter(if large_request {
                 body_admission::Phase::LargeRequestValidate
             } else {

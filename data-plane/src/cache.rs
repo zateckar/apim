@@ -316,7 +316,9 @@ impl Cache {
             Entry {
                 status,
                 headers: saved,
-                body: body.clone(),
+                // A copy of its own: the body the caller is sent carries its share of the blocking body budget,
+                // which would stay taken for as long as the entry is kept (soak, 2026-12-27).
+                body: Bytes::copy_from_slice(body),
                 stored: now,
                 expires,
                 sequence: 0,

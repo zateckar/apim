@@ -151,6 +151,8 @@ impl Gateway {
                     ReadError::Peer => Failure::Body,
                     ReadError::Budget => Failure::Budget,
                 })?;
+                // Without a declared length the whole cap was charged; the body keeps what it can hold.
+                wire.shrink_to(collected_size(&bytes));
                 match coding {
                     ContentEncoding::Identity => (bytes, wire),
                     // Decoded output is charged as it grows, waiting like the wire bytes, where
@@ -269,7 +271,7 @@ impl Gateway {
         if length.is_some_and(|length| length > cap) {
             return Ok(Inspection::Passthrough(response));
         }
-        let Some(charge) = self.bytes.try_charge(length.unwrap_or(cap), budget) else {
+        let Some(mut charge) = self.bytes.try_charge(length.unwrap_or(cap), budget) else {
             return Ok(Inspection::Passthrough(response));
         };
         let (parts, mut body) = response.into_parts();
@@ -309,6 +311,7 @@ impl Gateway {
                 }
                 prefix.extend_from_slice(&bytes);
             }
+            charge.shrink_to(prefix.capacity());
             prefix.into()
         };
         Ok(Inspection::Complete(

@@ -249,6 +249,12 @@ The gateway SHALL bound blocking request and response buffers and validate suppo
 - **AND** the counters SHALL distinguish request reservations, initial response wire reservations, gzip decoder scratch, gzip input frames, gzip decoded output and other response decoding reservations
 - **AND** the counters SHALL count a rejected reservation once and exclude temporary pressure resolved by waiting
 
+#### Scenario: A body of unknown length has been read
+
+- **GIVEN** a request or a response without a declared length, reserved for the most it may be
+- **WHEN** the gateway has read it whole
+- **THEN** the gateway SHALL return what the body does not need to the budget before it validates or forwards the body
+
 #### Scenario: An operator enables blocking validation residency diagnostics
 
 - **GIVEN** `APIM_RUST_VALIDATION_RESIDENCY=1`
@@ -861,6 +867,12 @@ query and configured request headers. Every activated snapshot SHALL own a separ
 - **WHEN** a successful response has no declared length
 - **THEN** the gateway SHALL cache it only if the complete body fits that operation's limits
 - **AND** when optional inspection exceeds the limit, the gateway SHALL forward all original bytes in order without caching them
+
+#### Scenario: A response is kept in the cache
+
+- **WHEN** a response has been stored and the answer that filled the entry has been delivered
+- **THEN** the entry SHALL count toward the cache's own byte limit and SHALL hold none of the blocking body budget
+- **AND** the pinning test is `policies::a_stored_answer_holds_none_of_the_body_budget`
 
 ### Requirement: Transform bounded SOAP responses to JSON
 

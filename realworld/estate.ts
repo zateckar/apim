@@ -5,7 +5,7 @@
  *   bun realworld/estate.ts publish    # the APIs in dev, step by step, by the publisher
  *   bun realworld/estate.ts subscribe  # products, and the consumer's subscriptions to each
  *   bun realworld/estate.ts all
- *   bun realworld/estate.ts edge       # beside it, the kinds of edge-profiles.ts, for a load with RW_EDGE_RPS
+ *   bun realworld/estate.ts edge       # beside it, the kinds of edge-profiles.ts, for a load with RW_EDGE_RPS; or the one kind named after it
  *
  * Every phase is idempotent against the state file (RW_STATE, default .data/rw-state.json): a run
  * that dies halfway resumes where it stopped instead of publishing the same names into conflicts.
@@ -384,13 +384,16 @@ export async function except(root: Client, api: EstateApi, days = 15) {
 }
 
 /** The APIs the edge cases and the wider steady load need, beside the numbered 1310; one that is there gets its policy again. */
-async function edge(state: State) {
+async function edge(state: State, only = process.argv[3]) {
+  const items = EDGE_PLAN.filter((item) => !only || item.profile.name === only);
   const publisher = await person(state, "rw-publisher");
   const root = await admin();
   const { rules } = await root.get<{ rules: Array<{ id: string; unit: string; exceptions: Array<{ resourceId: string; value?: unknown }> }> }>("/api/policy/global?environment=dev");
   const keyRule = rules.find((rule) => rule.unit === "auth.subscriptionKey");
   /** Where the key is, is the administrator's to say, so another place takes an exception from the rule for all. */
   const placeKey = async (api: EstateApi) => {
+    // Its option is the name of a server (servers.ts), which says nothing of the key.
+    if (serverOf(api.units?.[0])) return except(root, api);
     const value = keyValue(api.units ?? []);
     if (!value || (value as { name: string; forwardCredentials?: boolean }).name === KEY_HEADER && !(value as { forwardCredentials?: boolean }).forwardCredentials) return;
     if (!keyRule) throw new Error("no rule for every API says where the subscription key is");
@@ -398,7 +401,7 @@ async function edge(state: State) {
     await root.put(`/api/policy/global/rules/${keyRule.id}/exceptions/${api.id}?environment=dev`, { kind: "value", value, reason: "the soak tries every place a key can be in", confirm: true });
   };
   const failures: string[] = [];
-  await pool(EDGE_PLAN, 4, async (item) => {
+  await pool(items, 4, async (item) => {
     try {
       const there = state.apis.find((a) => a.name === item.name);
       if (there?.gone) return;
@@ -407,13 +410,12 @@ async function edge(state: State) {
       if (there) {
         const ctx = context(state, "dev");
         await replaceUnits(publisher, there.id, item.profile.policy(ctx, item.nth));
-        if (item.profile.options) { there.units = item.profile.options(item.nth); delete there.unsettled; await publisher.put(`/api/resources/${there.id}/binding`, { environment: "dev", ...placed(there.name, item.profile, item.profile.binding(ctx, item.nth)) }); await placeKey(there); await except(root, there); }
+        if (item.profile.options) { there.units = item.profile.options(item.nth); delete there.unsettled; await publisher.put(`/api/resources/${there.id}/binding`, { environment: "dev", ...placed(there.name, item.profile, item.profile.binding(ctx, item.nth)) }); await placeKey(there); }
         return;
       }
       const api = await publishOne(publisher, state, item);
       state.apis.push(api);
       await placeKey(api);
-      await except(root, api);
       saveState(state);
     } catch (err) {
       failures.push(`${item.name}: ${(err as Error).message}`);
@@ -426,7 +428,7 @@ async function edge(state: State) {
     state.partner[api.productId!] ??= await subscribeOne(publisher, partner, api.productId!, "dev", "rw_partner");
   }
   saveState(state);
-  console.log(`[edge] ${EDGE_PLAN.length - failures.length} of ${EDGE_PLAN.length} APIs${failures.length ? `; failed:\n  ${failures.join("\n  ")}` : ""}`);
+  console.log(`[edge] ${items.length - failures.length} of ${items.length} APIs${failures.length ? `; failed:\n  ${failures.join("\n  ")}` : ""}`);
   if (failures.length) process.exitCode = 1;
 }
 

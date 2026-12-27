@@ -171,6 +171,8 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
     const candidates = state.apis.filter((a) => a.profile === profile && !a.gone && a.productId && predicate(a));
     return candidates[Math.floor(Math.random() * candidates.length)];
   };
+  /** What a product holds, less what was retired and what an earlier driver made and forgot: the portal refuses a list with one that is gone. */
+  const members = (product: State["products"][number]) => { const known = new Set(state.apis.filter((a) => !a.gone).map((a) => a.id)); return product.apis.filter((id) => known.has(id)); };
   /** The APIs this churn, or one before it, published. */
   const added = () => state.apis.filter((a) => a.index === -1 && !a.gone);
   const gw = (api: EstateApi, path: string, environment = "dev", gateway = environment === "dev" ? devGateway() : `${GATEWAY_BASE}/${environment}`) =>
@@ -289,13 +291,13 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       if (!product) return { apiMs: 0, skipped: true };
       const t0 = Date.now();
       const api = await publishOne(publisher, state, { index: -1, name: `rw-${salt}${++n}-${profile.name}`, profile, domain: DOMAINS[n % DOMAINS.length]!, operations: 14 });
-      const gone = new Set(state.apis.filter((a) => a.gone).map((a) => a.id));
-      product.apis = [...product.apis.filter((id) => !gone.has(id)), api.id];
+      // Written down before anything else can fail: one that never arrives is still there to be retired.
+      state.apis.push(api);
+      saveState(state);
+      product.apis = [...new Set([...members(product), api.id])];
       await publisher.put(`/api/products/${product.id}/members`, { resourceIds: product.apis });
       api.productId = product.id;
       const apiMs = Date.now() - t0;
-      // Written down before it is waited for: one that never arrives is still there to be retired.
-      state.apis.push(api);
       saveState(state);
       const propagationMs = await propagated(`${api.name} served`, () => speak(api), (r) => r.status < 300 || r.status === 400, 8);
       refresh();
@@ -363,9 +365,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       await publisher.put(`/api/resources/${v2.id}/binding`, { environment: "dev", ...profile.binding(context(state, "dev")) });
       await release(publisher, v2.id, 1, "dev");
       const product = state.products.find((p) => p.id === api.productId)!;
-      // Round 1 sent a member `retire` had deleted, and the control plane rightly answered 404.
-      const gone = new Set(state.apis.filter((a) => a.gone).map((a) => a.id));
-      product.apis = [...product.apis.filter((id) => !gone.has(id)), v2.id];
+      product.apis = [...members(product), v2.id];
       await publisher.put(`/api/products/${product.id}/members`, { resourceIds: product.apis });
       const routes = await publisher.get<{ items: Array<{ environment: string; basePath: string }> }>(`/api/resources/${v2.id}/routes`);
       const basePath = routes.items.find((r) => r.environment === "dev")!.basePath;

@@ -294,9 +294,10 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       await publisher.put(`/api/products/${product.id}/members`, { resourceIds: product.apis });
       api.productId = product.id;
       const apiMs = Date.now() - t0;
-      const propagationMs = await propagated(`${api.name} served`, () => speak(api), (r) => r.status < 300 || r.status === 400, 8);
+      // Written down before it is waited for: one that never arrives is still there to be retired.
       state.apis.push(api);
       saveState(state);
+      const propagationMs = await propagated(`${api.name} served`, () => speak(api), (r) => r.status < 300 || r.status === 400, 8);
       refresh();
       return { api: api.name, apiMs, propagationMs };
     },
@@ -346,7 +347,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       const api = pick("rest-plain", (a) => !a.name.endsWith("-v2") && !versioned.has(a.name));
       if (!api) return { apiMs: 0, skipped: true };
       const profile = PROFILES.find((p) => p.name === api.profile)!;
-      // One that a driver made and was stopped before it wrote it down: nobody would ever retire it (2026-12-27).
+      // One that a driver made and did not live to write down: nobody would ever retire it, and a second v2 is refused.
       const { versions } = await publisher.get<{ versions: Array<{ id: string; apiVersion: string }> }>(`/api/resources/${api.id}`);
       const left = versions.find((v) => v.id !== api.id && v.apiVersion === "v2");
       if (left) {
@@ -373,6 +374,8 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       await publisher.ok("PATCH", `/api/resources/${api.id}`, { lifecycle: "deprecated", sunsetAt: sunset }, [200], { "if-match": current.headers.get("etag") ?? "" });
       const apiMs = Date.now() - t0;
       const v2Api: EstateApi = { ...api, index: -1, id: v2.id, name: `${api.name}-v2`, basePath, released: { dev: 1 } };
+      state.apis.push(v2Api);
+      saveState(state);
       const propagationMs = await propagated(`${v2Api.name} served, v1 deprecated`, async () => {
         // Both of one gateway, then both of the next. Taking turns per call asked v2 of one gateway only, and a v1
         // that an earlier, since retired v2 had deprecated vouched for the other before it had polled (2026-12-26).
@@ -381,8 +384,6 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
         await Promise.all([a.arrayBuffer(), b.arrayBuffer()]);
         return new Response(null, { status: a.status === 200 && b.headers.get("deprecation") === "true" ? 200 : 503 });
       }, (r) => r.status === 200);
-      state.apis.push(v2Api);
-      saveState(state);
       refresh();
       return { api: api.name, apiMs, propagationMs };
     },

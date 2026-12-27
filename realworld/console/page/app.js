@@ -69,7 +69,8 @@ let ahead = 0;
 // ------------------------------------------------------------------------------------------------------------ map
 //
 // One row for each machine, and everything that runs on it is inside its row: what sends the calls, its gateways, its
-// backends, its health. So a call goes from left to right, and lines run only in the two gaps between those columns.
+// backends, its health. So a call goes from left to right, and lines run only in the two gaps between those columns. What
+// the gateways ask the portal goes the other way round: out on their right, up, over the first row, and in on its left.
 
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 const map = { stations: new Map(), gateways: new Map(), byAddress: new Map(), hosts: new Map(), driver: null, portal: null };
@@ -147,6 +148,7 @@ function updateMap() {
       g.node.dataset.level = !container?.running || !look ? "bad" : look.stale || look.lastError ? "warn" : "ok";
       if (g.node.dataset.level === "ok") follow++;
       g.perSec = look ? perSecond(g.settings.name, look) : 0;
+      polled(g, look);
       g.calls.textContent = !container?.running ? "stopped" : !look ? "no answer" : g.perSec >= 0.05 ? `${rate(g.perSec)} calls/s` : g.settings.stage === "dev" ? "idle" : "only changes";
       g.under.textContent = flows(container);
       // Of the last five minutes, for the lines to the backends; the driver names no machine where it is the gateway's own.
@@ -167,7 +169,7 @@ function updateMap() {
       station.heavy.node.dataset.level = failed ? "warn" : "ok";
       station.heavy.node.title = `Its own driver on this machine, on APIs of its own. ${count(checked, "answer")} checked since it began, ${number(refused)} of them proper refusals.`;
       station.heavy.calls.textContent = `${number(speed)} calls/s`;
-      station.heavy.under.textContent = `${number(checked)} checked, ${failed ? `${number(failed)} wrong` : "none wrong"}`;
+      station.heavy.under.textContent = `its own driver, to ${station.gateways[0]?.settings.name} alone: ${number(checked)} checked, ${failed ? `${number(failed)} wrong` : "none wrong"}`;
     }
     station.guest.hidden = !host.app;
     if (host.app) {
@@ -189,7 +191,16 @@ function updateMap() {
 
 // The lines, and the calls on them. Positions are read from the layout, so it may be any width.
 const canvas = $("traffic"), pen = canvas.getContext("2d");
-let trips = [], lines = [], scars = [], laidOut = 0;
+let trips = [], polls = [], lines = [], scars = [], laidOut = 0;
+
+/** A gateway has asked the portal again; `changed` when it came back with another configuration. */
+function polled(g, look) {
+  if (!look?.lastPollAt || g.lastPoll === look.lastPollAt) return;
+  const known = g.lastPoll, changed = known && g.digest !== look.digest;
+  g.lastPoll = look.lastPollAt; g.digest = look.digest;
+  // The machines are heard of every five seconds, several at once.
+  if (known && map.drawn && !still.matches && !document.hidden) polls.push({ gateway: g, changed, from: performance.now() + Math.random() * 2000 });
+}
 
 /** A line by its SVG path: to draw, and as points four pixels apart for what moves on it. */
 const ways = new Map();
@@ -209,11 +220,17 @@ function along({ points }, t, side) {
   const length = Math.hypot(bx - ax, by - ay) || 1;
   return [ax + (bx - ax) * (at - i) - ((by - ay) / length) * side, ay + (by - ay) * (at - i) + ((bx - ax) / length) * side];
 }
-/** Across, down a lane of its own, and across again, with round corners. */
-function lane(x1, y1, x, x2, y2) {
-  const r = Math.min(8, Math.abs(y2 - y1) / 2), down = Math.sign(y2 - y1);
-  return r < 1 ? `M${x1} ${y1}L${x2} ${y2}` : `M${x1} ${y1}L${x - r} ${y1}Q${x} ${y1} ${x} ${y1 + down * r}L${x} ${y2 - down * r}Q${x} ${y2} ${x + r} ${y2}L${x2} ${y2}`;
+/** Straight from point to point, with round corners. */
+function bend(...points) {
+  let d = `M${points[0].join(" ")}`;
+  for (let i = 1; i < points.length - 1; i++) {
+    const [x, y] = points[i], [from, to] = [points[i - 1], points[i + 1]].map(([a, b]) => { const l = Math.hypot(a - x, b - y) || 1, r = Math.min(8, l / 2) / l; return `${x + (a - x) * r} ${y + (b - y) * r}`; });
+    d += `L${from}Q${x} ${y} ${to}`;
+  }
+  return `${d}L${points.at(-1).join(" ")}`;
 }
+/** Across, down a lane of its own, and across again. */
+const lane = (x1, y1, x, x2, y2) => (Math.abs(y2 - y1) < 2 ? `M${x1} ${y1}L${x2} ${y2}` : bend([x1, y1], [x, y1], [x, y2], [x2, y2]));
 
 function layout() {
   const frame = $("board").getBoundingClientRect(), dpr = devicePixelRatio || 1;
@@ -223,12 +240,21 @@ function layout() {
   lines = [];
   // Where the columns stand under one another there is no gap for a line; the boxes have every number.
   map.drawn = !!map.driver && getComputedStyle(canvas).display !== "none";
-  if (!map.drawn) { trips = []; return; }
+  if (!map.drawn) { trips = []; polls = []; return; }
   const stations = [...map.stations.values()], driver = at(map.driver.node);
   const called = stations.flatMap((st) => st.gateways).filter((g) => g.settings.stage === "dev");
   const behind = new Map(stations.map((st) => [st.id, at(st.backends.node)]));
+  const portal = map.portal && at(map.portal.node), all = stations.flatMap((st) => st.gateways), most = Math.max(1, all.length - 1);
+  // The lanes to the portal: beside the gateways, then in the margin the board leaves above and on the left.
+  const gap = behind.get(stations[0].id).l - at(all[0].node).r, beside = Math.min(6, (gap * 0.25) / most), around = (at(stations[0].row).l - 12) / most;
   for (const station of stations) {
     for (const g of station.gateways) {
+      if (portal) {
+        const { r, b } = at(g.node);
+        // The lower a gateway, the farther out its lane all the way round: one lies within the other, and none crosses another.
+        const i = all.indexOf(g), x = r + 12 + i * beside, out = 5 + (most - i) * around, y = portal.t + 9 + ((portal.b - portal.t - 18) * i) / most;
+        lines.push({ way: g.toPortal = way(bend([r, b - 9], [x, b - 9], [x, out], [out, out], [out, y], [portal.l, y])), asks: true });
+      }
       g.toGateway = null;
       if (g.settings.stage !== "dev") continue;
       const node = at(g.node), i = called.indexOf(g), last = Math.max(1, called.length - 1), first = station.gateways[0] === g;
@@ -237,9 +263,9 @@ function layout() {
       const step = Math.min(9, (node.l - driver.r - 30) / last);
       g.toGateway = way(lane(driver.r, driver.t + 9 + ((driver.b - driver.t - 18) * i) / last, node.l - 15 - i * step, node.l, node.y + own));
       lines.push({ way: g.toGateway, width: 1.3 + 1.7 * Math.log10(1 + (state.flows[g.settings.address]?.perSec ?? 0)) });
-      g.toBackends = new Map([...behind].map(([id, far]) => { const mid = (node.r + far.l) / 2; return [id, way(`M${node.r} ${node.y}C${mid} ${node.y} ${mid} ${far.y} ${far.l} ${far.y}`)]; }));
-      const all = [...(g.to?.values() ?? [])].reduce((a, b) => a + b, 0);
-      for (const [id, n] of g.to ?? []) lines.push({ way: g.toBackends.get(id), width: 1 + (3 * n) / all, faint: 0.45 + (0.55 * n) / all });
+      g.toBackends = new Map([...behind].map(([id, far]) => { const from = node.r + 14 + most * beside, mid = (from + far.l) / 2; return [id, way(`M${node.r} ${node.y}L${from} ${node.y}C${mid} ${node.y} ${mid} ${far.y} ${far.l} ${far.y}`)]; }));
+      const sent = [...(g.to?.values() ?? [])].reduce((a, b) => a + b, 0);
+      for (const [id, n] of g.to ?? []) lines.push({ way: g.toBackends.get(id), width: 1 + (3 * n) / sent, faint: 0.45 + (0.55 * n) / sent });
       if (station.heavy && first && station.heavyPerSec > 0) {
         const from = at(station.heavy.node), x = node.l - 15;
         for (const line of [way(lane(from.r, from.y, x, node.l, node.y + 8)), g.toBackends.get(station.id)]) lines.push({ way: line, width: 6, flows: true });
@@ -260,9 +286,9 @@ function travel(calls, addresses) {
   }
 }
 
-const OUT = 900, ON = 800;
+const OUT = 900, ON = 800, ASK = 1700;
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-const colours = { track: css("--track"), call: css("--call"), edge: css("--edge"), fail: css("--fail"), amber: css("--amber") };
+const colours = { track: css("--track"), call: css("--call"), edge: css("--edge"), fail: css("--fail"), amber: css("--amber"), ask: css("--panel-soft"), change: css("--panel-ink") };
 const ease = (t) => t * t * (3 - 2 * t);
 
 function mark(x, y, trip, over) {
@@ -284,7 +310,10 @@ function frame(now) {
   if (now - laidOut > 500) { laidOut = now; layout(); }
   pen.clearRect(0, 0, canvas.width, canvas.height);
   if (!map.drawn) return;
-  for (const { way: { line }, width, faint = 1, flows: heavy } of lines) {
+  pen.strokeStyle = colours.ask; pen.lineWidth = 1; pen.globalAlpha = 0.45;
+  for (const l of lines) if (l.asks) pen.stroke(l.way.line);
+  for (const { way: { line }, width, faint = 1, flows: heavy, asks } of lines) {
+    if (asks) continue;
     pen.strokeStyle = colours.track; pen.lineWidth = width; pen.globalAlpha = faint; pen.stroke(line);
     if (!heavy) continue;
     // Too many to be shown one by one: a stream of them.
@@ -292,6 +321,15 @@ function frame(now) {
     pen.stroke(line); pen.setLineDash([]);
   }
   pen.globalAlpha = 1;
+  polls = polls.filter(({ gateway, changed, from }) => {
+    const t = (now - from) / ASK;
+    if (t < 0) return true;
+    if (t >= 2 || !gateway.toPortal) return false;
+    const back = t >= 1, [x, y] = along(gateway.toPortal, back ? 1 - ease(t - 1) : ease(t), back ? 2 : -2);
+    pen.fillStyle = back && changed ? colours.change : colours.ask;
+    pen.beginPath(); pen.arc(x, y, back && changed ? 5 : 3, 0, 7); pen.fill();
+    return true;
+  });
   trips = trips.filter((trip) => {
     let t = now - trip.from;
     if (t < 0) return true;
@@ -597,5 +635,5 @@ setInterval(() => {
 }, 3000);
 void past();
 setInterval(() => document.hidden || void past(), 60_000);
-document.addEventListener("visibilitychange", () => { trips = []; if (!document.hidden) void past(); });
+document.addEventListener("visibilitychange", () => { trips = []; polls = []; if (!document.hidden) void past(); });
 requestAnimationFrame(frame);

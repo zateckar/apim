@@ -58,7 +58,7 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 /* ------------------------------------------------------------------------------------------------ the map */
 .map { background: var(--panel); color: var(--panel-ink); border-radius: 14px; padding: 22px 22px 16px; }
 /* The lines run on the machines' cards and behind everything that stands on them. */
-.board { position: relative; isolation: isolate; display: grid; gap: 8px; }
+.board { position: relative; isolation: isolate; display: grid; gap: 8px; padding: 48px 0 0 48px; }
 .board canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }
 .station { background: var(--station); border-radius: 10px; padding: 12px 16px; display: grid; grid-template-columns: 252px 86px 236px minmax(120px, 1fr) 216px 26px 176px; align-items: center; }
 .station > * { position: relative; z-index: 2; min-width: 0; }
@@ -99,6 +99,8 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .key i { width: 9px; height: 9px; border-radius: 50%; background: var(--call); flex: none; }
 .key .k-edge { background: var(--edge); border-radius: 1px; transform: rotate(45deg); }
 .key .k-heavy { width: 22px; height: 6px; border-radius: 0; background: repeating-linear-gradient(90deg, var(--call) 0 3px, transparent 3px 8px) center / 100% 2px no-repeat, var(--track); }
+.key .k-ask { width: 6px; height: 6px; background: var(--panel-soft); }
+.key .k-change { background: var(--panel-ink); }
 .key .k-fail { background: none; width: auto; height: auto; }
 .key .k-fail::before { content: "✕"; font-style: normal; font-weight: 700; color: var(--fail); }
 
@@ -201,7 +203,8 @@ a { color: inherit; text-underline-offset: 3px; }
 .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 0 32px; }
 
 @media (max-width: 1280px) {
-  .station { grid-template-columns: 218px 74px 206px minmax(70px, 1fr) 196px 18px 150px; padding-inline: 12px; }
+  .board { padding: 38px 0 0 38px; }
+  .station { grid-template-columns: 208px 72px 202px minmax(70px, 1fr) 192px 16px 140px; padding-inline: 12px; }
 }
 @media (max-width: 1120px) {
   .groups { columns: 1; }
@@ -210,6 +213,7 @@ a { color: inherit; text-underline-offset: 3px; }
 /* No room for the gaps the lines run in: the boxes stand together and have every number. */
 @media (max-width: 1040px) {
   .board canvas, .map .key { display: none; }
+  .board { padding: 0; }
   .station { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 20px; align-items: start; }
   .station > .gateways, .station > .meters { grid-column: 2; }
   .station > .backends { grid-column: 1; }

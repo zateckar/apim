@@ -18,6 +18,7 @@ export interface Look {
   at: number; every: number; host: HostLoad; containers: Container[]; app: App | null; error: string | null;
   watch?: { at: string; alarms: string[] };
   driver?: LiveReport | null;
+  heavy?: LiveReport | null;
   planned?: Window[];
   windows?: SoakLine[];
 }
@@ -40,7 +41,7 @@ export interface HostSettings {
   driver?: boolean;
   /** Where its backends are called, when that is not at its gateways' name. */
   backendsAt?: string;
-  /** A second driver runs here (soak/heavy.sh): what the names of its APIs begin with. */
+  /** A driver of the heavy load runs here (soak/heavy.sh): what the names of its APIs begin with, the same on every host. */
   heavy?: string;
   gateways: Array<{ name: string; stage: string; container: string; address: string }>;
 }
@@ -89,8 +90,8 @@ export function problems(now: number, hosts: HostState[], driver: { report: Live
     if (host.memFreeMb < Math.max(150, host.memMb * 0.06)) add("warn", `${id} has ${host.memFreeMb} MB of memory left`, id);
     if (Math.abs(clockMs) > 3000) add("warn", `the clock of ${id} is ${ago(Math.abs(clockMs))} ${clockMs < 0 ? "slow" : "fast"}`, id);
     // By the clock of that host, both of them.
-    if (settings.heavy && !look.driver) add("bad", `the heavy load on ${id} has not reported yet`, id);
-    else if (settings.heavy && look.at - look.driver!.at > 60_000) add("bad", `the heavy load on ${id} has reported nothing for ${ago(look.at - look.driver!.at)}`, id);
+    if (settings.heavy && !look.heavy) add("bad", `the heavy load on ${id} has not reported yet`, id);
+    else if (settings.heavy && look.at - look.heavy!.at > 60_000) add("bad", `the heavy load on ${id} has reported nothing for ${ago(look.at - look.heavy!.at)}`, id);
     // The watcher looks every ten minutes. What is seen here at every look, and the losses, it would say twice, or when it is over.
     for (const alarm of look.watch?.alarms ?? []) if (!/in the last 24 hours$|is not running$|does not (answer|follow)|^the driver has written nothing/.test(alarm)) add("warn", `${id}: ${alarm}`, id);
   }
@@ -105,9 +106,9 @@ export function problems(now: number, hosts: HostState[], driver: { report: Live
   return found.sort((a, b) => order.indexOf(a.level) - order.indexOf(b.level));
 }
 
-/** What a second driver has done since it began; its speed over the looks of the last minute. */
+/** What a driver of the heavy load has done since it began, at which gateway and for whose backends; its speed over the looks of the last minute. */
 export function heavyOf(look: Look, before: Array<{ at: number; n: number }>) {
-  const d = look.driver;
+  const d = look.heavy;
   if (!d) return null;
   const sum = (o: Outcome) => Object.values(d.totals).reduce((n, t) => n + t[o], 0);
   const failed = sum("failed"), refused = sum("refused"), n = sum("ok") + sum("flux") + failed + refused + sum("planned");
@@ -116,7 +117,7 @@ export function heavyOf(look: Look, before: Array<{ at: number; n: number }>) {
   if (before.at(-1)?.at !== d.at) before.push({ at: d.at, n });
   while (before.length > 2 && before[0]!.at < d.at - 60_000) before.shift();
   const first = before[0]!;
-  return { since: d.since, checked: n, failed, refused, inFlight: d.inFlight, perSec: d.at - first.at < 4000 ? d.rps : ((n - first.n) * 1000) / (d.at - first.at) };
+  return { since: d.since, checked: n, failed, refused, inFlight: d.inFlight, gateway: d.addresses?.[0], places: d.places ?? {}, perSec: d.at - first.at < 4000 ? d.rps : ((n - first.n) * 1000) / (d.at - first.at) };
 }
 
 /** The backends of a host as one: how many run, and what they took and gave. The proxy in front of them would count each call twice. */

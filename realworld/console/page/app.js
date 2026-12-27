@@ -92,9 +92,7 @@ function buildMap(hosts) {
   const board = $("board");
   for (const old of map.stations.values()) old.row.remove();
   map.stations.clear(); map.gateways.clear(); map.byAddress.clear(); map.hosts.clear();
-  // The driver's machine first, and the one with a load of its own last: that line then crosses none of the driver's.
-  const place = (host) => (host.driver ? 0 : host.heavy === undefined ? 1 : 2);
-  for (const host of [...hosts].sort((a, b) => place(a) - place(b))) {
+  for (const host of hosts) {
     const meters = { cpu: meter("CPU"), mem: meter("Memory"), disk: meter("Disk") };
     const backends = box("Backends", { title: "In is what they received, the calls; out is what they answered. Over the last minute." });
     const gateways = host.gateways.map((g) => {
@@ -111,12 +109,12 @@ function buildMap(hosts) {
     if (host.driver) map.driver = box("Test driver");
     if (host.portal) map.portal = { ...box("Portal"), change: h("div", { class: "change" }) };
     map.portal?.node.append(map.portal.change);
-    const row = h("article", { class: "station", "data-vm": hosts.indexOf(host) + 1, "aria-label": host.id },
+    const row = h("article", { class: "station", "data-vm": state.hosts.indexOf(host) + 1, "aria-label": host.id },
       h("div", { class: "who" }, open, guest, host.driver && map.driver.node, host.portal && map.portal.node, heavy?.node),
       h("div", { class: "gateways" }, gateways.length ? gateways.map((g) => g.node) : h("p", { class: "guest" }, "No gateway")),
       h("div", { class: "backends" }, backends.node), h("div", { class: "meters" }, meters.cpu.row, meters.mem.row, meters.disk.row));
     board.append(row);
-    map.stations.set(host.id, { id: host.id, vm: hosts.indexOf(host) + 1, row, meters, backends, guest, heavy, gateways });
+    map.stations.set(host.id, { id: host.id, vm: state.hosts.indexOf(host) + 1, row, meters, backends, guest, heavy, gateways });
   }
   paint();
 }
@@ -134,7 +132,11 @@ function perSecond(name, look) {
 /** Only what is new: every other write has the page laid out again for nothing. */
 const say = (node, text) => { if (node.textContent !== text) node.textContent = text; };
 function updateMap() {
-  if (map.stations.size !== state.hosts.length) buildMap(state.hosts);
+  // The driver's machine first, and the one that gets the heavy load last: those lines then cross none of the driver's.
+  const loaded = new Set(state.hosts.map((h) => h.heavy?.gateway).filter(Boolean));
+  const place = (host) => (host.driver ? 0 : host.gateways.some((g) => loaded.has(g.address)) ? 2 : 1);
+  const order = [...state.hosts].sort((a, b) => place(a) - place(b)), ids = order.map((h) => h.id).join(" ");
+  if (map.order !== ids) { map.order = ids; buildMap(order); }
   let follow = 0;
   for (const host of state.hosts) {
     const station = map.stations.get(host.id);
@@ -168,12 +170,14 @@ function updateMap() {
     say(station.backends.calls, perSec === null ? "" : `${rate(perSec)} calls/s`);
     say(station.backends.under, flows(host.backends));
     station.heavyPerSec = host.heavy?.perSec ?? 0;
+    station.heavyTo = map.byAddress.get(host.heavy?.gateway);
+    station.heavyFor = host.heavy?.places ?? {};
     if (station.heavy && host.heavy) {
       const { perSec: speed, checked, failed, refused } = host.heavy;
       station.heavy.node.dataset.level = failed ? "warn" : "ok";
-      station.heavy.node.title = `Its own driver on this machine, on APIs of its own. ${count(checked, "answer")} checked since it began, ${number(refused)} of them proper refusals.`;
+      station.heavy.node.title = `A driver on this machine that calls one gateway elsewhere, on APIs of its own. ${count(checked, "answer")} checked since it began, ${number(refused)} of them proper refusals.`;
       say(station.heavy.calls, `${number(speed)} calls/s`);
-      say(station.heavy.under, `its own driver, to ${station.gateways[0]?.settings.name} alone: ${number(checked)} checked, ${failed ? `${number(failed)} wrong` : "none wrong"}`);
+      say(station.heavy.under, `to ${station.heavyTo?.settings.name ?? "a gateway"} alone: ${number(checked)} checked, ${failed ? `${number(failed)} wrong` : "none wrong"}`);
     }
     station.guest.hidden = !host.app;
     if (host.app) {
@@ -264,6 +268,8 @@ function layout() {
   const stations = [...map.stations.values()], driver = at(map.driver.node);
   const called = stations.flatMap((st) => st.gateways).filter((g) => g.settings.stage === "dev");
   const behind = new Map(stations.map((st) => [st.id, at(st.backends.node)]));
+  // The heavy load's drivers, each with a lane of its own to the one gateway they call, left of the driver's.
+  const heavies = stations.filter((st) => st.heavy && st.heavyTo && st.heavyPerSec > 0);
   const portal = map.portal && at(map.portal.node), all = stations.flatMap((st) => st.gateways), most = Math.max(1, all.length - 1);
   // The lanes to the portal: beside the gateways, then in the margin the board leaves above and on the left.
   const gap = behind.get(stations[0].id).l - at(all[0].node).r, beside = Math.min(6, (gap * 0.25) / most), around = (at(stations[0].row).l - 12) / most;
@@ -278,10 +284,10 @@ function layout() {
       }
       g.toGateway = null;
       if (g.settings.stage !== "dev") continue;
-      const node = at(g.node), i = called.indexOf(g), last = Math.max(1, called.length - 1), first = station.gateways[0] === g;
-      const own = station.heavy && first ? -8 : 0;
+      const node = at(g.node), i = called.indexOf(g), last = Math.max(1, called.length - 1), mine = heavies.filter((st) => st.heavyTo === g);
+      const own = mine.length ? -10 : 0;
       // The farther down a gateway is, the lower its line leaves the driver and the farther left it goes down: none crosses another.
-      const step = Math.min(9, (node.l - driver.r - 30) / last);
+      const step = Math.min(9, (node.l - driver.r - 26) / Math.max(1, called.length - 1 + heavies.length));
       const y = driver.t + 9 + ((driver.b - driver.t - 18) * i) / last, x = node.l - 15 - i * step;
       g.at = [node.l, node.y + own];
       g.toGateway = way(lane(driver.r - HID, y, x, node.l + HID, node.y + own));
@@ -290,10 +296,15 @@ function layout() {
       g.routes = new Map([...g.toBackends].map(([id, { d }]) => [id, way(`${g.toGateway.d}L${d.slice(1)}h${HID}`)]));
       const sent = [...(g.to?.values() ?? [])].reduce((a, b) => a + b, 0);
       for (const [id, n] of g.to ?? []) lines.push({ way: g.toBackends.get(id), colour: g.colour, width: 1 + (3 * n) / sent, faint: 0.45 + (0.55 * n) / sent });
-      if (station.heavy && first && station.heavyPerSec > 0) {
-        const from = at(station.heavy.node), x = node.l - 15;
-        for (const line of [way(lane(from.r, from.y, x, node.l, node.y + 8)), g.toBackends.get(station.id)]) lines.push({ way: line, colour: g.colour, width: 7, faint: 0.45, flows: true });
-      }
+      // Each with its share of the calls; and to the backends together, as nobody can tell there whose a call was.
+      const heavyFor = new Map(), sum = mine.reduce((n, st) => n + st.heavyPerSec, 0);
+      mine.forEach((st, k) => {
+        const from = at(st.heavy.node);
+        lines.push({ way: way(lane(from.r, from.y, node.l - 15 - (called.length + k) * step, node.l, node.y + k * Math.min(6, 18 / mine.length))), colour: g.colour, width: 3.5 + (3 * st.heavyPerSec) / sum, faint: 0.45, flows: true });
+        const calls = Object.values(st.heavyFor).reduce((n, c) => n + c, 0);
+        for (const [name, c] of Object.entries(st.heavyFor)) { const id = name ? map.hosts.get(name) : station.id; if (id) heavyFor.set(id, (heavyFor.get(id) ?? 0) + (st.heavyPerSec * c) / calls / sum); }
+      });
+      for (const [id, share] of heavyFor) if (share > 0.005) lines.push({ way: g.toBackends.get(id), colour: g.colour, width: 2.5 + 5 * share, faint: 0.45, flows: true });
     }
   }
   rails(dpr);

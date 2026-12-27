@@ -132,8 +132,8 @@ describe("what a call is owed", () => {
 
 describe("where the backends are", () => {
   // The peers are read when the module loads, so another process has them.
-  const run = (code: string, peers = "https://one:8443/origins,https://two:8443/origins,https://three:8443/origins", own = "1") => {
-    const { stdout, stderr } = Bun.spawnSync([process.execPath, "-e", code], { cwd: `${import.meta.dir}/..`, env: { ...process.env, RW_ORIGIN_PEERS: peers, RW_ORIGIN_OWN: own } });
+  const run = (code: string, peers = "https://one:8443/origins,https://two:8443/origins,https://three:8443/origins", own = "1", more: Record<string, string> = {}) => {
+    const { stdout, stderr } = Bun.spawnSync([process.execPath, "-e", code], { cwd: `${import.meta.dir}/..`, env: { ...process.env, RW_ORIGIN_PEERS: peers, RW_ORIGIN_OWN: own, ...more } });
     if (!stdout.length) throw new Error(stderr.toString());
     return JSON.parse(stdout.toString());
   };
@@ -179,6 +179,21 @@ describe("where the backends are", () => {
       "https://one:8443/origins,https://192.0.2.7:9443/origins,https://one:8443/origins,https://four:8443/origins,https://two:8443/origins,https://three:8443/origins", "4");
     expect(plain.one).toBeGreaterThan(plain.four * 1.5);
     expect(hosts).toEqual(["one", "192.0.2.7", "four", "two", "three"]);
+    for (const [a, b] of pools as string[][]) expect(a).not.toBe(b);
+  });
+  test("all of them on other machines, and the heavy documents with the one that is named", () => {
+    const { plain, large, pools, second } = run(`
+      import { isLarge, placed, placeOf, PROFILES } from "./realworld/profiles.ts";
+      const of = (name) => PROFILES.find((p) => p.name === name), tally = (p) => { const n = {}; for (let i = 0; i < 1200; i++) { const at = placeOf("rw-" + i, p) ?? "beside"; n[at] = (n[at] ?? 0) + 1; } return n; };
+      const pools = Array.from({ length: 200 }, (_, i) => placed("rw-" + i, of("rest-breaker-pool"), of("rest-breaker-pool").binding({})).pool.map((m) => new URL(m.url).host));
+      const large = Object.fromEntries(PROFILES.filter((p) => isLarge(p.name)).map((p) => [p.name, tally(p)]));
+      console.log(JSON.stringify({ plain: tally(of("rest-plain")), large, pools, second: placed("rw-1", of("soap-500k"), of("soap-500k").binding({})) }));`,
+      "https://one:8443/origins,https://two:8443/origins,https://192.0.2.7:9443/origins,https://two:8443/origins,https://one:8443/origins,https://three:8443/origins", "5", { RW_ORIGIN_AWAY: "1", RW_BULK_PEERS: "https://one:8443/origins" });
+    expect(Object.keys(plain).sort()).toEqual(["192.0.2.7", "one", "three", "two"]);
+    expect(plain.one).toBeGreaterThan(plain.three * 1.5);
+    expect(Object.keys(large).sort()).toEqual(["json-2k", "json-500k", "json-5m", "soap-20m", "soap-500k", "soap-5m"]);
+    for (const at of Object.values(large)) expect(at).toEqual({ one: 1200 });
+    expect(second).toEqual({ urls: ["https://one:8443/origins/bulk/soap"] });
     for (const [a, b] of pools as string[][]) expect(a).not.toBe(b);
   });
   test("without another machine nothing moves", () => {

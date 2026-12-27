@@ -251,10 +251,14 @@ export const pool = (members: Array<{ url: string; weight?: number }>, rule: "fa
  * Where backends are, seen from a gateway: on the peers (RW_ORIGIN_PEERS), each behind its own HTTPS front. The first
  * RW_ORIGIN_OWN of them, one unless said, are machines of the estate's own and take the most; the others are guests on
  * somebody's machine and take turns. A machine that is there twice takes twice as much. One API in so many keeps the backends
- * beside the gateway, to compare. A gateway whose own machine is the peer reaches it by the public address, as it would any other.
+ * beside the gateway, to compare, and none does with RW_ORIGIN_AWAY=1. A gateway whose own machine is the peer reaches it by the public
+ * address, as it would any other. RW_BULK_PEERS names who takes all the heavy documents: between regions they are paid for by the gigabyte.
  */
 const OWN = ORIGIN_PEERS.slice(0, Number(process.env.RW_ORIGIN_OWN ?? 1)), GUESTS = ORIGIN_PEERS.slice(OWN.length);
-const PLACES = [...(GUESTS.length ? GUESTS.flatMap((peer) => [...OWN, peer]) : OWN), undefined];
+const PLACES = [...(GUESTS.length ? GUESTS.flatMap((peer) => [...OWN, peer]) : OWN), ...(OWN.length && process.env.RW_ORIGIN_AWAY === "1" ? [] : [undefined])];
+const BULK_PEERS = (process.env.RW_BULK_PEERS ?? "").split(",").filter(Boolean);
+/** The profiles of heavy documents, by name. */
+export const isLarge = (name: string) => /^(json|soap)-(2k|500k|5m|20m)$/.test(name);
 /** What these do to a connection, the front of another machine would answer for them. */
 const BESIDE = new Set(["rest-reset"]);
 /** Judged by how long the backend took, to a quarter of a second. A guest's may do nothing for longer than that: it has a small share of a CPU. */
@@ -262,7 +266,7 @@ const TIMED = new Set(["rest-timeout"]);
 
 const HERE: BuildContext = { environment: "dev", clientCertId: "" };
 /** The other machines with backends; of an estate on one machine, none. */
-const ELSEWHERE = new Set([...ORIGIN_PEERS.map((peer) => new URL(peer).hostname), ...HOSTS.filter((host) => host.includes("."))]);
+const ELSEWHERE = new Set([...[...ORIGIN_PEERS, ...BULK_PEERS].map((peer) => new URL(peer).hostname), ...HOSTS.filter((host) => host.includes("."))]);
 /** The host that answers this API's calls, or the second of its pool where `second`; undefined beside the gateway. */
 export function placeOf(name: string, profile: Pick<Profile, "name" | "edgeOnly" | "binding">, second = false): string | undefined {
   const { urls = [], pool: members = [] } = placed(name, profile, profile.binding(HERE, Number(/^rw-x-.*-(\d+)$/.exec(name)?.[1] ?? 0))) as { urls?: string[]; pool?: Array<{ url: string }> };
@@ -280,8 +284,8 @@ export function placed<T extends Record<string, unknown>>(name: string, profile:
     return place && TIMED.has(profile.name) && !OWN.includes(place) ? OWN[nth % OWN.length] : place;
   };
   const moved = (url: string): string => {
-    // The heavy documents go to no guest.
-    for (const [origin, path, place] of [[ORIGIN_A, "a", at(0)], [ORIGIN_B, "b", at(1)], [ORIGIN_BULK, "bulk", OWN.includes(at(0)!) ? at(0) : undefined]] as const) {
+    // The heavy documents go to no guest that was not named for them.
+    for (const [origin, path, place] of [[ORIGIN_A, "a", at(0)], [ORIGIN_B, "b", at(1)], [ORIGIN_BULK, "bulk", BULK_PEERS.length ? BULK_PEERS[nth % BULK_PEERS.length] : OWN.includes(at(0)!) ? at(0) : undefined]] as const) {
       if (place && (url === origin || url.startsWith(`${origin}/`))) return `${place}/${path}${url.slice(origin.length)}`;
     }
     return url;

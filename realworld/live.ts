@@ -22,6 +22,8 @@ export interface LiveReport {
   totals: Record<string, Record<Outcome, number>>;
   kinds: Record<string, { calls: number; failed: number }>;
   edge: Record<string, { n: number; failed: number }>;
+  /** How many calls each host's backends had, "" those beside the gateway; the edge cases are not among them. */
+  places: Record<string, number>;
   changing: LiveChange | null;
   changes: LiveChange[];
   failures: Array<{ at: number; text: string }>;
@@ -39,6 +41,7 @@ export class Live {
   private readonly totals: LiveReport["totals"] = {};
   private readonly kinds: LiveReport["kinds"] = {};
   private readonly edge: LiveReport["edge"] = {};
+  private readonly places: LiveReport["places"] = {};
   private changing: LiveChange | null = null;
   private readonly changes: LiveChange[] = [];
   private readonly failures: LiveReport["failures"] = [];
@@ -53,6 +56,7 @@ export class Live {
       const entry = (this.kinds[kind] ??= { calls: 0, failed: 0 });
       entry.calls++;
       if (outcome === "failed") entry.failed++;
+      this.places[backend ?? ""] = (this.places[backend ?? ""] ?? 0) + 1;
     } else {
       const entry = (this.edge[what] ??= { n: 0, failed: 0 });
       entry.n++;
@@ -79,7 +83,7 @@ export class Live {
     const from = Date.now() - SHOWN_MS;
     // By when each ended: a stream of a minute began long before it is news.
     this.calls = this.calls.filter(([, at, ms]) => at + ms > from);
-    return { at: Date.now(), since: this.since, ...now, addresses: this.addresses, calls: this.calls, totals: this.totals, kinds: this.kinds, edge: this.edge, changing: this.changing, changes: this.changes, failures: this.failures };
+    return { at: Date.now(), since: this.since, ...now, addresses: this.addresses, calls: this.calls, totals: this.totals, kinds: this.kinds, edge: this.edge, places: this.places, changing: this.changing, changes: this.changes, failures: this.failures };
   }
 
   /** Until the driver ends. A report that cannot be written is no reason to stop the load. */

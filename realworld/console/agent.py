@@ -2,7 +2,7 @@
 """What this host of the soak is doing, every few seconds, for the console (server.ts).
 
 Written to .secrets/rw/watch/live.json. The host's own NGINX serves it as /live.json to a caller with a certificate of
-the estate's CA. A second driver's report (soak/heavy.sh) is in it. The host of the driver has another ingress, so there the report is sent instead: "push" in
+the estate's CA. A heavy driver's report (soak/heavy.sh) is in it. The host of the driver has another ingress, so there the report is sent instead: "push" in
 .secrets/rw/agent.json. It then carries the driver's own report and the lines of soak.jsonl the console does not have yet.
 
 agent.json, every key optional:
@@ -302,6 +302,7 @@ def main():
             look["watch"] = {"at": watch["at"], "alarms": watch["alarms"], "daily": watch.get("daily")}
         look["error"] = wrong
         look["driver"] = load(f"{LAB}/live.json")
+        look["heavy"] = load(f"{LAB}/heavy-live.json")
         if push:
             look["planned"] = load(f"{LAB}/planned.json", [])
             wrong = push.send(look) or wrong

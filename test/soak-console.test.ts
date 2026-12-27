@@ -52,24 +52,24 @@ describe("what is wrong now", () => {
   test("a change that failed", () => {
     expect(problems(NOW, [host()], driver, [], { calls: 0, edge: 0, changes: 2 }).map((p) => p.text)).toEqual(["2 changes to the estate failed in the last 15 minutes"]);
   });
-  test("a second driver on a host of gateways: silent, or with calls that failed", () => {
-    const heavy = (at: number | null) => host(look({ driver: at === null ? null : { at } as LiveReport }), { settings: { ...host().settings, heavy: "rw-h" } });
+  test("a driver of the heavy load: silent, or with calls that failed", () => {
+    const heavy = (at: number | null) => host(look({ heavy: at === null ? null : { at } as LiveReport }), { settings: { ...host().settings, heavy: "rw-h" } });
     expect(wrong([heavy(NOW - 2000)])).toEqual([]);
     expect(wrong([heavy(null)])).toEqual(["bad: the heavy load on second has not reported yet"]);
     expect(wrong([heavy(NOW - 300_000)])).toEqual(["bad: the heavy load on second has reported nothing for 5 minutes"]);
     expect(problems(NOW, [heavy(NOW)], driver, [], { calls: 0, edge: 0, heavy: 3 }).map((p) => p.text)).toEqual(["3 calls of the heavy load failed in the last 15 minutes"]);
   });
-  test("a second driver's speed is that of its last minute, and begins anew with it", () => {
+  test("its speed is that of its last minute, and begins anew with it; and where it calls", () => {
     const seen: Array<{ at: number; n: number }> = [];
-    const at = (sec: number, ok: number, failed = 0) => heavyOf(look({ driver: { at: NOW + sec * 1000, since: NOW, rps: 400, inFlight: 9, totals: { a: { ok, refused: 1, planned: 0, flux: 0, failed } } } as unknown as LiveReport }), seen)!;
-    expect(at(0, 999)).toMatchObject({ checked: 1000, failed: 0, refused: 1, perSec: 400 });
+    const at = (sec: number, ok: number, failed = 0) => heavyOf(look({ heavy: { at: NOW + sec * 1000, since: NOW, rps: 400, inFlight: 9, addresses: ["https://second.test:8443/dev-2"], places: { "third.test": ok }, totals: { a: { ok, refused: 1, planned: 0, flux: 0, failed } } } as unknown as LiveReport }), seen)!;
+    expect(at(0, 999)).toMatchObject({ checked: 1000, failed: 0, refused: 1, perSec: 400, gateway: "https://second.test:8443/dev-2", places: { "third.test": 999 } });
     expect(at(10, 3999).perSec).toBe(300);
     for (let s = 20; s <= 120; s += 10) at(s, 3999 + (s - 10) * 100, 0);
     const last = at(130, 15_999, 2);
     expect(last.failed).toBe(2);
     expect(Math.round(last.perSec)).toBe(100);
     expect(at(140, 9)).toMatchObject({ checked: 10, perSec: 400 });
-    expect(heavyOf(look(), seen)).toBeNull();
+    expect(heavyOf(look({ driver: { at: NOW } as LiveReport }), seen)).toBeNull();
   });
   test("a silent driver", () => {
     expect(problems(NOW, [], { report: { at: NOW - 300_000 } as LiveReport, receivedAt: NOW }, [], { calls: 0, edge: 0 })[0]!.text).toBe("the test driver has reported nothing for 5 minutes");

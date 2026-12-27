@@ -75,7 +75,7 @@ function prune() {
 
 const hosts: HostState[] = settings.hosts.map((s) => ({ settings: s, look: null, receivedAt: 0, clockMs: 0, error: null }));
 const gateways = settings.hosts.flatMap((h) => h.gateways);
-/** The failures of a second driver, by the names of its APIs; its calls are counted beside the test's, not among them. */
+/** The failures of the heavy load, by the names of its APIs; its calls are counted beside the test's, not among them. */
 const HEAVY = settings.hosts.find((h) => h.heavy)?.heavy;
 const heavyNames = HEAVY ? `${HEAVY}%` : "";
 const paces = new Map<string, Array<{ at: number; n: number }>>();
@@ -98,6 +98,7 @@ function received(state: HostState, look: Look, sentAt: number) {
   state.receivedAt = now;
   state.clockMs = sentAt - now;
   state.error = null;
+  for (const f of (state.settings.heavy && look.heavy?.failures) || []) put.failure.run(f.at, f.text);
   const { host } = look;
   if (host.cpuPct === null) return;
   const at = Math.floor(now / 60_000) * 60_000;
@@ -148,11 +149,6 @@ function drove(report: LiveReport) {
   driver.receivedAt = now;
 }
 
-function asked(state: HostState, look: Look, sentAt: number) {
-  received(state, look, sentAt);
-  for (const f of (state.settings.heavy && look.driver?.failures) || []) put.failure.run(f.at, f.text);
-}
-
 async function ask(state: HostState) {
   const from = state.settings.report;
   try {
@@ -166,11 +162,11 @@ async function ask(state: HostState) {
       const look = await answer.json() as Look;
       const sent = Date.parse(answer.headers.get("date") ?? "") + 500;
       if (sent - look.at > 45_000) throw new Error("its agent has stopped");
-      asked(state, look, sent);
+      received(state, look, sent);
     } else {
       const look = JSON.parse(readFileSync(from, "utf8")) as Look;
       if (Date.now() - look.at > 45_000) throw new Error("its agent has stopped");
-      asked(state, look, Date.now());
+      received(state, look, Date.now());
     }
   } catch (error) {
     state.error = (error as Error).message.slice(0, 200);

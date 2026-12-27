@@ -28,7 +28,8 @@
 # RW_EDGE_HOST           the name of the second host, for the certificate
 # RW_PROJECT, RW_HOSTS   where both halves run on one machine: the second project's name, and "<portal>:host-gateway"
 # RW_GUEST=1             a host that belongs to another application: the second half's containers get about half a CPU and
-#                        1 GB between them, yield the CPU to anything else, and are the first to go when memory is short
+#                        1 GB between them, yield the CPU to anything else, and are the first to go when memory is short.
+#                        RW_GUEST=wide: they still yield and go first, but take what CPU is free and four times the memory
 # RW_CONSOLE=1           this host of gateways also shows the soak, at /console/ (console/server.ts): .secrets/rw/console/console.json
 #                        names the machines; the user is "soak", the password in .secrets/rw/console-password
 # RW_SERVERS             which backends of realworld/servers.ts this host has, each on a port of its own from 20001: "speakers" is NGINX,
@@ -54,7 +55,10 @@ cpus() { [[ -z ${1:-} ]] || echo "    cpuset: \"$1\""; }
 # What one container may take on a host that is somebody else's: CPUs, and megabytes with no swap on top. Each has
 # what it was seen to need at its peak, and some: rw-origin-a takes the large bodies, and 128 MB killed it (2026-12-27).
 cap() {
-  [[ -z ${RW_GUEST:-} ]] || printf '    cpus: %s\n    cpu_shares: 64\n    mem_limit: %sm\n    memswap_limit: %sm\n    oom_score_adj: 900\n' "$1" "$2" "$2"
+  [[ -n ${RW_GUEST:-} ]] || return 0
+  local mb=$2
+  if [[ $RW_GUEST == wide ]]; then mb=$((mb * 4)); else printf '    cpus: %s\n' "$1"; fi
+  printf '    cpu_shares: 64\n    mem_limit: %sm\n    memswap_limit: %sm\n    oom_score_adj: 900\n' "$mb" "$mb"
 }
 quiet() { [[ -z ${RW_GUEST:-} ]] || echo '    logging: { driver: json-file, options: { max-size: 5m, max-file: "2" } }'; }
 
@@ -465,10 +469,10 @@ compose) shift; docker compose "${files[@]}" "$@" ;;
 run)
   shift
   # shellcheck disable=SC2046
-  docker run --rm ${RW_RUN_ARGS:-} --network apim_apim -v "$PWD:/repo:ro" -v "$lab:/rw" -w /repo \
+  docker run --rm ${RW_RUN_ARGS:-} --network "${RW_RUN_NETWORK:-apim_apim}" -v "$PWD:/repo:ro" -v "$lab:/rw" -w /repo \
     -e RW_STATE=/rw/state.json -e RW_REPORT=/rw/load-report.json -e RW_PKI=/rw/pki -e RW_CA_FILE=/rw/pki/ca.pem -e RW_ADMIN_PASSWORD_FILE=/rw/admin-password \
     -e RW_PUBLIC_URL="https://$PORTAL_HOST$port" -e RW_CP_URL="https://$PORTAL_HOST" \
-    $(env | grep -E '^RW_[A-Z_]+=' | grep -vE '^RW_(RUN_ARGS|CPUS|REST_CPUS|PORT|MINT|GATEWAYS|SERVERS)=' | sed 's/^/-e /') \
+    $(env | grep -E '^RW_[A-Z_]+=' | grep -vE '^RW_(RUN_ARGS|RUN_NETWORK|CPUS|REST_CPUS|PORT|MINT|GATEWAYS|SERVERS)=' | sed 's/^/-e /') \
     -e RW_GATEWAY_URL="${RW_GATEWAY_URL:-https://$API_HOST}" docker.io/oven/bun:1.5.0 bun "$@" ;;
 *) sed -n '2,39p' "$0"; exit 2 ;;
 esac

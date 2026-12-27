@@ -24,7 +24,8 @@
  * counted as planned, unless the answer itself was wrong.
  *
  * RW_WEIGHTED=1 calls each kind of API as often as profiles.ts counts it, however many of it the estate has. Without it
- * every API is called as often as any other.
+ * every API is called as often as any other. RW_LARGE_SHARE then says how much of the heavy documents' usual share this
+ * driver sends (1; 0 for none).
  *
  * RW_LIVE=<file> gets what is happening now, every two seconds, for realworld/console (live.ts).
  *
@@ -43,7 +44,7 @@ import { startEdge } from "./edge.ts";
 import { planned } from "./planned.ts";
 import { live as liveReport, type Outcome } from "./live.ts";
 import { deliveries, ORIGIN_AUDITS } from "./wire.ts";
-import { KEY_HEADER, KEY_QUERY, ORIGIN_PEERS, placeOf, PROFILES, type Call, type Credentials, type Expect, type Profile } from "./profiles.ts";
+import { KEY_HEADER, KEY_QUERY, isLarge, ORIGIN_PEERS, placeOf, PROFILES, type Call, type Credentials, type Expect, type Profile } from "./profiles.ts";
 import { runChurn, type Flux } from "./churn.ts";
 
 const GATEWAYS = (process.env.RW_GATEWAY_URL ?? "https://localhost/dev").split(",");
@@ -57,6 +58,8 @@ const WINDOW = Number(process.env.RW_WINDOW_SEC ?? 300) * 1000;
 const MAX_IN_FLIGHT = Number(process.env.RW_MAX_IN_FLIGHT ?? 600);
 const EDGE_RPS = Number(process.env.RW_EDGE_RPS ?? 0);
 const WEIGHTED = process.env.RW_WEIGHTED === "1";
+const LARGE_SHARE = Number(process.env.RW_LARGE_SHARE ?? 1);
+const weightOf = (p: Profile) => p.count * (isLarge(p.name) ? LARGE_SHARE : 1);
 const CA = process.env.RW_CA_FILE ? readFileSync(process.env.RW_CA_FILE, "utf8") : undefined;
 const RUN = process.env.RW_RUN_ID ?? `L${Date.now().toString(36)}`;
 const REPORT = process.env.RW_REPORT ?? `.data/rw-load-${RUN}.json`;
@@ -319,12 +322,12 @@ async function main() {
   for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => (stop.stopped = true));
   let inFlight = 0;
   let seq = 0;
-  const kinds = [...Map.groupBy(live, (t) => t.profile).entries()], weight = kinds.reduce((sum, [p]) => sum + p.count, 0);
+  const kinds = [...Map.groupBy(live, (t) => t.profile).entries()], weight = kinds.reduce((sum, [p]) => sum + weightOf(p), 0);
   const next = (): (typeof live)[number] => {
     let among = live;
     if (WEIGHTED) {
       let at = Math.random() * weight;
-      among = (kinds.find(([p]) => (at -= p.count) < 0) ?? kinds[0]!)[1];
+      among = (kinds.find(([p]) => (at -= weightOf(p)) < 0) ?? kinds[0]!)[1];
     }
     return among[Math.floor(Math.random() * among.length)]!;
   };

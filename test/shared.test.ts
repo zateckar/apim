@@ -548,6 +548,23 @@ describe("write-time refusals shared with the gateway", () => {
     ).toContain("passthrough.websocket: cache cannot be attached");
   });
 
+  test("a stream is refused beside validation that would never read it, route-level or on one operation", () => {
+    const own = operationUnitKey("read", "validate");
+    const problems = (passthrough: object, units: object) => validateDocument({ passthrough, ...units }, { kind: "rest" }).join();
+    for (const mode of ["blocking", "warning"]) {
+      for (const key of ["validate", own]) {
+        expect(problems({ sse: true }, { [key]: { response: mode } })).toContain(`passthrough.sse with ${key}.response "${mode}"`);
+        expect(problems({ websocket: true }, { [key]: { request: mode } })).toContain(
+          `passthrough.websocket with ${key}.request "${mode}"`,
+        );
+      }
+    }
+    // What is checked before a stream starts, and an operation whose check is only switched off.
+    expect(problems({ sse: true }, { [own]: { request: "blocking", response: "disabled" } })).toBe("");
+    expect(problems({ sse: true }, { [own]: { request: "disabled", downgradeReason: "legacy caller" } })).toBe("");
+    expect(problems({ websocket: true }, { [own]: { request: "disabled", response: "blocking", downgradeReason: "legacy caller" } })).toBe("");
+  });
+
   test("validate refuses the keys nothing read, at operation and route level alike", () => {
     // maxConcurrent, onSaturated and logEvents were removed: no gateway read them, so a unit that
     // carries one is refused by name rather than accepted as if a limit were in force.

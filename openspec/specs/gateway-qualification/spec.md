@@ -1133,6 +1133,13 @@ Routes in one active snapshot SHALL share a JWKS cache by registered issuer.
 - **THEN** the route SHALL be refused as an unsupported stream policy combination and SHALL be reported on readiness
 - **AND** the same combinations SHALL be refused at write time by the control plane, so a publish cannot succeed and then be uncovered at the gateway
 
+#### Scenario: One operation's validation that its stream would never read
+
+- **GIVEN** a route with `passthrough.sse` where `operations["<id>"].validate` turns on `response` validation (an `mcp` or `a2a` route excepted), or with `passthrough.websocket` where it turns on `request` validation
+- **WHEN** the route is activated
+- **THEN** that operation alone SHALL be refused as an unsupported stream policy combination, and the route's other operations SHALL be served
+- **AND** response validation in the route's own `validate` beside `passthrough.sse` SHALL refuse the route as a whole
+
 #### Scenario: A request path the gateway refuses to route
 
 - **WHEN** a request path contains an empty segment (`//`), a dot segment (`.` or `..`), an encoded dot segment (`%2e`, `.%2e`, `%2e.`, `%2e%2e`, in any case), a dot segment carrying `;parameters` (`..;`) or set off by an encoded separator (`..%2f`, `%5c..`), or a raw backslash

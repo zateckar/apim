@@ -1833,7 +1833,6 @@ export function validateDocument(
 
   // Design section 5.8's exclusion table, as config errors rather than silent no-ops.
   const passthrough = doc.passthrough as PassthroughUnit | undefined;
-  const validate = doc.validate as ValidateUnit | undefined;
   const transform = doc.transform as TransformUnit | undefined;
   // A cache unit on any operation counts as a cache on the route: a hit would replay a stored body in
   // place of a live stream, whichever operation the stream came from.
@@ -1847,12 +1846,18 @@ export function validateDocument(
         "upgrade is a REST operation and nothing checks the messages after it",
     );
   }
+  // The route's validation and any one operation's own. The gateway streams whatever operation asked, so
+  // an operation's unit would promise a check that never runs.
+  const validating = (side: "request" | "response") =>
+    Object.entries(doc)
+      .filter(([key]) => key === "validate" || parseOperationUnitKey(key)?.unit === "validate")
+      .map(([key, value]) => ({ key, mode: (value as ValidateUnit | null)?.[side] ?? "disabled" }))
+      .filter(({ mode }) => mode !== "disabled");
   if (passthrough?.websocket) {
-    if (validate?.request !== undefined && validate.request !== "disabled") {
+    for (const { key, mode } of validating("request")) {
       errors.push(
-        'passthrough.websocket with validate.request "' +
-          validate.request +
-          '": after the upgrade there is no complete message to validate, so request validation must be disabled',
+        `passthrough.websocket with ${key}.request "${mode}": after the upgrade there is no complete ` +
+          "message to validate, so request validation must be disabled",
       );
     }
     if (transform && (transform.request ?? "none") !== "none") {
@@ -1864,9 +1869,10 @@ export function validateDocument(
     if (cached) errors.push("passthrough.websocket: cache cannot be attached");
   }
   if (passthrough?.sse) {
-    if (validate?.response !== undefined && validate.response !== "disabled") {
+    for (const { key, mode } of validating("response")) {
       errors.push(
-        "passthrough.sse: response validation would have to buffer the stream, so it must be disabled",
+        `passthrough.sse with ${key}.response "${mode}": response validation would have to buffer the ` +
+          "stream, so it must be disabled",
       );
     }
     if (transform && (transform.response ?? "none") !== "none") {

@@ -972,6 +972,61 @@ async fn passthrough_combinations_follow_what_the_gateway_runs() {
 }
 
 #[tokio::test]
+async fn a_stream_beside_an_operation_validation_nothing_would_read_refuses_that_operation_only() {
+    let backend = echo_backend().await;
+    let operations = json!([
+        {"id":"read","method":"GET","template":"/x","schemaState":"no-schema"},
+        {"id":"other","method":"GET","template":"/y","schemaState":"no-schema"}]);
+    let route = |base: &str, passthrough: Value, validate: Value| {
+        let mut policy = json!({"operations[\"read\"].validate":validate});
+        if !passthrough.is_null() {
+            policy["passthrough"] = passthrough;
+        }
+        route_with_operations(backend, base, "rest", policy, operations.clone())
+    };
+    let snapshot = compile(vec![
+        route("/sse", json!({"sse":true}), json!({"response":"blocking"})),
+        route("/warns", json!({"sse":true}), json!({"response":"warning"})),
+        route(
+            "/ws",
+            json!({"websocket":true}),
+            json!({"request":"blocking"}),
+        ),
+        route(
+            "/sse-request",
+            json!({"sse":true}),
+            json!({"request":"blocking"}),
+        ),
+        route(
+            "/ws-off",
+            json!({"websocket":true}),
+            json!({"request":"disabled"}),
+        ),
+        route("/plain", Value::Null, json!({"response":"blocking"})),
+    ])
+    .await;
+    let refused = |base: &str, path: &str| {
+        let rules = snapshot.route("example.test", base).unwrap().rules.as_ref();
+        let Ok(rules) = rules else {
+            panic!("{base}: the route itself is served")
+        };
+        let operation = rules.operation(&hyper::Method::GET, path).unwrap();
+        operation.rules.as_ref().err().copied()
+    };
+    for base in ["/sse", "/warns", "/ws"] {
+        assert_eq!(
+            refused(base, "/x"),
+            Some("unsupported stream policy combination"),
+            "{base}: the stream would run under a check that never reads it"
+        );
+        assert_eq!(refused(base, "/y"), None, "{base}: its sibling is served");
+    }
+    for base in ["/sse-request", "/ws-off", "/plain"] {
+        assert_eq!(refused(base, "/x"), None, "{base}: nothing is promised");
+    }
+}
+
+#[tokio::test]
 async fn operation_validate_with_a_removed_key_refuses_that_operation_only() {
     // maxConcurrent, onSaturated and logEvents were removed from the vocabulary: no gateway read
     // them, and the control plane no longer writes them, so one arriving is refused, not skipped.

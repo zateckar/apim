@@ -720,6 +720,11 @@ either never run or would run in a way no caller can rely on:
 - `passthrough.sse` or `passthrough.websocket` with a route-level `cache`, or with a per-operation
   `operations["<id>"].cache`. A cache hit replays a stored body in place of the live stream, and a
   cached non-stream answer on the same route would mask the stream for the whole TTL.
+- `passthrough.sse` with response validation, and `passthrough.websocket` with request validation, set to
+  `blocking` or `warning` by the route's `validate` or by one operation's `operations["<id>"].validate`. An
+  event stream is never read whole and an upgraded connection has no complete message, so the check would
+  be promised and never run. Request validation beside `passthrough.sse` runs, because the request is read
+  before the stream starts.
 
 The combinations that run are these, and SHALL NOT be refused:
 
@@ -739,6 +744,16 @@ The combinations that run are these, and SHALL NOT be refused:
 - GIVEN `passthrough.sse` or `passthrough.websocket` with a `cache` unit, route-level or on an operation
 - WHEN it is validated
 - THEN it SHALL be refused with "cache cannot be attached"
+
+#### Scenario: A stream beside validation that would never read it
+
+- GIVEN `passthrough.sse` with `response` validation, or `passthrough.websocket` with `request` validation,
+  in `validate` or in `operations["<id>"].validate`, set to `blocking` or `warning`
+- WHEN it is validated
+- THEN it SHALL be refused, naming the unit that asks for the check
+- AND a stored document that already has the combination SHALL be left out of the configuration and
+  reported with the same reason, as any other invalid effective document is
+- AND `passthrough.sse` beside `request` validation SHALL be accepted
 
 ### Requirement: Refuse two authentication units that no request can both satisfy
 

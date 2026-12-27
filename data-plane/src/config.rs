@@ -1872,7 +1872,7 @@ impl WireRoute {
                     .transpose();
                 let rules = timeout.and_then(|_| {
                     rewrite.as_ref().map_err(|reason| *reason)?;
-                    self.compile_operation(binding, &pre.policy, &doc.limits, artifact)
+                    self.compile_operation(binding, &pre, &doc.limits, artifact)
                 });
                 let rewrite = rewrite.ok().flatten();
                 // A produce takes the topic from `{topic}`, and is one record when nothing follows it or
@@ -2076,10 +2076,11 @@ impl WireRoute {
     fn compile_operation(
         &self,
         binding: &Binding,
-        policy: &Policy,
+        pre: &Prerequisites,
         limits: &Limits,
         artifact: &Artifact,
     ) -> Result<OperationRules, &'static str> {
+        let policy = &pre.policy;
         let cache = self
             .policy
             .get(&format!("operations[\"{}\"].cache", binding.id))
@@ -2104,6 +2105,17 @@ impl WireRoute {
             .transpose()
             .map_err(|_| "unsupported operation validation policy")?
             .unwrap_or_default();
+        // The route's own validation is held to its streams before this. An operation's costs only that
+        // operation: its stream would run unchecked under a unit that says it is checked.
+        let checks = |mode: &Option<String>| mode.as_deref().is_some_and(|mode| mode != "disabled");
+        if pre.streams.is_some_and(|stream| {
+            (stream.websocket && checks(&scoped.request))
+                || (stream.sse
+                    && crate::rpc::Kind::from_route(&self.kind).is_none()
+                    && checks(&scoped.response))
+        }) {
+            return Err("unsupported stream policy combination");
+        }
         let request = scoped.request.as_deref().unwrap_or(&policy.request);
         let response = scoped.response.as_deref().unwrap_or(&policy.response);
         let body = scoped.body.unwrap_or(policy.body);

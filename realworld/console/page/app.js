@@ -97,15 +97,16 @@ function buildMap(hosts) {
     const open = h("button", { type: "button", title: `Show ${host.id} in detail`, onclick: () => { choose(host.id); $("machines").scrollIntoView({ behavior: still.matches ? "auto" : "smooth" }); } }, h("b", {}, host.id), h("span", {}, host.where));
     const role = h("p", { class: "role" }, host.role);
     const guest = h("p", { class: "guest", hidden: true });
+    const heavy = host.heavy !== undefined ? h("div", { class: "node heavy" }, h("b", {}, "Heavy load"), h("small", {}, "")) : null;
     let wires;
     if (host.driver) {
       map.driver = h("div", { class: "node driver" }, h("b", {}, "Test driver"), h("small", {}, ""));
       map.portal = h("div", { class: "node portal" }, h("b", {}, "Portal"), h("small", {}, "Owns every setting; the gateways ask it every 5 seconds"), h("div", { class: "change" }));
       wires = h("div", { class: "wires" }, backends, h("div", { class: "gateways" }, nodes), map.driver, map.portal);
-    } else wires = h("div", { class: "wires" }, h("div", { class: "gateways" }, nodes.length ? nodes : h("p", { class: "role" }, "No gateway")), backends);
+    } else wires = h("div", { class: "wires" }, h("div", { class: "gateways" }, nodes.length ? nodes : h("p", { class: "role" }, "No gateway")), backends, heavy);
     const box = h("article", { class: `station ${host.driver ? "main" : "other"}`, "aria-label": host.id }, open, role, wires, guest, h("div", { class: "meters" }, meters.cpu.row, meters.mem.row, meters.disk.row));
     board.append(box);
-    map.stations.set(host.id, { box, meters, backends, guest, gateways: host.gateways.map((g) => map.gateways.get(g.name)), driver: host.driver });
+    map.stations.set(host.id, { box, meters, backends, guest, heavy, gateways: host.gateways.map((g) => map.gateways.get(g.name)), driver: host.driver });
   }
 }
 
@@ -142,6 +143,12 @@ function updateMap() {
     const up = origins.filter((c) => c.running).length;
     station.backends.dataset.level = up < origins.length ? "bad" : "ok";
     station.backends.lastChild.textContent = origins.length ? (up < origins.length ? `${up} of ${origins.length} run` : `${origins.length} run`) : "";
+    if (station.heavy && host.heavy) {
+      const { perSec, checked, failed, refused } = host.heavy;
+      station.heavy.dataset.level = failed ? "warn" : "ok";
+      station.heavy.title = `Its own driver on this machine, on APIs of its own. ${count(checked, "answer")} checked since it began, ${number(refused)} of them proper refusals.`;
+      station.heavy.lastChild.textContent = `${number(perSec)} calls/s, ${number(checked)} checked, ${failed ? `${number(failed)} wrong` : "none wrong"}`;
+    }
     station.guest.hidden = !host.app;
     if (host.app) {
       station.guest.dataset.ok = host.app.ok ? "yes" : "no";

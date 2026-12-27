@@ -232,18 +232,27 @@ EOF
 EOF
 }
 
+# Connections to one container, kept and used again: with a new one for each call a host runs out of ports at 470 calls a
+# second, and the NGINX answers 502 (2026-12-27). As config/ingress/nginx.conf.template has it for the gateway.
+upstream() { # name port seconds
+  echo "  upstream $1 { zone $1 128k; server $1:$2 resolve; keepalive 128; keepalive_timeout ${3}s; }"
+}
+
 # The NGINX before a host's gateways and origins, or on the portal's host before its origins alone.
-front() { # certificate key locations
-  local one path origins=""
+front() { # certificate key locations upstreams
+  local one path origins="" upstreams=${4:-}
   for one in a:19083 b:19083 bulk:19084; do
     path=/origins/${one%:*}
-    origins+="    location $path/ { js_header_filter server_header.name; set \$to http://rw-origin-$one; rewrite ^$path(/.*)\$ \$1 break; proxy_pass \$to; }"$'\n'
+    # Bun ends a connection nobody has used for ten seconds.
+    upstreams+=$(upstream "rw-origin-${one%:*}" "${one#*:}" 4)$'\n'
+    origins+="    location $path/ { js_header_filter server_header.name; rewrite ^$path(/.*)\$ \$1 break; proxy_pass http://rw-origin-${one%:*}; }"$'\n'
   done
   cat <<EOF
 load_module modules/ngx_http_js_module.so;
 worker_processes 2;
+worker_rlimit_nofile 32768;
 worker_shutdown_timeout 300s;
-events { worker_connections 4096; }
+events { worker_connections 8192; }
 http {
   access_log off;
   # "Server: APIM", as config/ingress/nginx.conf.template has it.
@@ -253,9 +262,10 @@ http {
   # Before any map: it sets the size of their tables.
   include /pki/clients-crl.conf;
   resolver \${NGINX_LOCAL_RESOLVERS} valid=5s ipv6=off;
-  map \$http_upgrade \$connection_upgrade { default upgrade; '' ''; }
+$upstreams  map \$http_upgrade \$connection_upgrade { default upgrade; '' ''; }
   server {
     listen 443 ssl;
+$([[ $RW_PORT == 443 ]] || echo "    listen $RW_PORT ssl;   # the same address from inside the network")
     http2 on;
     ssl_certificate $1;
     ssl_certificate_key $2;
@@ -321,7 +331,7 @@ gateways() {
   cat "$lab/pki/gateway.pem" "$lab/pki/ca.pem" >"$lab/tls/tls.crt"
   cp "$lab/pki/gateway.key" "$lab/tls/tls.key"
   mkdir -p "$lab/watch"
-  local name locations="" services="" volumes="" more="" hosts=""
+  local name locations="" services="" volumes="" more="" hosts="" upstreams=""
   [[ -z ${RW_HOSTS:-} ]] || hosts="    extra_hosts: [\"$RW_HOSTS\"]"$'\n'
   for name in $RW_GATEWAYS ${RW_TLS_GATEWAY:-}; do
     chown 1000 ".secrets/$name"; chmod 600 ".secrets/$name"
@@ -349,7 +359,8 @@ $hosts    volumes:
     logging: { driver: json-file, options: { max-size: 10m, max-file: \"2\" } }"$'\n'
     [[ $name != "${RW_TLS_GATEWAY:-}" ]] || continue
     local path=$name; [[ $name == dev-* ]] || path=${name%%-*}
-    locations+="    location /$path/ { js_header_filter server_header.name; set \$to http://$name:8081; rewrite ^/$path(/.*)\$ \$1 break; proxy_pass \$to; }"$'\n'
+    locations+="    location /$path/ { js_header_filter server_header.name; rewrite ^/$path(/.*)\$ \$1 break; proxy_pass http://$name; }"$'\n'
+    upstreams+=$(upstream "$name" 8081 5)$'\n'
   done
   front /tls/tls.crt /tls/tls.key "$(
     cat <<EOF
@@ -360,7 +371,7 @@ $hosts    volumes:
 $(console_locations)
 $locations
 EOF
-  )"$'\n' >"$lab/edge.conf"
+  )"$'\n' "$upstreams" >"$lab/edge.conf"
   cat >"$lab/gateways.yml" <<EOF
 name: ${RW_PROJECT:-apim}
 services:
@@ -457,7 +468,7 @@ run)
   docker run --rm ${RW_RUN_ARGS:-} --network apim_apim -v "$PWD:/repo:ro" -v "$lab:/rw" -w /repo \
     -e RW_STATE=/rw/state.json -e RW_REPORT=/rw/load-report.json -e RW_PKI=/rw/pki -e RW_CA_FILE=/rw/pki/ca.pem -e RW_ADMIN_PASSWORD_FILE=/rw/admin-password \
     -e RW_PUBLIC_URL="https://$PORTAL_HOST$port" -e RW_CP_URL="https://$PORTAL_HOST" \
-    $(env | grep -E '^RW_[A-Z_]+=' | grep -vE '^RW_(RUN_ARGS|CPUS|REST_CPUS|PORT|MINT|GATEWAYS)=' | sed 's/^/-e /') \
+    $(env | grep -E '^RW_[A-Z_]+=' | grep -vE '^RW_(RUN_ARGS|CPUS|REST_CPUS|PORT|MINT|GATEWAYS|SERVERS)=' | sed 's/^/-e /') \
     -e RW_GATEWAY_URL="${RW_GATEWAY_URL:-https://$API_HOST}" docker.io/oven/bun:1.5.0 bun "$@" ;;
 *) sed -n '2,39p' "$0"; exit 2 ;;
 esac

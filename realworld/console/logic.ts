@@ -1,6 +1,6 @@
 /** What the console decides: whether all is well, what a failure says, and what comes next. No clock, no file, no network. */
 import { within, type Window } from "../planned.ts";
-import type { LiveReport } from "../live.ts";
+import type { LiveReport, Outcome } from "../live.ts";
 
 /** What agent.py reports; what it could not find out is null. */
 export interface Gateway { ms: number; stale: boolean; lastError: string | null; lastPollAt: string | null; digest: string; served: number; rps: number | null; inFlight: number; peak: number; streams: number }
@@ -36,6 +36,8 @@ export interface HostSettings {
   driver?: boolean;
   /** Where its backends are called, when that is not at its gateways' name. */
   backendsAt?: string;
+  /** A second driver runs here (soak/heavy.sh): what the names of its APIs begin with. */
+  heavy?: string;
   gateways: Array<{ name: string; stage: string; container: string; address: string }>;
 }
 export interface HostState { settings: HostSettings; look: Look | null; receivedAt: number; clockMs: number; error: string | null }
@@ -50,7 +52,7 @@ export function ago(ms: number): string {
 }
 
 /** What is wrong now, the worst first. `lost` is what failed in the last quarter of an hour. */
-export function problems(now: number, hosts: HostState[], driver: { report: LiveReport | null; receivedAt: number }, planned: Window[], lost: { calls: number; edge: number; changes?: number }): Problem[] {
+export function problems(now: number, hosts: HostState[], driver: { report: LiveReport | null; receivedAt: number }, planned: Window[], lost: { calls: number; edge: number; changes?: number; heavy?: number }): Problem[] {
   const found: Problem[] = [];
   const add = (level: Level, text: string, host?: string) => found.push({ level, text, host });
   for (const { settings, look, receivedAt, clockMs, error } of hosts) {
@@ -81,17 +83,35 @@ export function problems(now: number, hosts: HostState[], driver: { report: Live
     if (host.diskFreeGb < 2 || host.diskFreeGb / host.diskGb < 0.06) add("warn", `the disk of ${id} has ${host.diskFreeGb} GB left`, id);
     if (host.memFreeMb < Math.max(150, host.memMb * 0.06)) add("warn", `${id} has ${host.memFreeMb} MB of memory left`, id);
     if (Math.abs(clockMs) > 3000) add("warn", `the clock of ${id} is ${ago(Math.abs(clockMs))} ${clockMs < 0 ? "slow" : "fast"}`, id);
+    // By the clock of that host, both of them.
+    if (settings.heavy && !look.driver) add("bad", `the heavy load on ${id} has not reported yet`, id);
+    else if (settings.heavy && look.at - look.driver!.at > 60_000) add("bad", `the heavy load on ${id} has reported nothing for ${ago(look.at - look.driver!.at)}`, id);
     // The watcher looks every ten minutes. What is seen here at every look, and the losses, it would say twice, or when it is over.
     for (const alarm of look.watch?.alarms ?? []) if (!/in the last 24 hours$|is not running$|does not (answer|follow)|^the driver has written nothing/.test(alarm)) add("warn", `${id}: ${alarm}`, id);
   }
   if (!driver.report) add("bad", "the test driver has not reported yet");
   else if (now - driver.receivedAt > 60_000 || driver.receivedAt - driver.report.at > 60_000) add("bad", `the test driver has reported nothing for ${ago(now - Math.min(driver.receivedAt, driver.report.at))}`);
   if (lost.calls) add("bad", `${plural(lost.calls, "call")} failed in the last 15 minutes`);
+  if (lost.heavy) add("bad", `${plural(lost.heavy, "call")} of the heavy load failed in the last 15 minutes`);
   if (lost.edge) add("bad", `${plural(lost.edge, "edge case")} failed in the last 15 minutes`);
   if (lost.changes) add("bad", `${plural(lost.changes, "change")} to the estate failed in the last 15 minutes`);
   for (const w of planned) if (within([w], w.gateway, now, now)) add("note", `Planned right now: ${w.what}`);
   const order: Level[] = ["bad", "warn", "note", "ok"];
   return found.sort((a, b) => order.indexOf(a.level) - order.indexOf(b.level));
+}
+
+/** What a second driver has done since it began; its speed over the looks of the last minute. */
+export function heavyOf(look: Look, before: Array<{ at: number; n: number }>) {
+  const d = look.driver;
+  if (!d) return null;
+  const sum = (o: Outcome) => Object.values(d.totals).reduce((n, t) => n + t[o], 0);
+  const failed = sum("failed"), refused = sum("refused"), n = sum("ok") + sum("flux") + failed + refused + sum("planned");
+  // It began again, or another one did.
+  if (before.length && (before.at(-1)!.n > n)) before.length = 0;
+  if (before.at(-1)?.at !== d.at) before.push({ at: d.at, n });
+  while (before.length > 2 && before[0]!.at < d.at - 60_000) before.shift();
+  const first = before[0]!;
+  return { since: d.since, checked: n, failed, refused, inFlight: d.inFlight, perSec: d.at - first.at < 4000 ? d.rps : ((n - first.n) * 1000) / (d.at - first.at) };
 }
 
 export function verdict(found: Problem[]): { level: Level; text: string } {

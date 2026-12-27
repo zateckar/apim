@@ -2,7 +2,7 @@
 """What this host of the soak is doing, every few seconds, for the console (server.ts).
 
 Written to .secrets/rw/watch/live.json. The host's own NGINX serves it as /live.json to a caller with a certificate of
-the estate's CA. The host of the driver has another ingress, so there the report is sent instead: "push" in
+the estate's CA. A second driver's report (soak/heavy.sh) is in it. The host of the driver has another ingress, so there the report is sent instead: "push" in
 .secrets/rw/agent.json. It then carries the driver's own report and the lines of soak.jsonl the console does not have yet.
 
 agent.json, every key optional:
@@ -113,7 +113,7 @@ class Containers:
     """The estate's own containers. The engine is asked once a minute, or when one is gone; the rest is read from the cgroups."""
 
     def __init__(self, project, app):
-        self.mine = re.compile(rf"^({re.escape(project)}-.+|rw-soak|rw-console)$")
+        self.mine = re.compile(rf"^({re.escape(project)}-.+|rw-soak|rw-heavy|rw-console)$")
         self.apps = app.get("containers", []) if app else []
         self.known, self.others, self.at = [], [], 0.0
 
@@ -258,8 +258,9 @@ def main():
         if watch := load(f"{OUT}/watch.json"):
             look["watch"] = {"at": watch["at"], "alarms": watch["alarms"], "daily": watch.get("daily")}
         look["error"] = wrong
+        look["driver"] = load(f"{LAB}/live.json")
         if push:
-            look["driver"], look["planned"] = load(f"{LAB}/live.json"), load(f"{LAB}/planned.json", [])
+            look["planned"] = load(f"{LAB}/planned.json", [])
             wrong = push.send(look) or wrong
         else:
             with open(f"{OUT}/live.new", "w") as f:

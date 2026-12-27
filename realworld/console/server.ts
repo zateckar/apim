@@ -15,7 +15,7 @@ import { existsSync, readFileSync } from "node:fs";
 import type { Window } from "../planned.ts";
 import type { LiveCall, LiveReport } from "../live.ts";
 import { bucketOf, BOUNDS, overview, pairsOf, type Counted } from "./usecases.ts";
-import { comingUp, failuresOf, grouped, parts, percentile, problems, verdict, type Failure, type HostSettings, type HostState, type Look, type SoakLine } from "./logic.ts";
+import { comingUp, failuresOf, grouped, heavyOf, parts, percentile, problems, verdict, type Failure, type HostSettings, type HostState, type Look, type SoakLine } from "./logic.ts";
 
 const PORT = Number(process.env.PORT ?? 8090);
 const settings = JSON.parse(readFileSync(process.env.RW_CONSOLE_SETTINGS ?? ".secrets/rw/console/console.json", "utf8")) as {
@@ -75,6 +75,10 @@ function prune() {
 
 const hosts: HostState[] = settings.hosts.map((s) => ({ settings: s, look: null, receivedAt: 0, clockMs: 0, error: null }));
 const gateways = settings.hosts.flatMap((h) => h.gateways);
+/** The failures of a second driver, by the names of its APIs; its calls are counted beside the test's, not among them. */
+const HEAVY = settings.hosts.find((h) => h.heavy)?.heavy;
+const heavyNames = HEAVY ? `${HEAVY}%` : "";
+const paces = new Map<string, Array<{ at: number; n: number }>>();
 const driver = { report: null as LiveReport | null, receivedAt: 0 };
 let planned: Window[] = [];
 /** The calls of the last five minutes, for speeds and rates; `heard` numbers them for the pages that watch. */
@@ -144,6 +148,11 @@ function drove(report: LiveReport) {
   driver.receivedAt = now;
 }
 
+function asked(state: HostState, look: Look, sentAt: number) {
+  received(state, look, sentAt);
+  for (const f of (state.settings.heavy && look.driver?.failures) || []) put.failure.run(f.at, f.text);
+}
+
 async function ask(state: HostState) {
   const from = state.settings.report;
   try {
@@ -157,11 +166,11 @@ async function ask(state: HostState) {
       const look = await answer.json() as Look;
       const sent = Date.parse(answer.headers.get("date") ?? "") + 500;
       if (sent - look.at > 45_000) throw new Error("its agent has stopped");
-      received(state, look, sent);
+      asked(state, look, sent);
     } else {
       const look = JSON.parse(readFileSync(from, "utf8")) as Look;
       if (Date.now() - look.at > 45_000) throw new Error("its agent has stopped");
-      received(state, look, Date.now());
+      asked(state, look, Date.now());
     }
   } catch (error) {
     state.error = (error as Error).message.slice(0, 200);
@@ -169,8 +178,9 @@ async function ask(state: HostState) {
 }
 
 function lostSince(from: number) {
-  const row = db.query("SELECT coalesce(sum(failed), 0) AS calls, coalesce(sum(edgeFailed), 0) AS edge FROM windows WHERE at > ?").get(from) as { calls: number; edge: number; changes: number };
+  const row = db.query("SELECT coalesce(sum(failed), 0) AS calls, coalesce(sum(edgeFailed), 0) AS edge FROM windows WHERE at > ?").get(from) as { calls: number; edge: number; changes: number; heavy: number };
   row.changes = (db.query("SELECT count(*) AS n FROM changes WHERE at > ? AND ok = 0").get(from) as { n: number }).n;
+  row.heavy = (db.query("SELECT count(*) AS n FROM failures WHERE at > ? AND text LIKE ?").get(from, heavyNames) as { n: number }).n;
   // And those of the window that is still open.
   for (const f of driver.report?.failures ?? []) {
     if (f.at <= from || f.at <= Date.parse(newest() || "2000-01-01")) continue;
@@ -194,8 +204,8 @@ function snapshot(since: number) {
     return [address, { perSec: Math.round((mine.filter(({ call }) => call[1] + call[2] > minuteAgo).length / 60) * 100) / 100, p50: percentile(plain, 50), p95: percentile(plain, 95), totals: report!.totals[address] }];
   }));
   return {
-    now, verdict: verdict(found), problems: found, day, ever, flows, lastFailure: (db.query("SELECT max(at) AS at FROM failures WHERE at > ? AND text NOT LIKE 'churn/%'").get(now - 24 * HOUR) as { at: number | null }).at, coming: comingUp(planned, now),
-    hosts: hosts.map(({ settings: s, look, receivedAt, clockMs, error }) => ({ ...s, report: undefined, ageMs: receivedAt ? now - receivedAt : null, clockMs, error, host: look?.host, containers: look?.containers ?? [], app: look?.app ?? null, watchedAt: look?.watch?.at })),
+    now, verdict: verdict(found), problems: found, day, ever, flows, lastFailure: (db.query("SELECT max(at) AS at FROM failures WHERE at > ? AND text NOT LIKE 'churn/%' AND text NOT LIKE ?").get(now - 24 * HOUR, heavyNames) as { at: number | null }).at, coming: comingUp(planned, now),
+    hosts: hosts.map(({ settings: s, look, receivedAt, clockMs, error }) => ({ ...s, report: undefined, ageMs: receivedAt ? now - receivedAt : null, clockMs, error, host: look?.host, containers: look?.containers ?? [], app: look?.app ?? null, watchedAt: look?.watch?.at, heavy: s.heavy ? look && heavyOf(look, paces.get(s.id) ?? paces.set(s.id, []).get(s.id)!) : undefined })),
     driver: report && { ...report, calls: undefined, failures: undefined, addresses: report.addresses, ageMs: now - driver.receivedAt, perSec: Math.round((calls.filter(({ call }) => call[1] + call[2] > minuteAgo).length / 60) * 10) / 10 },
     heard, calls: calls.filter((c) => c.heard > since).slice(-120).map((c) => c.call),
   };

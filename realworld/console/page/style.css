@@ -79,7 +79,8 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .node small { font-size: 12.5px; color: var(--panel-soft); display: block; }
 .node[data-level=warn] { box-shadow: inset 0 0 0 2px var(--amber); }
 .node[data-level=bad] { box-shadow: inset 0 0 0 2px var(--fail); }
-.gateways .node { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+.gateways .node, .node.heavy { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+.node.heavy { grid-column: 1 / -1; }
 .main .node.portal { grid-column: 2 / -1; }
 .main .node.driver { padding-block: 16px; }
 .node .change { color: var(--call); font-size: 13.5px; margin-top: 7px; min-height: 2.5em; }

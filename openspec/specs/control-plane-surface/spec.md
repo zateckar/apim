@@ -59,8 +59,8 @@ carried out by a runner, not inside the request.
 - GIVEN a queued operation
 - WHEN the runner processes it
 - THEN it SHALL move `queued → applying → waiting-for-gateways → complete`
-- AND `waiting-for-gateways` SHALL end only when the environment's fleet has acknowledged the
-  current configuration
+- AND `waiting-for-gateways` SHALL end only when every gateway the operation changed has acknowledged
+  the current configuration: the ones its API was on before and the ones it is on
 - AND on completion an `operation.complete` notification SHALL be emitted naming the kind and the
   environment
 
@@ -68,9 +68,10 @@ carried out by a runner, not inside the request.
 
 - GIVEN an environment whose registered replicas have not all acknowledged the current document
 - WHEN convergence is evaluated
-- THEN a replica that has **never** been seen SHALL count, and hold the operation pending — it is
-  freshly minted and expected, and dropping it would complete a publish before the gateway it was
-  published to had ever read it
+- THEN a replica that has **never** been seen SHALL NOT count — its token was minted and nothing has
+  used it, so it serves nobody, and what it fetches first is the current document
+- AND a publish SHALL still wait for a gateway none of whose replicas has ever been seen, because
+  each gateway it is on needs a replica that has reported within `INSTANCE_STALE_AFTER_SEC`
 - AND a replica seen within `INSTANCE_ABANDONED_AFTER_SEC` SHALL count, and hold the operation
   pending even while it reads as offline by `INSTANCE_STALE_AFTER_SEC` — reporting complete for a
   gateway nobody has heard from would tell a consumer an API is live that one gateway answers `404`
@@ -87,6 +88,21 @@ carried out by a runner, not inside the request.
   replaced during a redeploy left a row with `revoked_at IS NULL` whose `last_seen_at` never
   advanced, and every one of those three states then waited on it until an administrator revoked
   the dead token by hand
+
+#### Scenario: One gateway of an environment stays away
+
+- GIVEN an environment with two gateways, of which one has reported nothing for as long as it takes
+- WHEN convergence is evaluated
+- THEN an operation SHALL complete once the gateways it changed have acknowledged, whatever the other
+  one does, and SHALL wait where the other one is among them
+- AND an `activating` subscription SHALL become `active` once every gateway an API of its product is on
+  has acknowledged
+- AND a `revoking` subscription SHALL wait for every gateway of the environment, because one that is cut
+  off from the portal keeps serving the configuration it has, the withdrawn key included
+- AND taking its replicas' tokens back, moving its APIs and removing the gateway SHALL release all that
+  waits for it
+- AND the reason SHALL be that one gateway kept from the portal by a firewall held every publish and
+  subscription of its environment, on gateways that were all well (2026-12-27)
 
 #### Scenario: A withdrawal supersedes work
 
@@ -181,7 +197,11 @@ The platform SHALL report whether the fleet has applied the current configuratio
 - GIVEN an environment with gateways and unrevoked instances
 - WHEN convergence is computed
 - THEN it SHALL be true only when the built configuration has no errors, at least one instance
-  has reported, and every counted unrevoked replica has reported the digest of its own gateway and no `activationBlocked`. Never-seen tokens block. Instances beyond `INSTANCE_ABANDONED_AFTER_SEC` leave the counted set. Each active or retiring placement still requires a replica within `INSTANCE_STALE_AFTER_SEC`
+  has reported, and every counted unrevoked replica has reported the digest of its own gateway and
+  no `activationBlocked`
+- AND never-seen tokens and instances beyond `INSTANCE_ABANDONED_AFTER_SEC` SHALL NOT be in the
+  counted set, while each active or retiring placement SHALL require a replica seen within
+  `INSTANCE_STALE_AFTER_SEC`
 - AND the digest and the block SHALL be asked separately: a replica holding the digest while it
   reports a block (a partial snapshot, `/readyz` answering 503) has been handed the change, but has
   not applied it, and an operation or subscription waiting on the fleet SHALL NOT complete on it

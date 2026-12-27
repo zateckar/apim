@@ -677,9 +677,10 @@ describe("native application workflows", () => {
 
   test("a gateway that was offline for the change catches up by itself, and is not counted twice", async () => {
     setup();
+    await ack("dev");
     const op = await publish();
     runDueJobs(cp.app);
-    // dev-2 is down. Reporting complete here would be a claim about a gateway nobody has heard
+    // dev-2 has just gone down. Reporting complete here would be a claim about a gateway nobody has heard
     // from — the acceptance criterion is that it stays visibly pending instead.
     await ack("dev", ["dev-1"]);
     expect(stateOf(op.id)).toBe("waiting-for-gateways");
@@ -697,6 +698,7 @@ describe("native application workflows", () => {
     // `active`, a withdrawn one to `revoked` — then waited on it with no timeout and nothing on any
     // screen naming the replica being waited for.
     setup();
+    await ack("dev");
     const op = await publish();
     runDueJobs(cp.app);
     await ack("dev", ["dev-1"]);
@@ -719,6 +721,111 @@ describe("native application workflows", () => {
     runDueJobs(cp.app);
     expect(stateOf(op.id)).toBe("complete");
     expect(releasesIn(op.resourceId, "dev")).toHaveLength(1);
+  });
+
+  const subscribed = async (resourceId: string) => {
+    const { product_id } = cp.app.db.query<{ product_id: string }, [string]>("SELECT product_id FROM product_member WHERE resource_id=?").get(resourceId)!;
+    // An application's own product needs no approval, so this waits for the gateways at once.
+    const made = await call("POST", "/api/subscriptions", "pavel", {
+      applicationId: "application_platform", productId: product_id, environment: "dev", purpose: "Convergence",
+    });
+    expect(made.status).toBe(201);
+    return (await made.json()).id as string;
+  };
+  const subscriptionState = (id: string) =>
+    cp.app.db.query<{ state: string }, [string]>("SELECT state FROM subscription WHERE id=?").get(id)!.state;
+  /** A second gateway in dev, with one replica last seen `agoMs` ago, or never. */
+  const secondGateway = (agoMs: number | null) => {
+    const { db } = cp.app;
+    db.run("INSERT INTO target(id,environment,name,adapter) VALUES('remote','dev','remote','native')");
+    db.run("INSERT INTO gateway_instance(id,target_id,name,token_hash,last_seen_at) VALUES('far','remote','far','hash',?)",
+      [agoMs === null ? null : new Date(Date.now() - agoMs).toISOString()]);
+  };
+  const near = () => ack("dev", ["dev-1", "dev-2"]);
+
+  test("a token nobody has used yet holds nothing up", async () => {
+    setup();
+    await ack("dev");
+    const { target_id } = cp.app.db.query<{ target_id: string }, []>("SELECT target_id FROM gateway_instance WHERE name='dev-1'").get()!;
+    cp.app.db.run("INSERT INTO gateway_instance(id,target_id,name,token_hash) VALUES('new','" + target_id + "','dev-7','hash')");
+    const op = await publish();
+    runDueJobs(cp.app);
+    await near();
+    expect(stateOf(op.id)).toBe("complete");
+    const subscription = await subscribed(op.resourceId);
+    await near();
+    expect(subscriptionState(subscription)).toBe("active");
+    expect((await call("DELETE", `/api/subscriptions/${subscription}`, "pavel")).status).toBeLessThan(300);
+    await near();
+    expect(subscriptionState(subscription)).toBe("revoked");
+  });
+
+  test("a publish still waits for its gateway where nothing has ever used that gateway's token", async () => {
+    setup();
+    secondGateway(null);
+    const op = await publish();
+    runDueJobs(cp.app);
+    await near();
+    // Published on both, and nobody has read it at the second.
+    expect(stateOf(op.id)).toBe("waiting-for-gateways");
+  });
+
+  test("a gateway that stays away holds what is on it, and nothing else", async () => {
+    setup();
+    const elsewhere = await publish("elsewhere");
+    runDueJobs(cp.app);
+    await near();
+    expect(stateOf(elsewhere.id)).toBe("complete");
+    // The second gateway comes with an API of its own, and is then gone for a day.
+    secondGateway(86_400_000);
+    cp.app.db.run("INSERT INTO route_gateway(resource_id,environment,target_id) VALUES(?,'dev','remote')", [elsewhere.resourceId]);
+    const there = await subscribed(elsewhere.resourceId);
+
+    const response = await call("POST", "/api/publish", "pavel", {
+      applicationId: "application_platform", name: "here", productName: "here-product", backendUrl: "http://127.0.0.1:9999",
+      domain: "IT", subdomain: "Solution", spec: MINI_SPEC, gateways: [cp.app.db.query<{ name: string }, []>("SELECT name FROM target WHERE environment='dev' AND id<>'remote'").get()!.name],
+    }, { "idempotency-key": "here" });
+    expect(response.status).toBe(202);
+    const here = await response.json();
+    runDueJobs(cp.app);
+    await near();
+    expect(stateOf(here.id)).toBe("complete");
+    const mine = await subscribed(here.resourceId);
+    await near();
+    expect(subscriptionState(mine)).toBe("active");
+    expect(subscriptionState(there)).toBe("activating");
+
+    // A withdrawn key waits for every gateway: one that is cut off may still be taking it.
+    expect((await call("DELETE", `/api/subscriptions/${mine}`, "pavel")).status).toBeLessThan(300);
+    await near();
+    expect(subscriptionState(mine)).toBe("revoking");
+
+    // The way out, for good: its token taken back, its API moved, the gateway removed.
+    cp.app.db.run("UPDATE gateway_instance SET revoked_at=? WHERE id='far'", [new Date().toISOString()]);
+    cp.app.db.run("DELETE FROM route_gateway WHERE target_id='remote'");
+    expect((await call("DELETE", "/api/gateways/dev/remote", "alice")).status).toBeLessThan(300);
+    await near();
+    expect(subscriptionState(there)).toBe("active");
+    expect(subscriptionState(mine)).toBe("revoked");
+  });
+
+  test("an API moved off a gateway waits for the one it left as well", async () => {
+    setup();
+    const op = await publish();
+    runDueJobs(cp.app);
+    await near();
+    secondGateway(60_000);
+    cp.app.db.run("INSERT INTO route_gateway(resource_id,environment,target_id) VALUES(?,'dev','remote')", [op.resourceId]);
+    const editor = await (await call("GET", `/api/resources/${op.resourceId}/editor?environment=dev`, "pavel")).json();
+    const moved = await call("POST", `/api/resources/${op.resourceId}/configure`, "pavel",
+      { environment: "dev", gateways: [cp.app.db.query<{ name: string }, []>("SELECT name FROM target WHERE environment='dev' AND id<>'remote'").get()!.name] },
+      { "idempotency-key": "move", "if-match": editor.resource.etag });
+    expect(moved.status).toBe(202);
+    const { id } = await moved.json();
+    runDueJobs(cp.app);
+    await near();
+    expect(cp.app.db.query("SELECT 1 FROM route_gateway WHERE target_id='remote'").get()).toBeNull();
+    expect(stateOf(id)).toBe("waiting-for-gateways");
   });
 
   test("an environment whose every replica is gone has not converged, it is down", async () => {

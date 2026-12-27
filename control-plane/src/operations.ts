@@ -1319,8 +1319,11 @@ export function registerOperationRoutes(router: Router) {
  *
  * So the rule has three cases rather than two:
  *
- *  - **Never seen** — freshly minted, has not polled yet. It counts. It is expected imminently, and
- *    dropping it would let a publish complete before the gateway it was published to ever read it.
+ *  - **Never seen** — a token was minted and nothing has used it. It does not count: it serves
+ *    nobody, and what it fetches first is the current document. It used to count, as "expected
+ *    imminently", and a gateway that could not reach the portal (2026-12-27, a firewall) then held
+ *    every change in its environment for as long as nobody took its token back. What that rule was
+ *    for, a publish completing before its gateway ever read it, `required` below refuses by itself.
  *  - **Seen recently** — including "offline" by the 30-second display threshold. It counts. A
  *    rolling restart passes through here and must not abandon the fleet mid-flight.
  *  - **Silent beyond `INSTANCE_ABANDONED_AFTER_SEC`** — it is not restarting, it is gone. It does
@@ -1332,6 +1335,11 @@ export function registerOperationRoutes(router: Router) {
  * this replica healthy right now" for a screen, and reusing it here would abandon a fleet during
  * any restart slower than half a minute.
  *
+ * The other half of the same trouble is a whole gateway that stays away. Whatever is on it waits
+ * for it, truthfully; what was never on it does not (`Fleet.applied`, and `runOperations`). A
+ * withdrawn key is the exception and waits for all of them: a gateway cut off from the portal keeps
+ * serving what it has, that key included.
+ *
  * No instance left after that filter is still false. An environment with nothing serving it has not
  * converged on anything; it is an environment that is down.
  *
@@ -1340,8 +1348,20 @@ export function registerOperationRoutes(router: Router) {
  * digest alone said the replica was handed the document; the block says it is not serving it whole.
  */
 export function fleetApplied(app: App, environment: string): boolean {
+  return fleetState(app, environment).whole;
+}
+
+interface Fleet {
+  /** Every gateway of the environment that has or had something published on it runs its current document. */
+  whole: boolean;
+  /** The gateways that do, by id: each has a replica that reported lately, and none that disagrees. */
+  applied: Set<string>;
+}
+
+function fleetState(app: App, environment: string): Fleet {
+  const none = { whole: false, applied: new Set<string>() };
   if (projectionSummary(app,environment)?.errors.length !== 0) {
-    return false;
+    return none;
   }
   const targets = gatewaysIn(app.db, environment);
   // Each gateway's own document, the one its replicas poll — for a single gateway too. The
@@ -1350,7 +1370,7 @@ export function fleetApplied(app: App, environment: string): boolean {
   const digests = new Map(
     targets.map((t) => [t.id, projectionSummary(app,environment,t.id)?.digest]),
   );
-  if([...digests.values()].includes(undefined))return false;
+  if([...digests.values()].includes(undefined))return none;
   const freshAfter = Date.now() - app.config.instanceStaleAfterSec * 1000;
   const required = app.db.query<{ target_id: string }, [string,string]>(
     "SELECT DISTINCT target_id FROM route_gateway WHERE environment=? UNION SELECT target_id FROM gateway_retirement WHERE environment=?",
@@ -1374,23 +1394,33 @@ export function fleetApplied(app: App, environment: string): boolean {
     .filter(
       (i) =>
         digests.has(i.target_id) &&
-        (i.last_seen_at === null || Date.parse(i.last_seen_at) >= abandonedBefore),
+        i.last_seen_at !== null && Date.parse(i.last_seen_at) >= abandonedBefore,
     );
   // Two facts, asked separately (review 2026-12-11 §Q1). The digest says the replica was handed the
   // current document; the block says whether it is serving it whole. A replica with the digest and a
   // coverage block is running a partial snapshot, and an operation that promises the change reached
   // the fleet must not complete on it — the gateway's own `/readyz` answers 503 for that replica.
-  return (
-    counted.length > 0 &&
-    required.every(({target_id}) => counted.some(i => i.target_id === target_id &&
-      i.last_seen_at !== null && Date.parse(i.last_seen_at) >= freshAfter)) &&
-    counted.every(
-      (i) =>
-        i.config_digest === digests.get(i.target_id) &&
-        i.last_seen_at !== null &&
-        activationBlockedIn(i.process_json) === null,
-    )
-  );
+  const behind = new Set(counted
+    .filter((i) => i.config_digest !== digests.get(i.target_id) || activationBlockedIn(i.process_json) !== null)
+    .map((i) => i.target_id));
+  const applied = new Set(counted
+    .filter((i) => !behind.has(i.target_id) && Date.parse(i.last_seen_at!) >= freshAfter)
+    .map((i) => i.target_id));
+  return {
+    whole: counted.length > 0 && behind.size === 0 && required.every(({target_id}) => applied.has(target_id)),
+    applied,
+  };
+}
+
+/**
+ * Whether the gateways this operation changed have it: the ones its API was on and the ones it is on,
+ * written down when it was applied. One deleted since is not waited for. With none of them left, or
+ * for an operation applied before they were written down, it is the whole environment.
+ */
+function reachedItsGateways(operation: OperationRow, fleet: Fleet, existing: Set<string>): boolean {
+  const { gateways } = JSON.parse(operation.result_json ?? "{}") as { gateways?: string[] };
+  const mine = (gateways ?? []).filter((id) => existing.has(id));
+  return fleet.whole || (mine.length > 0 && mine.every((id) => fleet.applied.has(id)));
 }
 export function runOperations(app: App): void {
   const db = app.db;
@@ -1488,6 +1518,11 @@ export function runOperations(app: App): void {
             snapshot.basePath,
           ],
         );
+        const placedBefore = db
+          .query<{ target_id: string }, [string, string]>("SELECT target_id FROM route_gateway WHERE resource_id=? AND environment=?")
+          .all(operation.resource_id!, operation.environment)
+          .map((g) => g.target_id);
+        const gateways = [...new Set([...placedBefore, ...chosen.ids])];
         // Replaced wholesale rather than merged: the snapshot is the whole answer to "where does
         // this answer", so a gateway dropped from the selection has to stop being told about it.
         db.run("DELETE FROM route_gateway WHERE resource_id=? AND environment=?", [
@@ -1575,7 +1610,7 @@ export function runOperations(app: App): void {
         db.run(
           "UPDATE operation SET state='waiting-for-gateways',error=NULL,result_json=?,updated_at=? WHERE id=?",
           [
-            JSON.stringify({ releaseId, configDigest: config.digest }),
+            JSON.stringify({ releaseId, configDigest: config.digest, gateways }),
             nowIso(),
             operation.id,
           ],
@@ -1611,14 +1646,17 @@ export function runOperations(app: App): void {
   );
   for (const environment of app.config.promotionChain) {
     if (!waiting.has(environment)) continue;
-    if (!fleetApplied(app, environment)) continue;
+    const fleet = fleetState(app, environment);
+    if (!fleet.whole && fleet.applied.size === 0) continue;
+    const existing = new Set(gatewaysIn(db, environment).map((t) => t.id));
     db.transaction(() => {
-      db.run("DELETE FROM gateway_retirement WHERE environment=?", [environment]);
+      if (fleet.whole) db.run("DELETE FROM gateway_retirement WHERE environment=?", [environment]);
       const done = db
         .query<OperationRow, [string]>(
           "SELECT * FROM operation WHERE environment=? AND state='waiting-for-gateways'",
         )
-        .all(environment);
+        .all(environment)
+        .filter((o) => reachedItsGateways(o, fleet, existing));
       for (const o of done) {
         db.run(
           "UPDATE operation SET state='complete',updated_at=? WHERE id=?",
@@ -1633,10 +1671,23 @@ export function runOperations(app: App): void {
           { subject: `${o.kind} complete in ${environment.toUpperCase()}` },
         );
       }
+      if (!fleet.whole) {
+        // A new key is needed only where its product's APIs are.
+        db.run(
+          `WITH placed AS (SELECT m.product_id, g.target_id FROM product_member m
+             JOIN route_gateway g ON g.resource_id=m.resource_id AND g.environment=?1)
+           UPDATE subscription SET state='active' WHERE environment=?1 AND state='activating'
+             AND product_id IN (SELECT product_id FROM placed)
+             AND product_id NOT IN (SELECT product_id FROM placed WHERE target_id NOT IN (SELECT value FROM json_each(?2)))`,
+          [environment, JSON.stringify([...fleet.applied])],
+        );
+        return;
+      }
       db.run(
         "UPDATE subscription SET state='active' WHERE environment=? AND state='activating'",
         [environment],
       );
+      // Everywhere, not only where the product is: see `fleetApplied`.
       db.run(
         "UPDATE subscription SET state='revoked' WHERE environment=? AND state='revoking'",
         [environment],

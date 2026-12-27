@@ -105,9 +105,9 @@ export function operationChip(state: OperationState, error?: string | null): Chi
     case "blocked":
       return { label: "Blocked", tone: "stop", title: "blocked — five attempts failed; it is still tried now and then, and later changes to this API wait behind it until it goes through or is cancelled" };
     case "waiting-for-gateways":
-      return { label: "Rolling out", tone: "wait", title: "waiting-for-gateways — applied here, waiting for every gateway in the environment to pick it up" };
+      return { label: "Rolling out", tone: "wait", title: "waiting-for-gateways — applied here, waiting for every gateway this API is on to pick it up" };
     case "complete":
-      return { label: "Done", tone: "live", title: "complete — every gateway in the environment has the change" };
+      return { label: "Done", tone: "live", title: "complete — every gateway this API is on has the change" };
     case "superseded":
       return { label: "Replaced", tone: "past", title: "superseded — a later change to the same API overtook this one" };
   }

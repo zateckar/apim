@@ -24,10 +24,10 @@ both use). Its steps are the five writers:
   captured from the row and for every later pending row with the same key.
 * `fail` — the `catch`: `retrying`, or `blocked` from the fifth attempt. Both are picked up again
   (`state IN ('queued','retrying','blocked')`), so `blocked` is a slower `retrying`, not an end.
-* `converge` — the second loop: once `fleetApplied(environment)`, every `waiting-for-gateways` row
-  there becomes `complete`. `fleetApplied` reads the live fleet, so the model lets the environment
-  pick *any* set of waiting rows to complete at any time. That admits more behaviours than the code
-  has, which is the safe direction for proving that nothing bad happens.
+* `converge` — the second loop: every `waiting-for-gateways` row whose own gateways run the current
+  configuration (`reachedItsGateways`), or all of the environment's once `fleetApplied` holds, becomes
+  `complete`. Both read the live fleet, so the model lets the environment pick *any* set of waiting
+  rows to complete at any time. That admits more behaviours than the code has, which is the safe direction for proving that nothing bad happens.
 
 `apply` and `fail` both require what the transaction checks before it can get far enough to do
 either: no earlier row with the same key that is neither `complete` nor `superseded`

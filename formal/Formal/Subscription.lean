@@ -12,8 +12,10 @@ Writers, each one constructor of `step`:
   own product skips approval.
 * decision — `integrations.ts` approval handler: only a `pending` row is decided; anything else is
   a 409 and the row is untouched.
-* convergence — `operations.ts` `runOperations`, once `fleetApplied` holds for the environment:
-  `activating → active`, `revoking → revoked`.
+* convergence — `operations.ts` `runOperations`: `activating → active` once the gateways its product
+  is on run the current configuration, `revoking → revoked` once `fleetApplied` holds for the whole
+  environment. One event here for both: each statement moves only its own state, so where the first
+  happens without the second a `revoking` row stands still, which `run` admits as no event at all.
 * withdrawal — `api/catalog.ts` `DELETE /api/subscriptions/:id`: `pending → cancelled`, the three
   terminal states stay put, everything else goes to `revoking`.
 

@@ -16,6 +16,8 @@
 #               RW_BULK_PEERS, RW_ORIGIN_AUDIT_URL (profiles.ts, wire.ts). It replaces what /root/rw.env says of the soak's own.
 # And of this host alone, in /root/rw.env:
 #   RW_HEAVY_RPS     calls a second, each kind as often as profiles.ts counts it
+#                    Measured 2026-12-27, a gateway on four CPUs and two-CPU machines around it: 750/s in all with every answer right and
+#                    the gateway's machine half idle; at 1,400/s the machine of the heavy documents was the first to have no CPU left
 #   RW_HEAVY_LARGE   how much of the heavy documents' share it sends, 1 unless said. Four fifths of the bytes of a full mix are theirs,
 #                    and between two regions Azure takes $0.02 for each gigabyte: 400 calls/s of the full mix across would be $500 a day
 #   RW_HEAVY_CPUS    what it may take of the CPU on a host that is somebody else's, or lives on CPU credits

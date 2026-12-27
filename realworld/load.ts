@@ -59,7 +59,8 @@ const MAX_IN_FLIGHT = Number(process.env.RW_MAX_IN_FLIGHT ?? 600);
 const EDGE_RPS = Number(process.env.RW_EDGE_RPS ?? 0);
 const WEIGHTED = process.env.RW_WEIGHTED === "1";
 const LARGE_SHARE = Number(process.env.RW_LARGE_SHARE ?? 1);
-const weightOf = (p: Profile) => p.count * (isLarge(p.name) ? LARGE_SHARE : 1);
+/** The 170 KB of rest-bulk are among them here: by the byte they are, whoever has their backend. */
+const weightOf = (p: Profile) => p.count * (isLarge(p.name) || p.name === "rest-bulk" ? LARGE_SHARE : 1);
 const CA = process.env.RW_CA_FILE ? readFileSync(process.env.RW_CA_FILE, "utf8") : undefined;
 const RUN = process.env.RW_RUN_ID ?? `L${Date.now().toString(36)}`;
 const REPORT = process.env.RW_REPORT ?? `.data/rw-load-${RUN}.json`;

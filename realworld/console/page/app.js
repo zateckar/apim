@@ -399,6 +399,39 @@ function drawFailures() {
       : h("p", { class: "sheet" }, `Nothing. No call, edge case or change failed in the ${span === "all" ? "whole test" : span}.`),
   ]);
 }
+
+// ------------------------------------------------------------------------------------------------------- use cases
+
+const lastSeen = (at) => (!at ? "" : new Date(at).toDateString() === new Date().toDateString() ? clock(at) : day(at));
+function drawTested() {
+  const { groups, since } = history.tested, all = groups.flatMap((g, i) => g.cases.map((c, j) => ({ ...c, id: `case-${i}-${j}` })));
+  const run = all.filter((c) => c.n), wrong = run.filter((c) => c.failed);
+  const span = RANGES.find(([n]) => n === hours)[1].toLowerCase(), late = since > history.from + 300_000;
+  show("tested", [groups, since, hours], () => [
+    h("div", { class: "head" }, h("h2", {}, "What is tested"), h("p", { class: "muted" },
+      `${number(all.length)} use cases, ${run.length === all.length ? "all" : number(run.length)} of them tested ${late ? `since ${when(since)}, when their counting began` : span === "all" ? "so far" : `in the ${span}`}. `,
+      wrong.length ? h("span", { class: "level-bad" }, `Wrong answers in ${number(wrong.length)}: `) : run.length ? "Every answer was the right one." : "",
+      wrong.flatMap((c, i) => [i ? ", " : "", h("a", { href: `#${c.id}` }, c.title)]))),
+    h("ul", { class: "index" }, groups.map((g, i) => {
+      const failed = g.cases.filter((c) => c.failed).length;
+      return h("li", {}, h("a", { href: `#group-${i}` }, g.title), h("span", {}, `${count(g.cases.length, "use case")}, ${number(g.cases.reduce((sum, c) => sum + c.n, 0))} ${g.cases.every((c) => c.of === "change") ? "changes" : "tests"}`), failed ? h("span", { class: "level-bad" }, `✕ ${number(failed)} wrong`) : null);
+    })),
+    h("div", { class: "groups" }, groups.map((g, i) => {
+      const change = g.cases.every((c) => c.of === "change"), timed = change || g.cases.some((c) => c.of === "call");
+      const names = [[change ? "Made" : "Tested"], ["Wrong"], ...(timed ? (change ? [["Everywhere after"], ["At most", "slow"]] : [["Response"], ["95 % within", "slow"]]) : []), ["Last", "last"]];
+      return h("table", { id: `group-${i}`, class: timed ? "group timed" : "group" }, h("caption", {}, h("h3", {}, g.title)),
+        h("thead", {}, h("tr", {}, h("th", { scope: "col", class: "what" }, h("span", { class: "unseen" }, "Use case")), names.map(([name, more = ""]) => h("th", { scope: "col", class: `num ${more}` }, name)))),
+        h("tbody", {}, g.cases.map((c, j) => {
+          const aside = [c.how, c.failed && `Last wrong at ${when(c.lastFailed)}`, c.planned && `${number(c.planned)} lost to planned interruptions`, c.refused && `${number(c.refused)} asked to come back later`].filter(Boolean).join(". ");
+          return h("tr", { id: `case-${i}-${j}`, class: c.failed ? "wrong" : null }, h("th", { scope: "row" }, `${c.failed ? "✕ " : ""}${c.title}`, aside ? h("small", {}, aside) : null),
+            h("td", { class: "num" }, c.n ? number(c.n) : "not yet"), h("td", { class: "num" }, c.n ? number(c.failed) : ""),
+            timed ? [h("td", { class: "num" }, c.usual === null ? "" : speed(c.usual)), h("td", { class: "num slow" }, c.slow === null ? "" : speed(c.slow))] : null, h("td", { class: "num last" }, lastSeen(c.last)));
+        })));
+    })),
+    h("p", { class: "muted" }, "Where a use case has no response time, one test is several requests, often with pauses between them."),
+  ]);
+}
+
 // ------------------------------------------------------------------------------------------------------- machines
 
 function choose(id) { chosen = id; drawMachine(); }
@@ -437,14 +470,10 @@ function updateMore() {
   const driver = state.driver;
   if (!driver) return;
   const kinds = Object.entries(driver.kinds).sort((a, b) => b[1].calls - a[1].calls), most = Math.max(1, ...kinds.map(([, k]) => k.calls));
-  const cases = Object.entries(driver.edge), failing = cases.filter(([, e]) => e.failed).sort((a, b) => b[1].failed - a[1].failed);
   const name = (part) => (state.hosts.flatMap((o) => o.gateways).find((g) => g.address.includes(part) || part.includes(g.address))?.name ?? part);
   show("more", [Math.floor(state.now / 10_000), state.coming.length], () => [
     h("div", { class: "sheet" }, h("h3", {}, "What is called"), h("p", { class: "muted" }, `${number(driver.apis)} APIs, since the driver started ${lasted(state.now - driver.since)} ago`),
       h("ul", { class: "rows" }, kinds.map(([kind, k]) => h("li", { class: "bar-row" }, h("span", {}, KINDS[kind] ?? kind), h("span", { class: k.failed ? "bad" : "" }, `${number(k.calls)}${k.failed ? `, ${number(k.failed)} failed` : ""}`), h("i", { part: `${(100 * k.calls) / most}%` }))))),
-    h("div", { class: "sheet" }, h("h3", {}, "Edge cases"), h("p", { class: "muted" }, "Odd requests a steady load never makes: broken bodies, old TLS, revoked certificates, cut connections, bursts."),
-      h("ul", { class: "rows" }, h("li", {}, h("span", {}, "Different cases run"), h("span", {}, number(cases.length))), h("li", {}, h("span", {}, "Times run"), h("span", {}, number(cases.reduce((sum, [, e]) => sum + e.n, 0)))),
-        failing.length ? failing.slice(0, 6).map(([what, e]) => h("li", {}, h("span", { class: "bad" }, `✕ ${what}`), h("span", {}, `${e.failed} of ${e.n} failed`))) : h("li", {}, h("span", {}, "Failed"), h("span", {}, "none")))),
     h("div", { class: "sheet" }, h("h3", {}, "Planned interruptions"), h("p", { class: "muted" }, "Restarts every night, to see that calls survive them. What is lost then is counted apart."),
       h("ul", { class: "rows" }, state.coming.slice(0, 7).map((c) => h("li", {}, h("span", {}, `${c.what[0].toUpperCase()}${c.what.slice(1)}${c.gateway === "portal" ? "" : `, ${name(c.gateway)}`}`), h("span", {}, when(c.at)))))),
   ]);
@@ -470,7 +499,7 @@ async function past() {
       $("charts").replaceChildren(h("p", { class: "sheet" }, "No results in this time yet. They come every five minutes."));
       return drawMachine();
     }
-    drawResults(); drawFailures(); drawMachine();
+    drawResults(); drawFailures(); drawTested(); drawMachine();
   } catch (error) {
     if (!history) $("charts").replaceChildren(h("p", { class: "sheet" }, `The history cannot be read: ${error.message}. It is asked for again every minute.`));
   }

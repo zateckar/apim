@@ -158,6 +158,7 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
   const started = performance.now();
   const startedAt = Date.now();
   let outcome: Outcome = "ok";
+  let owed = call.expect.status[0]!;
   const gateway = Math.random() < FIRST_SHARE ? GATEWAY : GATEWAYS[Math.floor(Math.random() * GATEWAYS.length)]!;
   try {
     const response = await fetch(`${gateway}${api.basePath}${call.path}`, {
@@ -190,6 +191,8 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
     const problem = check(call, response, text, units) ?? (hash !== undefined && hash !== call.expect.hash ? "the answer's bytes are not the ones owed" : null);
     if (!problem) {
       stat.pass++;
+      // Where one of several was allowed, the one that came.
+      owed = response.status;
       // Without RW_ORIGIN_PEERS the first gateway's writes only: another one's may go to an origin of its own host.
       if (call.auditOnce && (ORIGIN_PEERS.length || gateway === GATEWAY)) {
         // The newest: an origin remembers its last quarter to half million ids only.
@@ -218,7 +221,7 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
     outcome = "failed";
     failed(stat, `${api.name} via ${gateway} id=${id}: ${(err as Error).name}: ${(err as Error).message}`);
   } finally {
-    liveReport.called(gateway, startedAt, outcome, profile.name, kindOf(profile, call));
+    liveReport.called(gateway, startedAt, outcome, owed < 300 ? profile.name : `${profile.name}:${owed}`, kindOf(profile, call));
   }
 }
 

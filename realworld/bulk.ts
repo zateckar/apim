@@ -120,7 +120,7 @@ async function answer(request: Request): Promise<Response> {
   if (delay) await Bun.sleep(delay);
   const { body } = document(format, size, "Response", invalid);
   const headers = { "content-type": format === "json" ? "application/json" : "text/xml; charset=utf-8", "x-rw-request-hash": hashOf(received), "x-rw-origin": "bulk" };
-  if (!drip) return new Response(body, { headers });
+  if (!drip) return new Response(body as BodyInit, { headers });
   const part = Math.ceil(body.length / 10);
   let sent = 0;
   return new Response(new ReadableStream({

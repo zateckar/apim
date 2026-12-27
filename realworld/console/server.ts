@@ -14,6 +14,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import type { Window } from "../planned.ts";
 import type { LiveCall, LiveReport } from "../live.ts";
+import { bucketOf, BOUNDS, overview, type Counted } from "./usecases.ts";
 import { comingUp, failuresOf, grouped, parts, percentile, problems, verdict, type Failure, type HostSettings, type HostState, type Look, type SoakLine } from "./logic.ts";
 
 const PORT = Number(process.env.PORT ?? 8090);
@@ -25,6 +26,10 @@ const settings = JSON.parse(readFileSync(process.env.RW_CONSOLE_SETTINGS ?? ".se
 const PKI = process.env.RW_CONSOLE_PKI ?? ".secrets/rw/pki";
 const KEEP_DAYS = 60;
 const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+/** The hours of a use case are kept for the shorter ranges, its days for the longest. */
+const KEEP_HOURS_DAYS = 8;
+const TIMES = [...BOUNDS, 0].map((_, i) => `t${i}`);
 
 // ----------------------------------------------------------------------------------------------------------- history
 
@@ -34,13 +39,18 @@ CREATE TABLE IF NOT EXISTS windows (at INTEGER PRIMARY KEY, iso TEXT NOT NULL, r
 CREATE TABLE IF NOT EXISTS failures (at INTEGER NOT NULL, text TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS failures_at ON failures (at);
 CREATE TABLE IF NOT EXISTS changes (at INTEGER PRIMARY KEY, action TEXT NOT NULL, api TEXT, ms INTEGER, reachedMs INTEGER, ok INTEGER, skipped INTEGER, error TEXT);
-CREATE TABLE IF NOT EXISTS loads (host TEXT NOT NULL, at INTEGER NOT NULL, cpu REAL, mem REAL, disk REAL, rps REAL, PRIMARY KEY (host, at)) WITHOUT ROWID;`);
+CREATE TABLE IF NOT EXISTS loads (host TEXT NOT NULL, at INTEGER NOT NULL, cpu REAL, mem REAL, disk REAL, rps REAL, PRIMARY KEY (host, at)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS tests (span INTEGER NOT NULL, at INTEGER NOT NULL, what TEXT NOT NULL, n INTEGER NOT NULL, failed INTEGER NOT NULL, planned INTEGER NOT NULL, refused INTEGER NOT NULL, last INTEGER NOT NULL, lastFailed INTEGER, ${TIMES.map((t) => `${t} INTEGER NOT NULL`).join(", ")}, PRIMARY KEY (span, at, what)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS marks (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;`);
 const put = {
   window: db.prepare("INSERT OR IGNORE INTO windows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
   // The driver's live report and its line of the file tell of the same failure, a moment apart.
   failure: db.prepare("INSERT INTO failures SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM failures WHERE at BETWEEN ?1 - 2000 AND ?1 + 2000 AND text = ?2)"),
   change: db.prepare("INSERT OR IGNORE INTO changes VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
   load: db.prepare("INSERT OR REPLACE INTO loads VALUES (?, ?, ?, ?, ?, ?)"),
+  test: db.prepare(`INSERT INTO tests VALUES (${new Array(9 + TIMES.length).fill("?").join(", ")}) ON CONFLICT DO UPDATE SET n = n + excluded.n, failed = failed + excluded.failed, planned = planned + excluded.planned, refused = refused + excluded.refused,
+    last = max(last, excluded.last), lastFailed = coalesce(max(lastFailed, excluded.lastFailed), excluded.lastFailed, lastFailed), ${TIMES.map((t) => `${t} = ${t} + excluded.${t}`).join(", ")}`),
+  mark: db.prepare("INSERT OR REPLACE INTO marks VALUES (?, ?)"),
 };
 const newest = () => (db.query("SELECT iso FROM windows ORDER BY at DESC LIMIT 1").get() as { iso: string } | null)?.iso ?? "";
 
@@ -55,7 +65,8 @@ const record = db.transaction((lines: SoakLine[], driver: LiveReport | null | un
 
 function prune() {
   const before = Date.now() - KEEP_DAYS * 24 * HOUR;
-  for (const table of ["windows", "failures", "changes", "loads"]) db.run(`DELETE FROM ${table} WHERE at < ?`, [before]);
+  for (const table of ["windows", "failures", "changes", "loads", "tests"]) db.run(`DELETE FROM ${table} WHERE at < ?`, [before]);
+  db.run("DELETE FROM tests WHERE span = ? AND at < ?", [HOUR, Date.now() - KEEP_HOURS_DAYS * DAY]);
 }
 
 // ----------------------------------------------------------------------------------------------------------- present
@@ -67,7 +78,11 @@ let planned: Window[] = [];
 /** The calls of the last five minutes, for speeds and rates; `heard` numbers them for the pages that watch. */
 let calls: Array<{ call: LiveCall; heard: number }> = [];
 let heard = 0;
-let lastSeq = 0;
+/** The newest call that was counted, and of which run: kept, so a console that starts again counts none twice. */
+const mark = (name: string) => (db.query("SELECT value FROM marks WHERE name = ?").get(name) as { value: string } | null)?.value;
+const counted = { run: mark("run") ?? "", seq: Number(mark("seq") ?? 0) };
+if (!mark("since")) put.mark.run("since", String(Date.now()));
+const since = Number(mark("since"));
 /** This minute's looks of each host, for its history. */
 const minute = new Map<string, { at: number; n: number; cpu: number; mem: number; disk: number; rps: number }>();
 
@@ -91,11 +106,34 @@ function received(state: HostState, look: Look, sentAt: number) {
   sum.cpu += seen.cpu; sum.mem += seen.mem; sum.disk += seen.disk; sum.rps += seen.rps;
 }
 
+/** Adds calls to the hour and the day in which they ended, each under what it was. */
+const count = db.transaction((fresh: LiveCall[], run: string, seq: number) => {
+  const sums = new Map<string, { span: number; at: number; what: string; n: number; failed: number; planned: number; refused: number; last: number; lastFailed: number | null; times: number[] }>();
+  for (const [, began, ms, , edge, outcome, name] of fresh) {
+    const ended = began + ms, what = edge ? `edge/${name}` : name;
+    for (const span of [HOUR, DAY]) {
+      const at = Math.floor(ended / span) * span, key = `${span} ${at} ${what}`;
+      let sum = sums.get(key);
+      if (!sum) sums.set(key, sum = { span, at, what, n: 0, failed: 0, planned: 0, refused: 0, last: 0, lastFailed: null, times: TIMES.map(() => 0) });
+      sum.n++;
+      sum.last = Math.max(sum.last, ended);
+      if (outcome === "failed") { sum.failed++; sum.lastFailed = Math.max(sum.lastFailed ?? 0, ended); }
+      if (outcome === "planned") sum.planned++;
+      if (outcome === "refused") sum.refused++;
+      if (outcome === "ok") sum.times[bucketOf(ms)]!++;
+    }
+  }
+  for (const s of sums.values()) put.test.run(s.span, s.at, s.what, s.n, s.failed, s.planned, s.refused, s.last, s.lastFailed, ...s.times);
+  put.mark.run("run", run);
+  put.mark.run("seq", String(seq));
+});
+
 function drove(report: LiveReport) {
   const now = Date.now();
-  if (driver.report?.run !== report.run) lastSeq = 0;
-  for (const call of report.calls) if (call[0] > lastSeq) calls.push({ call, heard: ++heard });
-  lastSeq = report.calls.at(-1)?.[0] ?? lastSeq;
+  if (counted.run !== report.run) Object.assign(counted, { run: report.run, seq: 0 });
+  const fresh = report.calls.filter((call) => call[0] > counted.seq);
+  for (const call of fresh) calls.push({ call, heard: ++heard });
+  if (fresh.length) count(fresh, counted.run, counted.seq = fresh.at(-1)![0]);
   calls = calls.filter(({ call: [, at, ms] }) => at + ms > now - 300_000);
   driver.report = report;
   driver.receivedAt = now;
@@ -158,6 +196,16 @@ function snapshot(since: number) {
   };
 }
 
+/** Every use case with what was counted of it since `from`; an hour, or a day of the longest range, that began before it is in it whole. */
+function tested(from: number, now: number) {
+  const span = now - from > (KEEP_HOURS_DAYS - 1) * DAY ? DAY : HOUR;
+  const rows = db.query(`SELECT what, sum(n) AS n, sum(failed) AS failed, sum(planned) AS planned, sum(refused) AS refused, max(last) AS last, max(lastFailed) AS lastFailed, ${TIMES.map((t) => `sum(${t}) AS ${t}`).join(", ")} FROM tests WHERE span = ? AND at > ? GROUP BY what`)
+    .all(span, from - span) as Array<Counted & Record<string, number>>;
+  // One that was skipped with an error met a planned interruption; without one there was nothing to change.
+  const changes = db.query("SELECT 'churn/' || action AS what, count(*) AS n, sum(1 - ok) AS failed, sum(skipped) AS planned, 0 AS refused, max(at) AS last, max(CASE WHEN ok = 0 THEN at END) AS lastFailed, avg(reachedMs) AS mean, max(reachedMs) AS worst FROM changes WHERE at > ? AND NOT (skipped = 1 AND error IS NULL) GROUP BY action").all(from) as Counted[];
+  return { since: Math.max(from, since), groups: overview([...rows.map((row) => ({ ...row, times: TIMES.map((t) => row[t]!) })), ...changes]) };
+}
+
 function history(hours: number) {
   const now = Date.now();
   const from = now - hours * HOUR;
@@ -168,8 +216,7 @@ function history(hours: number) {
   const failures = grouped(db.query("SELECT at, text FROM failures WHERE at > ? ORDER BY at DESC LIMIT 5000").all(from) as Failure[], gateways).slice(0, 100);
   const notes = (settings.notes ?? []).map((n) => ({ from: Date.parse(n.from), to: Date.parse(n.to), text: n.text })).filter((n) => n.to > from).sort((a, b) => b.from - a.from);
   const loads = db.query("SELECT host, (at / ?1) * ?1 AS at, avg(cpu) AS cpu, max(cpu) AS cpuMax, avg(mem) AS mem, avg(disk) AS disk, avg(rps) AS rps FROM loads WHERE at > ?2 GROUP BY host, 2 ORDER BY 2").all(Math.max(60_000, Math.ceil((hours * 60) / 240) * 60_000), from) as Array<{ host: string }>;
-  const changes = db.query("SELECT action, count(*) AS n, sum(1 - ok) AS failed, sum(skipped) AS skipped, max(reachedMs) AS worst, avg(reachedMs) AS mean FROM changes WHERE at > ? GROUP BY action ORDER BY action").all(from);
-  return { from, to: now, step, windows, reached, failures, notes, changes, loads: Object.fromEntries(settings.hosts.map((h) => [h.id, loads.filter((l) => l.host === h.id)])) };
+  return { from, to: now, step, windows, reached, failures, notes, tested: tested(from, now), loads: Object.fromEntries(settings.hosts.map((h) => [h.id, loads.filter((l) => l.host === h.id)])) };
 }
 
 // ------------------------------------------------------------------------------------------------------------- pages

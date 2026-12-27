@@ -1,12 +1,12 @@
 /**
  * What the driver is doing now, for realworld/console: RW_LIVE names a file that is written anew every two seconds with
- * the calls that ended in the last quarter of a minute, each one, the totals since the driver began, what the churn is
+ * the calls that ended in the last half minute, each one, the totals since the driver began, what the churn is
  * changing, and the newest failures. soak.jsonl remains the record; this is only the present.
  */
 import { renameSync, writeFileSync } from "node:fs";
 
 export type Outcome = "ok" | "refused" | "planned" | "flux" | "failed";
-/** Its number, when it began, how many milliseconds it took, which address, whether an edge case, how it ended, and what it was. */
+/** Its number, when it began, how many milliseconds it took, which address, whether an edge case, how it ended, and what it was: the case, or the profile and, where it is no success, the answer it was owed ("rest-jwt:401"). */
 export type LiveCall = [seq: number, at: number, ms: number, address: number, edge: 0 | 1, outcome: Outcome, what: string];
 export interface LiveChange { action: string; at: number; ms?: number; api?: string; reachedMs?: number; ok?: boolean; skipped?: boolean; error?: string }
 export interface LiveReport {
@@ -27,7 +27,7 @@ export interface LiveReport {
 }
 
 const FILE = process.env.RW_LIVE;
-const SHOWN_MS = 15_000;
+const SHOWN_MS = 30_000;
 
 export class Live {
   private readonly since = Date.now();

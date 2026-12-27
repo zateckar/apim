@@ -113,7 +113,7 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .ranges button[data-level=bad]::before { content: "✕ "; color: var(--bad); }
 .ranges button[data-level=warn]::before { content: "! "; font-weight: 700; color: var(--warn); }
 .columns { display: grid; grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr); gap: 32px 44px; align-items: start; }
-.columns.thirds { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.columns.halves { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .chart { padding: 0 0 16px; }
 .chart header { display: flex; justify-content: space-between; gap: 6px 16px; flex-wrap: wrap; align-items: baseline; }
 .chart header span { color: var(--soft); font-size: 13.5px; }
@@ -156,6 +156,29 @@ details[open] summary { margin-bottom: 8px; }
 .level-bad { color: var(--bad); }
 .level-warn { color: var(--warn); }
 
+/* ------------------------------------------------------------------------------------------------ use cases */
+.index { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 0 32px; margin-bottom: 36px; }
+.index li { padding: 8px 0; border-top: 1px solid var(--rule); line-height: 1.35; }
+.index a { font-weight: 600; display: block; text-decoration: none; }
+.index a:hover { text-decoration: underline; }
+.index span { color: var(--soft); font-size: 13.5px; margin-right: 10px; }
+.index .level-bad { color: var(--bad); }
+.groups { columns: 2; column-gap: 44px; }
+.group { table-layout: fixed; break-inside: avoid; margin-bottom: 34px; }
+.group caption { text-align: left; }
+.group thead th { font-weight: 400; font-size: 13px; line-height: 1.25; padding: 2px 0 4px 10px; width: 62px; white-space: normal; vertical-align: bottom; }
+.group thead th.what { width: auto; padding-left: 0; }
+.group.timed thead th:nth-child(4), .group.timed thead th:nth-child(5) { width: 80px; }
+.group tbody th { font-weight: 400; color: var(--ink); white-space: normal; padding: 6px 0; }
+.group td { padding: 6px 0 6px 10px; white-space: nowrap; color: var(--soft); }
+.group td:first-of-type { color: var(--ink); }
+.group small { display: block; color: var(--soft); font-size: 13px; line-height: 1.35; }
+.group .wrong th, .group .wrong td:nth-of-type(2) { color: var(--bad); font-weight: 600; }
+.group .wrong small { font-weight: 400; }
+.group tr:target { background: var(--bad-back); }
+.unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+a { color: inherit; text-underline-offset: 3px; }
+
 /* ------------------------------------------------------------------------------------------------ machines */
 .machine { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(0, 2fr); gap: 22px 40px; }
 .facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; margin-top: 12px; }
@@ -167,7 +190,8 @@ details[open] summary { margin-bottom: 8px; }
   .board { grid-template-columns: 34px 1fr; gap: 12px 0; }
   .station.main { grid-column: 1 / -1; grid-row: auto; }
   .station.other { grid-column: 2; }
-  .columns, .columns.thirds, .machine { grid-template-columns: minmax(0, 1fr); }
+  .groups { columns: 1; }
+  .columns, .columns.halves, .machine { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 640px) {
   .top, main { padding-inline: 14px; }
@@ -182,5 +206,6 @@ details[open] summary { margin-bottom: 8px; }
   .node { padding: 6px 8px; font-size: 13px; }
   .key .aside { margin-left: 0; }
   .pair { grid-template-columns: 1fr; }
+  .group .slow, .group .last { display: none; }
 }
 @media (prefers-reduced-motion: reduce) { .meter i::after { transition: none; } }

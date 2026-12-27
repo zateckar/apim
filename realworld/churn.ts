@@ -623,12 +623,17 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       const t0 = Date.now();
       const at = `/api/resources/${api.id}`;
       const unit = (name: string) => `${at}/policy/units/${encodeURIComponent(name)}?environment=dev`;
-      const wanted: Array<[string, Promise<{ status: number; text: string }>, number[]]> = [
+      /** One operation's own validation, on an API that streams it: `says` is what tells this refusal from any other. */
+      const watched = (profile: string, operation: string, value: Record<string, string>) =>
+        publisher.request("PUT", `/api/resources/${(pick(profile) ?? api).id}/policy/units/${encodeURIComponent(`operations["${operation}"].validate`)}?environment=dev`, { value });
+      const wanted: Array<[what: string, reply: Promise<{ status: number; text: string }>, statuses: number[], says?: string]> = [
         ["a spec that is not one", publisher.request("POST", `${at}/revisions`, { spec: { openapi: "3.0.3", paths: "none" } }), [400, 422]],
         ["a unit nobody knows", publisher.request("PUT", unit("rateLimitt"), { value: { calls: 1 } }), [400, 404]],
         ["a unit out of range", publisher.request("PUT", unit("timeoutMs"), { value: -1 }), [400]],
         ["a write that may be sent twice", publisher.request("PUT", unit("retries"), { value: { attempts: 1, on: ["503"], idempotentOnly: false } }), [400]],
         ["a cache beside a stream", publisher.request("PUT", `/api/resources/${(pick("sse") ?? api).id}/policy/units/cache?environment=dev`, { value: { ttlSec: 5 } }), [400]],
+        ["a check of an answer that is a stream", watched("sse", "sse", { response: "blocking" }), [400], "passthrough.sse"],
+        ["a check of what a WebSocket is sent", watched("ws", "ws", { request: "blocking" }), [400], "passthrough.websocket"],
         ["a backend on the deny list", publisher.request("PUT", `${at}/binding`, { environment: "dev", urls: ["http://169.254.169.254/latest"] }), [400, 403, 409, 422]],
         ["a backend whose name does not exist", publisher.request("PUT", `${at}/binding`, { environment: "dev", urls: ["http://no-such-host.invalid"] }), [400, 409, 422]],
         ["another application's API", partner.request("PUT", unit("timeoutMs"), { value: 1000 }), [403]],
@@ -639,9 +644,10 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
         ["a revision that does not exist", publisher.request("POST", `${at}/releases`, { revision: 99_999, environment: "dev" }), [400, 404]],
         ["test before a plan was seen", publisher.request("POST", `${at}/releases`, { revision: api.released.dev, environment: "test" }), [400, 409, 412, 428]],
       ];
-      for (const [what, reply, statuses] of wanted) {
+      for (const [what, reply, statuses, says] of wanted) {
         const { status, text } = await reply;
         if (!statuses.includes(status)) throw new Error(`${what} was answered ${status}, expected ${statuses.join(" or ")}: ${text.slice(0, 160)}`);
+        if (says && !text.includes(says)) throw new Error(`${what} was refused for something else: ${text.slice(0, 160)}`);
       }
       const after = await speak(api);
       if (after.status !== 200) throw new Error(`${api.name} answers ${after.status} after changes that were refused`);

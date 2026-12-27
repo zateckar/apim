@@ -20,6 +20,24 @@ Conventions, enforced by [`test/changelog.test.ts`](test/changelog.test.ts):
   bullet arrives as its brackets. This preamble is not an entry, so it may use whatever it likes.
 - Newest version first.
 
+## 1.6.2 - 27.12.2026
+
+Upgrade the portal first, then the gateways. Before that, look for an API whose event streams or WebSockets are passed
+through while one of its operations has a **validate** of its own: response validation beside event streams, request
+validation beside WebSockets. The check never ran there, and such an API is now left out of the configuration and
+reported until one of the two is removed.
+
+### Changed
+
+- An event stream or a WebSocket beside validation that could never read it is refused on one operation too, not only on the whole API.
+- A change is **Done**, and a new subscription **Active**, once the gateways that serve the API have it. Neither waits for the other gateways of the environment.
+
+### Fixed
+
+- A gateway that was given a token but never reached the portal no longer keeps changes and subscriptions of its environment waiting.
+- A gateway with a cache no longer runs out of room for validating bodies. Every cached answer took a share of it, and calls could be refused with `503`.
+- A bearer token or a password checked by the gateway is no longer sent to the backend when only a subscription key in a header of its own is to be passed on.
+
 ## 1.6.1 - 27.12.2026
 
 Upgrade the gateways with this version. The fix is theirs, and a gateway of an earlier version that has lost its log

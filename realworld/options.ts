@@ -393,8 +393,6 @@ export function callOf(id: string, creds: Credentials, ids: string[]): Call {
     headers: merged(options.map((o) => o.seen?.headers)), query: merged(options.map((o) => o.seen?.query)),
     path: options.map((o) => o.seen?.path).find(Boolean) ?? "/mirror",
   };
-  // TODO: out with the first release after gateway 1.6.1, which passes Authorization on with any other credential that is passed on.
-  if ((has("auth.subscriptionKey:forward") || has("auth.jwt:forward")) && seen.headers?.authorization === null) delete seen.headers.authorization;
 
   // An answer is kept only where nothing of the call says who is asking (data-plane-gateway, the cache's bypass).
   const cache = options.find((o) => placeIn(o) === "cache");

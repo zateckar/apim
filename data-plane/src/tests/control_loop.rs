@@ -196,6 +196,37 @@ fn the_gateway_credential_is_the_token_file_when_it_is_set_and_an_empty_one_is_r
     assert!(gateway_token(None, None, read).is_err());
 }
 
+/// A control loop that panics is started again: the gateway goes on asking, and takes up a document as soon as
+/// nothing is in the way. Once it was over for good, with nothing to show it (2026-12-27).
+#[tokio::test]
+async fn a_control_loop_that_panics_is_started_again() {
+    let backend = Backend::echo().await;
+    let mut plane =
+        Plane::start(&[include_str!("../testdata/data_plane.json")], backend.addr).await;
+    assert!(plane.poll().await.unwrap());
+
+    // A lock poisoned by another panic: what a refused token has to write down panics from here on.
+    let status = plane.gateway.poll.clone();
+    let poisoned = status.clone();
+    let _ = std::thread::spawn(move || {
+        let _held = poisoned.persisted.lock().unwrap();
+        panic!("poisons the lock");
+    })
+    .join();
+    plane.fake.refuse(401, "application/json", "{}");
+    let asked = plane.fake.polls().len();
+    let gateway = plane.gateway.clone();
+    let control = plane.take_control();
+    let follower =
+        tokio::spawn(async move { gateway.follow(control, Duration::from_millis(10)).await });
+    eventually(async || plane.fake.polls().len() >= asked + 3).await;
+
+    status.persisted.clear_poison();
+    plane.fake.resume();
+    eventually(async || plane.health().await["configDigest"] == plane.digest(0)).await;
+    follower.abort();
+}
+
 /// Row 35 (fleet aggregates): a count for a window that starts after this gateway's clock is kept, because the
 /// control plane's clock can be ahead at a window boundary. The count is stored at once.
 #[test]

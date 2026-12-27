@@ -164,6 +164,14 @@ Control-plane downtime SHALL never be a traffic outage.
   the instance SHALL keep polling, so the document this build can read still reaches it
   (review 2026-12-23 §H1)
 
+#### Scenario: The control loop fails unexpectedly
+
+- GIVEN a serving instance
+- WHEN its control loop panics
+- THEN the instance SHALL go on serving, and SHALL start the loop again one poll interval later
+- AND the failure SHALL be written to standard error
+- AND a configuration dropped by a revocation SHALL NOT be restored from disk by the new loop
+
 #### Scenario: A replica refused for its wire version is treated as cut off
 
 - GIVEN an instance whose polls are answered with a refusal for its wire version
@@ -1556,6 +1564,16 @@ The platform SHALL write the log where a shipper can read it, and rotate it.
 - GIVEN the default
 - WHEN lines are written
 - THEN they SHALL go to standard output, which is what the container's own log driver collects
+
+#### Scenario: Nobody reads the gateway's output any more
+
+- GIVEN a gateway whose standard output and standard error have lost their reader, as when a container's
+  log helper is killed
+- WHEN the gateway has something to write to either
+- THEN the line SHALL be lost, and an access log line SHALL be counted as a sink error (`accessLog.errors` on `/healthz`)
+- AND the gateway SHALL go on serving and polling its control plane
+- AND the reason SHALL be that a gateway which stops polling here keeps refusing every subscription and
+  serving every policy made since, with nothing to show it (2026-12-27)
 
 #### Scenario: `DP_ACCESS_LOG_PATH` names a file
 

@@ -27,7 +27,7 @@ async fn a_gateway_speaking_another_wire_version_blocks_new_requests_until_confi
     let gateway = plane.gateway.clone();
     let control = plane.take_control();
     let poller =
-        tokio::spawn(async move { gateway.poll(control, Duration::from_millis(10)).await });
+        tokio::spawn(async move { gateway.follow(control, Duration::from_millis(10)).await });
 
     let blocked = |health: &Value| {
         health["lastError"]

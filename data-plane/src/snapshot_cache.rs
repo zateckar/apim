@@ -82,7 +82,7 @@ impl SnapshotCache {
         let root = parent(&path);
         DirBuilder::new().mode(0o700).recursive(true).create(root)?;
         if fs::metadata(root)?.permissions().mode() & 0o077 != 0 {
-            eprintln!("snapshot cache directory is accessible to other users");
+            say!("snapshot cache directory is accessible to other users");
         }
         let mut lock_path = filename.to_os_string();
         lock_path.push(".lock");

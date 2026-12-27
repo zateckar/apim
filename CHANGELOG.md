@@ -20,6 +20,15 @@ Conventions, enforced by [`test/changelog.test.ts`](test/changelog.test.ts):
   bullet arrives as its brackets. This preamble is not an entry, so it may use whatever it likes.
 - Newest version first.
 
+## 1.6.1 - 27.12.2026
+
+Upgrade the gateways with this version. The fix is theirs, and a gateway of an earlier version that has lost its log
+stays out of date until it is restarted.
+
+### Fixed
+
+- A gateway keeps receiving changes when its container log can no longer be written. It went on with its last configuration and refused every new subscription until a restart.
+
 ## 1.6.0 - 27.12.2026
 
 The portal's image is now one compiled program with nothing else in it: no shell, no `curl`, no `bun`. It is half the

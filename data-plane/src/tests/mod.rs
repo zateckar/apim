@@ -1554,7 +1554,7 @@ async fn rest_policies_and_coverage_follow_live_snapshots() {
         let gateway = gateway.clone();
         async move {
             gateway
-                .poll(
+                .follow(
                     Control::new(
                         format!("http://{control}"),
                         HeaderValue::from_static("Bearer test-control"),
@@ -1896,7 +1896,7 @@ async fn gateway_serving(settings: Value, mut route: Value) -> SocketAddr {
         let gateway = gateway.clone();
         async move {
             gateway
-                .poll(
+                .follow(
                     Control::new(
                         format!("http://{control}"),
                         HeaderValue::from_static("Bearer test-control"),

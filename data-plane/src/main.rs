@@ -1,3 +1,16 @@
+// `eprintln!` panics when standard error cannot be written, and a panic ends the thread it happens on. `say!`
+// is what this program reports with instead.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
+/// One line of the gateway's own log, on standard error, with the arguments of `format!`. It never fails:
+/// on 2026-12-27 a container's log helper was killed, the control loop panicked on its next `eprintln!`, and
+/// the gateway served its last configuration for seven hours without asking for another.
+macro_rules! say {
+    ($($line:tt)*) => {
+        $crate::write_line(format_args!($($line)*))
+    };
+}
+
 mod access_log;
 mod admission;
 mod backend_auth;
@@ -901,11 +914,26 @@ impl Gateway {
         self.active.store(Some(Arc::new(snapshot)));
     }
 
-    async fn poll(&self, mut control: Control, interval: Duration) {
+    /// Follows the control plane for as long as the gateway runs: a poll loop that panics is started again an
+    /// interval later. There is only this one, and without it a gateway goes on serving and follows nobody.
+    /// What panicked, and where, is on standard error from the hook that catches every panic.
+    async fn follow(&self, mut control: Control, interval: Duration) {
+        // Outlives a loop that failed: what is on disk may be older than what serves by then, and after a
+        // revocation it must not come back.
+        let mut can_restore = true;
+        loop {
+            let polls = self.poll(&mut control, &mut can_restore, interval);
+            let _ =
+                futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(polls)).await;
+            say!("the control loop failed unexpectedly and is started again");
+            tokio::time::sleep(interval).await;
+        }
+    }
+
+    async fn poll(&self, control: &mut Control, can_restore: &mut bool, interval: Duration) {
         self.poll.set_interval(interval);
         let mut reported: Option<String> = None;
-        let mut can_restore = true;
-        let mut hurried = control.hurry_first_poll();
+        let mut hurried = *can_restore && control.hurry_first_poll();
         // The control plane learns of an activation only from the digest the next poll reports,
         // and operations and subscriptions waiting on the fleet wait for that report. So the poll
         // after an activation goes out at once instead of an interval later: one extra unchanged
@@ -934,7 +962,7 @@ impl Gateway {
                 Ok(Some(snapshot)) => {
                     self.activate(snapshot, false);
                     self.poll.admission.confirm();
-                    can_restore = false;
+                    *can_restore = false;
                     reported = None;
                     fast = Some(acknowledge);
                 }
@@ -952,7 +980,7 @@ impl Gateway {
                     reported = None;
                 }
                 Err(ControlError::Revoked) => {
-                    can_restore = false;
+                    *can_restore = false;
                     self.active.store(None);
                     self.serving_from_cache.store(false, Relaxed);
                     self.stream_access.send_modify(|access| {
@@ -966,17 +994,17 @@ impl Gateway {
                     // Not an outage and not a reason to restore from disk: what is serving is the
                     // last document that verified. The whole document is one poll away, so that
                     // poll goes out at once (incremental-config).
-                    eprintln!("control plane poll: {reason}");
+                    say!("control plane poll: {reason}");
                     fast = Some(acknowledge);
                 }
                 Err(ControlError::Retry(reason)) => {
                     if reported.as_ref() != Some(&reason) {
-                        eprintln!("control plane poll: {reason}");
+                        say!("control plane poll: {reason}");
                     }
                     reported = Some(reason);
-                    if can_restore {
-                        can_restore = false;
-                        self.restore(&mut control).await;
+                    if *can_restore {
+                        *can_restore = false;
+                        self.restore(control).await;
                         // The first poll was given little time, so a control plane that is only slow is asked
                         // again now, with the ordinary limit, rather than an interval later.
                         if std::mem::take(&mut hurried) {
@@ -991,12 +1019,12 @@ impl Gateway {
                     // `activationBlocked`). The next poll goes out at the interval, as for any
                     // refusal: the answer does not change until someone upgrades a side.
                     if reported.as_ref() != Some(&reason) {
-                        eprintln!("control plane poll: {reason}");
+                        say!("control plane poll: {reason}");
                     }
                     reported = Some(reason);
-                    if can_restore {
-                        can_restore = false;
-                        self.restore(&mut control).await;
+                    if *can_restore {
+                        *can_restore = false;
+                        self.restore(control).await;
                     }
                 }
             }
@@ -1019,11 +1047,11 @@ impl Gateway {
                 | ControlError::Resync(reason)
                 | ControlError::Skew(reason),
             ) => {
-                eprintln!("could not restore the gateway snapshot: {reason}")
+                say!("could not restore the gateway snapshot: {reason}")
             }
             // Restoring asks the control plane nothing, so nothing can answer that the token is revoked.
             Err(ControlError::Revoked) => {
-                eprintln!("could not restore the gateway snapshot: the instance token was refused")
+                say!("could not restore the gateway snapshot: the instance token was refused")
             }
         }
     }
@@ -3395,7 +3423,7 @@ pub(crate) async fn answered(answer: impl Future<Output = Response<Body>>) -> Re
         Ok(response) => response,
         Err(_) => {
             let id = format!("unhandled-{:x}", UNHANDLED.fetch_add(1, Relaxed));
-            eprintln!("[gateway] unhandled error ({id})");
+            say!("[gateway] unhandled error ({id})");
             problem(
                 Status::INTERNAL_SERVER_ERROR,
                 "the gateway failed while handling this request",
@@ -3847,6 +3875,12 @@ fn return_idle_heap() {
     }
 }
 
+/// What `say!` writes with. A log nobody reads is lost, and nothing else is.
+pub(crate) fn write_line(line: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
+}
+
 fn main() -> Result<(), BoxError> {
     LazyLock::force(&STARTED);
     #[cfg(target_env = "gnu")]
@@ -3926,7 +3960,7 @@ async fn serve() -> Result<(), BoxError> {
     // file passes its own value, so this only matters for a bare binary.
     let name = env::var("DP_NAME").unwrap_or_else(|_| "dev-1".into());
     if env::var_os("GATEWAY_ARTIFACT_CACHE").is_some_and(|path| !path.is_empty()) {
-        eprintln!(
+        say!(
             "GATEWAY_ARTIFACT_CACHE is accepted and ignored: the gateway keeps each document's artifacts in its configuration cache (GATEWAY_CONFIG_CACHE)"
         );
     }
@@ -4126,7 +4160,7 @@ async fn serve() -> Result<(), BoxError> {
                     .expect("the control loop's runtime");
                 runtime.block_on(async move {
                     tokio::select! {
-                        () = gateway.poll(control, Duration::from_secs(interval)) => {}
+                        () = gateway.follow(control, Duration::from_secs(interval)) => {}
                         _ = poll_stopped => {}
                     }
                 });
@@ -4147,7 +4181,7 @@ async fn serve() -> Result<(), BoxError> {
                     peers.spawn(serve_peer(gateway.clone(), socket, IngressPeer::Unix, shutdown.subscribe(), IngressProtocol::Http1, None));
                 }
                 Err(error) => {
-                    eprintln!("Unix accept: {error}");
+                    say!("Unix accept: {error}");
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             },
@@ -4210,7 +4244,7 @@ async fn serve() -> Result<(), BoxError> {
                     });
                 }
                 Err(error) => {
-                    eprintln!("accept: {error}");
+                    say!("accept: {error}");
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
@@ -4218,7 +4252,7 @@ async fn serve() -> Result<(), BoxError> {
     }
     drop(listener);
     drop(unix);
-    eprintln!("stopping: finishing the requests in flight");
+    say!("stopping: finishing the requests in flight");
     // A second signal is somebody who does not want to wait (runtime-configuration, "A second signal
     // arrives during the wind-down").
     tokio::spawn(async move {
@@ -4226,7 +4260,7 @@ async fn serve() -> Result<(), BoxError> {
             _ = terminate.recv() => {}
             _ = interrupt.recv() => {}
         }
-        eprintln!("stopping: signalled again, exiting without finishing");
+        say!("stopping: signalled again, exiting without finishing");
         std::process::exit(1);
     });
     // Stopped before the drain, as the aborted task was: no new document activates mid-drain.
@@ -4234,7 +4268,7 @@ async fn serve() -> Result<(), BoxError> {
     let _ = tokio::task::spawn_blocking(move || poll.join()).await;
     shutdown.send_replace(true);
     if !wind_down(&gateway, &mut peers, stream_drain, DRAIN).await {
-        eprintln!(
+        say!(
             "stopping: requests were still open after {} s and are cut",
             DRAIN.as_secs()
         );

@@ -44,7 +44,9 @@ holds a document that no send of this run delivered, so the theorems about the n
 document speak to polls alone. With a document saved, that first poll is given up after two seconds
 rather than ten (`Control::hurry_first_poll`). A poll given up is a `keep` whatever its limit, and the loop
 still ends it before it sends the next, so `send`'s guard holds unchanged; an answer that comes
-later has no poll to be processed by.
+later has no poll to be processed by. A loop that panics is started again with the same `Control` and
+the same `can_restore` (`Gateway::follow` in `main.rs`): the poll it was in is lost before the next is sent, so
+it is a `keep` too, and what a revocation dropped is not restored from disk.
 
 ## Deltas (incremental-config)
 

@@ -6,6 +6,9 @@
 #   night.sh plan       write the windows of both hosts to .secrets/rw/planned.json, on the host of the driver
 #   night.sh <step>     run one step now
 set -euo pipefail
+# With it, podman takes this job's systemd service for the container's own and leaves the container's log helper (conmon)
+# inside it: systemd killed the helpers when the job ended, and with them the logs of three gateways (2026-12-27).
+unset INVOCATION_ID
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 lab=$PWD/.secrets/rw
 engine=$(command -v podman || command -v docker)

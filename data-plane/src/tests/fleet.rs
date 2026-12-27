@@ -18,7 +18,7 @@ async fn a_revoked_gateway_fails_closed_while_the_rest_of_the_fleet_is_untouched
     let gateway = revoked.gateway.clone();
     let control = revoked.take_control();
     let poller =
-        tokio::spawn(async move { gateway.poll(control, Duration::from_millis(10)).await });
+        tokio::spawn(async move { gateway.follow(control, Duration::from_millis(10)).await });
     let digest = revoked.digest(0).to_owned();
     eventually(async || revoked.health().await["configDigest"] == digest.as_str()).await;
     assert!(live.poll().await.unwrap());

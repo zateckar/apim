@@ -77,7 +77,7 @@ async fn a_snapshot_saved_by_another_version_does_not_stop_the_poll_loop() {
                 .control("data-plane")
                 .with_cache(Some(cache))
                 .with_status(gateway.poll.clone());
-            async move { gateway.poll(control, Duration::from_millis(10)).await }
+            async move { gateway.follow(control, Duration::from_millis(10)).await }
         });
         // Past the restore, which only the first failed poll makes.
         eventually(async || fake.polls().len() >= 3).await;
@@ -139,7 +139,7 @@ async fn an_instance_restarted_during_an_outage_comes_back_on_the_fleet_settings
         )
         .with_cache(Some(cache()))
         .with_status(restarted.poll.clone());
-        async move { restarted.poll(control, Duration::from_millis(10)).await }
+        async move { restarted.follow(control, Duration::from_millis(10)).await }
     });
     eventually(async || {
         call(address, "GET", "/healthz", &[], "").await.json()["settings"]["responseCacheMaxEntries"]

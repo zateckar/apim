@@ -189,6 +189,22 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
   };
   const anyOf = (...profiles: string[]) => pick(profiles[Math.floor(Math.random() * profiles.length)]!) ?? pick(profiles[0]!)!;
 
+  /** The units a combo API has at the portal, but for the two that every one of them keeps. */
+  const unitsOf = async (api: EstateApi) => {
+    const { units } = await publisher.get<{ units: Array<{ unitKey: string }> }>(`/api/resources/${api.id}/policy?environment=dev`);
+    return units.map((u) => u.unitKey).filter((unit) => unit !== "auth.subscriptionKey" && unit !== "rewrite");
+  };
+  // A driver that ended in the middle of an exchange never wrote down what became of it.
+  for (const api of state.apis.filter((a) => a.profile === "combo" && !a.gone)) {
+    try {
+      api.units = await unitsOf(api);
+      delete api.unsettled;
+    } catch {
+      api.unsettled = true;
+    }
+  }
+  saveState(state);
+
   // Salted per run: an unsalted counter restarts at 1 in every run, so round 4 sent rw-0948 the
   // exact spec round 3 had released as its r2, the control plane rightly answered with that r2, and
   // the operation "served before its release" had been served since round 3 (2026-12-08).
@@ -489,7 +505,8 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       }
     },
     async mix() {
-      const api = pick("combo");
+      // One left half-way first: the portal was stopped during an exchange, and its API asked for a token nobody sent (2026-12-27).
+      const api = pick("combo", (a) => a.unsettled === true) ?? pick("combo");
       if (!api) return { apiMs: 0, skipped: true };
       const marker = `mix-${salt}-${++n}`;
       const old = api.units ?? [];
@@ -499,9 +516,12 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       flux.enter(api.id);
       // Until every gateway has the change, a call may only count on what is in both.
       api.units = old.filter((unit) => next.includes(unit));
+      api.unsettled = true;
+      saveState(state);
       try {
         const t0 = Date.now();
-        for (const unit of old.filter((unit) => !next.includes(unit))) await publisher.del(`/api/resources/${api.id}/policy/units/${encodeURIComponent(unit)}?environment=dev`);
+        // What the portal has, not what the last exchange meant it to have.
+        for (const unit of (await unitsOf(api)).filter((unit) => !next.includes(unit))) await publisher.del(`/api/resources/${api.id}/policy/units/${encodeURIComponent(unit)}?environment=dev`);
         await setUnits(publisher, api.id, "dev", policy);
         const apiMs = Date.now() - t0;
         const profile = PROFILES.find((p) => p.name === "combo")!;
@@ -513,6 +533,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
         };
         const propagationMs = await propagated(`${next.join(",")} on ${api.name}`, probe, (r) => r.status === 200 && r.headers.get("x-rw-mix") === marker);
         api.units = next;
+        delete api.unsettled;
         saveState(state);
         return { api: api.name, apiMs, propagationMs };
       } finally {

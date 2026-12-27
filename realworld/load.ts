@@ -190,7 +190,7 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
       stat.planned++;
     } else if (refusedProperly(profile.kind, response, text)) {
       stat.refused++;
-    } else if (flux.inFlux(api.id) && response.status < 500) {
+    } else if ((api.unsettled || flux.inFlux(api.id)) && response.status < 500) {
       stat.flux++;
     } else {
       stat.fail++;

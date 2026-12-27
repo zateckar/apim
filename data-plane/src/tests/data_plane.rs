@@ -565,7 +565,7 @@ async fn fail_static_a_restarted_instance_serves_from_the_cache_with_the_control
         )
         .with_cache(Some(cache()))
         .with_status(restarted.poll.clone());
-        async move { restarted.poll(control, Duration::from_millis(10)).await }
+        async move { restarted.follow(control, Duration::from_millis(10)).await }
     });
     eventually(async || {
         get(restarted_address, "/petstore/x", &[("X-Api-Key", &held)])
@@ -638,7 +638,7 @@ async fn a_silent_control_plane_does_not_hold_up_a_restart_that_has_a_saved_conf
     let started = Instant::now();
     let poller = tokio::spawn({
         let (restarted, control) = (restarted.clone(), control());
-        async move { restarted.poll(control, Duration::from_secs(60)).await }
+        async move { restarted.follow(control, Duration::from_secs(60)).await }
     });
     while restarted.active.load().is_none() {
         assert!(started.elapsed() < Duration::from_secs(6), "still waiting");
@@ -661,7 +661,7 @@ async fn a_revoked_instance_token_fails_closed_every_request_becomes_503() {
     let gateway = plane.gateway.clone();
     let control = plane.take_control();
     let poller =
-        tokio::spawn(async move { gateway.poll(control, Duration::from_millis(10)).await });
+        tokio::spawn(async move { gateway.follow(control, Duration::from_millis(10)).await });
     let held = fixture_key("petstore");
     eventually(async || plane.health().await["configDigest"] == plane.digest(0)).await;
     assert_eq!(

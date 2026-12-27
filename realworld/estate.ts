@@ -50,6 +50,8 @@ export interface EstateApi {
   released: Record<string, number>;
   /** The units of a `combo` API: the churn exchanges them. */
   units?: string[];
+  /** Set while a `combo`'s units are being exchanged, and left set when that failed half-way: nothing is known of its answers until the next exchange. */
+  unsettled?: boolean;
   /** Set when the churn deleted or retired it: the load driver stops calling it. */
   gone?: boolean;
 }

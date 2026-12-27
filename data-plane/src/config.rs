@@ -2701,7 +2701,7 @@ impl Control {
         if let Some(cache) = &self.cache
             && let Err(error) = cache.invalidate().await
         {
-            eprintln!("could not invalidate the revoked gateway snapshot: {error}");
+            say!("could not invalidate the revoked gateway snapshot: {error}");
         }
     }
 
@@ -3168,7 +3168,7 @@ impl Control {
                 }
                 Err(error) => {
                     self.status.persistence_failed.store(true, Relaxed);
-                    eprintln!("could not persist the gateway snapshot: {error}");
+                    say!("could not persist the gateway snapshot: {error}");
                 }
             }
         }
@@ -3473,7 +3473,7 @@ impl Control {
         self.breakers = breakers;
         self.report_windows = doc.settings.telemetry_max_windows_per_report.max(1);
         self.series_limit = doc.settings.telemetry_max_series;
-        eprintln!(
+        say!(
             "loaded {} routes, {fully_supported} fully supported, {supported} with at least one operation, {unsupported_operations} unsupported operations, unsupported route groups {reasons:?}, partial route operation groups {operation_reasons:?}",
             doc.routes.len()
         );

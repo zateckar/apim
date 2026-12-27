@@ -168,7 +168,7 @@ impl Log {
 fn record_error(errors: &AtomicUsize, error: io::Error) {
     let count = errors.fetch_add(1, Relaxed) + 1;
     if sink_report_due(count) {
-        eprintln!("gateway access log sink failed ({count}): {error}");
+        say!("gateway access log sink failed ({count}): {error}");
     }
 }
 

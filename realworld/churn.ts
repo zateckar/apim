@@ -346,6 +346,17 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       const api = pick("rest-plain", (a) => !a.name.endsWith("-v2") && !versioned.has(a.name));
       if (!api) return { apiMs: 0, skipped: true };
       const profile = PROFILES.find((p) => p.name === api.profile)!;
+      // One that a driver made and was stopped before it wrote it down: nobody would ever retire it (2026-12-27).
+      const { versions } = await publisher.get<{ versions: Array<{ id: string; apiVersion: string }> }>(`/api/resources/${api.id}`);
+      const left = versions.find((v) => v.id !== api.id && v.apiVersion === "v2");
+      if (left) {
+        await publisher.request("DELETE", `/api/resources/${left.id}/releases?environment=dev`);
+        for (const until = Date.now() + 60_000; ; await Bun.sleep(2000)) {
+          const deleted = await publisher.request("DELETE", `/api/resources/${left.id}`);
+          if (deleted.status < 300 || deleted.status === 404) break;
+          if (Date.now() > until) throw new Error(`DELETE the v2 left of ${api.name} → ${deleted.status} ${deleted.text.slice(0, 200)}`);
+        }
+      }
       const t0 = Date.now();
       const v2 = await publisher.post<{ id: string }>(`/api/resources/${api.id}/versions`, { apiVersion: "v2", createRoutes: true, copyPolicyFrom: "dev" });
       await publisher.put(`/api/resources/${v2.id}/binding`, { environment: "dev", ...profile.binding(context(state, "dev")) });

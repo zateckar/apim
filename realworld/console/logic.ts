@@ -34,6 +34,8 @@ export interface HostSettings {
   report: string;
   portal?: boolean;
   driver?: boolean;
+  /** Where its backends are called, when that is not at its gateways' name. */
+  backendsAt?: string;
   gateways: Array<{ name: string; stage: string; container: string; address: string }>;
 }
 export interface HostState { settings: HostSettings; look: Look | null; receivedAt: number; clockMs: number; error: string | null }

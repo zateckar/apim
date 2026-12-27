@@ -248,11 +248,13 @@ export const url = (base: string) => ({ urls: [base] });
 export const pool = (members: Array<{ url: string; weight?: number }>, rule: "failover" | "round-robin") => ({ pool: members, rule });
 
 /**
- * Where backends are, seen from a gateway: on the peers (RW_ORIGIN_PEERS), each behind its own HTTPS front, the first of
- * them half the time and the others by turns; and one API in so many keeps the backends beside the gateway, to compare.
- * A gateway whose own machine is the peer reaches it by the public address, as it would any other.
+ * Where backends are, seen from a gateway: on the peers (RW_ORIGIN_PEERS), each behind its own HTTPS front. The first
+ * RW_ORIGIN_OWN of them, one unless said, are machines of the estate's own and take the most; the others are guests on
+ * somebody's machine and take turns. One API in so many keeps the backends beside the gateway, to compare. A gateway
+ * whose own machine is the peer reaches it by the public address, as it would any other.
  */
-const PLACES = ORIGIN_PEERS.length ? [...(ORIGIN_PEERS.length > 1 ? ORIGIN_PEERS.slice(1).flatMap((peer) => [ORIGIN_PEERS[0]!, peer]) : ORIGIN_PEERS), undefined] : [undefined];
+const OWN = ORIGIN_PEERS.slice(0, Number(process.env.RW_ORIGIN_OWN ?? 1)), GUESTS = ORIGIN_PEERS.slice(OWN.length);
+const PLACES = [...(GUESTS.length ? GUESTS.flatMap((peer) => [...OWN, peer]) : OWN), undefined];
 /** What these do to a connection, the front of another machine would answer for them. */
 const BESIDE = new Set(["rest-reset"]);
 
@@ -273,8 +275,8 @@ export function placed<T extends Record<string, unknown>>(name: string, profile:
   const nth = Math.floor(fraction(name, "place") * PLACES.length);
   const at = (step: number) => PLACES[(nth + step) % PLACES.length];
   const moved = (url: string): string => {
-    // The heavy documents go to the first peer alone: the others are guests on somebody's machine.
-    for (const [origin, path, place] of [[ORIGIN_A, "a", at(0)], [ORIGIN_B, "b", at(1)], [ORIGIN_BULK, "bulk", at(0) === ORIGIN_PEERS[0] ? at(0) : undefined]] as const) {
+    // The heavy documents go to no guest.
+    for (const [origin, path, place] of [[ORIGIN_A, "a", at(0)], [ORIGIN_B, "b", at(1)], [ORIGIN_BULK, "bulk", OWN.includes(at(0)!) ? at(0) : undefined]] as const) {
       if (place && (url === origin || url.startsWith(`${origin}/`))) return `${place}/${path}${url.slice(origin.length)}`;
     }
     return url;

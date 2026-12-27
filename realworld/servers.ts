@@ -282,8 +282,10 @@ export function urlOf(name: string, nth: number, scheme?: "http" | "https"): str
   if (/^https?:/.test(name)) return name;
   if (name.startsWith(":")) return `${scheme ?? "http"}://${HOSTS[0]}${name}`;
   const port = SPEAKERS[name]?.port ?? MISFITS[name]?.port;
+  // No certificate says *.its-domain of a host that is called by its address.
+  const hosts = name === "cert-wildcard" ? HOSTS.filter((host) => !/^[\d.]+$/.test(host)) : HOSTS;
   if (!port) throw new Error(`no server is called ${name}`);
-  return `${scheme ?? (speaks(name) ? "https" : "http")}://${name in SPEAKERS ? HOSTS[nth % HOSTS.length] : HOSTS[0]}:${port}`;
+  return `${scheme ?? (speaks(name) ? "https" : "http")}://${name in SPEAKERS ? hosts[nth % hosts.length] : HOSTS[0]}:${port}`;
 }
 export const serverOf = (id: string | undefined): ServerApi | undefined => SERVERS.find((s) => s.id === id);
 export const urlsOf = (server: ServerApi): string[] => server.to.map((name, i) => urlOf(name, SERVERS.indexOf(server) + i, server.scheme));

@@ -28,8 +28,11 @@ async function addressOf(host: string): Promise<string> {
 
 export const CA_FILE = process.env.RW_CA_FILE;
 export const CA = CA_FILE ? readFileSync(CA_FILE, "utf8") : undefined;
-/** Every host's origins: a write went to the ones beside the gateway that took it. */
-export const ORIGIN_AUDITS = [process.env.RW_ORIGIN_AUDIT_URL ?? "http://rw-origin-a:19083", ...ORIGIN_PEERS.map((peer) => `${peer}/a`)];
+/**
+ * Every host's origins, each once: a write went to one of them. Where the driver's own machine is a peer too,
+ * RW_ORIGIN_AUDIT_URL is that peer's `/a`, or its writes would be counted twice.
+ */
+export const ORIGIN_AUDITS = [...new Set([process.env.RW_ORIGIN_AUDIT_URL ?? "http://rw-origin-a:19083", ...ORIGIN_PEERS.map((peer) => `${peer}/a`)])];
 
 // @ts-ignore Bun's fetch extension
 export const tlsFetch = (url: string, init: RequestInit = {}) => fetch(url, { redirect: "manual", signal: AbortSignal.timeout(30_000), ...init, tls: CA ? { ca: CA } : undefined });

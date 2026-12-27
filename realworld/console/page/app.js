@@ -92,6 +92,7 @@ function buildMap(hosts) {
       map.hosts.set(new URL(g.address).hostname, host.id);
       return node;
     });
+    if (host.backendsAt) map.hosts.set(host.backendsAt, host.id);
     const open = h("button", { type: "button", title: `Show ${host.id} in detail`, onclick: () => { choose(host.id); $("machines").scrollIntoView({ behavior: still.matches ? "auto" : "smooth" }); } }, h("b", {}, host.id), h("span", {}, host.where));
     const role = h("p", { class: "role" }, host.role);
     const guest = h("p", { class: "guest", hidden: true });
@@ -448,14 +449,17 @@ function drawTested() {
   drawPolicies(policies, history.tested.pairs, wrongOnes);
 }
 
+/** Pairs of which one half is all there is: what stands together, and what never does. */
+const HALVES = new Map([["Streaming", "Validation", "the request is checked; an answer that streams is never read whole, so it cannot be"]].flatMap(([a, b, why]) => [[`${a}|${b}`, why], [`${b}|${a}`, why]]));
 /** Every policy against every other: which have met on one API, and in how many of their options. */
 function pairTable({ policies, cells }) {
   const at = new Map(cells.map(([row, column, ...cell]) => [`${row},${column}`, cell]));
   const cellOf = (row, column) => {
     const [possible, met, calls, failed] = at.get(`${row},${column}`) ?? [0, 0, 0, 0];
     const state = !possible ? "never" : failed ? "bad" : met === possible ? "all" : met ? "some" : "none";
-    const say = !possible ? "cannot stand together, or would do nothing" : `${number(met)} of ${count(possible, "pair")} of options met, in ${count(calls, "call")}${failed ? `, ${number(failed)} of them wrong` : ""}`;
-    return h("td", { "data-state": state, title: `${policies[row]} with ${policies[column]}: ${say}` }, h("span", { class: "unseen" }, say), failed ? "✕" : null);
+    const half = HALVES.get(`${policies[row]}|${policies[column]}`);
+    const say = !possible ? "cannot stand together, or would do nothing" : `${number(met)} of ${count(possible, "pair")} of options met, in ${count(calls, "call")}${failed ? `, ${number(failed)} of them wrong` : ""}${half ? `. In part: ${half}` : ""}`;
+    return h("td", { "data-state": state, title: `${policies[row]} with ${policies[column]}: ${say}` }, h("span", { class: "unseen" }, say), failed ? "✕" : half ? "◐" : null);
   };
   return h("div", { class: "scroll whole" }, h("table", { class: "pairs" }, h("caption", { class: "unseen" }, "Which policies were tested together"),
     h("thead", {}, h("tr", {}, h("td"), policies.slice(0, -1).map((name) => h("th", { scope: "col" }, h("span", {}, name))))),
@@ -467,7 +471,7 @@ function drawPolicies(groups, pairs, wrongOnes) {
     h("div", { class: "head" }, h("h2", {}, "Every policy and its options"), h("p", { class: "muted" },
       `${number(groups.length)} policies with ${number(options.length)} options, ${run === options.length ? "each" : number(run)} tested by itself: what it lets through and what it refuses. `, ...wrongOnes(groups))),
     h("div", { class: "together" }, h("div", {}, h("h3", {}, "Tested together"), h("p", {}, `${number(pairs.met)} of the ${number(pairs.possible)} pairs of options that can stand together have met on one API, up to eighteen options at once.`),
-      h("ul", { class: "states" }, [["all", "Every pair of their options has met"], ["some", "Some pairs have, the others are to come"], ["none", "Not yet"], ["bad", "✕ Among the policies of a call with a wrong answer"], ["never", "Cannot stand together, or would do nothing"]].map(([state, text]) => h("li", {}, h("i", { "data-state": state }), text))),
+      h("ul", { class: "states" }, [["all", "Every pair of their options has met"], ["some", "Some pairs have, the others are to come"], ["none", "Not yet"], ["bad", "✕ Among the policies of a call with a wrong answer"], ["never", "Cannot stand together, or would do nothing"]].map(([state, text]) => h("li", {}, h("i", { "data-state": state }), text)), h("li", {}, "◐ In part: a stream's request is checked, its answer cannot be")),
       h("p", { class: "muted" }, "Point at a square for its numbers.")), pairTable(pairs)),
     h("div", { class: "groups" }, groups.map(([g, i]) => groupTable(g, i))),
   ]);

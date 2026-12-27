@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The certificates of the backends in realworld/servers.ts, signed by the estate's authority: sound ones of every kind of
-# key, and ones that are wrong in exactly one way. Each is for every host given, so that nothing else is wrong with it.
+# key, and ones that are wrong in exactly one way. Each is for every host given, by name or by address, so that nothing else is wrong with it.
 # Run where the authority's key is, and copy <pki>/servers to the hosts; what is there already is kept, unless the hosts
 # have changed.
 #
@@ -11,10 +11,11 @@ shift
 (($#)) || { echo "the hosts are missing" >&2; exit 2; }
 mkdir -p "$pki/servers"
 cd "$pki/servers"
-names=$(printf 'DNS:%s,' "$@")
+names=$(printf '%s\n' "$@" | sed -E '/^[0-9.]+$/s/^/IP:/;t;s/^/DNS:/' | paste -sd,),
 names="${names}DNS:rw-servers"
-[[ $(cat names 2>/dev/null) == "$names" ]] || rm -f ./*.pem ./*.key
-wild=$(printf '%s\n' "$@" | sed 's/^[^.]*/DNS:*/' | sort -u | paste -sd,)
+# The one for another name says nothing of the hosts, and an administrator's exception pins it.
+[[ $(cat names 2>/dev/null) == "$names" ]] || find . -maxdepth 1 \( -name '*.pem' -o -name '*.key' \) ! -name 'other-name.*' -delete
+wild=$(printf '%s\n' "$@" | sed -E '/^[0-9.]+$/d;s/^[^.]*/DNS:*/' | sort -u | paste -sd,)
 
 now=$(date -u -d '-1 hour' +%Y%m%d%H%M%SZ)
 end=$(date -u -d '+3000 days' +%Y%m%d%H%M%SZ)

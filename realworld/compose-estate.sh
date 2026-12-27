@@ -33,6 +33,9 @@
 #                        names the machines; the user is "soak", the password in .secrets/rw/console-password
 # RW_SERVERS             which backends of realworld/servers.ts this host has, each on a port of its own from 20001: "speakers" is NGINX,
 #                        "speakers misfits" also those that hang and break; the certificates are pki-servers.sh's, in .secrets/rw/pki/servers
+# RW_ORIGIN_PORT         the portal's host has backends for the others too: its origins answer on this port at /origins/. The portal takes no
+#                        backend at its own name, and inside its network that name is the ingress, so RW_ORIGIN_PEERS has the host's address,
+#                        and RW_ORIGIN_AUDIT_URL the same peer's /a. RW_ORIGIN_OWN says how many peers, from the first, are no guests
 # RW_CPUS                the CPUs the ingress and gateway share; everything else is kept off them (RW_REST_CPUS)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -165,6 +168,8 @@ $(cpus "${RW_CPUS:-}")
     networks: { apim: { aliases: ["$PORTAL_HOST", "$API_HOST"] } }
 $(cpus "${RW_CPUS:-}")
 $(origins)
+$(servers_service)
+$(front_service)
 EOF
 }
 
@@ -227,6 +232,88 @@ EOF
 EOF
 }
 
+# The NGINX before a host's gateways and origins, or on the portal's host before its origins alone.
+front() { # certificate key locations
+  local one path origins=""
+  for one in a:19083 b:19083 bulk:19084; do
+    path=/origins/${one%:*}
+    origins+="    location $path/ { js_header_filter server_header.name; set \$to http://rw-origin-$one; rewrite ^$path(/.*)\$ \$1 break; proxy_pass \$to; }"$'\n'
+  done
+  cat <<EOF
+load_module modules/ngx_http_js_module.so;
+worker_processes 2;
+worker_shutdown_timeout 300s;
+events { worker_connections 4096; }
+http {
+  access_log off;
+  # "Server: APIM", as config/ingress/nginx.conf.template has it.
+  server_tokens off;
+  js_path /etc/nginx/njs/;
+  js_import server_header from server-header.js;
+  # Before any map: it sets the size of their tables.
+  include /pki/clients-crl.conf;
+  resolver \${NGINX_LOCAL_RESOLVERS} valid=5s ipv6=off;
+  map \$http_upgrade \$connection_upgrade { default upgrade; '' ''; }
+  server {
+    listen 443 ssl;
+    http2 on;
+    ssl_certificate $1;
+    ssl_certificate_key $2;
+    # As config/ingress/nginx.conf.template.
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE+AESGCM:ECDHE+CHACHA20;
+    ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;
+    # As data-plane/README.md, "Client certificates from several authorities".
+    ssl_client_certificate /pki/ca.pem;
+    ssl_verify_client optional;
+    # What the gateway refuses in a path it has to see.
+    merge_slashes off;
+    default_type application/problem+json;
+    if (\$client_certificate_refused) { return 403 '{"type":"about:blank","title":"Forbidden","status":403,"detail":"the client certificate is revoked"}'; }
+    client_max_body_size 128m;
+    proxy_http_version 1.1;
+    proxy_set_header Host \$http_host;
+    proxy_set_header Upgrade \$http_upgrade;
+    proxy_set_header Connection \$connection_upgrade;
+    proxy_set_header Forwarded "";
+    proxy_set_header X-Forwarded-Host \$http_host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For \$remote_addr;
+    proxy_set_header X-Client-Cert-Subject-DN \$ssl_client_s_dn;
+    proxy_set_header X-Client-Cert-Issuer-DN \$ssl_client_i_dn;
+    proxy_set_header X-Client-Cert-Verify \$ssl_client_verify;
+    proxy_set_header X-Client-Cert-Fingerprint \$ssl_client_fingerprint;
+    proxy_set_header X-Client-Cert-San "";
+    proxy_buffer_size 64k;
+    proxy_buffers 32 64k;
+    proxy_busy_buffers_size 256k;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_next_upstream off;
+    proxy_read_timeout 300s;
+    error_page 400 404 405 413 414 494 495 496 497 500 501 502 503 504 505 /.ingress-refusal;
+    location = /.ingress-refusal { internal; client_max_body_size 0; js_header_filter server_header.name; default_type application/problem+json; return 400 '{"type":"about:blank","title":"Request Refused","status":\$status}'; }
+$3$origins  }
+}
+EOF
+}
+
+# The origins of the portal's own host for the gateways of the others, on a port of their own: the ingress has the other one.
+front_service() {
+  [[ -n ${RW_ORIGIN_PORT:-} ]] || return 0
+  front /pki/servers/ec.pem /pki/servers/ec.key "" >"$lab/front.conf"
+  cat <<EOF
+  rw-origin-front:
+    image: docker.io/library/nginx:1.30.9-alpine
+    restart: unless-stopped
+    ports: ["${INGRESS_BIND_ADDRESS:-0.0.0.0}:$RW_ORIGIN_PORT:443"]
+    environment: { NGINX_ENTRYPOINT_LOCAL_RESOLVERS: "1", NGINX_ENVSUBST_OUTPUT_DIR: /etc/nginx, NGINX_ENVSUBST_FILTER: "^NGINX_LOCAL_RESOLVERS\$\$" }
+    volumes: ["$lab/front.conf:/etc/nginx/templates/nginx.conf.template:ro", "$PWD/config/ingress/server-header.js:/etc/nginx/njs/server-header.js:ro", "$lab/pki:/pki:ro"]
+    networks: [apim]
+$(cpus "${RW_REST_CPUS:-}")
+EOF
+}
+
 # The gateways of a second host, in one project, from the deployment's own compose file.
 gateways() {
   extra_pki
@@ -264,71 +351,16 @@ $hosts    volumes:
     local path=$name; [[ $name == dev-* ]] || path=${name%%-*}
     locations+="    location /$path/ { js_header_filter server_header.name; set \$to http://$name:8081; rewrite ^/$path(/.*)\$ \$1 break; proxy_pass \$to; }"$'\n'
   done
-  cat >"$lab/edge.conf" <<EOF
-load_module modules/ngx_http_js_module.so;
-worker_processes 2;
-worker_shutdown_timeout 300s;
-events { worker_connections 4096; }
-http {
-  access_log off;
-  # "Server: APIM", as config/ingress/nginx.conf.template has it.
-  server_tokens off;
-  js_path /etc/nginx/njs/;
-  js_import server_header from server-header.js;
-  # Before any map: it sets the size of their tables.
-  include /pki/clients-crl.conf;
-  resolver \${NGINX_LOCAL_RESOLVERS} valid=5s ipv6=off;
-  map \$http_upgrade \$connection_upgrade { default upgrade; '' ''; }
-  server {
-    listen 443 ssl;
-    http2 on;
-    ssl_certificate /tls/tls.crt;
-    ssl_certificate_key /tls/tls.key;
-    # As config/ingress/nginx.conf.template.
-    ssl_protocols TLSv1.2 TLSv1.3;
-    ssl_ciphers ECDHE+AESGCM:ECDHE+CHACHA20;
-    ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;
-    # As data-plane/README.md, "Client certificates from several authorities".
-    ssl_client_certificate /pki/ca.pem;
-    ssl_verify_client optional;
-    # What the gateway refuses in a path it has to see.
-    merge_slashes off;
-    default_type application/problem+json;
-    if (\$client_certificate_refused) { return 403 '{"type":"about:blank","title":"Forbidden","status":403,"detail":"the client certificate is revoked"}'; }
-    client_max_body_size 128m;
-    proxy_http_version 1.1;
-    proxy_set_header Host \$http_host;
-    proxy_set_header Upgrade \$http_upgrade;
-    proxy_set_header Connection \$connection_upgrade;
-    proxy_set_header Forwarded "";
-    proxy_set_header X-Forwarded-Host \$http_host;
-    proxy_set_header X-Forwarded-Proto https;
-    proxy_set_header X-Forwarded-For \$remote_addr;
-    proxy_set_header X-Client-Cert-Subject-DN \$ssl_client_s_dn;
-    proxy_set_header X-Client-Cert-Issuer-DN \$ssl_client_i_dn;
-    proxy_set_header X-Client-Cert-Verify \$ssl_client_verify;
-    proxy_set_header X-Client-Cert-Fingerprint \$ssl_client_fingerprint;
-    proxy_set_header X-Client-Cert-San "";
-    proxy_buffer_size 64k;
-    proxy_buffers 32 64k;
-    proxy_busy_buffers_size 256k;
-    proxy_buffering off;
-    proxy_request_buffering off;
-    proxy_next_upstream off;
-    proxy_read_timeout 300s;
-    error_page 400 404 405 413 414 494 495 496 497 500 501 502 503 504 505 /.ingress-refusal;
-    location = /.ingress-refusal { internal; client_max_body_size 0; js_header_filter server_header.name; default_type application/problem+json; return 400 '{"type":"about:blank","title":"Request Refused","status":\$status}'; }
+  front /tls/tls.crt /tls/tls.key "$(
+    cat <<EOF
     # What soak/watch.py saw on this host, for soak/status.sh on the other.
     location = /watch.json { js_header_filter server_header.name; default_type application/json; alias /watch/watch.json; }
     # What console/agent.py sees every few seconds, for the console.
     location = /live.json { js_header_filter server_header.name; $(refused_without) default_type application/json; alias /watch/live.json; }
 $(console_locations)
-$locations    location /origins/a/ { js_header_filter server_header.name; set \$to http://rw-origin-a:19083; rewrite ^/origins/a(/.*)\$ \$1 break; proxy_pass \$to; }
-    location /origins/b/ { js_header_filter server_header.name; set \$to http://rw-origin-b:19083; rewrite ^/origins/b(/.*)\$ \$1 break; proxy_pass \$to; }
-    location /origins/bulk/ { js_header_filter server_header.name; set \$to http://rw-origin-bulk:19084; rewrite ^/origins/bulk(/.*)\$ \$1 break; proxy_pass \$to; }
-  }
-}
+$locations
 EOF
+  )"$'\n' >"$lab/edge.conf"
   cat >"$lab/gateways.yml" <<EOF
 name: ${RW_PROJECT:-apim}
 services:
@@ -403,12 +435,21 @@ console)
   second=(-f "$lab/gateways.yml" --project-directory . --env-file "$lab/gateways.env")
   docker compose "${second[@]}" up -d --no-deps rw-console ;;
 servers)
-  : "${GATEWAY_CP_URL:?the address of the portal}" "${RW_GATEWAYS:?the gateways of this host}" "${RW_SERVERS:?which of them}"
-  gateways
-  second=(-f "$lab/gateways.yml" --project-directory . --env-file "$lab/gateways.env")
-  docker compose "${second[@]}" up -d --no-deps --force-recreate rw-servers $([[ $RW_SERVERS != *misfits* ]] || echo rw-misfits)
+  : "${RW_SERVERS:?which of them}"
+  names=(rw-servers)
+  [[ $RW_SERVERS != *misfits* ]] || names+=(rw-misfits)
+  if [[ -n ${RW_GATEWAYS:-} ]]; then
+    : "${GATEWAY_CP_URL:?the address of the portal}"
+    gateways
+    second=(-f "$lab/gateways.yml" --project-directory . --env-file "$lab/gateways.env")
+  else
+    overlay
+    second=("${files[@]}")
+    [[ -z ${RW_ORIGIN_PORT:-} ]] || names+=(rw-origin-front)
+  fi
+  docker compose "${second[@]}" up -d --no-deps --force-recreate "${names[@]}"
   sleep 2
-  docker compose "${second[@]}" logs --tail 5 rw-servers ;;
+  docker compose "${second[@]}" logs --tail 5 "${names[@]}" ;;
 compose) shift; docker compose "${files[@]}" "$@" ;;
 run)
   shift
@@ -418,5 +459,5 @@ run)
     -e RW_PUBLIC_URL="https://$PORTAL_HOST$port" -e RW_CP_URL="https://$PORTAL_HOST" \
     $(env | grep -E '^RW_[A-Z_]+=' | grep -vE '^RW_(RUN_ARGS|CPUS|REST_CPUS|PORT|MINT|GATEWAYS)=' | sed 's/^/-e /') \
     -e RW_GATEWAY_URL="${RW_GATEWAY_URL:-https://$API_HOST}" docker.io/oven/bun:1.5.0 bun "$@" ;;
-*) sed -n '2,36p' "$0"; exit 2 ;;
+*) sed -n '2,39p' "$0"; exit 2 ;;
 esac

@@ -20,6 +20,8 @@ LAB = os.environ.get("RW_LAB", f"{ROOT}/.secrets/rw")
 OUT = f"{LAB}/watch"
 MB = 1 << 20
 SOCKETS = ("/run/podman/podman.sock", "/var/run/docker.sock")
+# Where a backend says how many calls it has taken, and whether asking is one of them (origin.ts, bulk.ts, servers.ts).
+COUNTS = {"rw-origin-a": ("19083/__stats", 1), "rw-origin-b": ("19083/__stats", 1), "rw-origin-bulk": ("19089/", 0), "rw-servers": ("20040/__stats", 1), "rw-misfits": ("20140/", 0)}
 ANY = ssl.create_default_context()
 ANY.check_hostname, ANY.verify_mode = False, ssl.CERT_NONE
 
@@ -87,7 +89,23 @@ class Rates:
         return max(0.0, (value - before[1]) / (now - before[0])) if before and now > before[0] and value >= before[1] else None
 
 
-rates = Rates()
+class Minute:
+    """The same over the last minute: a body of 20 MB, or a call every few seconds, is no speed by itself."""
+
+    def __init__(self):
+        self.seen = {}
+
+    def of(self, key, value, now):
+        seen = self.seen.setdefault(key, [])
+        if seen and value < seen[-1][1]:
+            seen.clear()
+        seen.append((now, value))
+        while len(seen) > 2 and seen[0][0] < now - 60:
+            seen.pop(0)
+        return (value - seen[0][1]) / (now - seen[0][0]) if now > seen[0][0] else None
+
+
+rates, minute = Rates(), Minute()
 
 
 def host(now):
@@ -115,7 +133,7 @@ class Containers:
     def __init__(self, project, app):
         self.mine = re.compile(rf"^({re.escape(project)}-.+|rw-soak|rw-heavy|rw-console)$")
         self.apps = app.get("containers", []) if app else []
-        self.known, self.others, self.at = [], [], 0.0
+        self.known, self.others, self.at, self.asked = [], [], 0.0, {}
 
     def ask(self):
         known, others = [], []
@@ -135,7 +153,9 @@ class Containers:
             limits = state["HostConfig"]
             entry["limitMb"] = round(limits["Memory"] / MB) if limits.get("Memory") else None
             entry["cpuLimit"] = limits["NanoCpus"] / 1e9 if limits.get("NanoCpus") else None
-            entry["address"] = next((n["IPAddress"] for n in (state["NetworkSettings"].get("Networks") or {}).values() if n.get("IPAddress")), None)
+            # Podman gives one that shares another's network that one's address; docker gives it none.
+            shares = (limits.get("NetworkMode") or "").startswith("container:")
+            entry["address"] = None if shares else next((n["IPAddress"] for n in (state["NetworkSettings"].get("Networks") or {}).values() if n.get("IPAddress")), None)
             known.append(entry)
         self.known, self.others = known, others
 
@@ -157,9 +177,32 @@ class Containers:
         spent = re.search(r"^usage_usec (\d+)", read(f"{c['group']}/cpu.stat"), re.M)
         cores = rates.of(f"cpu {c['pid']}", int(spent.group(1)), now) if spent else None
         look["cpu"] = round(cores / 1e6, 3) if cores is not None else None
-        if "/data-plane:" in c["image"] and c["address"]:
+        # One without an address of its own shares the network of another, which tells for both.
+        if not c["address"]:
+            return look
+        net = [[int(v) for v in line.split(":", 1)[1].split()] for line in read(f"/proc/{c['pid']}/net/dev").splitlines()[2:] if not line.strip().startswith("lo:")]
+        for key, column in (("inBps", 0), ("outBps", 8)):
+            speed = minute.of(f"{key} {c['pid']}", sum(n[column] for n in net), now) if net else None
+            look[key] = round(speed) if speed is not None else None
+        if "/data-plane:" in c["image"]:
             look["gateway"] = self.gateway(c, now)
+        elif service := next((s for s in COUNTS if c["name"].endswith(f"-{s}-1")), None):
+            look["perSec"] = self.calls(c, now, *COUNTS[service])
         return look
+
+    def calls(self, c, now, where, counted):
+        """Calls a second of one backend, less the agent's own questions."""
+        try:
+            status, body, _ = fetch(f"http://{c['address']}:{where}")
+            # NGINX says it in words: accepted, handled and requests are the three numbers in a row.
+            told = re.search(rb'"requests": ?(\d+)|^ \d+ \d+ (\d+)', body, re.M) if status == 200 else None
+        except (OSError, http.client.HTTPException):
+            told = None
+        if not told:
+            return None
+        asked = self.asked[c["pid"]] = self.asked.get(c["pid"], 0) + counted
+        speed = minute.of(f"calls {c['pid']}", int(told[1] or told[2]) - asked, now)
+        return round(speed, 2) if speed is not None else None
 
     def gateway(self, c, now):
         for scheme in (c.get("scheme"),) if c.get("scheme") else ("http", "https"):

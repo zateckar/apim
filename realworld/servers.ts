@@ -10,6 +10,8 @@
  *   bun realworld/servers.ts nginx     # the configuration of the first kind
  *   bun realworld/servers.ts misfits   # the second kind, listening
  *
+ * How many calls each kind has taken is at STATS_PORTS, inside the network only, for the console.
+ *
  * The certificates are realworld/pki-servers.sh's. What the gateway owes is in openspec/specs/data-plane-gateway ("Verify
  * backend TLS by default") and gateway-qualification.
  */
@@ -68,6 +70,9 @@ export const SPEAKERS: Record<string, Speaker> = {
   "plain": { port: 20039, cert: null },
 };
 
+/** Beside the ports that compose-estate.sh publishes, so nobody outside the host can ask. */
+export const STATS_PORTS = { nginx: 20040, misfits: 20140 };
+
 /** What each says of the connection it was called on; the title is the caller's own id, so no answer can be another's. */
 const EVIDENCE = { "x-rw-server": "", "x-rw-tls": "$ssl_protocol", "x-rw-cipher": "$ssl_cipher", "x-rw-group": "$ssl_curve", "x-rw-protocol": "$server_protocol", "x-rw-calls": "$connection_requests", "x-rw-client": "$ssl_client_s_dn" };
 export function nginxConfig(): string {
@@ -84,6 +89,7 @@ http {
   server_tokens off;
   default_type application/json;
 ${servers.join("\n")}
+  server { listen ${STATS_PORTS.nginx}; location = /__stats { stub_status; } location / { return 404; } }
 }
 `;
 }
@@ -126,8 +132,11 @@ const REFUSED = 20199;
 /** RFC 5737's: no machine has it, and nothing says so. */
 const NOWHERE = "192.0.2.1";
 
+/** Connections, as some of them never get as far as a request. */
+let taken = 0;
 function misfit({ greets, answers, raw }: Misfit): Server {
   return createServer((socket) => {
+    taken++;
     let got = "";
     socket.on("error", () => {});
     // Nobody waits longer than the gateway's longest timeout here.
@@ -159,6 +168,7 @@ export function serveMisfits() {
       if (!up && server) { server.close(); server = undefined; for (const socket of open) socket.destroy(); }
     }, 250);
   }
+  Bun.serve({ port: STATS_PORTS.misfits, hostname: "0.0.0.0", fetch: () => Response.json({ requests: taken }) });
   console.log(`[servers] ${Object.keys(MISFITS).length} misfits`);
 }
 

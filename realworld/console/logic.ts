@@ -4,7 +4,11 @@ import type { LiveReport, Outcome } from "../live.ts";
 
 /** What agent.py reports; what it could not find out is null. */
 export interface Gateway { ms: number; stale: boolean; lastError: string | null; lastPollAt: string | null; digest: string; served: number; rps: number | null; inFlight: number; peak: number; streams: number }
-export interface Container { name: string; image: string; running: boolean; started: string; restarts: number; limitMb: number | null; cpuLimit: number | null; mb?: number; cpu?: number | null; gateway?: Gateway | null }
+export interface Container {
+  name: string; image: string; running: boolean; started: string; restarts: number; limitMb: number | null; cpuLimit: number | null; mb?: number; cpu?: number | null; gateway?: Gateway | null;
+  /** Bytes a second over the last minute, everything that crossed its network; and a backend's calls. */
+  inBps?: number | null; outBps?: number | null; perSec?: number | null;
+}
 export interface HostLoad {
   cpus: number; cpuPct: number | null; stealPct: number | null; load: number[]; uptimeSec: number; memMb: number; memFreeMb: number; swapMb: number;
   diskGb: number; diskFreeGb: number; inBps: number; outBps: number;
@@ -112,6 +116,16 @@ export function heavyOf(look: Look, before: Array<{ at: number; n: number }>) {
   while (before.length > 2 && before[0]!.at < d.at - 60_000) before.shift();
   const first = before[0]!;
   return { since: d.since, checked: n, failed, refused, inFlight: d.inFlight, perSec: d.at - first.at < 4000 ? d.rps : ((n - first.n) * 1000) / (d.at - first.at) };
+}
+
+/** The backends of a host as one: how many run, and what they took and gave. The proxy in front of them would count each call twice. */
+export function backendsOf(look: Look) {
+  const all = look.containers.filter((c) => /-rw-(origin|servers|misfits)-/.test(c.name)), own = all.filter((c) => !c.name.includes("-rw-origin-front-"));
+  const sum = (key: "perSec" | "inBps" | "outBps") => {
+    const told = own.map((c) => c[key]).filter((n) => n !== null && n !== undefined);
+    return told.length ? told.reduce((a, b) => a + b, 0) : null;
+  };
+  return { n: all.length, up: all.filter((c) => c.running).length, perSec: sum("perSec"), inBps: sum("inBps"), outBps: sum("outBps") };
 }
 
 export function verdict(found: Problem[]): { level: Level; text: string } {

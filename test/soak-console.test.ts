@@ -1,6 +1,6 @@
 /** What the soak's console decides (realworld/console/logic.ts): what is wrong now, what a failure says, what comes next. */
 import { describe, expect, test } from "bun:test";
-import { comingUp, failuresOf, grouped, heavyOf, parts, problems, verdict, type HostState, type Look, type SoakLine } from "../realworld/console/logic.ts";
+import { backendsOf, comingUp, failuresOf, grouped, heavyOf, parts, problems, verdict, type HostState, type Look, type SoakLine } from "../realworld/console/logic.ts";
 import { Live, type LiveReport } from "../realworld/live.ts";
 
 const NOW = Date.parse("2026-12-27T12:00:00Z");
@@ -70,6 +70,17 @@ describe("what is wrong now", () => {
   test("a silent driver", () => {
     expect(problems(NOW, [], { report: { at: NOW - 300_000 } as LiveReport, receivedAt: NOW }, [], { calls: 0, edge: 0 })[0]!.text).toBe("the test driver has reported nothing for 5 minutes");
     expect(problems(NOW, [], { report: null, receivedAt: 0 }, [], { calls: 0, edge: 0 })[0]!.level).toBe("bad");
+  });
+});
+
+describe("the backends of a machine as one", () => {
+  const c = (name: string, more: Partial<Look["containers"][number]> = {}) => ({ name, image: "", running: true, started: "", restarts: 0, limitMb: null, cpuLimit: null, ...more });
+  test("their calls and data are added up, and a proxy before them does not count a call twice", () => {
+    const seen = look({ containers: [c("apim-gateway-1", { inBps: 900, outBps: 900 }), c("apim-rw-origin-a-1", { perSec: 2.5, inBps: 100, outBps: 300 }), c("apim-rw-origin-a-tls-1"), c("apim-rw-servers-1", { perSec: 0.5, inBps: 10, outBps: 20 }), c("apim-rw-origin-front-1", { inBps: 500, outBps: 500 })] });
+    expect(backendsOf(seen)).toEqual({ n: 4, up: 4, perSec: 3, inBps: 110, outBps: 320 });
+  });
+  test("what none of them has told yet is unknown, not nothing", () => {
+    expect(backendsOf(look({ containers: [c("apim-rw-origin-b-1", { running: false, perSec: null })] }))).toEqual({ n: 1, up: 0, perSec: null, inBps: null, outBps: null });
   });
 });
 

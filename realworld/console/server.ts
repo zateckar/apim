@@ -15,7 +15,7 @@ import { existsSync, readFileSync } from "node:fs";
 import type { Window } from "../planned.ts";
 import type { LiveCall, LiveReport } from "../live.ts";
 import { bucketOf, BOUNDS, overview, pairsOf, type Counted } from "./usecases.ts";
-import { comingUp, failuresOf, grouped, heavyOf, parts, percentile, problems, verdict, type Failure, type HostSettings, type HostState, type Look, type SoakLine } from "./logic.ts";
+import { backendsOf, comingUp, failuresOf, grouped, heavyOf, parts, percentile, problems, verdict, type Failure, type HostSettings, type HostState, type Look, type SoakLine } from "./logic.ts";
 
 const PORT = Number(process.env.PORT ?? 8090);
 const settings = JSON.parse(readFileSync(process.env.RW_CONSOLE_SETTINGS ?? ".secrets/rw/console/console.json", "utf8")) as {
@@ -201,11 +201,14 @@ function snapshot(since: number) {
   const flows = Object.fromEntries((report?.addresses ?? []).map((address, index) => {
     const mine = calls.filter(({ call }) => call[3] === index);
     const plain = mine.filter(({ call }) => !call[4]).map(({ call }) => call[2]);
-    return [address, { perSec: Math.round((mine.filter(({ call }) => call[1] + call[2] > minuteAgo).length / 60) * 100) / 100, p50: percentile(plain, 50), p95: percentile(plain, 95), totals: report!.totals[address] }];
+    // Which machines' backends they were for; "" is the gateway's own. Of an edge case nobody knows.
+    const to: Record<string, number> = {};
+    for (const { call } of mine) if (!call[4]) to[call[8] ?? ""] = (to[call[8] ?? ""] ?? 0) + 1;
+    return [address, { to, perSec: Math.round((mine.filter(({ call }) => call[1] + call[2] > minuteAgo).length / 60) * 100) / 100, p50: percentile(plain, 50), p95: percentile(plain, 95), totals: report!.totals[address] }];
   }));
   return {
     now, verdict: verdict(found), problems: found, day, ever, flows, lastFailure: (db.query("SELECT max(at) AS at FROM failures WHERE at > ? AND text NOT LIKE 'churn/%' AND text NOT LIKE ?").get(now - 24 * HOUR, heavyNames) as { at: number | null }).at, coming: comingUp(planned, now),
-    hosts: hosts.map(({ settings: s, look, receivedAt, clockMs, error }) => ({ ...s, report: undefined, ageMs: receivedAt ? now - receivedAt : null, clockMs, error, host: look?.host, containers: look?.containers ?? [], app: look?.app ?? null, watchedAt: look?.watch?.at, heavy: s.heavy ? look && heavyOf(look, paces.get(s.id) ?? paces.set(s.id, []).get(s.id)!) : undefined })),
+    hosts: hosts.map(({ settings: s, look, receivedAt, clockMs, error }) => ({ ...s, report: undefined, ageMs: receivedAt ? now - receivedAt : null, clockMs, error, host: look?.host, containers: look?.containers ?? [], backends: look && backendsOf(look), app: look?.app ?? null, watchedAt: look?.watch?.at, heavy: s.heavy ? look && heavyOf(look, paces.get(s.id) ?? paces.set(s.id, []).get(s.id)!) : undefined })),
     driver: report && { ...report, calls: undefined, failures: undefined, addresses: report.addresses, ageMs: now - driver.receivedAt, perSec: Math.round((calls.filter(({ call }) => call[1] + call[2] > minuteAgo).length / 60) * 10) / 10 },
     heard, calls: calls.filter((c) => c.heard > since).slice(-120).map((c) => c.call),
   };

@@ -9,7 +9,8 @@
  * (reports/gateway-capacity.md, 2026-12-23: one origin process passed for the gateway's limit).
  *
  * Both sides build the same documents, so an answer is checked byte for byte: `x-rw-request-hash` is the hash of
- * what the backend received, and the driver hashes what it got back.
+ * what the backend received, and the driver hashes what it got back. What all the processes have answered is at
+ * RW_BULK_STATS_PORT (19089), {"requests": n}, for the console: at the shared port one of them would tell of itself.
  *
  *   ?size=500k|5m|20m|2k   the document answered     ?invalid=1   one that breaks its schema in its last row
  *   ?pace=…                how slow, see `pace`
@@ -106,9 +107,11 @@ export function pace(id: string): { delay: number; unread: number; drip: number 
   return { delay: 3000 + 5000 * u, unread: 0, drip: 0 };
 }
 
+let requests = 0;
 async function answer(request: Request): Promise<Response> {
   const url = new URL(request.url);
   if (url.pathname === "/healthz") return new Response("ok");
+  requests++;
   const format: Format = url.pathname.startsWith("/soap") ? "soap" : "json";
   const q = url.searchParams;
   // SOAP has one address and no query: its size travels in a header the gateway forwards.
@@ -137,8 +140,11 @@ if (import.meta.main) {
   if (process.env.RW_BULK_CHILD) {
     for (const format of ["json", "soap"] as const) for (const size of ["2k", "500k", "5m"] as const) document(format, size, "Response");
     Bun.serve({ port: Number(process.env.RW_BULK_PORT ?? 19084), hostname: "0.0.0.0", reusePort: true, idleTimeout: 120, maxRequestBodySize: 64 << 20, fetch: answer });
+    setInterval(() => process.send?.(requests), 1000);
   } else {
-    const children = Array.from({ length: processes }, () => Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, RW_BULK_CHILD: "1" }, stdout: "inherit", stderr: "inherit" }));
+    const answered = new Array<number>(processes).fill(0);
+    const children = answered.map((_, i) => Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, RW_BULK_CHILD: "1" }, stdout: "inherit", stderr: "inherit", ipc: (n) => { answered[i] = Number(n); } }));
+    Bun.serve({ port: Number(process.env.RW_BULK_STATS_PORT ?? 19089), hostname: "0.0.0.0", fetch: () => Response.json({ requests: answered.reduce((sum, n) => sum + n, 0) }) });
     for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => { for (const child of children) child.kill(); process.exit(0); });
     console.log(`[bulk] ${processes} processes`);
     await Promise.race(children.map((child) => child.exited));

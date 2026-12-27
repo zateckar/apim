@@ -630,6 +630,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
         ["a write that may be sent twice", publisher.request("PUT", unit("retries"), { value: { attempts: 1, on: ["503"], idempotentOnly: false } }), [400]],
         ["a cache beside a stream", publisher.request("PUT", `/api/resources/${(pick("sse") ?? api).id}/policy/units/cache?environment=dev`, { value: { ttlSec: 5 } }), [400]],
         ["a backend on the deny list", publisher.request("PUT", `${at}/binding`, { environment: "dev", urls: ["http://169.254.169.254/latest"] }), [400, 403, 409, 422]],
+        ["a backend whose name does not exist", publisher.request("PUT", `${at}/binding`, { environment: "dev", urls: ["http://no-such-host.invalid"] }), [400, 409, 422]],
         ["another application's API", partner.request("PUT", unit("timeoutMs"), { value: 1000 }), [403]],
         ["deleting another application's API", partner.request("DELETE", at), [403]],
         ["global rules without being an administrator", publisher.request("POST", "/api/policy/global/rules?environment=dev", { unit: "timeoutMs", value: 1000 }), [403]],

@@ -40,7 +40,8 @@ files=(-f docker-compose.control-plane.yml -f docker-compose.data-plane.yml -f d
 secret() { [[ -s $lab/$1 ]] || head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 28 >"$lab/$1"; cat "$lab/$1"; }
 cpus() { [[ -z ${1:-} ]] || echo "    cpuset: \"$1\""; }
 
-# What one container may take on a host that is somebody else's: CPUs, and megabytes with no swap on top.
+# What one container may take on a host that is somebody else's: CPUs, and megabytes with no swap on top. Each has
+# what it was seen to need at its peak, and some: rw-origin-a takes the large bodies, and 128 MB killed it (2026-12-27).
 cap() {
   [[ -z ${RW_GUEST:-} ]] || printf '    cpus: %s\n    cpu_shares: 64\n    mem_limit: %sm\n    memswap_limit: %sm\n    oom_score_adj: 900\n' "$1" "$2" "$2"
 }
@@ -115,7 +116,7 @@ origins() {
   rw-origin-a:
 $origin
 $(cpus "${RW_REST_CPUS:-}")
-$(cap 0.08 128)
+$(cap 0.08 256)
 $(quiet)
     environment: { RW_HTTP_PORT: "19083", RW_FRONT_PORT: "19085", RW_MORE: "1", RW_ORIGIN_NAME: rw-origin-a, RW_TLS_DIR: /pki }
   rw-origin-a-tls:
@@ -124,7 +125,7 @@ $(quiet)
     network_mode: service:rw-origin-a
     volumes: ["$lab/origin-nginx.conf:/etc/nginx/nginx.conf:ro", "$lab/origin-tls-nginx.conf:/etc/nginx/extra/tls.conf:ro", "$lab/pki:/pki:ro"]
 $(cpus "${RW_REST_CPUS:-}")
-$(cap 0.04 48)
+$(cap 0.04 32)
 $(quiet)
   rw-origin-bulk:
 ${origin/origin.ts/bulk.ts}
@@ -135,7 +136,7 @@ $(quiet)
   rw-origin-b:
 $origin
 $(cpus "${RW_REST_CPUS:-}")
-$(cap 0.05 96)
+$(cap 0.05 64)
 $(quiet)
     environment: { RW_HTTP_PORT: "19083", RW_ORIGIN_NAME: rw-origin-b, RW_TLS_DIR: /pki }
 EOF
@@ -185,7 +186,7 @@ gateways() {
     services+="  $name:
     extends: { file: $PWD/docker-compose.data-plane.yml, service: gateway }
 $more
-$(cap 0.20 448)
+$(cap 0.20 480)
 $hosts    volumes:
       - state-$name:/var/lib/apim
       - $lab/gateway-tls:/tls:ro
@@ -267,7 +268,7 @@ $services  edge:
     environment: { NGINX_ENTRYPOINT_LOCAL_RESOLVERS: "1", NGINX_ENVSUBST_OUTPUT_DIR: /etc/nginx, NGINX_ENVSUBST_FILTER: "^NGINX_LOCAL_RESOLVERS\$\$" }
     volumes: ["$lab/edge.conf:/etc/nginx/templates/nginx.conf.template:ro", "$PWD/config/ingress/server-header.js:/etc/nginx/njs/server-header.js:ro", "$lab/tls:/tls:ro", "$lab/pki:/pki:ro", "$lab/watch:/watch:ro"]
     networks: { apim: { ipv4_address: 172.30.251.2 } }
-$(cap 0.08 96)
+$(cap 0.08 48)
 $(quiet)
 $(origins)
 networks: { apim: { ipam: { config: [{ subnet: 172.30.251.0/24, ip_range: 172.30.251.128/25 }] } } }

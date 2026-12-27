@@ -40,7 +40,7 @@ import { startEdge } from "./edge.ts";
 import { planned } from "./planned.ts";
 import { live as liveReport, type Outcome } from "./live.ts";
 import { deliveries, ORIGIN_AUDITS } from "./wire.ts";
-import { KEY_HEADER, KEY_QUERY, ORIGIN_PEERS, PROFILES, type Call, type Credentials, type Expect, type Profile } from "./profiles.ts";
+import { KEY_HEADER, KEY_QUERY, ORIGIN_PEERS, placeOf, PROFILES, type Call, type Credentials, type Expect, type Profile } from "./profiles.ts";
 import { runChurn, type Flux } from "./churn.ts";
 
 const GATEWAYS = (process.env.RW_GATEWAY_URL ?? "https://localhost/dev").split(",");
@@ -191,7 +191,7 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
   // The first gateway is behind the NGINX that asks its callers for no certificate.
   const asked = gateway !== GATEWAY;
   const wanted = asked ? call.expect : call.without ?? call.expect;
-  let owed = wanted.status[0]!;
+  let owed = wanted.status[0]!, second = false;
   const { path, headers } = keyed(call, key);
   const ask = (more?: Record<string, string>) => fetch(`${gateway}${api.basePath}${path}`, {
     method: call.method,
@@ -217,6 +217,7 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
     } else {
       text = await response.text();
     }
+    second = response.headers.get("x-rw-origin") === "rw-origin-b";
     const ms = performance.now() - started;
     stat.latency.add(ms);
     // One plain kind of call, by which one window's speed can be compared with another's.
@@ -262,7 +263,7 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
     failed(stat, `${api.name} via ${gateway} id=${id}: ${(err as Error).name}: ${(err as Error).message}`);
   } finally {
     const name = call.as ?? profile.name;
-    liveReport.called(gateway, startedAt, outcome, owed < 300 ? name : `${name}:${owed}`, kindOf(profile, api, call), call.with);
+    liveReport.called(gateway, startedAt, outcome, owed < 300 ? name : `${name}:${owed}`, kindOf(profile, api, call), call.with, placeOf(api.name, profile, second));
   }
 }
 

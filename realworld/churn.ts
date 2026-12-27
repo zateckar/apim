@@ -43,7 +43,7 @@ import { SOAP_NS } from "./origin.ts";
 import { live } from "./live.ts";
 import { planned } from "./planned.ts";
 import { mint, Wire, request } from "./wire.ts";
-import { DOMAINS, KEY_HEADER, ORIGIN_A, ORIGIN_B, ORIGIN_PEERS, PROFILES, PUBLISHER_APP, restSpec, soapRequest, wsdl, type Credentials } from "./profiles.ts";
+import { DOMAINS, KEY_HEADER, ORIGIN_A, ORIGIN_B, ORIGIN_PEERS, placed, PROFILES, PUBLISHER_APP, restSpec, soapRequest, wsdl, type Credentials } from "./profiles.ts";
 
 const GATEWAYS = (process.env.RW_GATEWAY_URL ?? "https://localhost/dev").split(",");
 const GATEWAY = GATEWAYS[0]!;
@@ -246,11 +246,11 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       flux.enter(api.id);
       try {
         const t0 = Date.now();
-        await publisher.put(`/api/resources/${api.id}/binding`, { environment: "dev", urls: [`${ORIGIN_B}${suffix}`] });
+        await publisher.put(`/api/resources/${api.id}/binding`, { environment: "dev", ...placed(api.name, profile, { urls: [`${ORIGIN_B}${suffix}`] }) });
         await publisher.post(`/api/resources/${api.id}/releases`, { revision: api.released.dev, environment: "dev" }).catch(() => {});
         const apiMs = Date.now() - t0;
         const propagationMs = await propagated(`${api.name} moved to b`, () => speak(api), (r) => r.status < 300 && r.headers.get("x-rw-origin") === "rw-origin-b", 8);
-        await publisher.put(`/api/resources/${api.id}/binding`, { environment: "dev", ...profile.binding(context(state, "dev")) });
+        await publisher.put(`/api/resources/${api.id}/binding`, { environment: "dev", ...placed(api.name, profile, profile.binding(context(state, "dev"))) });
         await publisher.post(`/api/resources/${api.id}/releases`, { revision: api.released.dev, environment: "dev" }).catch(() => {});
         const back = profile.name === "rest-roundrobin" ? () => true : (r: Response) => r.headers.get("x-rw-origin") !== "rw-origin-b";
         await propagated(`${api.name} restored`, () => speak(api), back, profile.name === "rest-roundrobin" ? 1 : 4);
@@ -303,7 +303,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       let subscribeMs = 0;
       for (const environment of ENVIRONMENTS.slice(1)) {
         await publisher.put(`/api/resources/${api.id}/routes`, { environment, host: "*", basePath: api.basePath });
-        await publisher.put(`/api/resources/${api.id}/binding`, { environment, ...profile.binding(context(state, environment)) });
+        await publisher.put(`/api/resources/${api.id}/binding`, { environment, ...placed(api.name, profile, profile.binding(context(state, environment))) });
         await setUnits(publisher, api.id, environment, { "auth.subscriptionKey": { in: "header", name: KEY_HEADER }, ...profile.policy(context(state, environment)) });
         await release(publisher, api.id, api.released.dev!, environment);
         api.released[environment] = api.released.dev!;
@@ -337,7 +337,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       }
       const t0 = Date.now();
       const v2 = await publisher.post<{ id: string }>(`/api/resources/${api.id}/versions`, { apiVersion: "v2", createRoutes: true, copyPolicyFrom: "dev" });
-      await publisher.put(`/api/resources/${v2.id}/binding`, { environment: "dev", ...profile.binding(context(state, "dev")) });
+      await publisher.put(`/api/resources/${v2.id}/binding`, { environment: "dev", ...placed(`${api.name}-v2`, profile, profile.binding(context(state, "dev"))) });
       await release(publisher, v2.id, 1, "dev");
       const product = state.products.find((p) => p.id === api.productId)!;
       product.apis = [...members(product), v2.id];

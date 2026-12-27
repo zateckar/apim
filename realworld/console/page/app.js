@@ -69,7 +69,7 @@ let ahead = 0;
 // ------------------------------------------------------------------------------------------------------------ map
 
 const still = matchMedia("(prefers-reduced-motion: reduce)");
-const map = { stations: new Map(), gateways: new Map(), byAddress: new Map(), driver: null, portal: null };
+const map = { stations: new Map(), gateways: new Map(), byAddress: new Map(), hosts: new Map(), driver: null, portal: null };
 
 const meter = (name) => {
   const value = h("span"), row = h("div", { class: "meter" }, h("span", {}, name), value, h("i"));
@@ -79,7 +79,7 @@ const meter = (name) => {
 function buildMap(hosts) {
   const board = $("board");
   for (const old of map.stations.values()) old.box.remove();
-  map.stations.clear(); map.gateways.clear(); map.byAddress.clear();
+  map.stations.clear(); map.gateways.clear(); map.byAddress.clear(); map.hosts.clear();
   // The driver's machine on the left; the others in the order console.json has them.
   for (const host of [...hosts].sort((a, b) => Number(!!b.driver) - Number(!!a.driver))) {
     const meters = { cpu: meter("CPU"), mem: meter("Memory"), disk: meter("Disk") };
@@ -89,6 +89,7 @@ function buildMap(hosts) {
       const entry = { node, host: host.id, backends, settings: g };
       map.gateways.set(g.name, entry);
       if (g.stage === "dev") map.byAddress.set(g.address, entry);
+      map.hosts.set(new URL(g.address).hostname, host.id);
       return node;
     });
     const open = h("button", { type: "button", title: `Show ${host.id} in detail`, onclick: () => { choose(host.id); $("machines").scrollIntoView({ behavior: still.matches ? "auto" : "smooth" }); } }, h("b", {}, host.id), h("span", {}, host.where));
@@ -193,6 +194,13 @@ function layout() {
       const node = at(g.node);
       g.toBackend = station.driver ? [node.l, node.y, node.l - 14, node.y, behind.r + 14, behind.y, behind.r, behind.y] : [node.r, node.y, node.r + 26, node.y, behind.l - 26, behind.y, behind.l, behind.y];
       lines.push({ curve: g.toBackend });
+      // To the backends of another machine: drawn only while a call is on its way there, as all of them at once would hide the rest.
+      g.toOthers = new Map();
+      for (const [id, other] of map.stations) {
+        if (other === station) continue;
+        const far = at(other.backends);
+        g.toOthers.set(id, station.driver ? [node.x, node.t, node.x, node.t - 46, far.l - 60, far.y, far.l, far.y] : [node.r, node.y, far.r + 34, node.y, far.r + 34, far.y, far.r, far.y]);
+      }
       if (g.settings.stage !== "dev") { g.toGateway = null; continue; }
       if (station.driver) g.toGateway = [driver.l, node.y, driver.l - 14, node.y, node.r + 14, node.y, node.r, node.y];
       else if (narrow) g.toGateway = [8, main.b, 8, node.y - 30, 4, node.y, node.l, node.y];
@@ -210,16 +218,16 @@ function layout() {
 function travel(calls, addresses) {
   if (still.matches || document.hidden) return;
   const now = performance.now(), serverNow = Date.now() + ahead;
-  for (const [, at, ms, address, edge, outcome] of calls) {
+  for (const [, at, ms, address, edge, outcome, , , backend] of calls) {
     const gateway = map.byAddress.get(addresses[address]);
     if (!gateway?.toGateway || trips.length > 300) continue;
     const hold = Math.min(ms, 2500);
     // Shown ten seconds late, so calls that arrive in handfuls still leave one by one.
-    trips.push({ gateway, edge, outcome, hold, from: Math.max(now + Math.random() * 900, now + (at + ms - hold + 10_000 - serverNow)) });
+    trips.push({ gateway, edge, to: backend && map.hosts.get(backend), outcome, hold, from: Math.max(now + Math.random() * 900, now + (at + ms - hold + 10_000 - serverNow)) });
   }
 }
 
-const OUT = 900, ON = 320;
+const OUT = 900, NEAR = 320, FAR = 800;
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const colours = { track: css("--track"), call: css("--call"), edge: css("--edge"), fail: css("--fail"), amber: css("--amber"), poll: css("--panel-soft") };
 const ease = (t) => t * t * (3 - 2 * t);
@@ -259,8 +267,10 @@ function frame(now) {
   trips = trips.filter((trip) => {
     let t = now - trip.from;
     if (t < 0) return true;
-    const { toGateway, toBackend } = trip.gateway;
+    const { toGateway, toOthers } = trip.gateway, far = trip.to && toOthers?.get(trip.to);
+    const toBackend = far || trip.gateway.toBackend, ON = far ? FAR : NEAR;
     if (!toGateway) return false;
+    if (far && t >= OUT && t < OUT + ON + trip.hold + ON) { pen.strokeStyle = colours.track; pen.lineWidth = 1.5; pen.beginPath(); pen.moveTo(far[0], far[1]); pen.bezierCurveTo(...far.slice(2)); pen.stroke(); }
     if (t < OUT) { mark(...along(toGateway, ease(t / OUT), -3), trip); return true; }
     if ((t -= OUT) < ON) { mark(...along(toBackend, t / ON, -3), trip); return true; }
     if ((t -= ON) < trip.hold) return true;
@@ -293,7 +303,7 @@ function updateTop() {
   // The headline says a single one already.
   const listed = problems.filter((p) => p.level === "note" || problems.filter((q) => q.level !== "note").length > 1);
   show("problems", listed, () => listed.map((p) => h("li", { "data-level": p.level }, p.text[0].toUpperCase() + p.text.slice(1))));
-  if (driver) $("motion").textContent = still.matches ? "Movement is off, as your system asks." : "Each dot is one real call, about ten seconds after it was made.";
+  if (driver) $("motion").textContent = still.matches ? "Movement is off, as your system asks." : "Each dot is one real call, about ten seconds after it was made. Most go on to a backend on another machine.";
 }
 
 function updateNow() {

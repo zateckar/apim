@@ -28,6 +28,7 @@ import {
   operationsFor,
   PROFILES,
   PUBLISHER_APP,
+  placed,
   restSpec,
   TOTAL,
   type BuildContext,
@@ -276,7 +277,7 @@ export async function publishOne(client: Client, state: State, item: ReturnType<
   const basePath = `${domainPrefix(dom, sub)}/${name}/v1`;
   await client.put(`/api/resources/${id}/routes`, { environment, host: "*", basePath });
   const ctx = context(state, environment);
-  await client.put(`/api/resources/${id}/binding`, { environment, ...profile.binding(ctx, item.nth) });
+  await client.put(`/api/resources/${id}/binding`, { environment, ...placed(name, profile, profile.binding(ctx, item.nth)) });
   await setUnits(client, id, environment, { "auth.subscriptionKey": { in: "header", name: KEY_HEADER }, ...profile.policy(ctx, item.nth) });
   await release(client, id, revision.rev, environment);
   return {
@@ -392,7 +393,7 @@ async function edge(state: State) {
       if (there) {
         const ctx = context(state, "dev");
         await replaceUnits(publisher, there.id, item.profile.policy(ctx, item.nth));
-        if (item.profile.options) { there.units = item.profile.options(item.nth); delete there.unsettled; await publisher.put(`/api/resources/${there.id}/binding`, { environment: "dev", ...item.profile.binding(ctx, item.nth) }); await placeKey(there); }
+        if (item.profile.options) { there.units = item.profile.options(item.nth); delete there.unsettled; await publisher.put(`/api/resources/${there.id}/binding`, { environment: "dev", ...placed(there.name, item.profile, item.profile.binding(ctx, item.nth)) }); await placeKey(there); }
         return;
       }
       const api = await publishOne(publisher, state, item);
@@ -411,6 +412,28 @@ async function edge(state: State) {
   }
   saveState(state);
   console.log(`[edge] ${EDGE_PLAN.length - failures.length} of ${EDGE_PLAN.length} APIs${failures.length ? `; failed:\n  ${failures.join("\n  ")}` : ""}`);
+  if (failures.length) process.exitCode = 1;
+}
+
+/** Every API's backends where `placed` has them, in dev: once, after RW_ORIGIN_PEERS or the rule has changed. Nothing of the state is written, so the driver may run. */
+async function backends(state: State) {
+  const publisher = await person(state, "rw-publisher");
+  const ctx = context(state, "dev");
+  const counts: Record<string, number> = {}, failures: string[] = [];
+  await pool(state.apis.filter((a) => !a.gone && a.released.dev), 4, async (api) => {
+    const item = EDGE_PLAN.find((i) => i.name === api.name);
+    const profile = item?.profile ?? PROFILES.find((p) => p.name === api.profile);
+    if (!profile) return;
+    try {
+      const binding = placed(api.name, profile, profile.binding(ctx, item?.nth));
+      await publisher.put(`/api/resources/${api.id}/binding`, { environment: "dev", ...binding });
+      const { urls = [], pool: members = [] } = binding as { urls?: string[]; pool?: Array<{ url: string }> };
+      for (const url of [...urls, ...members.map((m) => m.url)]) { const { hostname } = new URL(url); counts[hostname] = (counts[hostname] ?? 0) + 1; }
+    } catch (err) {
+      failures.push(`${api.name}: ${(err as Error).message}`);
+    }
+  });
+  console.log(`[backends] ${JSON.stringify(counts)}${failures.length ? `; failed:\n  ${failures.join("\n  ")}` : ""}`);
   if (failures.length) process.exitCode = 1;
 }
 
@@ -445,6 +468,7 @@ if (import.meta.main) {
   if (phase === "publish" || phase === "all") await publish(state);
   if (phase === "subscribe" || phase === "all") await subscribe(state);
   if (phase === "edge") await edge(state);
+  if (phase === "backends") await backends(state);
   if (phase === "converge" || phase === "all") {
     const root = await admin();
     console.log(`[converge] dev`, await converged(root, "dev"));

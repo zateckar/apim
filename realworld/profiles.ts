@@ -246,6 +246,40 @@ export const strip = { ...routed, validate: { request: "blocking", response: "bl
 export const url = (base: string) => ({ urls: [base] });
 export const pool = (members: Array<{ url: string; weight?: number }>, rule: "failover" | "round-robin") => ({ pool: members, rule });
 
+/**
+ * Where backends are, seen from a gateway: on the peers (RW_ORIGIN_PEERS), each behind its own HTTPS front, the first of
+ * them half the time and the others by turns; and one API in so many keeps the backends beside the gateway, to compare.
+ * A gateway whose own machine is the peer reaches it by the public address, as it would any other.
+ */
+const PLACES = ORIGIN_PEERS.length ? [...(ORIGIN_PEERS.length > 1 ? ORIGIN_PEERS.slice(1).flatMap((peer) => [ORIGIN_PEERS[0]!, peer]) : ORIGIN_PEERS), undefined] : [undefined];
+/** What these do to a connection, the front of another machine would answer for them. */
+const BESIDE = new Set(["rest-reset"]);
+
+const HERE: BuildContext = { environment: "dev", clientCertId: "" };
+/** The host that answers this API's calls, or the second of its pool where `second`; undefined beside the gateway. */
+export function placeOf(name: string, profile: Pick<Profile, "name" | "edgeOnly" | "binding">, second = false): string | undefined {
+  const { urls = [], pool: members = [] } = placed(name, profile, profile.binding(HERE)) as { urls?: string[]; pool?: Array<{ url: string }> };
+  const all = [...urls, ...members.map((m) => m.url)];
+  const url = (second ? all[1] : undefined) ?? all[0];
+  return url && ORIGIN_PEERS.some((peer) => url.startsWith(`${peer}/`)) ? new URL(url).hostname : undefined;
+}
+
+/** A binding with its backends where the API of this name has them. The two of a pool are on two machines. */
+export function placed<T extends Record<string, unknown>>(name: string, profile: Pick<Profile, "name" | "edgeOnly">, binding: T): T {
+  if (profile.edgeOnly || BESIDE.has(profile.name)) return binding;
+  const nth = Math.floor(fraction(name, "place") * PLACES.length);
+  const at = (step: number) => PLACES[(nth + step) % PLACES.length];
+  const moved = (url: string): string => {
+    // The heavy documents go to the first peer alone: the others are guests on somebody's machine.
+    for (const [origin, path, place] of [[ORIGIN_A, "a", at(0)], [ORIGIN_B, "b", at(1)], [ORIGIN_BULK, "bulk", at(0) === ORIGIN_PEERS[0] ? at(0) : undefined]] as const) {
+      if (place && (url === origin || url.startsWith(`${origin}/`))) return `${place}/${path}${url.slice(origin.length)}`;
+    }
+    return url;
+  };
+  const { urls, pool: members } = binding as { urls?: string[]; pool?: Array<{ url: string }> };
+  return { ...binding, ...(urls ? { urls: urls.map(moved) } : {}), ...(members ? { pool: members.map((m) => ({ ...m, url: moved(m.url) })) } : {}) };
+}
+
 /** The latency shape a "real" backend has: a median of tens of ms and a long tail. */
 const REALISTIC = "rows=150&ms=40&dist=lognormal&p99=900";
 const TIMEOUT_MS = 1500;

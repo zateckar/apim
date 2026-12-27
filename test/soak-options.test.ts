@@ -128,3 +128,31 @@ describe("what a call is owed", () => {
     for (const of of [EDGE_PLAN.map((i) => i.index), EDGE_PLAN.map((i) => i.name)] as unknown[][]) expect(new Set(of).size).toBe(of.length);
   });
 });
+
+describe("where the backends are", () => {
+  // The peers are read when the module loads, so another process has them.
+  const run = (code: string, peers = "https://one:8443/origins,https://two:8443/origins,https://three:8443/origins") => {
+    const { stdout, stderr } = Bun.spawnSync([process.execPath, "-e", code], { cwd: `${import.meta.dir}/..`, env: { ...process.env, RW_ORIGIN_PEERS: peers } });
+    if (!stdout.length) throw new Error(stderr.toString());
+    return JSON.parse(stdout.toString());
+  };
+  test("half on the first machine, the rest by turns on the others and beside the gateway; heavy documents on no guest's", () => {
+    const { plain, heavy, home, moved } = run(`
+      import { placed, placeOf, PROFILES } from "./realworld/profiles.ts";
+      const of = (name) => PROFILES.find((p) => p.name === name), tally = (p) => { const n = {}; for (let i = 0; i < 1000; i++) { const at = placeOf("rw-" + i, p) ?? "beside"; n[at] = (n[at] ?? 0) + 1; } return n; };
+      const pools = Array.from({ length: 200 }, (_, i) => placed("rw-" + i, of("rest-breaker-pool"), of("rest-breaker-pool").binding({})).pool.map((m) => m.url));
+      console.log(JSON.stringify({ plain: tally(of("rest-plain")), heavy: tally(of("json-500k")), home: tally(of("rest-reset")), moved: pools }));`);
+    expect(Object.keys(plain).sort()).toEqual(["beside", "one", "three", "two"]);
+    expect(plain.one).toBeGreaterThan(plain.two + plain.three - 120);
+    expect(Object.keys(heavy).sort()).toEqual(["beside", "one"]);
+    expect(home).toEqual({ beside: 1000 });
+    for (const [a, b] of moved as string[][]) {
+      expect(new URL(a!).host).not.toBe(new URL(b!).host);
+      expect(a).toMatch(/^(https:\/\/\w+:8443\/origins\/a|http:\/\/rw-origin-a:19083)\/switch$/);
+      expect(b).toMatch(/^(https:\/\/\w+:8443\/origins\/b|http:\/\/rw-origin-b:19083)\/switch$/);
+    }
+  });
+  test("without another machine nothing moves", () => {
+    expect(run(`import { placed, PROFILES } from "./realworld/profiles.ts"; const p = PROFILES[0]; console.log(JSON.stringify([placed("rw-1", p, p.binding({})), p.binding({})]));`, "")).toEqual([{ urls: ["http://rw-origin-a:19083"] }, { urls: ["http://rw-origin-a:19083"] }]);
+  });
+});

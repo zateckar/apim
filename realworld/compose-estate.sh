@@ -15,7 +15,7 @@
 #   bash realworld/compose-estate.sh compose <args…>   docker compose with the portal project's files
 #
 # On a host of gateways one NGINX on RW_PORT answers /<gateway name without its number>/ for test and prod, /dev-2/ as
-# is, and /origins/a|b/ for the driver's audits and outages: RW_GATEWAY_URL=<alpha>,<epsilon>/dev-2,
+# is, and /origins/a|b|bulk/ for the gateways of the other hosts and the driver's audits and outages: RW_GATEWAY_URL=<alpha>,<epsilon>/dev-2,
 # RW_GATEWAY_BASE=<epsilon>, RW_ORIGIN_PEERS=<epsilon>/origins.
 #
 # That NGINX also asks for client certificates and refuses revoked ones, as data-plane/README.md describes. With
@@ -293,6 +293,7 @@ http {
 $(console_locations)
 $locations    location /origins/a/ { js_header_filter server_header.name; set \$to http://rw-origin-a:19083; rewrite ^/origins/a(/.*)\$ \$1 break; proxy_pass \$to; }
     location /origins/b/ { js_header_filter server_header.name; set \$to http://rw-origin-b:19083; rewrite ^/origins/b(/.*)\$ \$1 break; proxy_pass \$to; }
+    location /origins/bulk/ { js_header_filter server_header.name; set \$to http://rw-origin-bulk:19084; rewrite ^/origins/bulk(/.*)\$ \$1 break; proxy_pass \$to; }
   }
 }
 EOF

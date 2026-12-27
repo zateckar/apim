@@ -23,6 +23,9 @@
  * after `estate.ts edge` published the APIs they need. What fails while an interruption was planned (planned.ts) is
  * counted as planned, unless the answer itself was wrong.
  *
+ * RW_WEIGHTED=1 calls each kind of API as often as profiles.ts counts it, however many of it the estate has. Without it
+ * every API is called as often as any other.
+ *
  * RW_LIVE=<file> gets what is happening now, every two seconds, for realworld/console (live.ts).
  *
  * `--churn` runs realworld/churn.ts beside the load: revisions, releases, promotions, policy and
@@ -53,6 +56,7 @@ const LOG = process.env.RW_LOG;
 const WINDOW = Number(process.env.RW_WINDOW_SEC ?? 300) * 1000;
 const MAX_IN_FLIGHT = Number(process.env.RW_MAX_IN_FLIGHT ?? 600);
 const EDGE_RPS = Number(process.env.RW_EDGE_RPS ?? 0);
+const WEIGHTED = process.env.RW_WEIGHTED === "1";
 const CA = process.env.RW_CA_FILE ? readFileSync(process.env.RW_CA_FILE, "utf8") : undefined;
 const RUN = process.env.RW_RUN_ID ?? `L${Date.now().toString(36)}`;
 const REPORT = process.env.RW_REPORT ?? `.data/rw-load-${RUN}.json`;
@@ -315,6 +319,15 @@ async function main() {
   for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => (stop.stopped = true));
   let inFlight = 0;
   let seq = 0;
+  const kinds = [...Map.groupBy(live, (t) => t.profile).entries()], weight = kinds.reduce((sum, [p]) => sum + p.count, 0);
+  const next = (): (typeof live)[number] => {
+    let among = live;
+    if (WEIGHTED) {
+      let at = Math.random() * weight;
+      among = (kinds.find(([p]) => (at -= p.count) < 0) ?? kinds[0]!)[1];
+    }
+    return among[Math.floor(Math.random() * among.length)]!;
+  };
   const pending = new Set<Promise<void>>();
   liveReport.every(() => ({ run: RUN, rps: RPS + EDGE_RPS, inFlight, apis: live.length }));
   const interval = 1000 / RPS;
@@ -359,7 +372,7 @@ async function main() {
       shed++;
       continue;
     }
-    const target = live[Math.floor(Math.random() * live.length)]!;
+    const target = next();
     const id = `${RUN}-${(seq++).toString(36)}`;
     inFlight++;
     const p = exchange(target.api, target.profile, target.key(), id, creds, flux).finally(() => {

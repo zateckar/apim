@@ -5,6 +5,7 @@
  *   bun realworld/estate.ts publish    # the APIs in dev, step by step, by the publisher
  *   bun realworld/estate.ts subscribe  # products, and the consumer's subscriptions to each
  *   bun realworld/estate.ts all
+ *   bun realworld/estate.ts beside     # begins another estate, RW_STATE and RW_NAMES, with the people and secrets of the one in the file named after it
  *   bun realworld/estate.ts edge       # beside it, the kinds of edge-profiles.ts, for a load with RW_EDGE_RPS; or the one kind named after it
  *
  * Every phase is idempotent against the state file (RW_STATE, default .data/rw-state.json): a run
@@ -37,6 +38,8 @@ import {
 } from "./profiles.ts";
 
 export const STATE_FILE = process.env.RW_STATE ?? ".data/rw-state.json";
+/** What every API's name begins with: another estate beside this one, for a second driver, has `rw-h` and a state file of its own. */
+const NAMES = process.env.RW_NAMES ?? "rw-";
 export const PKI = process.env.RW_PKI ?? ".data/rw-pki";
 export const ENVIRONMENTS = (process.env.RW_ENVIRONMENTS ?? "dev,test,prod").split(",");
 
@@ -193,7 +196,7 @@ export function plan() {
       const profile = PROFILES[p]!;
       out.push({
         index,
-        name: `rw-${String(index).padStart(4, "0")}-${profile.name}`,
+        name: `${NAMES}${String(index).padStart(4, "0")}-${profile.name}`,
         profile,
         domain: DOMAINS[index % DOMAINS.length]!,
         operations: operationsFor(index, profile.kind),
@@ -328,7 +331,7 @@ async function subscribe(state: State, environment = ENVIRONMENTS[0]!) {
   for (const [profile, apis] of byProfile) {
     for (let i = 0; i < apis.length; i += 25) {
       const chunk = apis.slice(i, i + 25);
-      const name = `rw-${profile}-${state.products.length}`;
+      const name = `${NAMES}${profile}-${state.products.length}`;
       const product = await publisher.post<{ id: string }>("/api/products", { name, applicationId: PUBLISHER_APP, resourceIds: chunk.map((a) => a.id) });
       state.products.push({ id: product.id, name, apis: chunk.map((a) => a.id) });
       for (const api of chunk) api.productId = product.id;
@@ -481,6 +484,11 @@ function record(state: State, ...clients: Client[]) {
 if (import.meta.main) {
   const phase = process.argv[2] ?? "all";
   const state = loadState();
+  if (phase === "beside") {
+    const { passwords, certificates, credentials, basicSecret } = JSON.parse(readFileSync(process.argv[3]!, "utf8")) as State;
+    Object.assign(state, { passwords, certificates, credentials, basicSecret });
+    saveState(state);
+  }
   if (phase === "setup" || phase === "all") await setup(state);
   if (phase === "publish" || phase === "all") await publish(state);
   if (phase === "subscribe" || phase === "all") await subscribe(state);

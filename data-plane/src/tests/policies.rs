@@ -489,6 +489,27 @@ async fn a_forwarding_unit_keeps_authorization_and_no_forwarding_unit_removes_it
         .await;
     assert_eq!(answer.status, StatusCode::OK);
     assert!(to(&backend, "basic")[0].header("authorization").is_none());
+
+    // A key passed on in a header of its own says nothing about Authorization, which basic reads and keeps.
+    let forwarded = json!({"in": "header", "name": "X-Api-Key", "forwardCredentials": true});
+    let mut plane = mutated_plane(POLICIES, backend.addr, |document| {
+        with_unit(document, "basic", "auth.subscriptionKey", forwarded)
+    })
+    .await;
+    assert!(plane.poll().await.unwrap());
+    let answer = plane
+        .get(
+            "/basic/orders",
+            &[
+                ("authorization", basic.as_str()),
+                ("x-api-key", key.as_str()),
+            ],
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::OK);
+    let seen = &to(&backend, "basic")[1];
+    assert_eq!(seen.header("x-api-key"), Some(key.as_str()));
+    assert!(seen.header("authorization").is_none());
 }
 
 /// A JWT read from a custom header is the route's credential too, so it is stripped before the backend

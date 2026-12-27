@@ -590,6 +590,11 @@ the backend reads is the gateway's.
 - WHEN a request carries `Authorization`
 - THEN the backend SHALL read it, because one owning unit forwards it
 - AND WHEN every owning unit refuses to forward it, the backend SHALL NOT read it
+- AND a unit that reads its credential from another header or from the query SHALL NOT forward an
+  `Authorization` that a unit beside it reads: a subscription key passed on in a header of its own
+  leaves the bearer token or the password to the unit that checks it
+- AND where no unit reads `Authorization`, the backend SHALL read it only when the subscription key's
+  or the token's unit forwards its own credential
 
 #### Scenario: A route's response rule sets over the gateway's own policy header
 

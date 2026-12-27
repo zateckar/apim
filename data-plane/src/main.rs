@@ -2566,21 +2566,23 @@ impl Gateway {
         }
         // The inbound Authorization is removed when a
         // credential unit owns it and no owning unit forwards it. One forwarding unit keeps it for the backend.
-        let owns_authorization = rules.subscription_key.is_some()
-            || admission.basic.is_some()
-            || admission.jwt.is_some()
-            || admission.introspection.is_some();
-        let forwards_authorization = rules
-            .subscription_key
-            .as_ref()
-            .is_some_and(|key| key.forward)
-            || admission.basic.as_ref().is_some_and(|auth| auth.forward)
-            || admission.jwt.as_ref().is_some_and(|jwt| jwt.forward)
-            || admission
-                .introspection
-                .as_ref()
-                .is_some_and(|policy| policy.forward);
-        if owns_authorization && !forwards_authorization {
+        let key = rules.subscription_key.as_ref();
+        let jwt = admission.jwt.as_ref();
+        let key_reads = key.is_some_and(|key| key.header_name() == Some("authorization"));
+        let jwt_reads = jwt.is_some_and(|jwt| jwt.header == header::AUTHORIZATION);
+        let mut forwards = [
+            key.filter(|_| key_reads).map(|key| key.forward),
+            jwt.filter(|_| jwt_reads).map(|jwt| jwt.forward),
+            admission.basic.as_ref().map(|auth| auth.forward),
+            admission.introspection.as_ref().map(|auth| auth.forward),
+        ];
+        // A unit that reads its credential elsewhere has a say over Authorization only where no unit reads that:
+        // a key passed on in its own header took the bearer token of the unit beside it along (soak 2026-12-27).
+        if forwards.iter().all(Option::is_none) {
+            forwards[0] = key.map(|key| key.forward);
+            forwards[1] = jwt.map(|jwt| jwt.forward);
+        }
+        if forwards.contains(&Some(false)) && !forwards.contains(&Some(true)) {
             parts.headers.remove(header::AUTHORIZATION);
         }
         // Hardening (qualification spec, "Strip the route's own credential"): a JWT read from a custom header

@@ -29,6 +29,8 @@ plan() {
     02:35 2 "$api" "backend restart")"
   [[ -z ${RW_TLS_URL:-} ]] || windows+="$(printf '\n{"at":"02:40","minutes":7,"gateway":"%s","what":"gateway restart"},' "$RW_TLS_URL")"
   windows+="$(printf '\n{"at":"03:10","minutes":7,"day":0,"gateway":"%s","what":"gateway restart"}' "$edge")"
+  # The second host's network is slow and loses packets then (degrade below), and every gateway has backends there.
+  windows+=$',\n{"at":"02:55","minutes":11,"gateway":"*","what":"a slow and lossy network"}'
   printf '[\n%s\n]\n' "$windows" >"$lab/planned.json.new"
   mv "$lab/planned.json.new" "$lab/planned.json"
 }

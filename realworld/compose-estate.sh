@@ -60,6 +60,9 @@ cap() {
   if [[ $RW_GUEST == wide ]]; then mb=$((mb * 4)); else printf '    cpus: %s\n' "$1"; fi
   printf '    cpu_shares: 64\n    mem_limit: %sm\n    memswap_limit: %sm\n    oom_score_adj: 900\n' "$mb" "$mb"
 }
+# How many calls an origin remembers for the exactly-once check, twice over (origin.ts): 250,000 take 300 MB, and a guest's was killed for it
+# every three hours (2026-12-28). A driver asks within its window of five minutes, so this is enough for 50 calls a second, wide for 200.
+seen() { [[ -z ${RW_GUEST:-} ]] || if [[ $RW_GUEST == wide ]]; then echo ', RW_SEEN: "80000"'; else echo ', RW_SEEN: "20000"'; fi; }
 quiet() { [[ -z ${RW_GUEST:-} ]] || echo '    logging: { driver: json-file, options: { max-size: 5m, max-file: "2" } }'; }
 
 # The certificates of the edge cases, and the CRL: where the CA's key is; elsewhere they are copied with the rest.
@@ -133,11 +136,14 @@ $origin
 $(cpus "${RW_REST_CPUS:-}")
 $(cap 0.08 256)
 $(quiet)
-    environment: { RW_HTTP_PORT: "19083", RW_FRONT_PORT: "19085", RW_MORE: "1", RW_ORIGIN_NAME: rw-origin-a, RW_TLS_DIR: /pki }
+    environment: { RW_HTTP_PORT: "19083", RW_FRONT_PORT: "19085", RW_MORE: "1", RW_ORIGIN_NAME: rw-origin-a, RW_TLS_DIR: /pki$(seen) }
   rw-origin-a-tls:
     image: docker.io/library/nginx:1.30.9-alpine
     restart: unless-stopped
     network_mode: service:rw-origin-a
+    # An origin that ends by itself comes back with a new network, and this one stays in the dead one: every TLS backend and every token
+    # check of that host failed for fourteen hours (2026-12-28). So it ends as well when its origin has not answered for ten seconds.
+    command: ["sh", "-c", "nginx -g 'daemon off;' & trap 'nginx -s quit; exit 0' TERM QUIT INT; n=0; while [ \$\$n -lt 5 ]; do sleep 2; if nc -z -w 1 127.0.0.1 19083; then n=0; else n=\$\$((n+1)); fi; done; exit 1"]
     volumes: ["$lab/origin-nginx.conf:/etc/nginx/nginx.conf:ro", "$lab/origin-tls-nginx.conf:/etc/nginx/extra/tls.conf:ro", "$lab/pki:/pki:ro"]
 $(cpus "${RW_REST_CPUS:-}")
 $(cap 0.04 32)
@@ -151,9 +157,9 @@ $(quiet)
   rw-origin-b:
 $origin
 $(cpus "${RW_REST_CPUS:-}")
-$(cap 0.05 64)
+$(cap 0.05 96)
 $(quiet)
-    environment: { RW_HTTP_PORT: "19083", RW_ORIGIN_NAME: rw-origin-b, RW_TLS_DIR: /pki }
+    environment: { RW_HTTP_PORT: "19083", RW_ORIGIN_NAME: rw-origin-b, RW_TLS_DIR: /pki$(seen) }
 EOF
 }
 

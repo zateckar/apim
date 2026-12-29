@@ -29,6 +29,18 @@ The platform SHALL apply the shared body-buffer budget on each instance.
 - THEN the gateway SHALL charge these reservations to that instance's shared budget
 - AND the listener's upload ceiling SHALL allow every supported live `maxBodyBytes` setting
 
+#### Scenario: The container is smaller than the budget was meant for
+
+- GIVEN a gateway whose container has a memory limit, or a process whose control group has one
+- WHEN it activates a configuration whose `blockingBufferBudgetBytes` is more than a fifth of that limit
+- THEN it SHALL enforce a fifth of the limit instead, but never less than twice `maxBodyBytes`, so that one body
+  of the largest size fits in the half that large uploads may hold
+- AND a budget set lower than that SHALL be enforced as it was set
+- AND `/healthz` SHALL report the enforced budget in `settings.blockingBufferBudgetBytes` and in
+  `validation.blockingBudgetBytes`, and the limit in `process.memoryLimitBytes`
+- AND the reason SHALL be that a full budget is answered with a `503` and a full container ends the process with
+  every exchange in it (operator report 2026-12-29)
+
 ### Requirement: Defaults carry large bodies and slow backends
 
 The built-in defaults SHALL let one replica on four vCPUs with 2.5 GiB of memory carry large validated bodies and slow

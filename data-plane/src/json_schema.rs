@@ -1,11 +1,11 @@
+use crate::json_part::{INVALID, Part, Shape, first_repeated, listed};
 use crate::pattern::{MAX_PATTERN_BYTES, Pattern};
-use crate::validation::{Issues, NumericBounds, same_json, weight};
+use crate::validation::{Issues, NumericBounds, weight};
 use regress::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    hash::{Hash, Hasher},
+    collections::{BTreeMap, HashMap},
     net::Ipv4Addr,
     sync::LazyLock,
 };
@@ -49,14 +49,21 @@ impl Schema {
         })
     }
 
-    /// An error is not a verdict: the evaluation ran out of `visits` or depth.
-    pub(crate) fn accepts(&self, value: &Value, visits: &mut usize) -> Result<bool> {
+    /// An error is not a verdict: the evaluation ran out of `visits`, of depth, or of the bytes it may `read`.
+    pub(crate) fn accepts(
+        &self,
+        part: Part<'_>,
+        visits: &mut usize,
+        read: &mut usize,
+    ) -> Result<bool> {
         let mut eval = Evaluator {
             remaining: *visits,
+            read: *read,
             defs: &self.defs,
         };
-        let accepted = self.root.accepts(value, 0, &mut eval);
+        let accepted = self.root.accepts(part, 0, &mut eval);
         *visits = eval.remaining;
+        *read = eval.read;
         accepted
     }
 
@@ -82,24 +89,35 @@ impl Schema {
 
     #[cfg(test)]
     fn check(&self, value: &Value) -> Result<()> {
-        match self.accepts(value, &mut { MAX_SCHEMA_VISITS }) {
+        let tree = Part::Tree(value);
+        match self.accepts(tree, &mut { MAX_SCHEMA_VISITS }, &mut { 0 }) {
             Ok(true) => Ok(()),
             Ok(false) => Err("JSON value failed schema validation"),
             Err(reason) => Err(reason),
         }
     }
 
-    pub(crate) fn issues(&self, value: &Value, limit: usize) -> Issues {
+    /// What is wrong with a value, within the `visits` and the bytes to `read` that `accepts` has.
+    pub(crate) fn issues(
+        &self,
+        part: Part<'_>,
+        visits: usize,
+        read: usize,
+        limit: usize,
+    ) -> Issues {
         let mut eval = Evaluator {
-            remaining: MAX_SCHEMA_VISITS,
+            remaining: visits,
+            read,
             defs: &self.defs,
         };
         let mut issues = Issues::default();
-        if let Err(message) = self
+        match self
             .root
-            .explain(value, 0, &mut eval, "", limit, &mut issues)
+            .explain(part, 0, &mut eval, "", limit, &mut issues)
         {
-            issues.push("", "schema", message, limit);
+            // Not JSON after all, which the caller has words for.
+            Ok(()) | Err(INVALID) => {}
+            Err(message) => issues.push("", "schema", message, limit),
         }
         issues
     }
@@ -108,6 +126,27 @@ impl Schema {
 struct Evaluator<'a> {
     defs: &'a HashMap<String, Node>,
     remaining: usize,
+    /// The bytes of a document kept as text that may still be read.
+    read: usize,
+}
+
+impl Evaluator<'_> {
+    /// `Part::items`, with the whole evaluation at hand for each of them.
+    fn items<'v>(
+        &mut self,
+        array: Part<'v>,
+        mut each: impl FnMut(&mut Self, usize, Part<'v>) -> Result<bool>,
+    ) -> Result<()> {
+        let mut read = self.read;
+        let walked = array.items(&mut read, |left, index, item| {
+            self.read = *left;
+            let more = each(self, index, item);
+            *left = self.read;
+            more
+        });
+        self.read = read;
+        walked
+    }
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -135,15 +174,15 @@ impl Kind {
         }
     }
 
-    fn matches(self, value: &Value) -> bool {
+    fn matches(self, shape: Shape) -> bool {
         match self {
-            Self::Null => value.is_null(),
-            Self::Boolean => value.is_boolean(),
-            Self::String => value.is_string(),
-            Self::Object => value.is_object(),
-            Self::Array => value.is_array(),
-            Self::Number => value.is_number(),
-            Self::Integer => value.as_f64().is_some_and(|n| n.fract() == 0.0),
+            Self::Null => shape == Shape::Null,
+            Self::Boolean => shape == Shape::Boolean,
+            Self::String => shape == Shape::String,
+            Self::Object => shape == Shape::Object,
+            Self::Array => shape == Shape::Array,
+            Self::Number => matches!(shape, Shape::Number { .. }),
+            Self::Integer => shape == Shape::Number { whole: true },
         }
     }
 }
@@ -251,6 +290,25 @@ struct Array {
     prefix: Vec<Node>,
     contains: Option<Box<Node>>,
     contains_count: Count,
+}
+
+impl Object {
+    /// Whether no keyword here has anything to say, so a large object need not be read for it.
+    fn silent(&self) -> bool {
+        self.count.unbounded()
+            && self.required.is_empty()
+            && self.children.is_empty()
+            && self.patterns.is_empty()
+            && self.names.is_none()
+            && self.additional.is_none()
+    }
+}
+
+impl Array {
+    /// Whether no keyword judges the items one by one.
+    fn silent(&self) -> bool {
+        self.items.is_none() && self.prefix.is_empty() && self.contains.is_none()
+    }
 }
 
 impl Node {
@@ -371,7 +429,7 @@ impl Node {
                 .is_none_or(|format| string_format(format, text))
     }
 
-    fn accepts(&self, value: &Value, depth: usize, ctx: &mut Evaluator<'_>) -> Result<bool> {
+    fn accepts(&self, part: Part<'_>, depth: usize, ctx: &mut Evaluator<'_>) -> Result<bool> {
         // An error and not a verdict: under a `not`, "does not match" let the document through.
         if depth > MAX_SCHEMA_DEPTH {
             return Err("JSON schema evaluation nested too deep");
@@ -381,38 +439,39 @@ impl Node {
             .checked_sub(1)
             .ok_or("JSON schema evaluation budget exceeded")?;
         let deeper = depth + 1;
+        let opened = part.open()?;
+        let value = opened.part();
+        let shape = value.shape();
         if let Some(reference) = &self.reference {
             let target = &ctx.defs[reference];
             if !target.accepts(value, deeper, ctx)? {
                 return Ok(false);
             }
         }
-        if self.nullable && value.is_null() {
+        if self.nullable && shape == Shape::Null {
             return Ok(true);
         }
         if self
             .types
             .as_ref()
-            .is_some_and(|types| !types.iter().any(|kind| kind.matches(value)))
-            || self
-                .constant
-                .as_ref()
-                .is_some_and(|constant| !same_json(constant, value))
-            || self
-                .values
-                .as_ref()
-                .is_some_and(|values| !values.iter().any(|v| same_json(v, value)))
+            .is_some_and(|types| !types.iter().any(|kind| kind.matches(shape)))
         {
             return Ok(false);
         }
-        let valid = match value {
-            Value::String(text) => self.accepts_string(text),
-            Value::Number(number) => number.as_f64().is_some_and(|n| {
+        let constant = self.constant.as_ref().map(std::slice::from_ref);
+        for choices in [constant, self.values.as_deref()].into_iter().flatten() {
+            if !listed(choices, value, &mut ctx.read)? {
+                return Ok(false);
+            }
+        }
+        let valid = match shape {
+            Shape::String => self.accepts_string(&value.string()?),
+            Shape::Number { .. } => value.number().is_some_and(|n| {
                 self.number.matches(n) && number_format(self.format.as_deref(), n)
             }),
-            Value::Array(values) => self.array.accepts(values, deeper, ctx)?,
-            Value::Object(values) => self.object.accepts(values, deeper, ctx)?,
-            _ => true,
+            Shape::Array => self.array.accepts(value, deeper, ctx)?,
+            Shape::Object => self.object.accepts(value, deeper, ctx)?,
+            Shape::Null | Shape::Boolean => true,
         };
         if !valid {
             return Ok(false);
@@ -468,20 +527,19 @@ impl Node {
 }
 
 impl Object {
-    fn accepts(
-        &self,
-        values: &serde_json::Map<String, Value>,
-        depth: usize,
-        ctx: &mut Evaluator<'_>,
-    ) -> Result<bool> {
+    fn accepts(&self, object: Part<'_>, depth: usize, ctx: &mut Evaluator<'_>) -> Result<bool> {
+        if self.silent() {
+            return Ok(true);
+        }
+        let values = object.members(&mut ctx.read)?;
         if !self.count.accepts(values.len())
-            || self.required.iter().any(|key| !values.contains_key(key))
+            || self.required.iter().any(|key| values.get(key).is_none())
         {
             return Ok(false);
         }
-        for (key, value) in values {
+        for (key, value) in values.fields() {
             if let Some(rule) = &self.names
-                && !rule.accepts(&Value::String(key.clone()), depth, ctx)?
+                && !rule.accepts(Part::Tree(&Value::String(key.to_owned())), depth, ctx)?
             {
                 return Ok(false);
             }
@@ -517,15 +575,15 @@ fn child(path: &str, key: &str) -> String {
     format!("{path}/{}", key.replace('~', "~0").replace('/', "~1"))
 }
 
-fn value_type(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-        Value::Number(_) if Kind::Integer.matches(value) => "integer",
-        Value::Number(_) => "number",
+fn value_type(shape: Shape) -> &'static str {
+    match shape {
+        Shape::Null => "null",
+        Shape::Boolean => "boolean",
+        Shape::String => "string",
+        Shape::Array => "array",
+        Shape::Object => "object",
+        Shape::Number { whole: true } => "integer",
+        Shape::Number { whole: false } => "number",
     }
 }
 
@@ -563,17 +621,17 @@ impl Diagnostic<'_> {
         &mut self,
         path: &str,
         rule: &Node,
-        value: &Value,
+        part: Part<'_>,
         ctx: &mut Evaluator<'_>,
     ) -> Result<()> {
-        rule.explain(value, self.depth + 1, ctx, path, self.limit, self.issues)
+        rule.explain(part, self.depth + 1, ctx, path, self.limit, self.issues)
     }
 }
 
 impl Node {
     fn explain(
         &self,
-        value: &Value,
+        part: Part<'_>,
         depth: usize,
         ctx: &mut Evaluator<'_>,
         path: &str,
@@ -600,14 +658,17 @@ impl Node {
             );
             return Ok(());
         }
+        let opened = part.open()?;
+        let value = opened.part();
+        let shape = value.shape();
         if let Some(reference) = &self.reference {
             out.nested(path, &ctx.defs[reference], value, ctx)?;
         }
-        if self.nullable && value.is_null() {
+        if self.nullable && shape == Shape::Null {
             return Ok(());
         }
         if let Some(types) = &self.types
-            && !types.iter().any(|kind| kind.matches(value))
+            && !types.iter().any(|kind| kind.matches(shape))
         {
             let types = types
                 .iter()
@@ -616,12 +677,12 @@ impl Node {
                 .join(" or ");
             out.add(
                 "type",
-                format!("expected {types}, got {}", value_type(value)),
+                format!("expected {types}, got {}", value_type(shape)),
             );
             return Ok(());
         }
         if let Some(allowed) = &self.values
-            && !allowed.iter().any(|v| same_json(v, value))
+            && !listed(allowed, value, &mut ctx.read)?
         {
             let allowed = allowed
                 .iter()
@@ -631,12 +692,13 @@ impl Node {
             out.add("enum", format!("expected one of {allowed}"));
         }
         if let Some(constant) = &self.constant
-            && !same_json(constant, value)
+            && !listed(std::slice::from_ref(constant), value, &mut ctx.read)?
         {
             out.add("const", format!("expected {}", wire_literal(constant)));
         }
-        match value {
-            Value::String(text) => {
+        match shape {
+            Shape::String => {
+                let text = value.string()?;
                 let length = text.chars().count();
                 if length < self.length.0 {
                     out.add(
@@ -656,18 +718,18 @@ impl Node {
                             "pattern",
                             format!("longer than {MAX_PATTERN_BYTES} bytes, so it was not matched"),
                         );
-                    } else if !pattern.matches(text) {
+                    } else if !pattern.matches(&text) {
                         out.add("pattern", format!("does not match {source}"));
                     }
                 }
                 if let Some(format) = &self.format
-                    && !string_format(format, text)
+                    && !string_format(format, &text)
                 {
                     out.add("format", format_message(format));
                 }
             }
-            Value::Number(number) => {
-                let n = number.as_f64().expect("finite JSON number");
+            Shape::Number { .. } => {
+                let n = value.number().ok_or(INVALID)?;
                 for (keyword, message) in self.number.issues(n) {
                     out.add(keyword, message);
                 }
@@ -677,9 +739,9 @@ impl Node {
                     out.add("format", format_message(format));
                 }
             }
-            Value::Array(values) => self.array.explain(values, ctx, &mut out)?,
-            Value::Object(values) => self.object.explain(values, ctx, &mut out)?,
-            _ => {}
+            Shape::Array => self.array.explain(value, ctx, &mut out)?,
+            Shape::Object => self.object.explain(value, ctx, &mut out)?,
+            Shape::Null | Shape::Boolean => {}
         }
         for rule in &self.all_of {
             out.nested(path, rule, value, ctx)?;
@@ -751,10 +813,14 @@ impl Node {
 impl Object {
     fn explain(
         &self,
-        values: &serde_json::Map<String, Value>,
+        object: Part<'_>,
         ctx: &mut Evaluator<'_>,
         out: &mut Diagnostic<'_>,
     ) -> Result<()> {
+        if self.silent() {
+            return Ok(());
+        }
+        let values = object.members(&mut ctx.read)?;
         if values.len() < self.count.0 {
             out.add(
                 "minProperties",
@@ -768,7 +834,7 @@ impl Object {
             );
         }
         for name in &self.required {
-            if !values.contains_key(name) {
+            if values.get(name).is_none() {
                 out.issues.push(
                     &child(out.path, name),
                     "required",
@@ -787,12 +853,17 @@ impl Object {
                 .filter(|n| *n != u32::MAX && n.to_string() == name)
                 .unwrap_or(u32::MAX)
         };
-        let mut fields: Vec<_> = values.iter().collect();
+        let mut fields = values.fields();
         fields.sort_by_cached_key(|(name, _)| index(name));
         for (name, value) in fields {
             let path = child(out.path, name);
             if let Some(rule) = &self.names {
-                out.nested(&path, rule, &Value::String(name.clone()), ctx)?;
+                out.nested(
+                    &path,
+                    rule,
+                    Part::Tree(&Value::String(name.to_owned())),
+                    ctx,
+                )?;
             }
             let mut matched = false;
             if let Some(rule) = self.children.get(name) {
@@ -819,40 +890,47 @@ impl Object {
 impl Array {
     fn explain(
         &self,
-        values: &[Value],
+        array: Part<'_>,
         ctx: &mut Evaluator<'_>,
         out: &mut Diagnostic<'_>,
     ) -> Result<()> {
-        if values.len() < self.count.0 {
-            out.add("minItems", format!("fewer than {} items", self.count.0));
-        }
-        if values.len() > self.count.1 {
-            out.add("maxItems", format!("more than {} items", self.count.1));
-        }
-        if self.unique {
-            let mut unique = HashSet::new();
-            if let Some(index) = values.iter().position(|value| !unique.insert(Key(value))) {
-                out.issues.push(
-                    &format!("{}/{index}", out.path),
-                    "uniqueItems",
-                    "duplicates an earlier item",
-                    out.limit,
-                );
+        if !self.count.unbounded() {
+            let count = array.count_items(&mut ctx.read)?;
+            if count < self.count.0 {
+                out.add("minItems", format!("fewer than {} items", self.count.0));
+            }
+            if count > self.count.1 {
+                out.add("maxItems", format!("more than {} items", self.count.1));
             }
         }
-        for (index, value) in values.iter().enumerate() {
-            if let Some(rule) = self.prefix.get(index).or(self.items.as_deref()) {
-                out.nested(&format!("{}/{index}", out.path), rule, value, ctx)?;
-                if out.issues.full(out.limit) {
-                    return Ok(());
-                }
+        if self.unique
+            && let Some(index) = first_repeated(array, &mut ctx.read)?
+        {
+            out.issues.push(
+                &format!("{}/{index}", out.path),
+                "uniqueItems",
+                "duplicates an earlier item",
+                out.limit,
+            );
+        }
+        if self.items.is_some() || !self.prefix.is_empty() {
+            ctx.items(array, |ctx, index, item| {
+                let Some(rule) = self.prefix.get(index).or(self.items.as_deref()) else {
+                    return Ok(false);
+                };
+                out.nested(&format!("{}/{index}", out.path), rule, item, ctx)?;
+                Ok(!out.issues.full(out.limit))
+            })?;
+            if out.issues.truncated {
+                return Ok(());
             }
         }
         if let Some(rule) = &self.contains {
             let mut matching = 0;
-            for value in values {
-                matching += usize::from(rule.accepts(value, out.depth + 1, ctx)?);
-            }
+            ctx.items(array, |ctx, _, item| {
+                matching += usize::from(rule.accepts(item, out.depth + 1, ctx)?);
+                Ok(true)
+            })?;
             if matching < self.contains_count.0 {
                 out.add(
                     "contains",
@@ -884,72 +962,28 @@ fn wire_literal(value: &Value) -> String {
 }
 
 impl Array {
-    fn accepts(&self, values: &[Value], depth: usize, ctx: &mut Evaluator<'_>) -> Result<bool> {
-        if !self.count.accepts(values.len()) {
+    fn accepts(&self, array: Part<'_>, depth: usize, ctx: &mut Evaluator<'_>) -> Result<bool> {
+        if !self.count.unbounded() && !self.count.accepts(array.count_items(&mut ctx.read)?) {
             return Ok(false);
         }
-        if self.unique {
-            let mut unique = HashSet::with_capacity(values.len());
-            if !values.iter().all(|value| unique.insert(Key(value))) {
-                return Ok(false);
-            }
+        if self.unique && first_repeated(array, &mut ctx.read)?.is_some() {
+            return Ok(false);
         }
+        if self.silent() {
+            return Ok(true);
+        }
+        let mut valid = true;
         let mut contained = 0;
-        for (index, value) in values.iter().enumerate() {
-            if let Some(rule) = self.prefix.get(index).or(self.items.as_deref())
-                && !rule.accepts(value, depth, ctx)?
-            {
-                return Ok(false);
+        ctx.items(array, |ctx, index, item| {
+            if let Some(rule) = self.prefix.get(index).or(self.items.as_deref()) {
+                valid = rule.accepts(item, depth, ctx)?;
             }
-            if let Some(rule) = &self.contains
-                && rule.accepts(value, depth, ctx)?
-            {
-                contained += 1;
+            if valid && let Some(rule) = &self.contains {
+                contained += usize::from(rule.accepts(item, depth, ctx)?);
             }
-        }
-        Ok(self.contains.is_none() || self.contains_count.accepts(contained))
-    }
-}
-
-struct Key<'a>(&'a Value);
-
-impl PartialEq for Key<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        same_json(self.0, other.0)
-    }
-}
-impl Eq for Key<'_> {}
-impl Hash for Key<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        std::mem::discriminant(self.0).hash(state);
-        match self.0 {
-            Value::Null => {}
-            Value::Bool(value) => value.hash(state),
-            Value::String(value) => value.hash(state),
-            Value::Number(value) => {
-                let value = value.as_f64().expect("JSON numbers are finite");
-                if value == 0.0 {
-                    0_u64.hash(state)
-                } else {
-                    value.to_bits().hash(state)
-                }
-            }
-            Value::Array(values) => {
-                values.len().hash(state);
-                for value in values {
-                    Key(value).hash(state);
-                }
-            }
-            Value::Object(values) => {
-                values.len().hash(state);
-                let mut fields: Vec<_> = values.iter().collect();
-                fields.sort_unstable_by_key(|(key, _)| key.as_str());
-                for (key, value) in fields {
-                    key.hash(state);
-                    Key(value).hash(state);
-                }
-            }
-        }
+            Ok(valid)
+        })?;
+        Ok(valid && (self.contains.is_none() || self.contains_count.accepts(contained)))
     }
 }
 
@@ -1108,6 +1142,12 @@ mod subset_tests {
         Schema::compile(&json!({"s": definition}), "s").unwrap()
     }
 
+    impl Schema {
+        fn explained(&self, value: &Value) -> Issues {
+            self.issues(Part::Tree(value), MAX_SCHEMA_VISITS, 0, Issues::LIMIT)
+        }
+    }
+
     fn reported(issues: &Issues) -> Vec<(&str, &str)> {
         issues
             .items
@@ -1130,7 +1170,7 @@ mod subset_tests {
         }));
         let value = json!({"items/~": [{"a/": "bad"}], "next/~": false});
         assert_eq!(
-            reported(&defined.issues(&value, Issues::LIMIT)),
+            reported(&defined.explained(&value)),
             vec![("/items~1~0/0", "anyOf"), ("/next~1~0", "type")]
         );
     }
@@ -1140,11 +1180,11 @@ mod subset_tests {
         let defined = schema(json!({"type": ["string"], "minLength": 4, "maxLength": 4}));
         assert!(defined.check(&json!("a🙂x🙂")).is_ok());
         assert_eq!(
-            reported(&defined.issues(&json!("a🙂🙂"), Issues::LIMIT)),
+            reported(&defined.explained(&json!("a🙂🙂"))),
             vec![("/", "minLength")]
         );
         assert_eq!(
-            reported(&defined.issues(&json!("aaaa🙂"), Issues::LIMIT)),
+            reported(&defined.explained(&json!("aaaa🙂"))),
             vec![("/", "maxLength")]
         );
     }
@@ -1158,12 +1198,12 @@ mod subset_tests {
         }));
         assert!(defined.check(&json!({"__proto__": 1})).is_ok());
         assert_eq!(
-            reported(&defined.issues(&json!({"__proto__": "one"}), Issues::LIMIT)),
+            reported(&defined.explained(&json!({"__proto__": "one"}))),
             vec![("/__proto__", "type")]
         );
         assert!(
             defined
-                .issues(&json!({"__proto__": 1, "other": 2}), Issues::LIMIT)
+                .explained(&json!({"__proto__": 1, "other": 2}))
                 .items
                 .iter()
                 .any(|issue| issue.path == "/other")
@@ -1171,7 +1211,7 @@ mod subset_tests {
         assert_eq!(
             reported(
                 &schema(json!({"type": ["object"], "const": {}}))
-                    .issues(&json!({"__proto__": 1}), Issues::LIMIT)
+                    .explained(&json!({"__proto__": 1}))
             ),
             vec![("/", "const")]
         );
@@ -1205,7 +1245,7 @@ mod subset_tests {
                 .is_ok()
         );
         assert_eq!(
-            reported(&schema(json!({"type": ["string"]})).issues(&json!(7), Issues::LIMIT)),
+            reported(&schema(json!({"type": ["string"]})).explained(&json!(7))),
             vec![("/", "type")]
         );
     }
@@ -1223,16 +1263,16 @@ mod subset_tests {
         }));
         assert!(object.check(&json!({"name": "rex", "id": 1})).is_ok());
         assert_eq!(
-            reported(&object.issues(&json!({"name": "r", "id": 1}), Issues::LIMIT)),
+            reported(&object.explained(&json!({"name": "r", "id": 1}))),
             vec![("/name", "minLength")]
         );
         assert_eq!(
-            reported(&object.issues(&json!({"name": "rex"}), Issues::LIMIT)),
+            reported(&object.explained(&json!({"name": "rex"}))),
             vec![("/id", "required")]
         );
         assert!(
             object
-                .issues(&json!({"name": "rex", "id": 1, "extra": 1}), Issues::LIMIT)
+                .explained(&json!({"name": "rex", "id": 1, "extra": 1}))
                 .items
                 .iter()
                 .any(|issue| issue.path == "/extra")
@@ -1246,7 +1286,7 @@ mod subset_tests {
             "properties": {"a/b": {"type": ["integer"]}}
         }));
         assert_eq!(
-            reported(&defined.issues(&json!({"a/b": "no"}), Issues::LIMIT)),
+            reported(&defined.explained(&json!({"a/b": "no"}))),
             vec![("/a~1b", "type")]
         );
     }
@@ -1256,7 +1296,7 @@ mod subset_tests {
         assert_eq!(
             reported(
                 &schema(json!({"type": ["array"], "items": {"type": ["integer"]}, "minItems": 2}))
-                    .issues(&json!([1]), Issues::LIMIT)
+                    .explained(&json!([1]))
             ),
             vec![("/", "minItems")]
         );
@@ -1268,7 +1308,7 @@ mod subset_tests {
         assert_eq!(
             reported(
                 &schema(json!({"type": ["array"], "items": {"type": ["integer"]}}))
-                    .issues(&json!([1, "x"]), Issues::LIMIT)
+                    .explained(&json!([1, "x"]))
             ),
             vec![("/1", "type")]
         );
@@ -1292,8 +1332,7 @@ mod subset_tests {
     fn exclusive_and_multiple_of_bounds() {
         assert_eq!(
             reported(
-                &schema(json!({"type": ["integer"], "exclusiveMinimum": 0}))
-                    .issues(&json!(0), Issues::LIMIT)
+                &schema(json!({"type": ["integer"], "exclusiveMinimum": 0})).explained(&json!(0))
             ),
             vec![("/", "exclusiveMinimum")]
         );
@@ -1312,13 +1351,13 @@ mod subset_tests {
         assert_eq!(
             reported(
                 &schema(json!({"anyOf": [{"type": ["string"]}, {"type": ["integer"]}]}))
-                    .issues(&json!(true), Issues::LIMIT)
+                    .explained(&json!(true))
             ),
             vec![("/", "anyOf")]
         );
         let exactly_one = schema(json!({"oneOf": [{"type": ["integer"]}, {"minimum": 0}]}));
         assert!(
-            exactly_one.issues(&json!(5), Issues::LIMIT).items[0]
+            exactly_one.explained(&json!(5)).items[0]
                 .message
                 .contains("matched 2")
         );
@@ -1363,7 +1402,7 @@ mod subset_tests {
                 .is_ok()
         );
         assert_eq!(
-            reported(&node.issues(&json!({"value": 1, "next": {"value": "x"}}), Issues::LIMIT)),
+            reported(&node.explained(&json!({"value": 1, "next": {"value": "x"}}))),
             vec![("/next/value", "type")]
         );
     }
@@ -1375,7 +1414,7 @@ mod subset_tests {
         assert!(defined.check(&json!("ABC")).is_err());
         let long = "a".repeat(MAX_PATTERN_BYTES + 1);
         assert!(
-            defined.issues(&json!(long), Issues::LIMIT).items[0]
+            defined.explained(&json!(long)).items[0]
                 .message
                 .contains("was not matched")
         );
@@ -1385,7 +1424,7 @@ mod subset_tests {
     fn errors_are_bounded_and_say_so() {
         let defined = schema(json!({"type": ["array"], "items": {"type": ["integer"]}}));
         let value = Value::Array(vec![json!("x"); 100]);
-        let issues = defined.issues(&value, Issues::LIMIT);
+        let issues = defined.explained(&value);
         assert_eq!(issues.items.len(), Issues::LIMIT);
         assert!(issues.truncated);
     }
@@ -1422,5 +1461,214 @@ mod subset_tests {
         assert!(string_format("ipv6", "::1"));
         assert!(!number_format(Some("int32"), 2f64.powi(40)));
         assert!(string_format("iban", "anything"));
+    }
+}
+
+#[cfg(test)]
+mod text_tests {
+    //! A document kept as text is judged as its tree is: one verdict, and the same reasons in the same words.
+    use super::*;
+    use crate::json_part::{Key, same};
+    use serde_json::json;
+    use std::hash::{BuildHasher, RandomState};
+
+    /// Too long for a tree, wherever it is written.
+    const PAD: usize = (64 << 10) + 1;
+
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, sides: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) % sides
+        }
+
+        fn value(&mut self, depth: usize) -> Value {
+            let kinds = if depth == 0 { 6 } else { 10 };
+            match self.below(kinds) {
+                0 => Value::Null,
+                1 => json!(self.below(2) == 0),
+                2 => json!(self.below(4)),
+                3 => json!(self.below(8) as f64 / 2.0),
+                4 | 5 => {
+                    json!(["", "a", "ab", "b/~\"\u{e9}\n", "2026-12-29"][self.below(5) as usize])
+                }
+                6 | 7 => (0..self.below(4)).map(|_| self.value(depth - 1)).collect(),
+                _ => {
+                    let names = ["a", "ab", "b/~", "1", "0"];
+                    let members = (0..self.below(5)).map(|_| {
+                        (
+                            names[self.below(5) as usize].to_owned(),
+                            self.value(depth - 1),
+                        )
+                    });
+                    Value::Object(members.collect())
+                }
+            }
+        }
+    }
+
+    /// The value with room inside each object and array, so none of them is short enough for a tree. A name is
+    /// written twice when `twice` says so, and the second value counts.
+    fn spread(value: &Value, twice: bool, out: &mut String) {
+        let pad = |out: &mut String| out.extend(std::iter::repeat_n(' ', PAD));
+        match value {
+            Value::Array(items) => {
+                out.push('[');
+                pad(out);
+                for (index, item) in items.iter().enumerate() {
+                    out.push_str(if index == 0 { "" } else { " , " });
+                    spread(item, twice, out);
+                }
+                out.push(']');
+            }
+            Value::Object(members) => {
+                out.push('{');
+                pad(out);
+                for (index, (name, member)) in members.iter().enumerate() {
+                    out.push_str(if index == 0 { "" } else { "," });
+                    let name = Value::String(name.clone());
+                    if twice {
+                        out.push_str(&format!("{name}:[7],"));
+                    }
+                    out.push_str(&format!("{name} : "));
+                    spread(member, twice, out);
+                }
+                out.push('}');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+
+    fn told(issues: &Issues) -> Vec<(String, &'static str, String, usize)> {
+        issues
+            .items
+            .iter()
+            .map(|i| (i.path.clone(), i.rule, i.message.clone(), i.quoted))
+            .collect()
+    }
+
+    #[test]
+    fn a_document_kept_as_text_is_judged_as_its_tree_is() {
+        let schemas = [
+            json!({"type": ["object"], "required": ["a", "ab"], "properties": {"a": {"type": ["integer"]}, "1": {"type": ["string"]}},
+                "additionalProperties": {"type": ["array", "null"]}}),
+            json!({"patternProperties": {"^a": {"type": ["number", "string"]}}, "propertyNames": {"maxLength": 2},
+                "minProperties": 1, "maxProperties": 2}),
+            json!({"type": ["array", "object"], "minItems": 1, "maxItems": 2, "uniqueItems": true, "items": {"type": ["integer", "array"]}}),
+            json!({"prefixItems": [{"type": ["string"]}, {"type": ["object"]}], "contains": {"type": ["integer"]}, "minContains": 1, "maxContains": 1}),
+            json!({"anyOf": [{"type": ["array"], "contains": {"type": ["array"]}}, {"required": ["a"]}, {"type": ["string"], "format": "date"}]}),
+            json!({"oneOf": [{"type": ["object"]}, {"properties": {"a": {"minimum": 1}}}, {"type": ["array"], "maxItems": 0}]}),
+            json!({"not": {"properties": {"a": {"type": ["object"]}}, "required": ["a"]}}),
+            json!({"if": {"required": ["ab"]}, "then": {"minProperties": 2}, "else": {"allOf": [{"type": ["array"]}, {"uniqueItems": true}]}}),
+            json!({"enum": [[], {}, [1], {"a": 1}, "a", null, 2]}),
+            json!({"const": {"a": [], "ab": null}}),
+            json!({"nullableAny": true, "type": ["object"], "properties": {"a": {"$ref": "s"}, "ab": {"$ref": "s"}}}),
+            json!({"items": {"$ref": "s"}, "additionalProperties": {"$ref": "s"}, "pattern": "^a", "multipleOf": 1}),
+        ];
+        let compiled: Vec<_> = schemas
+            .iter()
+            .map(|schema| Schema::compile(&json!({"s": schema}), "s").unwrap())
+            .collect();
+        let (mut accepted, mut refused) = (0, 0);
+        let mut dice = Dice(20261229);
+        for round in 0..1500 {
+            let value = loop {
+                let value = dice.value(3);
+                if value.is_array() || value.is_object() {
+                    break value;
+                }
+            };
+            let mut text = String::new();
+            spread(&value, round % 2 == 0, &mut text);
+            for (index, schema) in compiled.iter().enumerate() {
+                let verdict =
+                    |part| schema.accepts(part, &mut { MAX_SCHEMA_VISITS }, &mut { usize::MAX });
+                let expected = verdict(Part::Tree(&value));
+                assert_eq!(
+                    verdict(Part::Text(&text)),
+                    expected,
+                    "schema {index}: {value}"
+                );
+                let reasons =
+                    |part| told(&schema.issues(part, MAX_SCHEMA_VISITS, usize::MAX, Issues::LIMIT));
+                let tree = reasons(Part::Tree(&value));
+                assert_eq!(reasons(Part::Text(&text)), tree, "schema {index}: {value}");
+                assert_eq!(
+                    tree.is_empty(),
+                    expected == Ok(true),
+                    "schema {index}: {value}"
+                );
+                if expected == Ok(true) {
+                    accepted += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+        }
+        assert!(
+            accepted > 1000 && refused > 1000,
+            "{accepted} accepted, {refused} refused"
+        );
+    }
+
+    #[test]
+    fn equal_values_are_equal_however_they_are_held() {
+        let hasher = RandomState::new();
+        let mut dice = Dice(7);
+        let mut equal = 0;
+        for _ in 0..3000 {
+            let (a, b) = (dice.value(2), dice.value(2));
+            let (mut left, mut right) = (String::new(), String::new());
+            spread(&a, false, &mut left);
+            spread(&b, true, &mut right);
+            let expected = crate::validation::same_json(&a, &b);
+            equal += usize::from(expected);
+            for (x, y) in [
+                (Part::Text(&left), Part::Text(&right)),
+                (Part::Tree(&a), Part::Text(&right)),
+                (Part::Text(&left), Part::Tree(&b)),
+            ] {
+                assert_eq!(same(x, y), expected, "{a} and {b}");
+                if expected {
+                    assert_eq!(
+                        hasher.hash_one(Key(x)),
+                        hasher.hash_one(Key(y)),
+                        "{a} and {b}"
+                    );
+                }
+            }
+        }
+        assert!(equal > 50, "{equal}");
+        let long = format!("\"{}\\n\"", "x".repeat(PAD));
+        let value: Value = serde_json::from_str(&long).unwrap();
+        assert!(same(Part::Text(&long), Part::Tree(&value)));
+        assert!(!same(Part::Text(&long), Part::Tree(&json!("x"))));
+    }
+
+    #[test]
+    fn reading_a_large_document_again_and_again_ends_without_a_verdict() {
+        let mut text = String::new();
+        spread(&json!([[[[1]]]]), false, &mut text);
+        let schema = Schema::compile(&json!({"s": {"items": {"$ref": "s"}}}), "s").unwrap();
+        let mut read = text.len() * 2;
+        let verdict = schema.accepts(Part::Text(&text), &mut { MAX_SCHEMA_VISITS }, &mut read);
+        assert!(verdict.is_err());
+        let issues = schema.issues(
+            Part::Text(&text),
+            MAX_SCHEMA_VISITS,
+            text.len() * 2,
+            Issues::LIMIT,
+        );
+        assert_eq!(issues.items[0].rule, "schema");
+        assert_eq!(
+            schema.accepts(Part::Text(&text), &mut { MAX_SCHEMA_VISITS }, &mut {
+                text.len() * 4
+            }),
+            Ok(true)
+        );
     }
 }

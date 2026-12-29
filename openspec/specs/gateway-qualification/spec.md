@@ -169,12 +169,19 @@ The gateway SHALL report bounded per-resource telemetry through its normal poll 
 - **THEN** it SHALL apply the constraints from the artifact and retain the JSON structural limits in every validation mode
 - **AND** reference evaluation and assertion evaluation SHALL remain bounded
 - **AND** a JSON body SHALL be checked as it is read, and only the parts of it that a keyword without a streaming rule applies to SHALL be built as values in memory
-- **AND** a schema or XSD whose references would expand past 16,384 rules SHALL be evaluated from its definitions instead of being written out, with the same verdicts (review 2026-12-23 §H3)
+- **AND** a part longer than 64 KiB SHALL be read where it lies and never be built as one value, whether the body is accepted, refused or its errors are named, with the same verdict and the same errors as for a short one- **AND** a schema or XSD whose references would expand past 16,384 rules SHALL be evaluated from its definitions instead of being written out, with the same verdicts (review 2026-12-23 §H3)
 - **AND** a JSON body whose alternatives re-read more than 64 times its size plus 1 MiB SHALL be refused, whatever encloses the alternatives, a `not` included
 - **AND** a property name longer than 4096 bytes SHALL match no pattern property, as an over-long string fails a `pattern`, and a schema without length keywords SHALL NOT measure string length
 
-#### Scenario: An upgraded WebSocket session closes
+#### Scenario: A large body is refused
 
+- **GIVEN** a JSON body of 20 MB whose last line breaks the contract
+- **WHEN** the gateway names what is wrong with it
+- **THEN** the errors SHALL name that line, and naming them SHALL take less than 4 MiB of memory beside the body
+- **AND** as many evaluations SHALL be allowed for naming the errors as for finding them, so a body refused for one value is not said to have run out of evaluations
+- **AND** the reason SHALL be that a tree of small values takes 45 times its text, which no budget counted: one such call ended a gateway of 480 MB (operator report 2026-12-29)
+
+#### Scenario: An upgraded WebSocket session closes
 - **GIVEN** a WebSocket session was opened through a published route
 - **WHEN** the tunnel closes
 - **THEN** the gateway SHALL record one terminal access line with the route, handshake status and closure reason
@@ -774,6 +781,7 @@ namespace SHALL agree with the published binding version.
 - **WHEN** a SOAP body is validated against a supported XSD sequence
 - **THEN** the gateway SHALL enforce each direct child's expanded name, order, minimum and maximum occurrence count
 - **AND** unbounded declarations SHALL remain subject to the XML depth and element limits
+- **AND** a validated body in which one element carries more than 1,000 attributes, namespace declarations included, SHALL be refused, and so SHALL one the full check reads with more than four attributes for each element `xml.maxElements` allows, because reading an element compares each attribute with all of its others
 - **AND** a required group every member of which may be absent SHALL accept a parent with no children, however deeply groups are nested
 
 #### Scenario: A compiled WSDL contract uses a complex content model

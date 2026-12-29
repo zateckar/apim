@@ -155,3 +155,50 @@ async fn an_instance_restarted_during_an_outage_comes_back_on_the_fleet_settings
     poller.abort();
     let _ = std::fs::remove_file(&path);
 }
+
+/// Operator report 2026-12-29: gateways of 480 MB carried the default budget of 512 MiB.
+#[test]
+fn the_body_budget_stays_within_what_the_container_can_hold() {
+    const MIB: usize = 1 << 20;
+    let budget = |settings: &str, memory: Option<usize>| {
+        let document: Value = serde_json::from_str(DEFAULTS).unwrap();
+        let mut document = document["settings"].clone();
+        for (name, value) in serde_json::from_str::<Value>(settings)
+            .unwrap()
+            .as_object()
+            .unwrap()
+        {
+            document[name] = value.clone();
+        }
+        let mut settings: config::Settings = serde_json::from_value(document).unwrap();
+        settings.fit(memory);
+        assert_eq!(
+            settings.in_force()["blockingBufferBudgetBytes"],
+            settings.blocking_buffer_budget_bytes
+        );
+        settings.blocking_buffer_budget_bytes / MIB
+    };
+    assert_eq!(budget("{}", None), 512);
+    assert_eq!(budget("{}", Some(2560 * MIB)), 512);
+    assert_eq!(budget("{}", Some(8192 * MIB)), 512);
+    assert_eq!(budget("{}", Some(1536 * MIB)), 307);
+    // Two bodies of the largest size always fit.
+    assert_eq!(budget("{}", Some(480 * MIB)), 96);
+    assert_eq!(budget("{}", Some(128 * MIB)), 96);
+    // A lower setting is the operator's own and stays.
+    let low = r#"{"blockingBufferBudgetBytes":33554432}"#;
+    assert_eq!(budget(low, Some(480 * MIB)), 32);
+}
+
+#[test]
+fn a_container_limit_is_found_in_either_version_of_control_groups() {
+    let found = |group: &str| limit_files(group).next().unwrap();
+    assert_eq!(found("0::/\n"), "/sys/fs/cgroup/memory.max");
+    assert_eq!(
+        found("0::/system.slice/gateway.service\n"),
+        "/sys/fs/cgroup/system.slice/gateway.service/memory.max"
+    );
+    assert!(
+        limit_files("9:memory:/docker/abc\n").any(|path| path.ends_with("/memory.limit_in_bytes"))
+    );
+}

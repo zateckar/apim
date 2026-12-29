@@ -331,7 +331,7 @@ The platform SHALL serve exactly two paths of its own.
 - AND the body SHALL carry `settings` (what this instance enforces), `streams`, `quotaKeys`,
   `breakers` (the backends that are not closed, and no others), `responseCache`, and `process` with
   `pid`, `rssBytes`, `cpuUserMs`, `cpuSystemMs`, `uptimeSec` (from startup), `inFlight`,
-  `peakInFlight` and `served`
+  `peakInFlight`, `served` and `memoryLimitBytes` (its container's limit, `null` without one)
 - AND `served` SHALL count every request the gateway answered, whatever telemetry is set to, while
   `requestsTotal` SHALL count only the requests telemetry records, so it is zero with telemetry
   switched off

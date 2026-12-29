@@ -150,7 +150,8 @@ export const GATEWAY_SETTING_DEFS: {
     label: "Body buffer budget",
     purpose:
       "Bytes available for buffered requests, response inspection and queued validation samples. " +
-      "Required checks shed work at this ceiling, while optional inspection is skipped.",
+      "Required checks shed work at this ceiling, while optional inspection is skipped. " +
+      "A gateway in a small container keeps to a fifth of its memory limit.",
   },
   validatePoolSize: {
     env: "VALIDATE_POOL_SIZE",

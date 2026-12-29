@@ -66,8 +66,9 @@ The gateway's blocking budget, the `blockingBufferBudgetBytes` gateway setting, 
 default. At 384 MiB the half-budget share for bodies of 4 MiB and more is full often enough to
 refuse a 40 MiB upload about once a minute. Size the container for 2.5 GiB. With bodies of 500 KB to 20 MB and
 slow backends the process stays under 1 GiB, but with three to five times the traffic it can carry the container took
-2.1 GiB, socket buffers included, and one limited to 1.5 GiB was killed (`reports/gateway-capacity.md`). For 1.5 GiB
-set a budget of 256 MiB and 1,024 concurrent requests. NGINX took as much again there, 2 MiB of `proxy_buffers` for each large answer.
+2.1 GiB, socket buffers included, and one limited to 1.5 GiB was killed (`reports/gateway-capacity.md`). In a smaller
+container the gateway keeps the budget to a fifth of the limit, or to two bodies of `maxBodyBytes` if that is more. For
+1.5 GiB also set 1,024 concurrent requests. NGINX took as much again there, 2 MiB of `proxy_buffers` for each large answer.
 
 ### NGINX `stream`: TLS only
 

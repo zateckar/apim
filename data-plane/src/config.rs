@@ -253,6 +253,18 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Keeps the body budget to a fifth of the memory this process may have. 512 MiB held in a container of 2.5 GiB
+    /// and got the gateway killed in one of 1.5 GiB, because connections and socket buffers grow with the bodies
+    /// (reports/gateway-capacity.md, "Large bodies and slow backends"): a full budget is answered with a 503, a full
+    /// container with nothing. It never goes below two bodies of the largest size, since one large upload may hold
+    /// half of it.
+    pub(crate) fn fit(&mut self, memory: Option<usize>) {
+        if let Some(memory) = memory {
+            let room = (memory / 5).max(self.max_body_bytes.saturating_mul(2));
+            self.blocking_buffer_budget_bytes = self.blocking_buffer_budget_bytes.min(room);
+        }
+    }
+
     /// The settings this gateway enforces, under the names the fleet gives them
     /// (`shared/gateway-settings.ts`), for `/healthz`. Every key the document's `settings` block
     /// carries is in force here: the two settings with no counterpart in this runtime were removed from the
@@ -3211,6 +3223,7 @@ impl Control {
         {
             return Err(ControlError::retry("invalid gateway document"));
         }
+        doc.settings.fit(crate::memory_limit());
         let mut assets = Assets::new();
         let mut routes = HashMap::<String, HashMap<String, Route>>::new();
         let mut used = HashMap::<String, Arc<ArtifactEntry>>::new();

@@ -1193,18 +1193,33 @@ fn explain_atomic(raw: &str, builtin: &str, facets: &Facets, path: &str, issues:
     }
 }
 
+/// The most attributes one element may carry. Reading an element compares each of its attributes with every other
+/// one, so 40,000 in half a megabyte took a second of CPU. All of them together are limited to four for each element
+/// the document may have, because the tree holds every one.
+pub(crate) const MAX_ATTRIBUTES: usize = 1_000;
+
 fn check_xml_structure(bytes: &[u8], max_depth: usize, max_elements: usize) -> Result<()> {
     let mut reader = Reader::from_reader(bytes);
     reader.config_mut().expand_empty_elements = true;
     reader.config_mut().check_comments = true;
     let mut elements = 0;
+    let mut attributes = 0;
     let mut depth = 0usize;
     loop {
         let initial = reader.buffer_position() == 0;
         match reader.read_event().map_err(|_| "malformed XML")? {
-            Event::Start(_) => {
+            Event::Start(start) => {
                 if elements == max_elements || depth == max_depth {
                     return Err("XML structure exceeds configured limits");
+                }
+                let own = start
+                    .attributes()
+                    .with_checks(false)
+                    .take(MAX_ATTRIBUTES + 1)
+                    .count();
+                attributes += own;
+                if own > MAX_ATTRIBUTES || attributes > max_elements.saturating_mul(4) {
+                    return Err("too many XML attributes");
                 }
                 elements += 1;
                 depth += 1;

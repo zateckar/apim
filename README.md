@@ -417,8 +417,9 @@ my department can see nothing" has a visible cause and a one-click fix.
 
 The right number for each is a property of your traffic. The defaults were measured with large bodies and slow backends
 on four vCPUs (4,096 requests at once, a 512 MiB buffer, bodies up to 48 MiB) and need a gateway container of
-2.5 GiB. In one of 1.5 GiB set `blockingBufferBudgetBytes` to 256 MiB and `maxConcurrentRequests` to 1,024, or the
-kernel kills the gateway under overload. Socket buffers count against the container's limit, so watch the container's
+2.5 GiB. A gateway with less keeps its buffer to a fifth of its container's limit by itself, and `/healthz` shows what
+it enforces. In one of 1.5 GiB also set `maxConcurrentRequests` to 1,024, or the kernel kills the gateway under
+overload. Give it no less than 480 MB with bodies of 48 MiB. Socket buffers count against the container's limit, so watch the container's
 memory and not the process's.
 Each fails in a way that looks like something else, which is why they are together in one table.
 

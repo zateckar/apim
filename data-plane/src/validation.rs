@@ -1,3 +1,4 @@
+use crate::json_part::{Part, listed};
 use crate::scan;
 use memchr::{memchr2, memmem};
 use quick_xml::{NsReader, events::Event, name::ResolveResult};
@@ -437,10 +438,7 @@ impl Validation {
                     remaining: bytes,
                     optimized,
                     last_wins: *last_wins,
-                    reread: bytes
-                        .len()
-                        .saturating_mul(REREAD_FACTOR + if *last_wins { *depth } else { 0 })
-                        .saturating_add(REREAD_FLOOR),
+                    reread: reread_for(bytes, if *last_wins { *depth } else { 0 }),
                     visits: visits_for(bytes),
                 };
                 let checked = input.value(rule, *depth, *array);
@@ -523,8 +521,13 @@ impl Validation {
         if !scan.tail().is_empty() {
             return Issues::single("/", "json", "trailing content after the JSON value");
         }
-        if let Ok(value) = serde_json::from_slice(bytes) {
-            let issues = self.value_issues(&value, Issues::LIMIT);
+        if let (Ok(text), Some(schema)) = (str::from_utf8(bytes), self.evaluator()) {
+            let issues = schema.issues(
+                Part::Text(text),
+                visits_for(bytes),
+                reread_for(bytes, 0),
+                Issues::LIMIT,
+            );
             if !issues.items.is_empty() {
                 return issues;
             }
@@ -533,26 +536,36 @@ impl Validation {
     }
 
     pub fn value_issues(&self, value: &Value, limit: usize) -> Issues {
-        if let Self::Json {
-            rule: Json::General(schema),
-            ..
-        } = self
-        {
-            return schema.issues(value, limit);
+        self.evaluator().map_or_else(Issues::default, |schema| {
+            schema.issues(
+                Part::Tree(value),
+                crate::json_schema::MAX_SCHEMA_VISITS,
+                0,
+                limit,
+            )
+        })
+    }
+
+    /// What names the reasons of a refusal, compiled when they are first wanted.
+    fn evaluator(&self) -> Option<&crate::json_schema::Schema> {
+        match self {
+            Self::Json {
+                rule: Json::General(schema),
+                ..
+            } => Some(schema),
+            Self::Json {
+                source: Some(source),
+                ..
+            } => source
+                .compiled
+                .get_or_init(|| {
+                    crate::json_schema::Schema::compile(&source.definitions, &source.id)
+                        .ok()
+                        .map(Box::new)
+                })
+                .as_deref(),
+            _ => None,
         }
-        if let Self::Json {
-            source: Some(source),
-            ..
-        } = self
-            && let Some(schema) = source.compiled.get_or_init(|| {
-                crate::json_schema::Schema::compile(&source.definitions, &source.id)
-                    .ok()
-                    .map(Box::new)
-            })
-        {
-            return schema.issues(value, limit);
-        }
-        Issues::default()
     }
 }
 
@@ -1025,6 +1038,14 @@ struct JsonInput<'a> {
     visits: usize,
 }
 
+/// The bytes one evaluation of `bytes` may read again, with `levels` more readings of each of them.
+fn reread_for(bytes: &[u8], levels: usize) -> usize {
+    bytes
+        .len()
+        .saturating_mul(REREAD_FACTOR + levels)
+        .saturating_add(REREAD_FLOOR)
+}
+
 /// A flat million refused a large document with more values than that, all of them valid.
 fn visits_for(bytes: &[u8]) -> usize {
     crate::json_schema::MAX_SCHEMA_VISITS.saturating_add(bytes.len())
@@ -1134,14 +1155,15 @@ impl<'a> JsonInput<'a> {
                 let accepted = match verdict {
                     Some(accepted) => accepted,
                     None => {
-                        let token = &token[..token.len() - self.remaining.len()];
-                        let value =
-                            serde_json::from_slice(token).map_err(|_| "invalid JSON document")?;
-                        schema.accepts(&value, &mut self.visits).map_err(|_| {
-                            // Not a verdict, so it ends the evaluation whatever encloses this part.
-                            self.reread = 0;
-                            OUT_OF_EVALUATIONS
-                        })?
+                        let token = str::from_utf8(&token[..token.len() - self.remaining.len()])
+                            .map_err(|_| "invalid JSON UTF-8")?;
+                        schema
+                            .accepts(Part::Text(token), &mut self.visits, &mut self.reread)
+                            .map_err(|_| {
+                                // Not a verdict, so it ends the evaluation whatever encloses this part.
+                                self.reread = 0;
+                                OUT_OF_EVALUATIONS
+                            })?
                     }
                 };
                 if !accepted {
@@ -1288,10 +1310,13 @@ impl<'a> JsonInput<'a> {
             Json::LiteralChoices(choices) => {
                 let token = self.tail();
                 self.structure(depth, array)?;
-                let value: Value =
-                    serde_json::from_slice(&token[..token.len() - self.remaining.len()])
-                        .map_err(|_| "invalid JSON literal")?;
-                if !choices.iter().any(|choice| same_json(choice, &value)) {
+                let token = str::from_utf8(&token[..token.len() - self.remaining.len()])
+                    .map_err(|_| "invalid JSON UTF-8")?;
+                let known = listed(choices, Part::Text(token), &mut self.reread).map_err(|_| {
+                    self.reread = 0;
+                    OUT_OF_EVALUATIONS
+                })?;
+                if !known {
                     return Err("unexpected JSON literal");
                 }
             }
@@ -1849,7 +1874,10 @@ impl Xml {
                         None => return Err("unexpected XML root"),
                     };
                     count += 1;
-                    for attribute in start.attributes() {
+                    for (index, attribute) in start.attributes().enumerate() {
+                        if index == crate::xsd_schema::MAX_ATTRIBUTES {
+                            return Err("too many XML attributes");
+                        }
                         let attr = attribute.map_err(|_| "invalid XML attribute")?;
                         let key = attr.key.as_ref();
                         if key != "xmlns" && !key.strip_prefix("xmlns:").is_some_and(valid_prefix) {
@@ -3340,5 +3368,135 @@ mod reader_and_xsd_tests {
             r#"<!DOCTYPE x [<!ENTITY e "boom">]><s:Envelope xmlns:s="{SOAP11}"><s:Body><tns:Pet xmlns:tns="urn:test"/></s:Body></s:Envelope>"#
         );
         assert!(!accepts(&pet, &hostile));
+    }
+}
+
+/// What judging a large document takes beside the document (operator report 2026-12-29): two gateways of
+/// 480 MB were killed by naming what was wrong with one 20 MB body, in memory no budget counted.
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+    use crate::heap_peak;
+    use serde_json::json;
+    use std::fmt::Write as _;
+
+    const MIB: usize = 1 << 20;
+
+    fn rule(definition: Value, array: usize) -> Validation {
+        let defs = Arc::new(json!({"s": definition}));
+        Validation::json(&defs, "s", 32, array).unwrap()
+    }
+
+    fn row() -> Value {
+        json!({"type": ["object"], "required": ["id", "tags"], "properties": {
+            "id": {"type": ["integer"]},
+            "name": {"type": ["string"], "minLength": 1},
+            "tags": {"type": ["array"], "items": {"type": ["integer"]}}
+        }})
+    }
+
+    /// Lines of many small values, about `size` bytes, ending with `last`.
+    fn lines(size: usize, last: &str) -> String {
+        let mut text = String::with_capacity(size + 1024);
+        text.push_str("{\"lines\":[");
+        let mut id = 0;
+        while text.len() < size {
+            write!(text, "{{\"id\":{id},\"name\":\"n\",\"tags\":[").unwrap();
+            for tag in 0..400 {
+                write!(text, "{}{}", if tag == 0 { "" } else { "," }, tag % 10).unwrap();
+            }
+            text.push_str("]},");
+            id += 1;
+        }
+        text.push_str(last);
+        text.push_str("]}");
+        text
+    }
+
+    fn refused(name: &str, validator: &Validation, text: &str, bound: usize) -> Issues {
+        let (verdict, checking) = heap_peak::of(|| validator.check(text.as_bytes(), true));
+        let reason = verdict.expect_err(name);
+        let (issues, explaining) = heap_peak::of(|| validator.issues(text.as_bytes(), reason));
+        println!(
+            "{name}: {} MiB, checked in {checking} bytes, explained in {explaining}",
+            text.len() / MIB
+        );
+        assert!(checking <= bound, "{name}: checking took {checking} bytes");
+        assert!(
+            explaining <= bound,
+            "{name}: explaining took {explaining} bytes"
+        );
+        issues
+    }
+
+    #[test]
+    fn naming_what_is_wrong_with_a_large_document_takes_little_memory() {
+        let list = json!({"type": ["object"], "properties": {"lines": {"type": ["array"], "items": row()}}});
+        let text = lines(20 * MIB, r#"{"id":"seven","tags":[]}"#);
+        let issues = refused("a bad last line", &rule(list, 100_000), &text, 4 * MIB);
+        assert_eq!(issues.items.len(), 1, "{issues:?}");
+        assert!(issues.items[0].path.ends_with("/id"), "{issues:?}");
+        assert_eq!(issues.items[0].message, "expected integer, got string");
+    }
+
+    #[test]
+    fn a_rule_over_a_whole_large_value_takes_little_memory() {
+        let text = lines(20 * MIB, r#"{"id":-1,"tags":[]}"#);
+        // Each of these needs the value itself, so the fast path hands it to the evaluator.
+        let unique = json!({"type": ["object"], "properties": {
+            "lines": {"type": ["array"], "uniqueItems": true, "items": row()}}});
+        let (verdict, peak) =
+            heap_peak::of(|| rule(unique.clone(), 100_000).check(text.as_bytes(), true));
+        println!("unique lines: {peak} bytes");
+        verdict.unwrap();
+        assert!(peak <= 8 * MIB, "unique lines took {peak} bytes");
+
+        let twice = lines(20 * MIB, r#"{"id":0,"tags":[]},{"tags":[],"id":0}"#);
+        let issues = refused("a repeated line", &rule(unique, 100_000), &twice, 8 * MIB);
+        assert_eq!(issues.items[0].rule, "uniqueItems", "{issues:?}");
+
+        let listed = json!({"enum": [1, "one", {"lines": []}]});
+        let issues = refused("a listed value", &rule(listed, 100_000), &text, 4 * MIB);
+        assert_eq!(issues.items[0].rule, "enum", "{issues:?}");
+    }
+
+    #[test]
+    fn a_large_soap_document_takes_what_its_elements_take() {
+        let xsd = serde_json::from_value(json!({
+            "elements":{"{urn:sample}Read":{"qname":"{urn:sample}Read","typeRef":"#1"}},
+            "types":{"#1":{"kind":"complex","particle":{"kind":"sequence","min":1,"max":1,"items":[
+                {"kind":"element","min":1,"max":-1,"decl":{"qname":"{urn:sample}id","typeRef":"{http://www.w3.org/2001/XMLSchema}int"}}]}}}
+        })).unwrap();
+        let validator =
+            Validation::soap(&xsd, "{urn:sample}Read", SoapVersion::V11, 24, 100_000).unwrap();
+        let mut text =
+            format!(r#"<s:Envelope xmlns:s="{SOAP11}"><s:Body><Read xmlns="urn:sample">"#);
+        for id in 0..90_000 {
+            write!(text, "<id>{id}</id>").unwrap();
+        }
+        text.push_str("<id>seven</id></Read></s:Body></s:Envelope>");
+        refused("a bad last element", &validator, &text, 48 * MIB);
+
+        // Attributes are not elements, so they have limits of their own: each is compared with all the others.
+        let attributes = |name: &str, each: usize, elements: usize| {
+            let own: String = (0..each).map(|n| format!(" {name}{n}=\"u\"")).collect();
+            let ids = format!("<id{own}>1</id>").repeat(elements);
+            format!(
+                r#"<s:Envelope xmlns:s="{SOAP11}"><s:Body><Read xmlns="urn:sample">{ids}</Read></s:Body></s:Envelope>"#
+            )
+        };
+        let started = std::time::Instant::now();
+        validator
+            .check(attributes("xmlns:n", 900, 1).as_bytes(), true)
+            .unwrap();
+        for (name, each, elements) in [("a", 40_000, 1), ("xmlns:n", 40_000, 1), ("a", 900, 500)] {
+            let text = attributes(name, each, elements);
+            assert_eq!(
+                validator.check(text.as_bytes(), true),
+                Err("too many XML attributes")
+            );
+            refused("many attributes", &validator, &text, 48 * MIB);
+        }
+        assert!(started.elapsed().as_secs() < 2, "{:?}", started.elapsed());
     }
 }

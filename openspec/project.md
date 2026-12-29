@@ -1241,7 +1241,7 @@ of its options is refused on write and read as the default.
 | `maxConcurrentRequests` | `MAX_CONCURRENT_REQUESTS` | `4096` | 1 – 1 000 000 |
 | `maxConcurrentUpgrades` | `MAX_CONCURRENT_UPGRADES` | `1024` | 1 – 1 000 000 |
 | `maxBodyBytes` | `MAX_BODY_BYTES` | `48 MiB` | 1 KiB – 1 GiB |
-| `blockingBufferBudgetBytes` | `BLOCKING_BUFFER_BUDGET_BYTES` | `512 MiB` | 1 MiB – 8 GiB |
+| `blockingBufferBudgetBytes` | `BLOCKING_BUFFER_BUDGET_BYTES` | `512 MiB` | 1 MiB – 8 GiB; a gateway enforces at most a fifth of its container's memory limit, but room for two bodies of `maxBodyBytes` |
 | `validatePoolSize` | `VALIDATE_POOL_SIZE` | `4` | 1 – 256 |
 | `responseCacheMaxEntries` | `RESPONSE_CACHE_MAX_ENTRIES` | `10 000` | 0 – 10 000 000; `0` turns the cache off here |
 | `responseCacheMaxBytes` | `RESPONSE_CACHE_MAX_BYTES` | `64 MiB` | 0 – 8 GiB |

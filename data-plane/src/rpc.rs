@@ -101,10 +101,12 @@ struct Tool<'a> {
 /// The reason a JSON object is not an envelope: the version member is checked before the method, as
 /// `parseRpc` checks them, and a member the envelope cannot read at all is one of the two.
 fn missing_member(body: &[u8]) -> &'static str {
-    match serde_json::from_slice::<Value>(body) {
-        Ok(Value::Object(fields)) if matches!(fields.get("jsonrpc"), Some(Value::String(version)) if version == "2.0") => {
-            METHOD
-        }
+    let version = std::str::from_utf8(body)
+        .ok()
+        .and_then(crate::json_part::members)
+        .and_then(|fields| fields.get("jsonrpc").map(|(_, version)| *version));
+    match version.map(serde_json::from_str::<String>) {
+        Some(Ok(version)) if version == "2.0" => METHOD,
         _ => VERSION,
     }
 }

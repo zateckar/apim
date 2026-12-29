@@ -27,6 +27,9 @@ mod config_delta;
 mod digest;
 mod edge_tls;
 mod exchange;
+#[cfg(test)]
+mod heap_peak;
+mod json_part;
 mod json_reshape;
 mod json_schema;
 mod kafka_writers;
@@ -178,8 +181,8 @@ fn check_body(
     parse_aside(bytes.len(), || validator.check(bytes, optimized))
 }
 
-/// Two at a time: naming what is wrong with a large JSON body reads it into a tree many times its size, which the
-/// buffer budget does not count. Only refused bodies are read again.
+/// Two at a time, for the CPU: a body is read again only to be refused, and it should not hold up those that pass.
+/// What it takes is bounded whatever the body's size (`json_part`), so it is not charged to the buffer budget.
 static EXPLAINING: Semaphore = Semaphore::const_new(2);
 
 /// Refused uploads still being read so their refusal can be delivered. Not the request slots: when those are what
@@ -1132,6 +1135,7 @@ impl Gateway {
         process["inFlight"] = json!(self.in_flight.load(Relaxed));
         process["peakInFlight"] = json!(self.peak_in_flight.load(Relaxed));
         process["served"] = json!(self.served.load(Relaxed));
+        process["memoryLimitBytes"] = json!(memory_limit());
         result["process"] = process;
         if let Some(config) = snapshot {
             result["routes"] = json!(config.total);
@@ -3667,6 +3671,25 @@ fn response_budget_shed(
         .headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     reply
+}
+
+/// The memory limit of this process's control group, which is its container's. `None` without one.
+pub(crate) fn memory_limit() -> Option<usize> {
+    let group = fs::read_to_string("/proc/self/cgroup").ok()?;
+    limit_files(&group).find_map(|path| fs::read_to_string(path).ok()?.trim().parse().ok())
+}
+
+/// Where that limit is written: version 2 has one line, `0::<path>`, and version 1 one for each controller. Inside a
+/// container the group is the root of what is mounted, whatever path a version 1 line names.
+fn limit_files(group: &str) -> impl Iterator<Item = String> {
+    let own = group
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map(|path| format!("/sys/fs/cgroup{}/memory.max", path.trim_end_matches('/')));
+    own.into_iter().chain([
+        "/sys/fs/cgroup/memory.max".to_owned(),
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes".to_owned(),
+    ])
 }
 
 fn resident_bytes() -> usize {

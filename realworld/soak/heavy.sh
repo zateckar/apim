@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # The heavy load, for good: a driver on each of several hosts, all calling one gateway on APIs of their own, which no change of
 # the soak's driver touches, and whose backends are on other machines again. So the gateway's machine does nothing but be the
-# gateway, and every call and every backend is across a real network. On each driver's host, from a clone whose estate stands
-# (../compose-estate.sh); run again after a pull. To remove it: systemctl disable --now rw-heavy
+# gateway, and every call and every backend is across a real network. Or one driver on the gateway's own host, with the backends
+# there too: nothing leaves the machine then, and nothing is paid for traffic. On each driver's host, from a clone whose estate
+# stands (../compose-estate.sh); run again after a pull. To remove it: systemctl disable --now rw-heavy
 #
 #   bash realworld/soak/heavy.sh             the driver as a service of this host
 #   bash realworld/soak/heavy.sh backends    on the portal's host: moves the APIs' backends to where heavy.env has them
@@ -14,6 +15,7 @@
 #               in 129. To the others without its passwords.
 #   heavy.env   RW_HEAVY_GATEWAY, the gateway's address, and where the backends are: RW_ORIGIN_PEERS, RW_ORIGIN_OWN, RW_ORIGIN_AWAY,
 #               RW_BULK_PEERS, RW_ORIGIN_AUDIT_URL (profiles.ts, wire.ts). It replaces what /root/rw.env says of the soak's own.
+#               With the gateway's address alone the backends are the ones on the gateway's host.
 # And of this host alone, in /root/rw.env:
 #   RW_HEAVY_RPS     calls a second, each kind as often as profiles.ts counts it
 #                    Measured 2026-12-27, a gateway on four CPUs and two-CPU machines around it: 750/s in all with every answer right and
@@ -26,16 +28,20 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 lab=$PWD/.secrets/rw
 . /root/rw.env
-unset RW_ORIGIN_PEERS RW_ORIGIN_OWN RW_ORIGIN_AUDIT_URL RW_TLS_URL RW_FIRST_SHARE RW_SERVER_HOSTS
+unset RW_ORIGIN_PEERS RW_ORIGIN_OWN RW_ORIGIN_AWAY RW_BULK_PEERS RW_ORIGIN_AUDIT_URL RW_TLS_URL RW_FIRST_SHARE RW_SERVER_HOSTS
 . "$lab/heavy.env"
 engine=$(command -v podman || command -v docker)
+# A gateway of this host is called inside the deployment's network, at the address compose-estate.sh gives its NGINX there: the
+# name is one of the public address, and what goes there is counted and paid for as if it had left.
+at=${RW_HEAVY_GATEWAY#*://}; at=${at%%[:/]*}
+here=; [[ $at != "${RW_EDGE_HOST:-}" ]] || here=172.30.251.2
 
 # compose-estate.sh reads no rw.env itself, so what is exported here stands.
 drive() { # name calls-a-second seconds more-variables...
   local name=$1; export RW_RPS=$2 RW_DURATION_SEC=$3; shift 3
   export RW_WEIGHTED=1 RW_LARGE_SHARE=${RW_HEAVY_LARGE:-1} RW_MAX_IN_FLIGHT=3000 RW_STATE=/rw/heavy.json RW_PLANNED=/rw/heavy-planned.json \
     RW_GATEWAY_URL=$RW_HEAVY_GATEWAY RW_RUN_NETWORK=${RW_PROJECT:-apim}_apim "$@"
-  export RW_RUN_ARGS="--name $name --memory ${RW_HEAVY_MEMORY:-1g} --cpu-shares ${RW_HEAVY_SHARES:-512}${RW_HEAVY_CPUS:+ --cpus $RW_HEAVY_CPUS}"
+  export RW_RUN_ARGS="--name $name --memory ${RW_HEAVY_MEMORY:-1g} --cpu-shares ${RW_HEAVY_SHARES:-512}${RW_HEAVY_CPUS:+ --cpus $RW_HEAVY_CPUS}${here:+ --add-host $at:$here}"
   bash realworld/compose-estate.sh run realworld/load.ts
 }
 
@@ -62,8 +68,8 @@ backends)
 '')
   : "${RW_HEAVY_RPS:?calls a second}" "${RW_HEAVY_GATEWAY:?the address of the gateway}"
   [[ -s $lab/heavy.json ]] || { echo ".secrets/rw/heavy.json is not there"; exit 1; }
-  # What night.sh does to these backends; to the gateway itself it does nothing.
-  printf '[\n{"at":"02:35","minutes":2,"gateway":"%s","what":"backend restart"},\n{"at":"02:55","minutes":11,"gateway":"%s","what":"a slow and lossy network"}\n]\n' "$RW_HEAVY_GATEWAY" "$RW_HEAVY_GATEWAY" >"$lab/heavy-planned.json"
+  # What night.sh does to these backends; to the gateway itself it does nothing. It never runs on a host that has them all.
+  if [[ $here ]]; then echo '[]' >"$lab/heavy-planned.json"; else printf '[\n{"at":"02:35","minutes":2,"gateway":"%s","what":"backend restart"},\n{"at":"02:55","minutes":11,"gateway":"%s","what":"a slow and lossy network"}\n]\n' "$RW_HEAVY_GATEWAY" "$RW_HEAVY_GATEWAY" >"$lab/heavy-planned.json"; fi
   cat >/etc/systemd/system/rw-heavy.service <<EOF
 [Unit]
 Description=Real-world soak of the API gateways: a driver of the heavy load ($PWD/realworld)

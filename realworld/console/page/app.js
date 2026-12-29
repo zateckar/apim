@@ -175,7 +175,7 @@ function updateMap() {
     if (station.heavy && host.heavy) {
       const { perSec: speed, checked, failed, refused } = host.heavy;
       station.heavy.node.dataset.level = failed ? "warn" : "ok";
-      station.heavy.node.title = `A driver on this machine that calls one gateway elsewhere, on APIs of its own. ${count(checked, "answer")} checked since it began, ${number(refused)} of them proper refusals.`;
+      station.heavy.node.title = `A driver on this machine that calls one gateway, on APIs of its own. ${count(checked, "answer")} checked since it began, ${number(refused)} of them proper refusals.`;
       say(station.heavy.calls, `${number(speed)} calls/s`);
       say(station.heavy.under, `to ${station.heavyTo?.settings.name ?? "a gateway"} alone: ${number(checked)} checked, ${failed ? `${number(failed)} wrong` : "none wrong"}`);
     }

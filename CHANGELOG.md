@@ -20,6 +20,20 @@ Conventions, enforced by [`test/changelog.test.ts`](test/changelog.test.ts):
   bullet arrives as its brackets. This preamble is not an entry, so it may use whatever it likes.
 - Newest version first.
 
+## 1.6.4 - 29.12.2026
+
+Upgrade the gateways and the ingress with this version. If callers send a subscription key in the query, look into the
+ingress's old logs: until now NGINX wrote the whole address into its errors, so a key may stand there. Replace such a key.
+An NGINX of your own needs the same setting, which is in the gateway guide.
+
+### Changed
+
+- The ingress writes one JSON line for each request it answers itself, with the path, the status and the `requestId`, in place of NGINX's own errors about requests.
+
+### Fixed
+
+- A subscription key or a token sent in the query no longer gets into the ingress's log when no gateway answers.
+- A call no longer fails because DNS is silent for a moment. The gateway uses the address it last got, for up to an hour, unless DNS says the name is gone.
 ## 1.6.3 - 29.12.2026
 
 Upgrade the gateways with this version. The memory fault is theirs, and one refused call with a body of about 20 MB is

@@ -22,7 +22,7 @@ import { openDb } from "../control-plane/src/db.ts";
 
 import { pollBody } from "../control-plane/src/api/gateway.ts";
 import { verifiedBackup, replicateBackup } from "../control-plane/src/recovery.ts";
-import { statSync, mkdtempSync, unlinkSync, rmdirSync, existsSync } from "node:fs";
+import { statSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 import { testKey } from "./estate-soak.ts";
@@ -497,17 +497,12 @@ try {
 } finally {
   origin.stop(true);
   if (!closed) db.close();
-  for (const f of [
-    path,
-    key,
-    bak,
-    rep,
-    join(dir, "warm.json"),
-    join(dir, "warm.json.lock"),
-    join(dir, "warm.json.tmp"),
-  ])
-    for (const suffix of ["", "-wal", "-shm"]) if (existsSync(f + suffix)) unlinkSync(f + suffix);
-  if (!soak) rmdirSync(dir);
+  // The whole folder, not a list of names: one file the list did not know (the gateway's warm.json.usage) made this
+  // throw, which failed every run after its PASS and would have replaced a real error. The soak keeps its measurements.
+  if (!soak) rmSync(dir, { recursive: true, force: true });
+  else
+    for (const f of [path, key, bak, rep])
+      for (const suffix of ["", "-wal", "-shm"]) rmSync(f + suffix, { force: true });
 }
 
 async function qualifyMixed(

@@ -20,6 +20,21 @@ Conventions, enforced by [`test/changelog.test.ts`](test/changelog.test.ts):
   bullet arrives as its brackets. This preamble is not an entry, so it may use whatever it likes.
 - Newest version first.
 
+## 1.6.3 - 29.12.2026
+
+Upgrade the gateways with this version. The memory fault is theirs, and one refused call with a body of about 20 MB is
+enough to end a gateway in a small container. A gateway whose container has less than 2.5 GiB now also buffers less at
+once and answers `503` when that is full. `/healthz` shows the budget it keeps to.
+
+### Changed
+
+- **Body buffer budget** is held to a fifth of the memory limit of the gateway's container, with room for two bodies of the largest size. A lower setting stays as it is.
+- An XML body with more than 1,000 attributes on one element is refused when it is validated.
+
+### Fixed
+
+- A gateway no longer runs out of memory when it says what is wrong with a large JSON body, or checks one against `uniqueItems` or an `enum`.
+- A large JSON body that is refused now gets the reason. Some were told only that the evaluation budget was exceeded.
 ## 1.6.2 - 27.12.2026
 
 Upgrade the portal first, then the gateways. Before that, look for an API whose event streams or WebSockets are passed

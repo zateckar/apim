@@ -4,7 +4,7 @@
 //! A backend may close an idle connection at the moment a request is written to it, and one that lost its host
 //! never closes the connections it had. Either cost a request each, a 502 although the backend was well
 //! (reports/gateway-capacity.md, 2026-12-23). hyper-util sends again only what never reached the socket.
-use crate::Body;
+use crate::{Body, names::Names};
 use hyper::{Method, Request, Response, body::Body as _, body::Incoming, header};
 use hyper_util::{
     client::legacy::{
@@ -40,8 +40,8 @@ pub struct PooledClient<C> {
 /// backends").
 pub const READ_BUFFER: usize = 64 << 10;
 
-pub fn connector() -> HttpConnector {
-    let mut connector = HttpConnector::new();
+pub fn connector() -> HttpConnector<Names> {
+    let mut connector = HttpConnector::new_with_resolver(Names::shared());
     connector.set_nodelay(true);
     connector.set_connect_timeout(Some(Duration::from_secs(10)));
     connector

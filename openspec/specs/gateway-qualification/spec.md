@@ -322,6 +322,14 @@ The gateway SHALL bound blocking request and response buffers and validate suppo
 - **THEN** the `Server` header SHALL be `APIM`, once
 - **AND** no header or body that NGINX writes SHALL contain NGINX's name or version
 
+#### Scenario: The ingress writes about a request
+
+- **GIVEN** a request whose query may carry a subscription key or a token
+- **WHEN** the shipped NGINX ingress refuses it, or has no answer from the gateway or the portal
+- **THEN** it SHALL write one JSON line to standard output with the time, the `requestId` the caller was sent, the method, the host, the path, the status and what the upstream did
+- **AND** neither that line nor any error NGINX writes SHALL contain the query string
+- **AND** a request the gateway or the portal answered SHALL have no line here, because the gateway writes its own
+- **AND** errors about NGINX itself, such as its configuration, SHALL still reach standard error
 #### Scenario: A large or unknown-length body is buffered for blocking validation
 
 - **GIVEN** a blocking request or identity-coded response body of unknown length, or of a declared length of at least 4 MiB

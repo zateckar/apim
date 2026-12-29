@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The shipped ingress never says it is NGINX: every kind of answer it can give, over HTTP/1.1 and HTTP/2,
+# The shipped ingress never says it is NGINX, and never logs a query: every kind of answer it can give, over HTTP/1.1 and HTTP/2,
 # from the real template in the pinned image, with stub upstreams and no network. Needs Docker and OpenSSL.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -43,7 +43,7 @@ export INGRESS_PORTAL_HOST=portal.test INGRESS_GATEWAY_HOST=api.test
 envsubst "\$INGRESS_GATEWAY \$INGRESS_PORTAL \$NGINX_LOCAL_RESOLVERS \$INGRESS_PORTAL_HOST \$INGRESS_GATEWAY_HOST" \
   </template >/etc/nginx/nginx.conf
 nginx -t -q
-nginx 2>/tmp/ingress.log
+nginx >/tmp/ingress.out 2>/tmp/ingress.log
 expect() { # what, status, answer
   if ! printf "%s" "$3" | head -1 | grep -q " $2" ||
      [ "$(printf "%s" "$3" | grep -ci "^server:")" != 1 ] ||
@@ -53,7 +53,7 @@ expect() { # what, status, answer
   fi
   echo "ok  $1"
 }
-ask() { curl -ski --max-time 10 --resolve api.test:443:127.0.0.1 --resolve portal.test:443:127.0.0.1 "$@" || true; }
+ask() { curl -ski --max-time 10 -H "Referer: https://a.test/?key=s3cret-referer" --resolve api.test:443:127.0.0.1 --resolve portal.test:443:127.0.0.1 "$@" || true; }
 raw() { port=18082; [ "$2" = api.test ] || port=18083; (printf "$1"; sleep 1) | nc 127.0.0.1 $port || true; }
 long=$(head -c 7000 /dev/zero | tr "\0" a)
 huge=$(head -c 40000 /dev/zero | tr "\0" a)
@@ -62,10 +62,11 @@ for v in --http1.1 --http2; do
     expect "$host answer $v" 200 "$(ask $v https://$host.test/)"
     expect "$host upstream 404 $v" 404 "$(ask $v https://$host.test/missing)"
     expect "$host upstream gone $v" 50 "$(ask $v https://$host.test/hangup)"
+    expect "$host upstream gone, a key in the query $v" 50 "$(ask $v "https://$host.test/hangup?key=s3cret-$host")"
     expect "$host malformed path $v" 400 "$(ask $v https://$host.test/%)"
     # Over HTTP/2 NGINX closes the connection on oversized fields and sends no answer.
     [ $v = --http2 ] || expect "$host large headers $v" 400 "$(ask $v -H "a: $long" -H "b: $long" -H "c: $long" -H "d: $long" -H "e: $long" -H "f: $long" https://$host.test/)"
-    expect "$host large body $v" 413 "$(ask $v -X POST -H "Content-Length: 99999999" -d x https://$host.test/)"
+    expect "$host large body $v" 413 "$(ask $v -X POST -H "Content-Length: 99999999" -d x "https://$host.test/upload?key=s3cret-large")"
     [ $v = --http2 ] || expect "$host long target $v" 41 "$(ask $v "https://$host.test/$huge")"
   done
   expect "readiness $v" 404 "$(ask $v https://api.test/readyz)"
@@ -81,7 +82,18 @@ done
 expect "a WebSocket upgrade" 101 "$(raw "GET /ws HTTP/1.1\r\nHost: api.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n" api.test)"
 expect "plain HTTP" 400 "$(ask http://127.0.0.1:443/)"
 nginx -c /tmp/stub.conf -s stop; sleep 1
-expect "no gateway" 503 "$(ask -X POST -d x https://api.test/)"
-expect "no portal" 502 "$(ask https://portal.test/)"
-echo "The ingress does not name NGINX"
-'
+expect "no gateway" 503 "$(ask -X POST -d x "https://api.test/orders/1?key=s3cret-gone")"
+expect "no portal" 502 "$(ask "https://portal.test/api/auth/callback?code=s3cret-code")"
+sleep 1
+if grep -h s3cret /tmp/ingress.out /tmp/ingress.log; then echo "FAILED a query is in the log"; exit 1; fi
+line() { # what, how it begins, what else it holds
+  grep -F "$2" /tmp/ingress.out | grep -qF "$3" || { echo "FAILED no line for $1:"; cat /tmp/ingress.out; exit 1; }
+  echo "ok  a line for $1"
+}
+line "a gateway that hung up" "\"path\":\"/hangup\",\"status\":502" "\"host\":\"api.test\""
+line "a body too large" "\"path\":\"/upload\",\"status\":413" "\"upstream\":\"\""
+line "no gateway" "\"path\":\"/orders/1\",\"status\":503" "\"upstream\":\"127.0.0.1:18081\""
+line "no portal" "\"path\":\"/api/auth/callback\",\"status\":502" "\"host\":\"portal.test\""
+if grep -F "\"path\":\"/missing\"" /tmp/ingress.out; then echo "FAILED an answer of the backend has a second line"; exit 1; fi
+if grep -vE "^\{\"at\":.*\}$" /tmp/ingress.out; then echo "FAILED a line is not JSON"; exit 1; fi
+echo "The ingress does not name NGINX and logs no query"'

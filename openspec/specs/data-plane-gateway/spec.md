@@ -855,8 +855,33 @@ written, or whose host went away without closing it, SHALL NOT cost a caller a r
 - WHEN the connection closes before an answer
 - THEN the gateway SHALL NOT send the request again of its own accord
 
-### Requirement: Verify backend TLS by default
+### Requirement: Reach a backend by its last known address while DNS does not answer
 
+The gateway SHALL look a name up for every new connection, so a backend that moves is followed at once. A DNS service
+that is slow or failing SHALL NOT cost a caller a request to a backend whose address was known within the last hour.
+Connections that need the same name at the same time SHALL share one lookup.
+
+#### Scenario: DNS is silent or fails
+
+- GIVEN a name that DNS resolved within the last hour
+- WHEN a new connection needs it and the lookup fails, or has not answered 500 ms after it began
+- THEN the gateway SHALL connect to the addresses DNS last gave
+- AND the lookup SHALL go on, and its answer SHALL be used from then on
+- AND the gateway SHALL say so in its log once when this begins and once when DNS resolves the name again
+
+#### Scenario: DNS says the name is gone
+
+- GIVEN a name that DNS resolved before
+- WHEN DNS answers that the name does not exist or has no address
+- THEN the connection SHALL fail, and the old addresses SHALL be forgotten, because they may be somebody else's by now
+
+#### Scenario: No earlier address is at hand
+
+- GIVEN a name that was never resolved, or not within the last hour
+- WHEN the lookup fails
+- THEN the attempt SHALL fail as any other that cannot reach its backend
+
+### Requirement: Verify backend TLS by default
 The platform SHALL verify backend TLS by default.
 
 #### Scenario: No exception exists

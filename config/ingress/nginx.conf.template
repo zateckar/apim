@@ -12,9 +12,15 @@ pid /run/nginx.pid;
 events { worker_connections 16384; }
 
 http {
-  # The gateway writes the one access line for each request.
-  access_log off;
-  # Callers see "Server: APIM" and never NGINX's name or version. js_header_filter works in a location only, so
+  # The gateway writes the one access line for each request it answers. What NGINX answers itself, because it
+  # refuses a request or no gateway does, has a line here, and never the query: a key or a token may stand in it.
+  # NGINX puts the whole request line into every error about a request and cannot leave the query out, so those
+  # errors are not written at all. Errors about NGINX itself go to the error_log above.
+  error_log /dev/null emerg;
+  map $request_uri $target { default ''; ~^(?<before_query>[^?]*) $before_query; }
+  map "$status:$upstream_header_time" $answered_here { default ''; ~^499: ''; ~^[45][0-9][0-9]:-?$ 1; }
+  log_format answered_here escape=json '{"at":"$time_iso8601","source":"ingress","requestId":"$request_id","method":"$request_method","host":"$host","path":"$target","status":$status,"seconds":$request_time,"client":"$remote_addr","upstream":"$upstream_addr","upstreamStatus":"$upstream_status","upstreamConnectSeconds":"$upstream_connect_time"}';
+  access_log /dev/stdout answered_here if=$answered_here;  # Callers see "Server: APIM" and never NGINX's name or version. js_header_filter works in a location only, so
   # every location that answers has it, and NGINX's own error pages, which name it too, are replaced.
   server_tokens off;
   js_path /etc/nginx/njs/;

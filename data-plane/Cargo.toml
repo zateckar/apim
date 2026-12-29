@@ -47,4 +47,6 @@ x509-parser = { version = "0.18", default-features = false }
 zstd = { version = "0.14", default-features = false }
 
 [dev-dependencies]
+# Its paused clock: the rules on how long a DNS answer may stand in are an hour long.
+tokio = { version = "1", features = ["test-util"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }

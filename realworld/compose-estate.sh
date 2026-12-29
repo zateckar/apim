@@ -264,13 +264,18 @@ worker_rlimit_nofile 32768;
 worker_shutdown_timeout 300s;
 events { worker_connections 8192; }
 http {
-  access_log off;
   # "Server: APIM", as config/ingress/nginx.conf.template has it.
   server_tokens off;
   js_path /etc/nginx/njs/;
   js_import server_header from server-header.js;
   # Before any map: it sets the size of their tables.
   include /pki/clients-crl.conf;
+  # As config/ingress/nginx.conf.template: a line for what this NGINX answers itself, and no query in any log.
+  error_log /dev/null emerg;
+  map \$request_uri \$target { default ''; ~^(?<before_query>[^?]*) \$before_query; }
+  map "\$status:\$upstream_header_time" \$answered_here { default ''; ~^499: ''; ~^[45][0-9][0-9]:-?\$ 1; }
+  log_format answered_here escape=json '{"at":"\$time_iso8601","method":"\$request_method","host":"\$host","path":"\$target","status":\$status,"seconds":\$request_time,"client":"\$remote_addr","upstream":"\$upstream_addr","upstreamStatus":"\$upstream_status","upstreamConnectSeconds":"\$upstream_connect_time"}';
+  access_log /dev/stdout answered_here if=\$answered_here;
   resolver \${NGINX_LOCAL_RESOLVERS} valid=5s ipv6=off;
 $upstreams  map \$http_upgrade \$connection_upgrade { default upgrade; '' ''; }
   server {

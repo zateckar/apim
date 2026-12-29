@@ -7,6 +7,7 @@
 //! from memory turns those calls into one copy per block. Writes pass straight through: rustls
 //! already coalesces records into vectored writes.
 
+use crate::names::Names;
 use hyper::Uri;
 use hyper_util::{
     client::legacy::connect::{Connected, Connection, HttpConnector},
@@ -190,7 +191,7 @@ type Connecting<T> = Pin<
 
 /// `HttpConnector` whose connections have the write-stall limit.
 #[derive(Clone)]
-pub struct OriginConnector(pub HttpConnector);
+pub struct OriginConnector(pub HttpConnector<Names>);
 
 impl tower_service::Service<Uri> for OriginConnector {
     type Response = TokioIo<WriteStall<TcpStream>>;
@@ -212,7 +213,7 @@ impl tower_service::Service<Uri> for OriginConnector {
 
 /// The same with the buffered transport, for the TLS connector to wrap.
 #[derive(Clone)]
-pub struct BufferedConnector(pub HttpConnector);
+pub struct BufferedConnector(pub HttpConnector<Names>);
 
 impl tower_service::Service<Uri> for BufferedConnector {
     type Response = TokioIo<WriteStall<BufferedTcp>>;

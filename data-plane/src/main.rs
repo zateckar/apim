@@ -35,6 +35,7 @@ mod json_schema;
 mod kafka_writers;
 mod key_exchange;
 mod mcp_rest;
+mod names;
 mod origin_client;
 mod origin_pool;
 mod paced_body;

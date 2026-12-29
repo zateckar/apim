@@ -135,7 +135,10 @@ TOKIO_WORKER_THREADS=4
 worker_processes 4;
 events { worker_connections 4096; }
 http {
-    access_log off;            # or a buffered log
+    access_log off;            # or a buffered log without $request, $request_uri, $args and $http_referer
+    # NGINX's errors about a request hold its whole query, and a subscription key or a token may stand there.
+    # Errors about NGINX itself go to the error_log outside http {}.
+    error_log /dev/null emerg;
     # Finite, so connections are recycled; clients must reconnect after GOAWAY.
     keepalive_requests 10000;
     upstream gateway {
@@ -199,6 +202,10 @@ WebSocket routes need the usual `Upgrade` and `Connection` mapping.
 failures (no gateway to reach, a body over `client_max_body_size`) in JSON with `Retry-After` where the request
 may be sent again. Copy its `error_page` lines, the three locations they name and the two `map`s of
 `$unreached` and `$come_back`: NGINX's default is an HTML page.
+
+NGINX cannot leave the query out of its errors about requests, so those are off, here and in the template. The template
+writes a line of its own instead for each request NGINX answers itself, without the query, to standard output: copy its
+`log_format`, `access_log` and the `map`s of `$target` and `$answered_here`. `requestId` is the one the caller was sent.
 
 NGINX names itself in the `Server` header and on its error pages, and `server_tokens off` hides only the version.
 The template answers `Server: APIM` instead, with the `njs` module of the official image and

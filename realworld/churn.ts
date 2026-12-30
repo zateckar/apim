@@ -369,7 +369,9 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       const products = state.products.filter((p) => !quiet.has(p.id));
       const product = products[Math.floor(Math.random() * products.length)]!;
       const keys = state.keys[product.id]?.dev;
-      const api = state.apis.find((a) => a.productId === product.id && !a.gone && a.profile !== "rest-dead");
+      // The probe sends the key in its header: an API that reads it elsewhere refuses the new one too, for ever (2026-12-30).
+      const elsewhere = (a: EstateApi) => a.units?.some((unit) => /^auth\.subscriptionKey:(query|bearer)$/.test(unit));
+      const api = state.apis.find((a) => a.productId === product.id && !a.gone && a.profile !== "rest-dead" && !elsewhere(a));
       if (!keys || !api) return { apiMs: 0 };
       const members = state.apis.filter((a) => a.productId === product.id);
       for (const m of members) flux.enter(m.id);

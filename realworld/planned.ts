@@ -4,19 +4,19 @@
  *
  *   [{ "at": "02:00", "minutes": 3, "gateway": "api.alpha.rw.test", "what": "gateway restart" }]
  *
- * `at` is UTC, daily or on `day` (0 is Sunday). `gateway` is part of an address, "portal" for the management API, or "*".
+ * `at` is UTC, daily, on `day` (0 is Sunday) or once, `on` a date: a roll-out (night.sh once). `gateway` is part of an address, "portal" for the management API, or "*".
  * Only a refused, broken or cut exchange may be planned; a wrong answer is wrong at any time.
  */
 import { existsSync, readFileSync } from "node:fs";
 
-export interface Window { at: string; minutes: number; day?: number; gateway: string; what: string }
+export interface Window { at: string; minutes: number; day?: number; on?: string; gateway: string; what: string }
 
 const FILE = process.env.RW_PLANNED;
 let windows: Window[] = [];
 let readAt = 0;
 
 export function within(list: Window[], address: string, from: number, to: number): string | undefined {
-  for (const { at, minutes, day, gateway, what } of list) {
+  for (const { at, minutes, day, on, gateway, what } of list) {
     if (gateway !== "*" && !address.includes(gateway)) continue;
     const [hour = 0, minute = 0] = at.split(":").map(Number);
     // The window of the day the exchange began, and the one before, which may reach over midnight.
@@ -25,6 +25,7 @@ export function within(list: Window[], address: string, from: number, to: number
       start.setUTCHours(hour, minute, 0, 0);
       const begins = start.getTime() - back * 86_400_000;
       if (day !== undefined && new Date(begins).getUTCDay() !== day) continue;
+      if (on !== undefined && new Date(begins).toISOString().slice(0, 10) !== on) continue;
       if (begins <= to && from <= begins + minutes * 60_000) return what;
     }
   }

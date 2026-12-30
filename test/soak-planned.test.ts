@@ -24,6 +24,13 @@ describe("planned interruptions of the soak", () => {
     expect(within(list, "https://api.example", at("01:59:50"), at("01:59:55"))).toBeUndefined();
   });
 
+  test("one of a date is of that date alone", () => {
+    const once: Window[] = [{ at: "23:58", on: "2026-12-29", minutes: 5, gateway: "*", what: "roll-out" }];
+    expect(within(once, "portal", at("23:59:00", "2026-12-29"), at("23:59:01", "2026-12-29"))).toBe("roll-out");
+    expect(within(once, "https://api.example", at("00:01:00", "2026-12-30"), at("00:01:01", "2026-12-30"))).toBe("roll-out");
+    for (const day of ["2026-12-28", "2026-12-30"]) expect(within(once, "portal", at("23:59:00", day), at("23:59:01", day))).toBeUndefined();
+  });
+
   test("keeps to its day of the week, and reaches over midnight", () => {
     expect(within(list, "https://edge.example/dev-2", at("03:12:00"), at("03:12:01"))).toBe("weekly");
     expect(within(list, "https://edge.example/dev-2", at("03:12:00", "2026-12-28"), at("03:12:01", "2026-12-28"))).toBeUndefined();

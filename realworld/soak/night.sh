@@ -4,6 +4,9 @@
 #
 #   night.sh            wait for each step's minute and run it: rw-soak-night.timer starts this at 02:00
 #   night.sh plan       write the windows of both hosts to .secrets/rw/planned.json, on the host of the driver
+#   night.sh once <minutes> <what>
+#                       a window for everything from now on, once, on the host of the driver: before a roll-out, and half a
+#                       minute before its first restart, as the driver reads the file that often
 #   night.sh <step>     run one step now
 set -euo pipefail
 # With it, podman takes this job's systemd service for the container's own and leaves the container's log helper (conmon)
@@ -31,7 +34,16 @@ plan() {
   windows+="$(printf '\n{"at":"03:10","minutes":7,"day":0,"gateway":"%s","what":"gateway restart"}' "$edge")"
   # The second host's network is slow and loses packets then (degrade below), and every gateway has backends there.
   windows+=$',\n{"at":"02:55","minutes":11,"gateway":"*","what":"a slow and lossy network"}'
-  printf '[\n%s\n]\n' "$windows" >"$lab/planned.json.new"
+  # Those of a date stay as they are.
+  local dated; dated=$(grep '"on":' "$lab/planned.json" 2>/dev/null | sed 's/,$//; s/$/,/' || true)
+  printf '[\n%s%s\n]\n' "${dated:+$dated$'\n'}" "$windows" >"$lab/planned.json.new"
+  mv "$lab/planned.json.new" "$lab/planned.json"
+}
+
+once() { # minutes what
+  [[ $1 =~ ^[0-9]+$ && -n $2 && $2 != *[\"\\]* ]] || { echo "night.sh once <minutes> <what>" >&2; return 2; }
+  # The first line is the bracket, and there is always one of every night after it.
+  sed "1a {\"at\":\"$(date -u +%H:%M)\",\"on\":\"$(date -u +%F)\",\"minutes\":$1,\"gateway\":\"*\",\"what\":\"$2\"}," "$lab/planned.json" >"$lab/planned.json.new"
   mv "$lab/planned.json.new" "$lab/planned.json"
 }
 
@@ -84,6 +96,7 @@ at() {
 
 case ${1:-} in
 plan) plan ;;
+once) once "${2:-}" "${3:-}" ;;
 '')
   if [[ -z ${RW_GATEWAYS:-} ]]; then
     at 02:00 gateway; at 02:10 renew; at 02:15 portal

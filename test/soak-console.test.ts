@@ -115,6 +115,11 @@ test("the next interruption is today's while it lasts, and on its own day where 
   expect(next.map((n) => [n.what, new Date(n.at).toISOString().slice(0, 16)])).toEqual([["now", "2026-12-27T11:58"], ["tonight", "2026-12-28T02:00"], ["sunday", "2027-01-03T03:10"]]);
 });
 
+test("an interruption of a date comes once, and not again when it is over", () => {
+  const next = comingUp([{ at: "11:50", on: "2026-12-27", minutes: 5, gateway: "*", what: "over" }, { at: "11:58", on: "2026-12-27", minutes: 5, gateway: "*", what: "now" }], NOW);
+  expect(next.map((n) => [n.what, new Date(n.at).toISOString().slice(0, 16)])).toEqual([["now", "2026-12-27T11:58"]]);
+});
+
 test("the live report counts by address, by kind and by case, and keeps the calls that just ended", () => {
   const live = new Live();
   live.called("a", Date.now() - 40, "ok", "rest-plain", "rest");

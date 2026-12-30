@@ -533,7 +533,7 @@ function drawTested() {
   const span = RANGES.find(([n]) => n === hours)[1].toLowerCase(), late = since > history.from + 300_000;
   const wrongOnes = (of) => {
     const wrong = of.flatMap(([g, i]) => g.cases.map((c, j) => ({ ...c, id: `case-${i}-${j}`, name: g.policy ? `${g.title}: ${c.title}` : c.title })).filter((c) => c.failed));
-    return wrong.length ? [h("span", { class: "level-bad" }, `Wrong answers in ${number(wrong.length)}: `), wrong.flatMap((c, i) => [i ? ", " : "", h("a", { href: `#${c.id}` }, c.name)])] : of.some(([g]) => g.cases.some((c) => c.n)) ? ["Every answer was the right one."] : [];
+    return wrong.length ? [h("span", { class: "level-bad" }, `Wrong answers in ${number(wrong.length)}, the last ${when(Math.max(...wrong.map((c) => c.lastFailed)))}: `), wrong.flatMap((c, i) => [i ? ", " : "", h("a", { href: `#${c.id}` }, c.name)])] : of.some(([g]) => g.cases.some((c) => c.n)) ? ["Every answer was the right one."] : [];
   };
   const all = cases.flatMap(([g]) => g.cases), run = all.filter((c) => c.n);
   show("tested", [cases, since, hours], () => [

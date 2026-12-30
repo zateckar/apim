@@ -93,7 +93,7 @@ const statOf = (name: string) => {
 
 /** Answered calls by the minute they began, for the churn to hold the portal's telemetry against. */
 const minutes = new Map<number, number>();
-const audits: Array<{ id: string; api: string }> = [];
+const audits: Array<{ id: string; api: string; gateway: string; at: number }> = [];
 /** This window's, for the log line. */
 const recent = { failures: [] as string[], started: Date.now(), plain: new Histogram(), totals: { count: 0, pass: 0, fail: 0, refused: 0, planned: 0, errors: 0, flux: 0 } };
 function noted(what: string) {
@@ -246,7 +246,7 @@ async function exchange(api: EstateApi, profile: Profile, key: string, id: strin
       if (call.auditOnce && (ORIGIN_PEERS.length || gateway === GATEWAY)) {
         // The newest: an origin remembers its last quarter to half million ids only.
         if (audits.length >= 400) audits.shift();
-        audits.push({ id, api: api.name });
+        audits.push({ id, api: api.name, gateway, at: startedAt });
       }
     // A gateway that stops ends its event streams at once, in good order: such an answer is short, not wrong.
     } else if ((response.status >= 500 || /event-stream|ndjson/.test(response.headers.get("content-type") ?? "")) && planned(gateway, startedAt)) {
@@ -282,8 +282,10 @@ async function auditWrites(limit = 400) {
   if (ORIGIN_AUDITS[0] === "off") return { checked: 0, wrong: [] as string[] };
   const sample = audits.splice(0).slice(-limit);
   const wrong: string[] = [];
-  for (const { id, api } of sample) {
-    const count = await deliveries(id);
+  for (const { id, api, gateway, at } of sample) {
+    const count = await deliveries(id).catch((err) => { if (planned(gateway, at)) return 0; throw err; });
+    // An origin that was started again as planned has forgotten what it got; twice is wrong at any time.
+    if (count === 0 && planned(gateway, at)) continue;
     if (count !== 1) wrong.push(`${api} id=${id}: delivered ${count} times`);
   }
   return { checked: sample.length, wrong };

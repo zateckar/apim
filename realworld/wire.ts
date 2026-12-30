@@ -41,7 +41,12 @@ export const tlsFetch = (url: string, init: RequestInit = {}) => fetch(url, { re
 /** How often `id` reached a backend, over every host's origins. */
 export async function deliveries(id: string): Promise<number> {
   let count = 0;
-  for (const origin of ORIGIN_AUDITS) count += ((await (await tlsFetch(`${origin}/__audit?id=${encodeURIComponent(id)}`)).json()) as { count: number }).count;
+  for (const origin of ORIGIN_AUDITS) {
+    const said = (await (await tlsFetch(`${origin}/__audit?id=${encodeURIComponent(id)}`)).json()) as { count?: unknown };
+    // A problem document of the NGINX before a stopped origin has none: added up it was NaN, which read as "it reached the backend" (2026-12-29).
+    if (typeof said.count !== "number") throw new Error(`${origin} did not say how often it was reached`);
+    count += said.count;
+  }
   return count;
 }
 

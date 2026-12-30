@@ -185,12 +185,13 @@ export function failuresOf(line: SoakLine): Failure[] {
 
 /** The next time each planned interruption comes, the soonest first. */
 export function comingUp(planned: Window[], now: number): Array<{ at: number; minutes: number; gateway: string; what: string }> {
-  return planned.map(({ at, minutes, day, gateway, what }) => {
+  return planned.flatMap(({ at, minutes, day, on, gateway, what }) => {
     const [hour = 0, minute = 0] = at.split(":").map(Number);
-    const next = new Date(now);
+    const next = new Date(on ?? now);
     next.setUTCHours(hour, minute, 0, 0);
+    if (on !== undefined) return next.getTime() + minutes * 60_000 < now ? [] : [{ at: next.getTime(), minutes, gateway, what }];
     while (next.getTime() + minutes * 60_000 < now || (day !== undefined && next.getUTCDay() !== day)) next.setUTCDate(next.getUTCDate() + 1);
-    return { at: next.getTime(), minutes, gateway, what };
+    return [{ at: next.getTime(), minutes, gateway, what }];
   }).sort((a, b) => a.at - b.at);
 }
 

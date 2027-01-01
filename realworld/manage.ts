@@ -55,12 +55,21 @@ const must = (what: string, held: unknown) => { if (!held) throw new Error(`${wh
 const exactly = (name: string) => new RegExp(`^${name}$`);
 
 export function manage(g: Ground): Record<string, Way> {
-  const { state, publisher, partner, consumer, root, hands, salt, propagated, reach, pick } = g;
+  const { state, publisher, partner, consumer, root, hands, salt, propagated, reach } = g;
+  // What the driver calls "…-v2" is the second version of another at the portal, so no screen lists it under that name.
+  const pick = (profile: string) => g.pick(profile, (a) => !a.name.endsWith("-v2"));
   let n = 0;
   const named = (what: string) => `rw-tmp-${what}-${salt}${++n}`;
   const page = (v: Visit) => v.page;
-  /** Narrows a long list to one name, where its screen has a search. */
-  const found = async (v: Visit, name: string) => { await v.settled(); const search = page(v).locator("main input[type=search]").first(); if (await search.count()) await search.fill(name); await page(v).getByText(name).first().waitFor(); };
+  /** Brings one name of a long list on the screen: by its search where it has one, else page by page. */
+  const found = async (v: Visit, name: string) => {
+    await v.settled();
+    const search = page(v).locator("main input[type=search]").first();
+    if (await search.count()) await search.fill(name);
+    const next = page(v).getByRole("navigation", { name: "List pages" }).last().getByRole("button", { name: "Next" });
+    for (let i = 0; i < 40 && !(await page(v).getByText(name).count()) && await next.count() && await next.isEnabled(); i++) { await next.click(); await v.settled(); }
+    await page(v).getByText(name).first().waitFor();
+  };
   const list = async <T>(who: Client, path: string) => (await who.get<Items<T>>(path)).items;
   /** Removes what an earlier round of this kind left: whatever it was stopped in the middle of. */
   const swept = async <T extends { id: string; name: string }>(who: Client, path: string, what: string, remove: (one: T) => Promise<unknown>) => {
@@ -155,6 +164,8 @@ export function manage(g: Ground): Record<string, Way> {
         await propagated(`${two.name} in ${name}`, serves(two, key), (r) => r.status === 200);
         if (hand) await hands.withdraw(partner, given, "RW Partner"); else await partner.del(`/api/subscriptions/${given}`);
         await propagated(`the access to ${name} given back`, serves(one, key), (r) => r.status === 401);
+        // Every gateway of the environment has to confirm it, and the product is held until then.
+        await becomes(product.id, given, "revoked");
         if (hand) await hands.as(publisher, async (v) => { await v.open("/rw_platform/products"); await found(v, name); await v.danger(`Delete ${name}`, name); await v.taken(page(v), () => page(v).getByText(name).first().waitFor({ state: "detached" })); });
         else await publisher.del(`/api/products/${product.id}`);
         must(`${name} is deleted`, !(await list<{ id: string }>(publisher, `/api/products?q=${name}`)).length);

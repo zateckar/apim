@@ -94,8 +94,9 @@ settings() {
 }
 EOF
   local target='{ "environment": "%s", "adapter": "standalone", "name": "managed", "enforce": true, "paused": false, "publicUrl": "%s", "config": { "gatewayUrls": [%s] } }'
+  # Of test and prod where their gateways are, if that is known: the portal refuses a Kafka proxy at a name that does not resolve.
   printf "{ \"targets\": [ $target, $target, $target ] }\n" dev "https://$API_HOST$port" '{ "label": "dev-1", "url": "http://gateway:8081" }' \
-    test "https://test.$API_HOST" '' prod "https://prod.$API_HOST" '' >"$lab/config/targets.json"
+    test "${RW_GATEWAY_BASE:-https://test.$API_HOST}${RW_GATEWAY_BASE:+/test}" '' prod "${RW_GATEWAY_BASE:-https://prod.$API_HOST}${RW_GATEWAY_BASE:+/prod}" '' >"$lab/config/targets.json"
   cat >.env <<EOF
 APIM_VERSION=${APIM_VERSION:-main}
 APIM_CONFIG_DIR=$lab/config

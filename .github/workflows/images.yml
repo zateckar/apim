@@ -166,10 +166,23 @@ jobs:
           # The documented deployment, from these two images under the names the compose files use.
           docker tag "$cp_ref" ghcr.io/zateckar/apim/control-plane:smoke
           docker tag "$gateway_ref" ghcr.io/zateckar/apim/data-plane:smoke
-          APIM_VERSION=smoke bash scripts/smoke-compose.sh
+          version="0.0.0-${GITHUB_SHA}"
+          if [[ $GITHUB_REF == refs/tags/v* ]]; then version=${GITHUB_REF_NAME#v}; fi
+          nginx=$(sed -n 's/^ *image: \(nginx:.*\)/\1/p' docker-compose.ingress.yml)
+          docker pull "$nginx"
+          ingress_ref=$(docker inspect --type=image --format '{{index .RepoDigests 0}}' "$nginx")
+          python3 scripts/package-gateway.py "$version" "$gateway_ref" "$ingress_ref" apim-gateway.zip
+          APIM_VERSION=smoke GATEWAY_BUNDLE=apim-gateway.zip bash scripts/smoke-compose.sh
           docker build --build-arg CONTROL="$cp_ref" --build-arg GATEWAY="$gateway_ref" \
             -f docker/qualification.Dockerfile -t apim-qualification .
           docker run --rm apim-qualification
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gateway-bundle
+          path: |
+            apim-gateway.zip
+            apim-gateway.zip.sha256
+          if-no-files-found: error
       - name: Promote the two tested manifests without rebuilding
         run: |
           set -euo pipefail
@@ -197,6 +210,9 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: release-notes
+      - uses: actions/download-artifact@v8
+        with:
+          name: gateway-bundle
       - name: Write the release page
         env:
           GH_TOKEN: ${{ github.token }}
@@ -204,9 +220,11 @@ jobs:
         run: |
           set -euo pipefail
           kind=()
+          sha256sum -c apim-gateway.zip.sha256
           [[ "$GITHUB_REF_NAME" == *-* ]] && kind=(--prerelease)
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
             gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
+            gh release upload "$GITHUB_REF_NAME" apim-gateway.zip apim-gateway.zip.sha256 --clobber
           else
-            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md "${kind[@]}"
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md "${kind[@]}" apim-gateway.zip apim-gateway.zip.sha256
           fi

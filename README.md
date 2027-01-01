@@ -145,6 +145,75 @@ that still sets one of their old variables refuses to start naming it.
 `/app/config.sample/`. Deploy a copy of its `production/` directory: the files beside it are the local
 stack's and permit egress to loopback.
 
+### Rolling a gateway host
+
+Use the gateway release bundle for the standard Linux amd64 HTTP gateway behind NGINX.
+Keep the control plane on its own upgrade schedule and check **Wire upgrades and rollback** first.
+For direct TLS, a custom proxy or a custom Compose layout use the separate files below.
+
+On each host install Docker with Compose v2 (tested with 2.40), Python 3.10+, OpenSSL 3 and,
+for remote upgrades, authenticated GitHub CLI. Sign Docker into GHCR if needed. Work in a
+private, persistent site directory. Keep the same Docker context, working directory and
+exported `COMPOSE_PROJECT_NAME` (default `apim`) for every invocation. Use the same project
+as the existing gateway so its named volume is reused. Keep shell overrides out of this session.
+
+1. Prepare `.env` using the gateway and ingress settings below. Use absolute paths for
+   `GATEWAY_TOKEN_PATH` and `INGRESS_TLS_DIR`. Set `TRUSTED_PROXY_CIDRS=172.30.250.2/32` for
+   this layout. Use stdout or a writable path under `/var/lib/apim` for file logging. The root
+   filesystem is read-only. For diagnostics use Docker logs and
+   `docker exec <container> /usr/local/bin/apim-gateway healthcheck`.
+2. Provide three executable, repeatable site hooks. Each runs in this directory and exits zero
+   on success. `./drain` takes this host out of rotation and waits for active traffic to drain.
+   `./resume` returns it to rotation. Allow up to five minutes for each. `./probe` has 90 seconds
+   to check a safe published API and its expected response through **this host** over HTTPS.
+   Retry briefly for DNS and configuration convergence. Keep credentials in protected files.
+   For example, adapt this probe to a route returning exactly `ok` and set the local address
+   to the one published by ingress.
+
+   ```bash
+   #!/usr/bin/env bash
+   set -euo pipefail
+   for attempt in {1..10}; do
+     if body=$(curl --noproxy '*' -fsS --max-time 5 --resolve api.example.com:443:127.0.0.1 \
+         -H @probe-header https://api.example.com/check) && [[ $body == ok ]]; then exit 0; fi
+     sleep 2
+   done
+   exit 1
+   ```
+
+3. Bootstrap from a trusted release. Verify the checksum against a trusted value before
+   executing the archive. Keep the verified zip as the host tool. Replace it with a verified
+   newer copy when updating the tool itself. The command accepts versions without a leading v.
+
+   ```bash
+   gh release download "v$version" -R zateckar/apim -p 'apim-gateway.zip*'
+   sha256sum -c apim-gateway.zip.sha256
+   printf '%s  apim-gateway.zip\n' "$trusted_sha256" | sha256sum -c - || exit 1
+   python3 apim-gateway.zip upgrade "$version" --archive apim-gateway.zip --sha256 "$trusted_sha256"
+   python3 apim-gateway.zip status
+   ```
+
+   For an existing Compose deployment, save its files and exact image references first,
+   review differences and append `--adopt` on first install. The first install has no managed
+   fallback. Provision the probe API and another serving replica before draining the first host.
+   A single host needs a maintenance window.
+
+4. Roll one host at a time. Wait for healthy service and confirm traffic before proceeding.
+
+   ```bash
+   python3 apim-gateway.zip upgrade "$next_version"
+   python3 apim-gateway.zip status
+   # To revert a completed change
+   python3 apim-gateway.zip rollback
+   ```
+
+Keep `.apim/` and both images locally for offline rollback. Keep the site settings and secrets
+stable across the upgrade. Check the command exit status even if automatic rollback succeeds.
+If status shows `pending`, check traffic routing, repair the cause and run
+`python3 apim-gateway.zip recover`. This drains again and restores the last committed version,
+or retries the first install. If resume failed, the load balancer may already be sending traffic.
+Check the actual pool before any manual action. This procedure leaves control-plane data alone.
+
 ### Compose, on a clean machine
 
 Run the control plane and the gateway as separate services.
@@ -1310,7 +1379,7 @@ Measure again after changing any of the six values above, or the number of route
 | | |
 |---|---|
 | `.github/workflows/ci.yml` | Validates OpenSpec and Lean, type-checks, runs Bun and Rust checks, builds the SPA and runs the isolated lifecycle suite |
-| `.github/workflows/images.yml` | Builds amd64 candidates, qualifies the pair and promotes their digests. For a `v*` tag it then writes the release page |
+| `.github/workflows/images.yml` | Builds amd64 candidates, rehearses the gateway bundle upgrade and rollback, qualifies the pair and promotes their digests. For a `v*` tag it attaches the tested archive and checksum to the release |
 | `.github/workflows/resilience.yml` | Runs nightly recovery and failure checks and a 30-minute disposable workload with replica replacement |
 
 The images workflow pushes candidates with provenance and a software bill of materials. It pulls

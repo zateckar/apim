@@ -63,6 +63,9 @@ jobs:
         env:
           OPENSPEC_TELEMETRY: "0"
 
+      - name: Check the gateway release archive and refusal paths
+        run: python3 scripts/test-gateway-host.py
+
       - name: Install
         run: |
           bun install --frozen-lockfile

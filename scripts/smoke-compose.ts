@@ -98,3 +98,4 @@ await until(`a call with the key in ${named} reaches the backend`, async () => {
   return response.status === 200 && (await response.text()).includes("nginx");
 });
 check("a call without a key is refused", (await refused(`${basePath}/`)) === 401);
+if (process.env.BUNDLE_TEST) await Bun.write("/probe-header", `${named}: ${primaryKey}\n`);

@@ -5,14 +5,21 @@
 #
 #   APIM_VERSION=main bash scripts/smoke-compose.sh
 #
-# Needs Docker with Compose, OpenSSL, nothing listening on 18443, and a host without the real deployment. It uses its own project and temporary
+# Needs Docker with Compose, OpenSSL, free ports 18080, 18081 and 18443 (also 18444 for
+# the rolling rehearsal), and a host without the real deployment. It uses its own project and temporary
 # directory and removes both; KEEP=1 leaves the deployment running and says where.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export APIM_VERSION="${APIM_VERSION:-main}"
-if docker network inspect apim_apim >/dev/null 2>&1; then
+if docker network inspect apim_apim >/dev/null 2>&1 || docker network inspect apim-smoke_apim >/dev/null 2>&1; then
   echo "this host runs the deployment, whose network has the same addresses: use another host" >&2; exit 1
 fi
+for name in apim-smoke-origin apim-smoke-spare apim-smoke-edge; do
+  if docker container inspect "$name" >/dev/null 2>&1; then
+    echo "refusing to reuse existing container $name" >&2
+    exit 1
+  fi
+done
 work=$(mktemp -d)
 nginx=$(sed -n 's/^ *image: \(nginx:.*\)/\1/p' docker-compose.ingress.yml)
 compose=(docker compose -p apim-smoke --env-file "$work/env" -f docker-compose.control-plane.yml
@@ -22,7 +29,7 @@ finish() {
   status=$?
   if [[ $status != 0 ]]; then "${compose[@]}" ps -a || true; "${compose[@]}" logs --tail 60 || true; fi
   if [[ "${KEEP:-}" == 1 ]]; then echo "left running; settings in $work"; exit $status; fi
-  docker rm -f apim-smoke-origin >/dev/null 2>&1 || true
+  docker rm -f apim-smoke-origin apim-smoke-spare apim-smoke-edge >/dev/null 2>&1 || true
   "${compose[@]}" down -v >/dev/null 2>&1 || true
   rm -rf "$work"
 }
@@ -63,12 +70,19 @@ chmod a+r "$work/dev-1"
 "${compose[@]}" up -d --wait --wait-timeout 120
 
 echo "--- publish and call through the ingress"
+touch "$work/probe-header"
+chmod 600 "$work/probe-header"
 docker run -d --name apim-smoke-origin --network apim-smoke_apim --network-alias origin "$nginx" >/dev/null
 docker run --rm --network apim-smoke_apim \
   --add-host portal.apim.test:172.30.250.2 --add-host api.apim.test:172.30.250.2 \
   -v "$work/tls/tls.crt:/ca.pem:ro" -v "$PWD/scripts/smoke-compose.ts:/app/scripts/smoke-compose.ts:ro" \
   -e NODE_EXTRA_CA_CERTS=/ca.pem -e SMOKE_PASSWORD="$password" \
+  -e BUNDLE_TEST="${GATEWAY_BUNDLE:-}" -v "$work/probe-header:/probe-header" \
   oven/bun:1.5.0-alpine bun run /app/scripts/smoke-compose.ts
+
+if [[ -n ${GATEWAY_BUNDLE:-} ]]; then
+  bash scripts/test-gateway-roll.sh "$work" "$nginx" "$GATEWAY_BUNDLE"
+fi
 
 echo "--- the ingress answers for a gateway that is gone"
 "${compose[@]}" stop gateway

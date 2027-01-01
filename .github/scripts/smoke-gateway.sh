@@ -26,7 +26,7 @@ cleanup() {
     docker rm -f "$NAME" >/dev/null 2>&1 || true
   fi
   if [[ -n ${token_dir:-} ]]; then
-    rm -f "$token_dir/token"
+    rm -f "$token_dir/token" "$token_dir/files"
     rmdir "$token_dir"
   fi
 }
@@ -83,6 +83,17 @@ echo "$health" | grep -q '"configDigest":null'
 echo "$health" | grep -q '"ok":false'
 
 echo "--- and it is not running as root"
-test "$(docker exec "$NAME" id -u)" != "0" || { echo "the gateway is running as root"; exit 1; }
+test "$(docker inspect -f '{{.Config.User}}' "$NAME")" = 1000:1000
+docker export "$NAME" | tar -tf - > "$token_dir/files"
+grep -Fx 'etc/ssl/certs/ca-certificates.crt' "$token_dir/files"
+if grep -E '(^|/)(sh|bash|curl|apt|apt-get|dpkg|apk)$' "$token_dir/files"; then
+  echo "unexpected runtime tools"; exit 1
+fi
+rm "$token_dir/files"
+if docker exec "$NAME" /usr/local/bin/apim-gateway healthcheck; then
+  echo "unconfigured gateway passed readiness"; exit 1
+else
+  test "$?" = 1
+fi
 
 echo "OK"

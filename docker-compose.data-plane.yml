@@ -5,6 +5,7 @@ services:
   gateway:
     image: ghcr.io/zateckar/apim/data-plane:${APIM_VERSION:-main}
     restart: unless-stopped
+    read_only: true
     stop_grace_period: 255s
     # Published on loopback only (review 2026-12-11 §R2): a gateway's listener is the data plane, and
     # the only intended public path to it is the ingress in front. BIND_ADDRESS names another interface

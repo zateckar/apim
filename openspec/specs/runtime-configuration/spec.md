@@ -25,6 +25,18 @@ The service SHALL default to observation only.
 
 The gateway Compose file SHALL run the `data-plane` image, which is the only gateway image this repository builds.
 
+#### Scenario: The production gateway starts on a read-only root
+
+- WHEN Compose runs the digest-based distroless runtime
+- THEN the gateway SHALL run as 1000:1000 with system CA certificates and a private writable cache volume at `/var/lib/apim` compatible with existing volumes
+- AND the runtime SHALL contain no shell, package manager or curl
+
+#### Scenario: Docker checks the HTTP gateway behind ingress
+
+- WHEN the image runs `apim-gateway healthcheck`
+- THEN it SHALL issue a bounded HTTP HEAD to `/readyz` on the configured listener port without reading a token or starting the gateway
+- AND it SHALL exit successfully only for HTTP 200
+
 #### Scenario: A gateway deployment polls a remote control plane
 
 - **WHEN** the operator configures an HTTPS control-plane origin

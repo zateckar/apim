@@ -52,6 +52,9 @@ means the section of that name here.
 
 ### Data Plane
 
+- The Linux host bundle pairs one distroless gateway with a separate NGINX ingress. The host command
+  uses the exported `COMPOSE_PROJECT_NAME` (default `apim`), site `.env` and local deployment journal.
+  Generation 1 targets the HTTP listener behind NGINX. See `gateway-deployment`.
 - One process per replica. `DP_PORT` defaults to `8081`. Several replicas may sit behind one
   reverse proxy; that proxy is the **gateway**, and the replicas are its **instances**.
 - The instance polls `POST /api/gateway/poll` every `POLL_INTERVAL_SEC` (default 5 s in Compose) with a
@@ -153,6 +156,7 @@ Modules named by more than one capability spec:
 | `gateway-scale-qualification` | Reproducible large-estate delivery, recovery and backup exercises |
 | `incremental-config` | Re-rendering only the routes a write touched, the delta a gateway is sent instead of the whole document, and the digest checks that keep both exact |
 | `gateway-qualification` | The production gateway: its contract, bounded body validation, PROXY protocol ingress |
+| `gateway-deployment` | Immutable Linux gateway and ingress bundles, host upgrades, verification and rollback |
 | `ingress-client-certificates` | Client certificates from several private authorities at the NGINX ingress, and their CRLs kept current |
 | `api-lifecycle-qualification` | The end-to-end suite: every lifecycle step through the management API, on the gateway behind NGINX |
 | `gateway-settings` | The fleet's operational bounds, set centrally in three layers and applied without a restart |

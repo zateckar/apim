@@ -3915,7 +3915,45 @@ pub(crate) fn write_line(line: std::fmt::Arguments<'_>) {
     let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
 }
 
+fn listener_port() -> Result<u16, BoxError> {
+    env::var("DP_PORT")
+        .unwrap_or_else(|_| "8081".into())
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port > 0)
+        .ok_or_else(|| "DP_PORT must be between 1 and 65535".into())
+}
+
+// Docker probes the clear HTTP listener behind ingress. Never load credentials in the probe.
+fn healthcheck() -> Result<(), BoxError> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+
+    let bind: IpAddr = env::var("DP_BIND_IP")
+        .unwrap_or_else(|_| "127.0.0.1".into())
+        .parse()?;
+    let host = match bind {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    let timeout = Duration::from_secs(1);
+    let mut socket = TcpStream::connect_timeout(&(host, listener_port()?).into(), timeout)?;
+    socket.set_write_timeout(Some(timeout))?;
+    socket.set_read_timeout(Some(timeout))?;
+    socket.write_all(b"HEAD /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut status = String::new();
+    BufReader::new(socket.take(256)).read_line(&mut status)?;
+    if status.starts_with("HTTP/1.1 200 ") && status.ends_with("\r\n") {
+        return Ok(());
+    }
+    Err("gateway is not ready".into())
+}
+
 fn main() -> Result<(), BoxError> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("healthcheck")) {
+        return healthcheck();
+    }
     LazyLock::force(&STARTED);
     #[cfg(target_env = "gnu")]
     std::thread::Builder::new()
@@ -3960,12 +3998,7 @@ async fn serve() -> Result<(), BoxError> {
     } else {
         ControlClient::Http(client())
     };
-    let port = env::var("DP_PORT")
-        .unwrap_or_else(|_| "8081".into())
-        .parse::<u16>()
-        .ok()
-        .filter(|port| *port > 0)
-        .ok_or("DP_PORT must be between 1 and 65535")?;
+    let port = listener_port()?;
     let unix_path = env::var_os("DP_UNIX_SOCKET").filter(|path| !path.is_empty());
     let default_address = if unix_path.is_some() {
         "127.0.0.1"

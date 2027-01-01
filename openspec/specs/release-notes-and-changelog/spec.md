@@ -121,6 +121,7 @@ entry, through the same parser and the same grouping as the portal, so the two c
 - AND every other character that Markdown would interpret SHALL be escaped, so the page says what the
   portal says
 - AND a version with a pre-release suffix SHALL be marked as a pre-release
+- AND the release SHALL attach the qualified gateway bundle and SHA-256 from `gateway-deployment`
 - AND running the workflow again SHALL rewrite the page rather than fail
 
 #### Scenario: The tag is not the newest version

@@ -36,6 +36,23 @@ The gateway Compose file SHALL run the `data-plane` image, which is the only gat
 - WHEN the image runs `apim-gateway healthcheck`
 - THEN it SHALL issue a bounded HTTP HEAD to `/readyz` on the configured listener port without reading a token or starting the gateway
 - AND it SHALL exit successfully only for HTTP 200
+- AND the connection, and each read and write on it, SHALL take at most one second
+
+#### Scenario: Docker checks a gateway that terminates TLS itself
+
+- GIVEN `DP_TLS_CERT_FILE` is set, so the listener speaks TLS and nothing else
+- WHEN the image runs `apim-gateway healthcheck`
+- THEN it SHALL ask the same question over TLS 1.3, with the same limits and the same single success, offering groups that every `tlsKeyExchange` policy has one of
+- AND it SHALL load no token, private key, client certificate or trust store
+- AND it SHALL take the certificate the listener at the gateway's own address presents, whatever its name, issuer or dates, provided the listener proves it holds the key; no other connection of the gateway SHALL be verified this way
+- AND a certificate replaced on disk before the restart that loads it SHALL NOT make a serving gateway unhealthy
+
+#### Scenario: The checked listener requires a client certificate
+
+- GIVEN a listener with `DP_TLS_CLIENT_CA_FILE`, and `DP_TLS_CLIENT_CERT` unset or `required`
+- WHEN the image runs `apim-gateway healthcheck`
+- THEN it SHALL fail, because readiness cannot be asked without a certificate, and SHALL name `DP_TLS_CLIENT_CERT` as the reason
+- AND with `optional` it SHALL be answered like any caller without a certificate
 
 #### Scenario: A gateway deployment polls a remote control plane
 

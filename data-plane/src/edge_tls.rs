@@ -63,6 +63,18 @@ impl Acceptors {
     }
 }
 
+/// Whether this gateway terminates TLS itself, for the health check: the variable `from_env` reads, no file opened.
+pub fn configured() -> bool {
+    env::var_os("DP_TLS_CERT_FILE").is_some()
+}
+
+/// Whether the listener refuses a connection without a client certificate. As `configured`, it opens nothing.
+pub fn requires_client_certificate() -> Result<bool, BoxError> {
+    let client_ca = env::var_os("DP_TLS_CLIENT_CA_FILE").is_some();
+    let mode = client_cert_mode(env::var_os("DP_TLS_CLIENT_CERT").as_deref(), client_ca)?;
+    Ok(client_ca && mode == ClientCertMode::Required)
+}
+
 pub fn from_env() -> Result<Option<Acceptors>, BoxError> {
     let cert = env::var_os("DP_TLS_CERT_FILE");
     let key = env::var_os("DP_TLS_KEY_FILE");
@@ -1058,6 +1070,44 @@ mod tests {
         assert_eq!(
             fetch(address, client_with(roots, Some(mallory)), "/mtls/item", "").await,
             None
+        );
+    }
+
+    async fn probed(address: SocketAddr, tls: bool) -> Result<(), String> {
+        tokio::task::spawn_blocking(move || crate::healthcheck::probe(address, tls))
+            .await
+            .unwrap()
+            .map_err(|error| error.to_string())
+    }
+
+    #[tokio::test]
+    async fn the_health_check_asks_a_direct_tls_listener_under_every_policy() {
+        let ready = gateway_with_mtls_routes().await;
+        for policy in Policy::ALL {
+            let (chain, key, _) = identity();
+            let server = server_config(policy.provider(), chain, key, None).unwrap();
+            let address = direct_listener(ready.clone(), server).await;
+            assert_eq!(probed(address, true).await, Ok(()), "{policy:?}");
+            // What every such container did before the probe spoke TLS.
+            assert!(probed(address, false).await.is_err(), "{policy:?}");
+        }
+
+        let ca = authority("Test CA");
+        let (server, _) = server_with_ca(&ca, ClientCertMode::Optional);
+        let address = direct_listener(ready.clone(), server).await;
+        assert_eq!(probed(address, true).await, Ok(()));
+        let (server, _) = server_with_ca(&ca, ClientCertMode::Required);
+        let address = direct_listener(ready, server).await;
+        assert!(probed(address, true).await.is_err());
+
+        // A gateway with no document yet serves TLS and is not ready.
+        let (chain, key, _) = identity();
+        let server = server_config(Policy::default().provider(), chain, key, None).unwrap();
+        let empty = crate::tests::test_gateway("empty").build_arc();
+        let address = direct_listener(empty, server).await;
+        assert_eq!(
+            probed(address, true).await,
+            Err("gateway is not ready".into())
         );
     }
 }

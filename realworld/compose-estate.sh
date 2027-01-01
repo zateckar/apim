@@ -366,10 +366,8 @@ gateways() {
       mkdir -p "$lab/gateway-tls"
       cp "$lab/tls/tls.crt" "$lab/tls/tls.key" "$lab/pki/ca.pem" "$lab/gateway-tls/"
       chown -R 1000 "$lab/gateway-tls"; chmod 600 "$lab/gateway-tls/tls.key"
-      # The image's own check asks in plain HTTP, and there is nothing else in the image to ask with: soak/watch.py asks from outside.
-      # Podman does not read that check from the image, and waits for ever for one that is switched off.
       more="    ports: !override [\"${INGRESS_BIND_ADDRESS:-0.0.0.0}:${RW_TLS_PORT:-443}:8081\"]
-    environment: { DP_NAME: $name, DP_TLS_CERT_FILE: /tls/tls.crt, DP_TLS_KEY_FILE: /tls/tls.key, DP_TLS_CLIENT_CA_FILE: /tls/ca.pem, DP_TLS_CLIENT_CERT: optional, TRUSTED_PROXY_CIDRS: \"\" }$(command -v podman >/dev/null || printf '\n    healthcheck: { disable: true }')"
+    environment: { DP_NAME: $name, DP_TLS_CERT_FILE: /tls/tls.crt, DP_TLS_KEY_FILE: /tls/tls.key, DP_TLS_CLIENT_CA_FILE: /tls/ca.pem, DP_TLS_CLIENT_CERT: optional, TRUSTED_PROXY_CIDRS: \"\" }"
     fi
     services+="  $name:
     extends: { file: $PWD/docker-compose.data-plane.yml, service: gateway }

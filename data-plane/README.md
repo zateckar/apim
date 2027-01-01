@@ -29,6 +29,8 @@ On a direct-TLS connection the gateway asserts the verified certificate into the
 
 TLS files are read at startup. Rotate certificates with a rolling restart.
 
+The image's health check, `apim-gateway healthcheck`, asks over TLS when `DP_TLS_CERT_FILE` is set. It has no client certificate, so with `DP_TLS_CLIENT_CERT=required` it always fails and says why: use `optional`, or switch the container's health check off and check the gateway from outside.
+
 ## Production exposure: capacity and settings
 
 **NGINX `http` and the gateway together on four vCPUs carry 1,100/s with no loss** (2026-12-23): 660,000

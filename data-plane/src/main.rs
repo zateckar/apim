@@ -27,6 +27,7 @@ mod config_delta;
 mod digest;
 mod edge_tls;
 mod exchange;
+mod healthcheck;
 #[cfg(test)]
 mod heap_peak;
 mod json_part;
@@ -3924,35 +3925,9 @@ fn listener_port() -> Result<u16, BoxError> {
         .ok_or_else(|| "DP_PORT must be between 1 and 65535".into())
 }
 
-// Docker probes the clear HTTP listener behind ingress. Never load credentials in the probe.
-fn healthcheck() -> Result<(), BoxError> {
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpStream;
-
-    let bind: IpAddr = env::var("DP_BIND_IP")
-        .unwrap_or_else(|_| "127.0.0.1".into())
-        .parse()?;
-    let host = match bind {
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-        ip => ip,
-    };
-    let timeout = Duration::from_secs(1);
-    let mut socket = TcpStream::connect_timeout(&(host, listener_port()?).into(), timeout)?;
-    socket.set_write_timeout(Some(timeout))?;
-    socket.set_read_timeout(Some(timeout))?;
-    socket.write_all(b"HEAD /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
-    let mut status = String::new();
-    BufReader::new(socket.take(256)).read_line(&mut status)?;
-    if status.starts_with("HTTP/1.1 200 ") && status.ends_with("\r\n") {
-        return Ok(());
-    }
-    Err("gateway is not ready".into())
-}
-
 fn main() -> Result<(), BoxError> {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("healthcheck")) {
-        return healthcheck();
+        return healthcheck::run();
     }
     LazyLock::force(&STARTED);
     #[cfg(target_env = "gnu")]

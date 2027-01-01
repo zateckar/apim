@@ -165,8 +165,6 @@ gateways() {
     local extra=()
     if [[ $tls == 1 ]]; then
       extra=(-v "$RW/pki:/pki:ro" -e DP_TLS_CERT_FILE=/pki/gateway.pem -e DP_TLS_KEY_FILE=/pki/gateway.key -e DP_BIND_IP=0.0.0.0)
-      # The image probe speaks HTTP, the edge listens for TLS, and the image has nothing else to ask with: wait_ok below asks from outside.
-      extra+=(--no-healthcheck)
       # optional: the handshake asks for a certificate and lets a caller without one through, so
       # one listener serves both the mTLS route and the key-only ones (data-plane direct TLS).
       [[ -n ${EDGE_CLIENT_CA:-} ]] && extra+=(-e DP_TLS_CLIENT_CA_FILE=/pki/ca.pem -e DP_TLS_CLIENT_CERT="${EDGE_CLIENT_CERT:-optional}")

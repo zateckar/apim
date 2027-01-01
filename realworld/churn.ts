@@ -28,8 +28,6 @@
  *   exception   an administrator's leave not to verify one backend is withdrawn, and given again
  *   refused     changes that must be refused, and change nothing
  *   reads       what the portal's screens read, and its call counts against the driver's
- *   mcp         the REST API behind a generated MCP server gains a parameter; the server is
- *               regenerated and released, and tools/list then carries it
  *
  * Who uses the portal uses its screens as well as its API, so most of these have a second way: `screen:policy` is `policy` with the
  * change made by hand in a real browser (hands.ts), and only the change; what is checked at the gateway is the same. What is
@@ -471,38 +469,6 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
         flux.leave(api.id);
       }
     },
-    async mcp() {
-      const api = pick("mcp-from-rest");
-      if (!api) return { apiMs: 0, skipped: true };
-      const server = await publisher.get<{ generatedFrom?: { resourceId: string } }>(`/api/resources/${api.id}`);
-      const restId = server.generatedFrom?.resourceId;
-      if (!restId) throw new Error(`${api.name} does not say which REST API it was generated from`);
-      const param = `churn${salt}${++n}`;
-      flux.enter(api.id);
-      try {
-        const t0 = Date.now();
-        const spec = restSpec("Real-world items REST", 14) as { paths: Record<string, { get?: { parameters: unknown[] } }> };
-        spec.paths["/items/{id}"]!.get!.parameters.push({ name: param, in: "query", required: false, schema: { type: "string" } });
-        await publisher.post(`/api/resources/${restId}/revisions`, { spec });
-        const regenerated = await publisher.post<{ rev: number; unchanged?: boolean }>(`/api/resources/${api.id}/regenerate`);
-        if (regenerated.unchanged) throw new Error(`regenerating ${api.name} after a new parameter changed nothing`);
-        const toolsList = () =>
-          call(`${devGateway()}${api.basePath}`, {
-            method: "POST",
-            headers: { [KEY_HEADER]: keyOf(api), "content-type": "application/json", accept: "application/json, text/event-stream" },
-            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-          });
-        const before = await (await toolsList()).text();
-        await release(publisher, api.id, regenerated.rev, "dev");
-        api.released.dev = regenerated.rev;
-        const apiMs = Date.now() - t0;
-        if (before.includes(param)) throw new Error(`tools/list offered ${param} before r${regenerated.rev} was released`);
-        const propagationMs = await propagated(`${param} in ${api.name}'s tools`, toolsList, (r, body) => r.status === 200 && body.includes(param));
-        return { api: api.name, apiMs, propagationMs };
-      } finally {
-        flux.leave(api.id);
-      }
-    },
     async rollback() {
       const api = pick("rest-plain")!;
       flux.enter(api.id);
@@ -731,7 +697,10 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
   };
 
   const both = manage({ state, publisher, partner, consumer, root, hands, salt, propagated, pick,
-    reach: (path, key, environment = "dev") => call(`${environment === "dev" ? devGateway() : `${GATEWAY_BASE}/${environment}`}${path}`, { headers: key ? { [KEY_HEADER]: key } : {} }) });
+    reach: (path, key, environment = "dev", rpc) => call(`${environment === "dev" ? devGateway() : `${GATEWAY_BASE}/${environment}`}${path}`, {
+      headers: { ...(key ? { [KEY_HEADER]: key } : {}), ...(rpc ? { "content-type": "application/json", accept: "application/json, text/event-stream" } : {}) },
+      ...(rpc ? { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, ...rpc }) } : {}),
+    }) });
   /** The routes that were used and answered well since the action began, and those a browser asked for. */
   const used = { api: new Set<string>(), screen: new Set<string>() };
   const heard = (way: "api" | "screen") => (method: string, path: string, status: number) => { if (status < 400) used[way].add(routeOf(method, path) ?? `${method} ${path}`); };

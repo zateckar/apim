@@ -15,6 +15,8 @@
  *   capture   an hour of recorded bodies, begun and ended
  *   rules     two rules for every API: put in another order, and copied to the next environment
  *   topic     a Kafka topic: made, changed, staged, access given and taken, a message sent, its HTTP proxy, deleted
+ *   mcp       an MCP server is generated from a REST API and called; the REST API gains a parameter, and the server regenerated
+ *             from it offers that once it is released. Through the API only, as the portal has no screen for it
  *   messages  the mail: one read, and all of it
  *   estate    quality checks, a migration announced and acknowledged, a call explained, the roll-out of the poll's version
  *
@@ -24,10 +26,10 @@
 import { readFileSync } from "node:fs";
 import { QUALITY_ACTIONS } from "../shared/integrations.ts";
 import { Client, waitFor } from "./client.ts";
-import { PKI, release, subscribeOne, type EstateApi, type State } from "./estate.ts";
+import { PKI, publishOne, release, subscribeOne, type EstateApi, type State } from "./estate.ts";
 import { before } from "./features.ts";
 import { row, type Hands } from "./hands.ts";
-import { ORIGIN_A, ORIGIN_B, placed, PROFILES, PUBLISHER_APP, restSpec } from "./profiles.ts";
+import { DOMAINS, ORIGIN_A, ORIGIN_B, placed, PROFILES, PUBLISHER_APP, restSpec } from "./profiles.ts";
 import type { Visit } from "./screens.ts";
 import { mint } from "./wire.ts";
 
@@ -43,8 +45,8 @@ export interface Ground {
   root: Client;
   hands: Hands;
   salt: string;
-  /** A call to an address below a dev gateway, or to another environment. */
-  reach(path: string, key?: string, environment?: string): Promise<Response>;
+  /** A call to an address below a dev gateway, or to another environment; with `rpc`, that JSON-RPC message is posted. */
+  reach(path: string, key?: string, environment?: string, rpc?: { method: string; params?: unknown }): Promise<Response>;
   propagated(what: string, probe: () => Promise<Response>, accept: (r: Response, body: string) => boolean, stable?: number): Promise<number>;
   pick(profile: string, predicate?: (a: EstateApi) => boolean): EstateApi | undefined;
 }
@@ -845,27 +847,61 @@ export function manage(g: Ground): Record<string, Way> {
       }
     },
 
+    async mcp(hand) {
+      must("it is done through the API, as the portal has no screen for it", !hand);
+      await sweepApis("mcp");
+      const name = named("mcp"), param = `churn${salt}${n}`;
+      // The estate need not hold one (RW_FEATURES), so this one is its own; what it is generated from is called …-src.
+      const api = await publishOne(publisher, state, { index: -1, name, profile: PROFILES.find((p) => p.name === "mcp-from-rest")!, domain: DOMAINS[0]!, operations: 14 });
+      const product = await publisher.post<{ id: string }>("/api/products", { name, applicationId: PUBLISHER_APP, resourceIds: [api.id] });
+      try {
+        const { primaryKey: key } = await subscribeOne(publisher, consumer, product.id, "dev");
+        const tools = () => reach(api.basePath, key, "dev", { method: "tools/list" });
+        await propagated(`${name} served`, tools, (r, body) => r.status === 200 && body.includes('"getItem"'));
+        const item = await reach(api.basePath, key, "dev", { method: "tools/call", params: { name: "getItem", arguments: { id: "7" } } });
+        must(`a tool's call becomes one of the REST API (${item.status})`, item.status === 200 && (await item.text()).includes("item 7"));
+
+        const t0 = Date.now();
+        const rest = (await publisher.get<{ generatedFrom?: { resourceId: string } }>(`/api/resources/${api.id}`)).generatedFrom?.resourceId;
+        must(`${name} says which REST API it was generated from`, rest);
+        const document = restSpec("Real-world items REST", 14) as { paths: Record<string, { get?: { parameters: unknown[] } }> };
+        document.paths["/items/{id}"]!.get!.parameters.push({ name: param, in: "query", required: false, schema: { type: "string" } });
+        await publisher.post(`/api/resources/${rest}/revisions`, { spec: document });
+        const regenerated = await publisher.post<{ rev: number; unchanged?: boolean }>(`/api/resources/${api.id}/regenerate`);
+        must("a new parameter makes a new revision", !regenerated.unchanged);
+        must("which offers nothing before it is released", !(await (await tools()).text()).includes(param));
+        await release(publisher, api.id, regenerated.rev, "dev");
+        const apiMs = Date.now() - t0;
+        const propagationMs = await propagated(`${param} in ${name}'s tools`, tools, (r, body) => r.status === 200 && body.includes(param));
+        return { api: name, apiMs, propagationMs };
+      } finally {
+        await dropProduct(product.id).catch(() => {});
+        await sweepApis("mcp");
+      }
+    },
+
     async messages(hand) {
       interface Message { id: string; at: string; applicationId: string; read: boolean }
-      // The consumer's: every approval of the others writes to it.
-      const mail = async () => (await list<Message>(consumer, "/api/notifications?applicationId=rw_consumer&limit=100"));
+      // Every approval of the others writes to both. Each way reads another one's, or the first would leave the second nothing.
+      const [reader, application] = hand ? [partner, PARTNER_APP] : [consumer, "rw_consumer"];
+      const mail = async () => (await list<Message>(reader, `/api/notifications?applicationId=${application}&limit=100`));
       const unread = async () => (await mail()).filter((m) => !m.read);
       const newest = (await mail())[0];
       // By hand one is opened, and there has to be another for the button that reads all.
       if (!newest || (await unread()).length < (hand ? 2 : 1)) return { apiMs: 0, skipped: true };
       const apiMs = await timed(async () => {
-        if (hand) return hands.as(consumer, async (v) => {
-          await v.open("/rw_consumer/mail");
+        if (hand) return hands.as(reader, async (v) => {
+          await v.open(`/${application}/mail`);
           const item = v.button(/^Unread: /).first();
           await item.click();
           await Bun.sleep(1000);
-          await v.open("/rw_consumer/mail");
+          await v.open(`/${application}/mail`);
           const all = v.button("Mark all read");
           // Once more where a message came between: the button means what the page showed when it was pressed.
           await v.taken(page(v), async () => { await waitFor("all mail to be read", async () => { if (!(await unread()).some((m) => m.at <= newest.at)) return true; if (await all.isEnabled()) await all.click(); return false; }, { timeoutMs: 20_000 }); });
         });
-        await consumer.post(`/api/notifications/${(await unread())[0]!.id}/read`);
-        await consumer.post("/api/notifications/read", { applicationId: newest.applicationId, upTo: newest.at });
+        await reader.post(`/api/notifications/${(await unread())[0]!.id}/read`);
+        await reader.post("/api/notifications/read", { applicationId: newest.applicationId, upTo: newest.at });
       });
       must("nothing is unread", !(await unread()).filter((m) => m.at <= newest.at).length);
       return { api: newest.applicationId, apiMs };

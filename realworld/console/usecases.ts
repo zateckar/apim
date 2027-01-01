@@ -250,7 +250,7 @@ const ALL: UseCaseGroup[] = [
       use("Backend's key replaced", "", "churn/credential"),
       use("Gateway's certificate renewed", "", "churn/renewcert"),
       use("New SOAP operation", "", "churn/soap"),
-      use("New parameter of an MCP tool", "", "churn/mcp"),
+      use("MCP server generated from a REST API", "Made and called; a new parameter is offered once released", "churn/mcp"),
       use("Exception from checking a backend", "Withdrawn: 502 at once; given again: served", "churn/exception"),
       use("Forbidden changes", "Sixteen mistakes and trespasses, all refused", "churn/refused"),
       use("Every screen of the portal", "Read, and its count of calls held against the driver's", "churn/reads"),

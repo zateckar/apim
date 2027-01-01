@@ -54,7 +54,7 @@ export const FEATURES: Feature[] = [
   feature("DELETE /api/resources/:id/policy/units/:unitKey", "policy", NO_SCREEN),
   feature("POST /api/resources/:id/policy/copy-from", "life", NO_SCREEN),
   feature("DELETE /api/resources/:id/releases", "retire", NO_SCREEN),
-  feature("POST /api/resources/:restId/mcp-servers", { not: "made once, when the estate is" }, NO_SCREEN),
+  feature("POST /api/resources/:restId/mcp-servers", "mcp", NO_SCREEN),
   feature("POST /api/resources/:id/regenerate", "mcp", NO_SCREEN),
   feature("POST /api/resources/:id/releases", "rollback"),
   // Until then the form sent no digest of what it replaces, and every correction made on it was answered 428 (found here, 2027-01-01).

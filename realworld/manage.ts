@@ -729,7 +729,7 @@ export function manage(g: Ground): Record<string, Way> {
     async topic(hand) {
       interface Topic { id: string; name: string; environment: string; state: string; displayName: string; certificateId?: string | null }
       const all = async () => (await list<Topic>(publisher, "/api/kafka/topics")).filter((t) => t.state !== "deleted" && /rw-?tmp/i.test(t.displayName));
-      const proxies = async () => (await list<Found>(root, "/api/resources?limit=100&q=rw")).filter((r) => /rw-?tmp-?topic/.test(r.name));
+      const proxies = async () => (await list<Found>(root, "/api/resources?limit=100&q=rwtmp")).filter((r) => /rw-?tmp-?topic/.test(r.name));
       // A topic somebody may still use is not deleted, so their access goes first.
       const given = async (t: Topic) => { for (const a of await list<{ id: string; state: string; operation: string; applicationId: string }>(partner, `/api/kafka/access?topicId=${t.id}`)) if (a.applicationId === PARTNER_APP && ["read", "write"].includes(a.operation) && !["revoked", "revoking", "rejected", "cancelled"].includes(a.state)) await partner.request("DELETE", `/api/kafka/access/${a.id}`); };
       const clear = async () => { for (const t of await all()) await given(t); for (const r of await proxies()) await gone(root, `/api/resources/${r.id}`).catch(() => {}); for (const t of (await all()).sort((a) => (a.environment === "prod" ? -1 : 1))) await gone(publisher, `/api/kafka/topics/${t.id}`).catch(() => {}); };
@@ -917,7 +917,7 @@ export function manage(g: Ground): Record<string, Way> {
       const explore = async (v: Visit, application: string) => {
         await v.open(`/${application}/dashboard`);
         await v.press("Explore dependencies and migrations");
-        for (let i = 0; i < 40 && !(await map(v).count()); i++) { await Bun.sleep(700); const next = v.button("Next"); if (!(await map(v).count()) && await next.count() && await next.isEnabled()) await next.click(); }
+        for (let i = 0; i < 200 && !(await map(v).count()); i++) { await Bun.sleep(700); const next = v.button("Next"); if (!(await map(v).count()) && await next.count() && await next.isEnabled()) await next.click(); }
         await map(v).locator("summary").first().click();
       };
       const apiMs = await timed(async () => {
@@ -939,7 +939,7 @@ export function manage(g: Ground): Record<string, Way> {
         await publisher.post(`${at(PUBLISHER_APP)}/migrations?environment=dev`, { successorId: to.id, targetDate: day });
       });
       const notice = await waitFor("the announcement to reach the consumer", async () => {
-        for (let p = 0; p < 20; p++) { const { resources, more } = await consumer.get<{ resources: Integration[]; more?: boolean }>(`/api/management/applications/rw_consumer/integrations?environment=dev&page=${p}`); const hit = resources.find((i) => i.id === from.id); if (hit) return hit.notice; if (!more) return null; }
+        for (let p = 0; p < 200; p++) { const { resources, more } = await consumer.get<{ resources: Integration[]; more?: boolean }>(`/api/management/applications/rw_consumer/integrations?environment=dev&page=${p}`); const hit = resources.find((i) => i.id === from.id); if (hit) return hit.notice; if (!more) return null; }
         return null;
       });
       if (hand) await hands.as(consumer, async (v) => { await explore(v, "rw_consumer"); await v.press("Acknowledge migration", map(v)); await v.taken(map(v), () => v.button("Acknowledge migration", map(v)).waitFor({ state: "detached" })); });

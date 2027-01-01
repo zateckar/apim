@@ -20,7 +20,7 @@ const SECRETS = process.env.RW_SECRETS ?? ".data/rw-secrets";
 const EDGE = process.env.RW_EDGE_URL ?? "https://localhost:8443";
 const GATEWAY = process.env.RW_GATEWAY_URL ?? "https://localhost/dev";
 const CA = readFileSync(process.env.RW_CA_FILE ?? `${PKI}/ca.pem`, "utf8");
-const PUBLIC_EDGE = process.env.RW_EDGE_PUBLIC_URL ?? "https://epsilon.northeurope.cloudapp.azure.com:8443";
+const PUBLIC_EDGE = process.env.RW_EDGE_PUBLIC_URL ?? "https://localhost:8443";
 
 /** Replicas by gateway: the deploy script starts one container per name. */
 export const REPLICAS: Array<{ environment: string; gateway: string; name: string }> = [

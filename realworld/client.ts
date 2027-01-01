@@ -27,7 +27,7 @@ export interface Endpoint {
 }
 
 export function endpointFromEnv(): Endpoint {
-  const publicUrl = process.env.RW_PUBLIC_URL ?? "https://epsilon.northeurope.cloudapp.azure.com";
+  const publicUrl = process.env.RW_PUBLIC_URL ?? "https://localhost";
   const caFile = process.env.RW_CA_FILE;
   return {
     url: process.env.RW_CP_URL ?? publicUrl,

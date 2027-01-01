@@ -4,17 +4,18 @@
 # origins. Host networking throughout — the test VMs' podman uses CNI without a DNS plugin, so
 # names would not resolve between containers, and loopback ports are what a single-host lab is.
 #
-#   sudo bash /opt/rw/repo/realworld/deploy-estate.sh up        # everything, idempotent
-#   sudo bash /opt/rw/repo/realworld/deploy-estate.sh gateways [name]  # recreate the replicas, or one
-#   sudo bash /opt/rw/repo/realworld/deploy-estate.sh status
-#   sudo bash /opt/rw/repo/realworld/deploy-estate.sh down      # containers; state volumes kept
-#   sudo bash /opt/rw/repo/realworld/deploy-estate.sh wipe      # and the state
-#   sudo bash /opt/rw/repo/realworld/deploy-estate.sh run <bun args…>   # the harness, beside it
+#   export RW_HOST=rw.example.com   # the name this host is reached by; every command below needs it (sudo -E)
+#   sudo -E bash /opt/rw/repo/realworld/deploy-estate.sh up        # everything, idempotent
+#   sudo -E bash /opt/rw/repo/realworld/deploy-estate.sh gateways [name]  # recreate the replicas, or one
+#   sudo -E bash /opt/rw/repo/realworld/deploy-estate.sh status
+#   sudo -E bash /opt/rw/repo/realworld/deploy-estate.sh down      # containers; state volumes kept
+#   sudo -E bash /opt/rw/repo/realworld/deploy-estate.sh wipe      # and the state
+#   sudo -E bash /opt/rw/repo/realworld/deploy-estate.sh run <bun args…>   # the harness, beside it
 #
 # Expects /opt/rw/repo/{realworld,shared} (the harness and what it imports) and /opt/rw/pki (from
 # realworld/pki.sh). CP_IMAGE / GW_IMAGE override the images, e.g. a locally built candidate.
 # RW_ORIGIN_REMOTE (with RW_ORIGIN_REMOTE_NAME, the origin's RW_ORIGIN_NAME) points the remote
-# profiles at an origin on another host, e.g. https://alpha.northeurope.cloudapp.azure.com:8443.
+# profiles at an origin on another host, e.g. https://origin.example.com:8443.
 # EDGE_CLIENT_CA=1 verifies client certificates on the edge listener (EDGE_CLIENT_CERT=optional by
 # default, so key-only callers still connect). The edge's TLS groups are the `tlsKeyExchange`
 # gateway setting, set through the management API: `run realworld/gw.ts kx <policy>`.
@@ -28,7 +29,7 @@
 #   run realworld/tidy.ts                                 what a failed publish left behind
 set -euo pipefail
 RW=/opt/rw
-HOST=${RW_HOST:-epsilon.northeurope.cloudapp.azure.com}
+HOST=${RW_HOST:?the name this host is reached by, e.g. rw.example.com}
 CP_IMAGE=${CP_IMAGE:-ghcr.io/zateckar/apim/control-plane:main}
 GW_IMAGE=${GW_IMAGE:-ghcr.io/zateckar/apim/data-plane:main}
 BUN_IMAGE=docker.io/oven/bun:1.5.0

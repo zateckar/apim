@@ -4,7 +4,7 @@
 # groups every TLS leg uses", "The ingress policy changes without a restart" and "A hybrid-only
 # listener refuses a classical client").
 #
-#   sudo bash /opt/rw/repo/realworld/tls-check.sh
+#   RW_HOST=rw.example.com sudo -E bash /opt/rw/repo/realworld/tls-check.sh
 #
 # The client is OpenSSL 3.5 in a container: the hosts' own OpenSSL 3.0 cannot offer X25519MLKEM768,
 # so a check run with it would prove only the classical half. Each policy is set as an administrator

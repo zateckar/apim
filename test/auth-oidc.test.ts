@@ -542,7 +542,7 @@ describe("a realm whose roles are scoped per application", () => {
   function scopedClaims(appsWithRole: Record<string, string[]>, roles: string[]): void {
     idp.claims = {
       sub: "keycloak-subject-1",
-      preferred_username: "DZCRZKN",
+      preferred_username: "ABC123X",
       name: "A Person",
       email: "a.person@example.test",
       roles,

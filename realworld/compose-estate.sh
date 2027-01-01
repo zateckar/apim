@@ -352,6 +352,9 @@ gateways() {
   cat "$lab/pki/gateway.pem" "$lab/pki/ca.pem" >"$lab/tls/tls.crt"
   cp "$lab/pki/gateway.key" "$lab/tls/tls.key"
   mkdir -p "$lab/watch"
+  # What the shipped ingress lets through, from its own file: everything else ends at NGINX here too.
+  local known; known=$(sed -n 's/^ *location ~ ^\/(\([a-z|-]*\)\${INGRESS_EXTRA_PATHS}).*/\1/p' config/ingress/nginx.conf.template)
+  [[ $known == *"|kafka-proxy" ]] || { echo "config/ingress/nginx.conf.template has no list of paths" >&2; return 1; }
   local name locations="" services="" volumes="" more="" hosts="" upstreams=""
   [[ -z ${RW_HOSTS:-} ]] || hosts="    extra_hosts: [\"$RW_HOSTS\"]"$'\n'
   for name in $RW_GATEWAYS ${RW_TLS_GATEWAY:-}; do
@@ -363,10 +366,10 @@ gateways() {
       mkdir -p "$lab/gateway-tls"
       cp "$lab/tls/tls.crt" "$lab/tls/tls.key" "$lab/pki/ca.pem" "$lab/gateway-tls/"
       chown -R 1000 "$lab/gateway-tls"; chmod 600 "$lab/gateway-tls/tls.key"
-      # The image's own check asks in plain HTTP.
+      # The image's own check asks in plain HTTP, and there is nothing else in the image to ask with: soak/watch.py asks from outside.
       more="    ports: !override [\"${INGRESS_BIND_ADDRESS:-0.0.0.0}:${RW_TLS_PORT:-443}:8081\"]
     environment: { DP_NAME: $name, DP_TLS_CERT_FILE: /tls/tls.crt, DP_TLS_KEY_FILE: /tls/tls.key, DP_TLS_CLIENT_CA_FILE: /tls/ca.pem, DP_TLS_CLIENT_CERT: optional, TRUSTED_PROXY_CIDRS: \"\" }
-    healthcheck: { test: [CMD, curl, -fsSk, \"https://127.0.0.1:8081/readyz\"], interval: 15s, timeout: 3s, start_period: 15s, retries: 3 }"
+    healthcheck: { disable: true }"
     fi
     services+="  $name:
     extends: { file: $PWD/docker-compose.data-plane.yml, service: gateway }
@@ -380,7 +383,8 @@ $hosts    volumes:
     logging: { driver: json-file, options: { max-size: 10m, max-file: \"2\" } }"$'\n'
     [[ $name != "${RW_TLS_GATEWAY:-}" ]] || continue
     local path=$name; [[ $name == dev-* ]] || path=${name%%-*}
-    locations+="    location /$path/ { js_header_filter server_header.name; rewrite ^/$path(/.*)\$ \$1 break; proxy_pass http://$name; }"$'\n'
+    locations+="    location ~ ^/$path/($known)(/|\$) { js_header_filter server_header.name; rewrite ^/$path(/.*)\$ \$1 break; proxy_pass http://$name; }"$'\n'
+    locations+="    location /$path/ { js_header_filter server_header.name; default_type application/problem+json; return 404 '{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"no published route matches this host and path\",\"requestId\":\"\$request_id\"}'; }"$'\n'
     upstreams+=$(upstream "$name" 8081 5)$'\n'
   done
   front /tls/tls.crt /tls/tls.key "$(

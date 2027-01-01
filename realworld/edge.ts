@@ -333,6 +333,23 @@ export const CASES: Case[] = [
     },
   },
   {
+    // NGINX says it before the gateway: its request id is 32 hexadecimal digits, a gateway's is its instance and a number.
+    name: "http/outside-the-domains", at: ["ingress", "edge"],
+    run: async (c) => {
+      const by = async (path: string) => {
+        const answer = await c.once(request("GET", `${c.t.prefix}${path}`, c.headers(c.api("core"))));
+        expect(answer?.status === 404, `${path} → ${answer?.status}`);
+        const { requestId } = JSON.parse(answer.body.toString()) as { requestId?: string };
+        expect(requestId, `${path} → a 404 without a requestId`);
+        return /^[0-9a-f]{32}$/.test(requestId) ? "NGINX" : "the gateway";
+      };
+      const domain = `/${c.api("core").basePath.split("/")[1]}`;
+      for (const path of ["/.env", "/wp-login.php", "/admin", "/.git/config", "/", `${domain}x/fast`, `${domain.toUpperCase()}/fast`, "/kafka-proxies/x"])
+        expect(await by(path) === "NGINX", `${path} got as far as the gateway`);
+      for (const path of [`${domain}/nothing-here`, "/kafka-proxy/nothing-here"]) expect(await by(path) === "the gateway", `${path} was turned away by NGINX`);
+    },
+  },
+  {
     name: "http/private-endpoints", at: ["ingress"],
     run: async (c) => {
       for (const path of ["/healthz", "/readyz", "/metrics", "/api/session"]) {

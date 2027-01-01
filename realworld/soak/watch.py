@@ -5,7 +5,7 @@ Written to .secrets/rw/watch: samples.jsonl keeps the looks (thirty days), watch
 which the second host's NGINX serves as /watch.json, so rw-soak-status on the first shows both. An alarm is a line of
 text; there is none for a restart or a loss that was planned.
 """
-import datetime as dt, glob, json, os, re, shutil, statistics, subprocess, sys
+import datetime as dt, glob, json, os, re, shutil, ssl, statistics, subprocess, sys, urllib.request
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 LAB = f"{ROOT}/.secrets/rw"
@@ -32,6 +32,19 @@ def epoch(text):
     return dt.datetime.fromisoformat(re.sub(r"(\.\d{1,6})\d*", r"\1", text).replace("Z", "+00:00")).timestamp()
 
 
+def health(state):
+    """A gateway's own /healthz, asked at its address in the container network: its image has nothing to ask with."""
+    at = next((n["IPAddress"] for n in state["NetworkSettings"]["Networks"].values() if n.get("IPAddress")), None)
+    for scheme in ("http", "https") if at else ():
+        try:
+            # Its certificate has another name, and the answer says nothing that has to be kept from anybody here.
+            with urllib.request.urlopen(f"{scheme}://{at}:8081/healthz", timeout=5, context=ssl._create_unverified_context()) as answer:
+                return json.load(answer)
+        except (OSError, ValueError):
+            pass
+    return None
+
+
 def container(name):
     state = json.loads(run(ENGINE, "inspect", name))[0]
     pid = state["State"]["Pid"]
@@ -48,17 +61,11 @@ def container(name):
     look = {"started": epoch(state["State"]["StartedAt"]), "running": state["State"]["Running"], "restarts": state.get("RestartCount", 0),
             "mb": round(int(anon.group(1)) / MB, 1) if anon else None, "fds": fds}
     if "/data-plane:" in state["Config"]["Image"]:
-        for scheme in ("http", "https"):
-            text = run(ENGINE, "exec", name, "curl", "-sk", "-m", "5", f"{scheme}://127.0.0.1:8081/healthz")
-            if text.startswith("{"):
-                h = json.loads(text)
-                look["gateway"] = {"stale": h["stale"], "lastError": h["lastError"], "inFlight": h["process"]["inFlight"], "peak": h["process"]["peakInFlight"],
-                                   "served": h["process"]["served"], "streams": h["streams"]["open"], "reserved": h["validationBufferUsage"]["reservedBytes"],
-                                   "logErrors": h["accessLog"]["errors"], "cacheWriteFailed": h["cacheWriteFailed"], "unsupported": h.get("unsupportedRoutes", 0),
-                                   "digest": h["configDigest"][7:19]}
-                break
-        else:
-            look["gateway"] = None
+        h = health(state)
+        look["gateway"] = h and {"stale": h["stale"], "lastError": h["lastError"], "inFlight": h["process"]["inFlight"], "peak": h["process"]["peakInFlight"],
+                                 "served": h["process"]["served"], "streams": h["streams"]["open"], "reserved": h["validationBufferUsage"]["reservedBytes"],
+                                 "logErrors": h["accessLog"]["errors"], "cacheWriteFailed": h["cacheWriteFailed"], "unsupported": h.get("unsupportedRoutes", 0),
+                                 "digest": h["configDigest"][7:19]}
     return look
 
 

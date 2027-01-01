@@ -167,6 +167,7 @@ const ALL: UseCaseGroup[] = [
       use("Not quite HTTP", "Impossible lengths, methods and targets; plain noise", ...edge("http", "length-sign", "huge-chunk-size", "nul-in-header", "no-version", "bad-method", "space-in-target", "random-bytes")),
       use("No host, or two", "", ...edge("http", "no-host", "two-hosts")),
       use("Addresses attackers try", "/.env, ../../etc/passwd and the like: 404, in JSON", "edge/http/unknown-paths"),
+      use("Addresses outside the domains", "NGINX answers 404 itself; the gateway never sees them", "edge/http/outside-the-domains"),
       use("Private addresses", "Health and metrics are closed to the world", "edge/http/private-endpoints"),
       use("Claims about itself", "A made-up address or name never reaches the backend, nor does the key", "edge/forged/seen-by-backend"),
       use("Portal from outside", "Nothing without signing in", "edge/portal/from-outside"),

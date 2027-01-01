@@ -51,7 +51,7 @@ once() { # minutes what
 renew() {
   local dir san; dir=$(mktemp -d)
   san=$(openssl x509 -in "$lab/pki/gateway.pem" -noout -ext subjectAltName | tail -1 | tr -d ' ' | sed 's/IPAddress:/IP:/g')
-  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$dir/key" -subj "/CN=rw-ingress" -out "$dir/csr" 2>/dev/null
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes -keyout "$dir/key" -subj "/CN=rw-ingress" -out "$dir/csr" 2>/dev/null
   printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=%s\n' "$san" >"$dir/ext"
   openssl x509 -req -in "$dir/csr" -CA "$lab/pki/ca.pem" -CAkey "$lab/pki/ca.key" -set_serial "0x5$(openssl rand -hex 8)" -sha256 -days 90 -extfile "$dir/ext" -out "$dir/crt" 2>/dev/null
   # Written over, not replaced: a bind mount keeps the file it was given.

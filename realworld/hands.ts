@@ -54,7 +54,10 @@ export class Hands {
   });
   backend = (who: Client, id: string, url: string) => this.as(who, async (v) => {
     await v.open(`/apis/${id}/properties`);
-    await v.field("Backend 1 URL").fill(url);
+    const field = v.field("Backend 1 URL");
+    // Left there by a driver that was stopped between the two halves: with nothing changed the screen offers nothing to save.
+    if (await field.inputValue() === url) return;
+    await field.fill(url);
     await saved(v);
   });
   describe = (who: Client, id: string, text: string, environment = "dev") => this.as(who, async (v) => {

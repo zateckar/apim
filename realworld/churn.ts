@@ -756,7 +756,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       const way = hand ? "screen" : "api";
       const unused = outcome.skipped ? [] : FEATURES.filter((f) => f[way] === name && !used[way].has(f.route) && !(hand && f.since && before(hands.screens.release, f.since)));
       if (unused.length) throw new Error(`done without ${unused.map((f) => f.route).join(", ")}`);
-      const strange = [...used.screen].filter((route) => { const f = FEATURES.find((f) => f.route === route); return !f || typeof f.screen !== "string"; });
+      const strange = [...used.screen].filter((route) => { const f = FEATURES.find((f) => f.route === route); return !f || (typeof f.screen !== "string" && !f.sometimes); });
       if (strange.length) throw new Error(`a screen uses ${strange.join(", ")}, which features.ts says none does`);
       note({ action, ok: true, ...outcome });
     } catch (err) {

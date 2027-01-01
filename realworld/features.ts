@@ -7,7 +7,7 @@
  * before it ships; and the churn compares what was really sent in an action with what this says of it, so a step that quietly
  * stopped using its route fails there.
  */
-export interface Feature { route: string; api: string | { not: string }; screen: string | { not: string }; /** The first release whose screen can do it. */ since?: string }
+export interface Feature { route: string; api: string | { not: string }; screen: string | { not: string }; /** The first release whose screen can do it. */ since?: string; /** Not in every round, and either way when it is. */ sometimes?: true }
 
 const NO_SCREEN = { not: "the portal has no screen for it: the workspace saves, publishes and promotes with one command each" };
 const feature = (route: string, api: Feature["api"], screen: Feature["screen"] = api): Feature => ({ route, api, screen });
@@ -23,7 +23,7 @@ export const FEATURES: Feature[] = [
   feature("POST /api/my/sessions/revoke-all", "people"),
 
   // People and applications.
-  feature("POST /api/users", { not: "one account a day, by whichever round is the first: an account is never deleted" }),
+  { ...feature("POST /api/users", { not: "one account a day for each way, by its first round: an account is never deleted" }), sometimes: true },
   feature("PATCH /api/users/:id", "people"),
   feature("POST /api/users/:id/password", "people"),
   feature("DELETE /api/users/:id/sessions", "people"),

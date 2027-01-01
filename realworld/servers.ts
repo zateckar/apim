@@ -277,8 +277,8 @@ export const SERVERS: ServerApi[] = [
     { to: ["restarts", "tls13-aes128"], rule: "failover", units: { retries: { attempts: 1, on: ["connect"], idempotentOnly: true } } }),
   absent("next-after-bad-certificate", "Second backend when the first one's certificate is wrong", "", good({ "x-rw-server": "tls13-aes256" }),
     { to: ["cert-expired", "tls13-aes256"], rule: "failover", units: { retries: { attempts: 1, on: ["connect"], idempotentOnly: true } } }),
-  absent("next-after-reset", "Second backend when the first one breaks off", "", good({ "x-rw-server": "tls13-chacha" }),
-    { to: ["resets", "tls13-chacha"], rule: "failover", units: { retries: { attempts: 1, on: ["connect"], idempotentOnly: true } } }),
+  absent("next-after-reset", "Second backend when the first one breaks off", "", good({ "x-rw-server": "tls13-aes256" }),
+    { to: ["resets", "tls13-aes256"], rule: "failover", units: { retries: { attempts: 1, on: ["connect"], idempotentOnly: true } } }),
   absent("third-of-three", "Third backend when two are gone", "One refuses, the other one's certificate has expired", good({ "x-rw-server": "cert-p384" }),
     { to: [`:${REFUSED}`, "cert-expired", "cert-p384"], rule: "failover", units: { retries: { attempts: 2, on: ["connect"], idempotentOnly: true } } }),
   // The attempt that finds a server silent has used up the call's time; after three the breaker keeps it out.

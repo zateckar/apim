@@ -811,7 +811,8 @@ export function manage(g: Ground): Record<string, Way> {
           await v.taken(page(v), () => Bun.sleep(1500));
         });
         else await root.post("/api/kafka/proxy/shared", shared, command());
-        await waitFor("the shared proxy", async () => (await root.get<{ environments: Array<{ published: boolean }> }>("/api/kafka/proxy")).environments[0]!.published, { timeoutMs: 90_000 });
+        // `published` is true as soon as it is asked for; a topic's proxy needs the address, which it has once it is released.
+        await waitFor("the shared proxy", async () => (await root.get<{ environments: Array<{ environment: string; urls: string[] }> }>("/api/kafka/proxy")).environments.find((e) => e.environment === "test")?.urls.length, { timeoutMs: 90_000 });
         const certificate = state.certificates.test!;
         if (hand) await hands.as(publisher, async (v) => {
           await v.open("/rw_platform/kafka-proxy?environment=test");

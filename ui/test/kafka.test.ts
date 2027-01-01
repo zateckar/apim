@@ -11,6 +11,7 @@ import {
   companionRows,
   fitEntry,
   grantSections,
+  headerText,
   historyKey,
   historyWriter,
   matchesSearch,
@@ -22,6 +23,7 @@ import {
   stageAction,
   topicListRows,
   topicSizeCheck,
+  validKafkaRecord,
   withAutomatic,
   type GrantRow,
   type HistoryEntry,
@@ -357,6 +359,12 @@ describe("the playground's history, bounded and scoped (review 2026-12-11 §W13)
       { ...write, id: "invalid-ack", response: { record: { ...record, offset: -1 } } },
     ]));
     expect(readHistory(storage, "k").map(e => e.ok)).toEqual([true, null, null, true, null, null]);
+  });
+
+  test("a header without a value and one that is not text are records too, and read as what they are", () => {
+    const headers = [{ key: "tag", value: "a" }, { key: "tag", value: null }, { key: "id", value: "/wE=", valueEncoding: "base64" as const }];
+    expect(validKafkaRecord({ partition: 0, offset: 0, timestamp: null, key: null, value: "x", headers })).toBe(true);
+    expect(headers.map(headerText)).toEqual(["tag=a", "tag (null)", "id=/wE= (base64)"]);
   });
 
   test("the key names the signed-in user, the application, the stage and the topic", () => {

@@ -462,6 +462,15 @@ describe("the playground", () => {
     expect(latest.items.map((m: { value: string }) => m.value)).toEqual(["b"]);
   });
 
+  test("what a write acknowledges is what a read returns, repeated and null headers included", async () => {
+    const w = await world();
+    const headers = [{ key: "tag", value: "a" }, { key: "none", value: null }, { key: "tag", value: "b" }];
+    const { record } = await (await w.run({ accessId: w.write, action: "produce", value: "x", headers })).json();
+    expect(record.headers).toEqual(headers);
+    const read = await (await w.run({ accessId: w.read, action: "consume", position: { kind: "latest", count: 1 } })).json();
+    expect(read.items[0].headers).toEqual(headers);
+  });
+
   test("an mTLS grant is used with a certificate whose subject is its principal", async () => {
     const w = await world();
     const missing = await w.run({ accessId: w.write, action: "produce", value: "x", certificateId: null });

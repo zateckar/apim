@@ -63,6 +63,29 @@ portal's own screens in a real browser, since people manage the product in both 
 - WHEN it ends without having sent that request with success in that way, or a browser sent one the table says no screen sends
 - THEN the action SHALL fail, unless the portal is of a release from before its screen could do so
 
+### Requirement: Say what the soak's watcher cannot see
+
+The watcher of the endless soak (`realworld/soak/watch.py`) SHALL report "no alarm" only after it has seen everything
+that has to run on its host, since a quiet soak is read as evidence for a release.
+
+#### Scenario: The containers cannot be listed
+
+- WHEN the container engine is absent, fails or does not answer in time
+- THEN the look SHALL be written with an alarm that gives the engine's reason
+
+#### Scenario: A container that has to be there is not
+
+- GIVEN the services of the estate's compose file on that host, and the drivers whose systemd unit is enabled
+- WHEN one of them has no container, outside the nightly interruptions
+- THEN an alarm SHALL name it
+- AND a driver whose unit is disabled or was never installed SHALL raise none
+
+#### Scenario: One container cannot be read
+
+- WHEN a gateway has no configuration yet, or what a container answers cannot be understood
+- THEN an alarm SHALL name that container
+- AND the look SHALL still hold every other container of the host
+
 ### Requirement: Qualify both image candidates by digest
 
 The images workflow SHALL promote only the digests whose containers passed smoke checks and whose payloads passed the lifecycle together. The control plane under test SHALL be the compiled program copied out of the candidate, not the sources.

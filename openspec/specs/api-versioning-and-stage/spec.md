@@ -442,6 +442,15 @@ The platform SHALL never let an earlier release overtake one that reached the fl
 - WHEN it fails for a reason that may pass, such as a name that does not resolve, an unavailable host, or a conflict with another operation that is still on its way
 - THEN it SHALL stay pending and be tried again until its grace period ends
 - AND only a refusal that would be repeated SHALL close it as refused
+- AND its next attempt SHALL be kept apart from its due time, across restarts, after a wait that grows from
+  15 seconds to two minutes and never passes the end of the grace period
+
+#### Scenario: Many scheduled promotions keep failing
+
+- GIVEN more due promotions that keep failing for a passing reason than one pass takes, and one that was never tried
+- WHEN the worker's next pass runs
+- THEN the one that was never tried SHALL be taken before every retry
+- AND retries SHALL be taken in the order their waits ended
 
 #### Scenario: A withdrawal overtakes an operation or a scheduled promotion
 

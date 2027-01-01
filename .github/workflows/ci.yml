@@ -66,6 +66,9 @@ jobs:
       - name: Check the gateway release archive and refusal paths
         run: python3 scripts/test-gateway-host.py
 
+      - name: Check what the soak's watcher says of a host it cannot see
+        run: python3 scripts/test-soak-watch.py
+
       - name: Install
         run: |
           bun install --frozen-lockfile

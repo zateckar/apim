@@ -167,6 +167,8 @@ struct Entry {
     headers: HeaderMap,
     body: Bytes,
     stored: Instant,
+    /// The seconds it was old when it was stored, where the caller is told the origin's own freshness.
+    age: u64,
     expires: Instant,
     sequence: u64,
     size: usize,
@@ -242,7 +244,11 @@ impl Cache {
         *response.headers_mut() = entry.headers.clone();
         response.headers_mut().insert(
             header::AGE,
-            HeaderValue::from(now.duration_since(entry.stored).as_secs()),
+            HeaderValue::from(
+                entry
+                    .age
+                    .saturating_add(now.duration_since(entry.stored).as_secs()),
+            ),
         );
         response
             .headers_mut()
@@ -309,7 +315,14 @@ impl Cache {
             headers.insert(header::CACHE_CONTROL, value.clone());
         }
         let mut saved = headers.clone();
-        saved.remove(header::AGE);
+        // The origin's max-age counts from when the answer was made, so its Age goes on counting here: one of 55
+        // seconds under a max-age of 60 left as 1 (review 2027-01-01). A downstream profile states a max-age of
+        // the gateway's own, which counts from now. The policy's TTL decides what is kept in either case.
+        let age = saved
+            .remove(header::AGE)
+            .filter(|_| rule.control.is_none())
+            .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+            .unwrap_or(0);
         saved.remove("x-cache");
         entries.insert(
             key,
@@ -320,12 +333,58 @@ impl Cache {
                 // which would stay taken for as long as the entry is kept (soak, 2026-12-27).
                 body: Bytes::copy_from_slice(body),
                 stored: now,
+                age,
                 expires,
                 sequence: 0,
                 size,
             },
         );
         headers.insert("x-cache", HeaderValue::from_static("miss"));
+    }
+}
+
+#[cfg(test)]
+mod age_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The Age of a hit one second after an answer with `age` was stored under `rule`.
+    async fn age_of_hit(rule: Value, age: &'static str) -> String {
+        let rule = CacheRule::compile(&rule).unwrap();
+        let cache = Cache::new(8, 1 << 20);
+        let request = Request::get("/orders")
+            .header("host", "api.test")
+            .body(())
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("max-age=60"),
+        );
+        headers.insert(header::AGE, HeaderValue::from_static(age));
+        let key = || rule.key("r", &request, None, None).unwrap();
+        cache.put(
+            key(),
+            &rule,
+            StatusCode::OK,
+            &mut headers,
+            &Bytes::from_static(b"{}"),
+        );
+        assert_eq!(headers[header::AGE], age);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let hit = cache.get(&key()).unwrap();
+        hit.headers()[header::AGE].to_str().unwrap().to_owned()
+    }
+
+    /// Qualification spec, "A cached answer was already old when it came".
+    #[tokio::test(start_paused = true)]
+    async fn a_hit_goes_on_from_the_origins_age_unless_the_policy_states_its_own_freshness() {
+        assert_eq!(age_of_hit(json!({"ttlSec": 60}), "55").await, "56");
+        assert_eq!(
+            age_of_hit(json!({"ttlSec": 60, "downstream": "public"}), "55").await,
+            "1"
+        );
+        assert_eq!(age_of_hit(json!({"ttlSec": 60}), "soon").await, "1");
     }
 }
 

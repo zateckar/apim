@@ -129,6 +129,8 @@ The platform SHALL write one record, bounded.
 - WHEN it is submitted
 - THEN exactly one record SHALL be written, with an optional key of at most 1024 characters, at most
   20 headers, and a value of at most 32768 characters refused by name past that
+- AND its headers SHALL be written in the order given, every repeat of a key included, and the answer SHALL
+  name the headers that were written; a `null` value SHALL be a header without one, not an empty text
 - AND the request body SHALL be capped at 64 KiB
 - AND it SHALL land on the partition asked for, else on the key's hash, else round-robin, at that
   partition's next offset, and the response SHALL say which partition and offset
@@ -170,6 +172,8 @@ The platform SHALL read without a group, bounded by the server.
   earliest, an offset of one partition, or a time — returning at most the maximum asked for and never
   more than the server's cap (`KAFKA_PLAYGROUND_MAX_MESSAGES`, default 100, at most 500), each record
   with its partition, offset, key, headers, value and timestamp
+- AND headers SHALL be a list in the record's order with every repeat of a key, a header without a value as
+  `null`, and a value that is not text as base64, saying so
 - AND an offset without a partition SHALL be refused with `400`, because an offset is one partition's
 - AND there SHALL be no consumer group joined and no cursor moved; the response and the portal SHALL
   name the grant's consumer group as not used by the test

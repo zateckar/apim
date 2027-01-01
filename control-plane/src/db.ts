@@ -94,6 +94,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 43, name: "sessions keyed by a digest", file: "schema-043-session-digest.sql" },
   { version: 44, name: "cut playground bodies", file: "schema-044-playground-body.sql" },
   { version: 45, name: "global rules and exceptions", file: "schema-045-global-rules.sql" },
+  { version: 46, name: "when a due promotion is tried again", file: "schema-046-schedule-retry.sql" },
 ];
 
 /**

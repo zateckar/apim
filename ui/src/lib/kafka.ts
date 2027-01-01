@@ -327,7 +327,8 @@ export interface KafkaRecord {
   partition: number;
   offset: number;
   key: string | null;
-  headers: Array<{ key: string; value: string }>;
+  /** In the record's order, repeats and all; a null value is a header without one. */
+  headers: Array<{ key: string; value: string | null; valueEncoding?: "base64" }>;
   value: string;
   /** base64 when the bytes are not UTF-8 — an Avro or Protobuf value with its schema-id frame. */
   valueEncoding?: "utf8" | "base64";
@@ -343,7 +344,13 @@ export function validKafkaRecord(value: unknown): value is KafkaRecord {
     (r.timestamp === null || (typeof r.timestamp === "string" && Number.isFinite(Date.parse(r.timestamp)))) &&
     (r.valueEncoding === undefined || r.valueEncoding === "utf8" || r.valueEncoding === "base64") &&
     (r.valueTruncated === undefined || typeof r.valueTruncated === "boolean") &&
-    Array.isArray(r.headers) && r.headers.every(h => typeof h?.key === "string" && typeof h.value === "string");
+    Array.isArray(r.headers) && r.headers.every(h => typeof h?.key === "string" &&
+      (h.value === null || typeof h.value === "string") && (h.valueEncoding === undefined || h.valueEncoding === "base64"));
+}
+
+/** A header in one line, with a null value and a binary one told apart from text that reads the same. */
+export function headerText({ key, value, valueEncoding }: KafkaRecord["headers"][number]): string {
+  return value === null ? `${key} (null)` : `${key}=${value}${valueEncoding ? " (base64)" : ""}`;
 }
 
 /**

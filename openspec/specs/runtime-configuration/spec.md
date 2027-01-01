@@ -122,6 +122,13 @@ cannot be resolved SHALL fail startup rather than resolve to a weaker default.
 - AND the message SHALL say what the value would mean — no revision kept, no anchor registrable,
   no window to report on
 
+#### Scenario: A flush interval is one a timer cannot keep
+
+- GIVEN `TELEMETRY_FLUSH_INTERVAL_SEC` or `USAGE_FLUSH_INTERVAL_SEC` is `0` or more than `2147483`
+- WHEN the control plane starts
+- THEN it SHALL refuse to start, naming the variable and the range, because such a timer runs every
+  millisecond
+
 #### Scenario: A non-negative integer is malformed
 
 - GIVEN an integer-valued variable is set to a non-integer or a negative number

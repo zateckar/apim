@@ -1231,6 +1231,54 @@ test("calendar rechecks a reviewed promotion and dispatches once across restarts
   expect(cp.app.db.query("SELECT id FROM operation WHERE kind='promote'").all()).toHaveLength(1);
 });
 
+test("promotions that keep failing do not use up the grace period of one that was never tried", async () => {
+  setup();
+  const due = Date.now() + 120000;
+  const db = cp.app.db;
+  for (let i = 0; i < 12; i++) {
+    const op = await publish("queue-" + i);
+    runOperations(cp.app);
+    await ack("dev");
+    const path = `/api/resources/${op.resourceId}`;
+    const { reviewDigest } = await (await call("GET", path + "/promotion-preview?to=test", "pavel")).json();
+    const response = await call("POST", path + "/promotion-schedules", "pavel", { environment: "test",
+      backendUrl: "http://127.0.0.1:9998", dueAt: new Date(due + i).toISOString(), reviewDigest }, { "idempotency-key": "queue-" + i });
+    expect(response.status).toBe(202);
+  }
+  const rows = () => cp.app.db.query<{ id: string; state: string; next_attempt_at: string | null }, []>(
+    "SELECT id,state,next_attempt_at FROM promotion_schedule ORDER BY due_at").all();
+  const jobs = rows().map(row => row.id);
+  // An error that is not a refusal, for as long as the command cannot be read: the first ten, and the last of all.
+  for (const id of jobs.slice(0, 10)) db.run("UPDATE promotion_schedule SET command_enc='unreadable' WHERE id=?", [id]);
+  expect((await call("DELETE", `/api/resources/${db.query<{resource_id:string},string[]>("SELECT resource_id FROM promotion_schedule WHERE id=?")
+    .get(jobs[11]!)!.resource_id}/promotion-schedules/${jobs[11]}`, "pavel")).status).toBe(200);
+  const at = (seconds: number) => duePromotions(cp.app, due + 20 + seconds * 1000);
+
+  await at(15);
+  expect(rows().map(row => row.state)).toEqual([...Array(11).fill("pending"), "cancelled"]);
+  expect(rows().filter(row => row.next_attempt_at)).toHaveLength(10);
+  // Kept in the database, so a restart neither forgets the waits nor the one behind them.
+  cp.restart();
+  await duePromotions(cp.app, due + 20 + 16_000);
+  expect(rows()[10]!.state).toBe("queued");
+  expect(rows()[11]!.state).toBe("cancelled");
+
+  // A retry waits for its time, and the waits grow to two minutes at most.
+  const first = () => Date.parse(rows()[0]!.next_attempt_at!) - due;
+  const waits: number[] = [];
+  for (let seconds = 30; seconds < 900; seconds += 15) {
+    const before = first();
+    await at(seconds);
+    if (first() !== before) waits.push(Math.round((first() - seconds * 1000) / 1000));
+  }
+  expect(waits.slice(0, 3)).toEqual([45, 105, 120]);
+  expect(Math.max(...waits)).toBe(120);
+  expect(first()).toBeLessThanOrEqual(900_000);
+  expect(rows().slice(0, 10).every(row => row.state === "pending")).toBe(true);
+  await at(900);
+  expect(rows().map(row => row.state)).toEqual([...Array(10).fill("refused"), "queued", "cancelled"]);
+}, 60_000);
+
 test("reconciliation repairs one missing outbox event without granting access or replaying a decision", async () => {
   setup();
   const op = await publish();

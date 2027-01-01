@@ -6,6 +6,7 @@ import { ApiError, api } from "../api";
 import { ReadNotice, EmptyState, Field, Link, Notice, Panel, Segmented, StatusChip, envLabel, useAction, useAsync } from "../components";
 import { formatDateTime } from "../lib/datetime";
 import {
+  headerText,
   historyWriter,
   certificatesFor,
   historyKey,
@@ -544,7 +545,7 @@ function PlaygroundResult({ entry }: { entry: HistoryEntry }) {
                   {record.valueEncoding === "base64" && <span className="chip neutral">base64</span>} {record.value}
                   {record.valueTruncated && <span className="muted small"> … first 64 KiB only</span>}
                   {record.headers.length > 0 && (
-                    <span className="muted small"> · {record.headers.map((h) => `${h.key}=${h.value}`).join(", ")}</span>
+                    <span className="muted small"> · {record.headers.map(headerText).join(", ")}</span>
                   )}
                 </td>
               </tr>

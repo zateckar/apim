@@ -12,6 +12,7 @@ import {
   crc32c,
   decodeRecordSet,
   encodeRecordBatch,
+  headersOf,
   lz4Decompress,
   murmur2Partition,
   previewValue,
@@ -19,6 +20,7 @@ import {
   snappyDecompress,
   startOffset,
   windowRecords,
+  wireHeaders,
   withWireSlot,
 } from "../control-plane/src/kafka-wire.ts";
 
@@ -71,6 +73,21 @@ describe("the record batch", () => {
     expect(read!.key!.toString()).toBe("order-1");
     expect(read!.value!.toString()).toBe('{"orderId":"1"}');
     expect(read!.headers.map((h) => [h.key, h.value!.toString()])).toEqual([["source", "playground"]]);
+  });
+
+  test("headers keep their order, every repeat, null and bytes that are not text", () => {
+    const sent = [
+      { key: "tag", value: "a" },
+      { key: "2", value: "" },
+      { key: "tag", value: "b" },
+      { key: "1", value: null },
+    ];
+    const [read] = decodeRecordSet(0, encodeRecordBatch({ ...record, headers: wireHeaders(sent) }));
+    expect(headersOf(read!.headers)).toEqual(sent);
+    expect(headersOf([{ key: "id", value: Buffer.from([0xff, 0x01]) }, { key: "nul", value: Buffer.from([0]) }])).toEqual([
+      { key: "id", value: "/wE=", valueEncoding: "base64" },
+      { key: "nul", value: "AA==", valueEncoding: "base64" },
+    ]);
   });
 
   test("a record without a key reads back without one", () => {

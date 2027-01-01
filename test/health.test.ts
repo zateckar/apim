@@ -169,6 +169,51 @@ describe("the component matrix", () => {
     }
   });
 
+  test("a database that cannot be read from the first round on is down, and the gateways come with it back", async () => {
+    const fresh = makeCp();
+    const db = fresh.app.db as { query: unknown };
+    const original = fresh.app.db.query.bind(fresh.app.db);
+    try {
+      const monitor = new UptimeMonitor(fresh.app);
+      db.query = () => {
+        throw new Error("disk I/O error");
+      };
+      await monitor.refreshAll();
+      const cold = monitor.snapshot();
+      expect(cold.items.find((row) => row.id === "database")).toMatchObject({ status: "down", message: "disk I/O error" });
+      expect(cold.items.some((row) => row.id === "log-index")).toBeTrue();
+      expect(cold.summary.down).toBeGreaterThan(0);
+      expect(cold.warming).toBeTrue();
+
+      db.query = original;
+      await monitor.refreshAll();
+      const warm = monitor.snapshot();
+      expect(warm.items.find((row) => row.id === "database")!.status).toBe("up");
+      expect(warm.items.some((row) => row.kind === "fleet")).toBeTrue();
+      expect(warm.warming).toBeFalse();
+    } finally {
+      db.query = original;
+      fresh.close();
+    }
+  });
+
+  test("an address that answers by itself is up, and nothing is said of the gateway behind it", async () => {
+    const fresh = makeCp();
+    // As the shipped ingress answers `/`, whether or not its upstream is there.
+    const ingress = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("", { status: 404 }) });
+    try {
+      fresh.app.db.run("UPDATE target SET public_url=?, intranet_url=NULL", [`http://127.0.0.1:${ingress.port}`]);
+      const monitor = new UptimeMonitor(fresh.app);
+      await monitor.refreshAll();
+      const address = monitor.snapshot().items.find((row) => row.kind === "gateway")!;
+      expect(address.status).toBe("up");
+      expect(address.message).toBe("the address answers (HTTP 404); no route was called");
+    } finally {
+      await ingress.stop(true);
+      fresh.close();
+    }
+  });
+
   test("the summary counts every item exactly once", async () => {
     const monitor = new UptimeMonitor(cp.app);
     await monitor.refreshAll();

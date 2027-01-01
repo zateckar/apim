@@ -21,6 +21,7 @@ The playground SHALL support named collections of up to 100 checks per person ac
 - AND the platform SHALL reject writes and streams before replay, never persist a supplied key, header or body and encrypt expectations
 - AND the result SHALL compare HTTP status including refusals, header presence, JSON field types and scalar values by pointer
 - AND non-finite numeric expectations SHALL be refused before storage so they cannot become JSON null
+- AND a numeric expectation beyond 9007199254740991 in either direction SHALL be refused, and a number beyond it in the response SHALL fail a numeric equality as too large to compare, because JSON parsing gives adjacent numbers there the same value. An identifier sent as a string SHALL be compared exactly
 - AND a transport or local refusal SHALL fail even when a refusal status was expected
 - AND results SHALL retain only the last execution time, status, duration and failed assertion names per environment
 

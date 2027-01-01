@@ -33,6 +33,14 @@ describe("the production configuration samples", () => {
     }
   });
 
+  test("a flush interval no timer can keep is refused by name", () => {
+    const load = (over: Partial<CpConfig>) => () => loadConfig({ authProviders: ["local"], promotionChain: ["dev", "test", "prod"], ...over });
+    for (const [key, name] of [["telemetryFlushIntervalSec", "TELEMETRY_FLUSH_INTERVAL_SEC"], ["usageFlushIntervalSec", "USAGE_FLUSH_INTERVAL_SEC"]] as const) {
+      for (const seconds of [0, 2_147_484]) expect(load({ [key]: seconds })).toThrow(`${name} must be between 1 and 2147483`);
+      for (const seconds of [1, 2_147_483]) expect(load({ [key]: seconds })()[key]).toBe(seconds);
+    }
+  });
+
   test("loopback and the metadata service are denied, private backends are not", async () => {
     const check = (url: string) => checkEgress(url, "backend", { integrations: config.integrations });
     for (const url of ["http://127.0.0.1:8080", "http://169.254.169.254/", "http://0.0.0.0/"]) {

@@ -119,6 +119,14 @@ carried out by a runner, not inside the request.
 - AND WHEN the same key is presented with a **different** request digest
 - THEN it SHALL be refused with `409` saying the key was already used for a different command
 
+#### Scenario: The portal sends a failed command again
+
+- GIVEN a command the portal sent that failed or whose answer was lost
+- WHEN the same command is sent again
+- THEN the portal SHALL send it with the same key, until it succeeds
+- AND a changed command to the same address SHALL have a new key, and the portal SHALL keep only the last
+  unsuccessful command for each address
+
 #### Scenario: A command omits the idempotency key
 
 - GIVEN a publish, configure, promote or subscribe request with no `Idempotency-Key` header, or one

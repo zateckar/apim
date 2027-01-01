@@ -136,7 +136,7 @@ describe.skipIf(!ready)("the lab's real broker", () => {
         certificateId: clientCert.id,
         partition: 1,
         key: "k1",
-        headers: [{ key: "source", value: "lab" }],
+        headers: [{ key: "tag", value: "a" }, { key: "none", value: null }, { key: "tag", value: "b" }],
         value: '{"probe":true}',
       },
     });
@@ -147,7 +147,8 @@ describe.skipIf(!ready)("the lab's real broker", () => {
     });
     expect(await created(consumed, 200)).toMatchObject({
       simulated: false,
-      items: [{ partition: 1, offset: 0, key: "k1", value: '{"probe":true}', valueEncoding: "utf8", headers: [{ key: "source", value: "lab" }] }],
+      items: [{ partition: 1, offset: 0, key: "k1", value: '{"probe":true}', valueEncoding: "utf8",
+        headers: [{ key: "tag", value: "a" }, { key: "none", value: null }, { key: "tag", value: "b" }] }],
     });
 
     // OAuth: the client's own token, exchanged with its secret at the lab's token server.

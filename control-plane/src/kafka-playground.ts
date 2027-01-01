@@ -29,17 +29,19 @@ function partitionFor(key: string, partitions: number): number {
   return Math.abs(hash) % partitions;
 }
 
-function readHeaders(raw: unknown): Array<{ key: string; value: string }> {
+function readHeaders(raw: unknown): Array<{ key: string; value: string | null }> {
   if (raw === undefined || raw === null) return [];
+  // A null value is a header without one, which Kafka keeps apart from an empty text.
+  const text = (value: unknown) => (value === null ? null : String(value ?? ""));
   const entries = Array.isArray(raw)
-    ? raw.map((h) => [String((h as { key?: unknown })?.key ?? ""), String((h as { value?: unknown })?.value ?? "")] as const)
+    ? raw.map((h) => [String((h as { key?: unknown })?.key ?? ""), text((h as { value?: unknown })?.value)] as const)
     : typeof raw === "object"
-      ? Object.entries(raw as Record<string, unknown>).map(([k, v]) => [k, String(v)] as const)
+      ? Object.entries(raw as Record<string, unknown>).map(([k, v]) => [k, text(v)] as const)
       : null;
   if (!entries) throw badRequest("headers: a list of { key, value }");
   const headers = entries.filter(([key]) => key.trim()).map(([key, value]) => ({ key: key.trim(), value }));
   if (headers.length > PLAYGROUND_MAX_HEADERS) throw badRequest(`headers: at most ${PLAYGROUND_MAX_HEADERS}`);
-  if (headers.some((h) => h.key.length > 200 || h.value.length > 2000))
+  if (headers.some((h) => h.key.length > 200 || (h.value?.length ?? 0) > 2000))
     throw badRequest("headers: a key up to 200 characters, a value up to 2000");
   return headers;
 }
@@ -192,7 +194,7 @@ export function registerKafkaPlayground(router: Router) {
       const headers = readHeaders(body.headers);
       if (real) {
         const written = await onWire((target) =>
-          produceMessage(target, t.name, { key, headers: Object.fromEntries(headers.map((h) => [h.key, h.value])), value: body.value!, partition }),
+          produceMessage(target, t.name, { key, headers, value: body.value!, partition }),
         );
         writeAudit(ctx.app.db, { actor: u.id, action: "kafka.produce", subject: t.id, outcome: "ok", detail });
         return json({
@@ -293,7 +295,7 @@ export function registerKafkaPlayground(router: Router) {
           partition: m.partition,
           offset: m.offset,
           key: m.key,
-          headers: Object.entries(m.headers).map(([key, value]) => ({ key, value })),
+          headers: m.headers,
           value: m.value,
           valueEncoding: m.valueEncoding,
           valueTruncated: m.valueTruncated,

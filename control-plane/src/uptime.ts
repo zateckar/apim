@@ -86,26 +86,35 @@ export class UptimeMonitor {
    * a gateway an administrator deleted and would never notice one they added. Rebuilding is cheap —
    * it is two indexed reads — and it means the timers below are the only thing that is long-lived.
    *
-   * Rebuilding reads the database, which is one of the things being monitored, so a failure there
-   * falls back to the last set that built. The alternative is a health screen that goes blank
-   * exactly when it has something to say.
+   * Finding the gateways reads the database, which is one of the things being monitored, so a failure
+   * there falls back to the last gateways found. The alternative is a health screen that goes blank
+   * exactly when it has something to say. Only the gateways depend on it: with the whole set behind
+   * that read, a monitor whose first read failed had no database probe to report it with, and said
+   * that everything was up (review 2027-01-01).
    */
-  private lastProbes: ProbeDef[] = [];
+  private lastGateways: ProbeDef[] = [];
 
   private probes(): ProbeDef[] {
     try {
-      this.lastProbes = this.buildProbes();
+      this.lastGateways = this.gatewayProbes();
     } catch {
-      // Keep the previous set. The database probe in it will report the failure by name.
+      // Keep the previous ones. The database probe will report the failure by name.
     }
-    return this.lastProbes;
-  }
-
-  private buildProbes(): ProbeDef[] {
-    const defs: ProbeDef[] = [
+    return [
       { id: "database", intervalMs: PROBE_DATABASE_MS, run: () => this.checkDatabase() },
       { id: "log-index", intervalMs: PROBE_LOG_INDEX_MS, run: () => this.checkLogIndex() },
+      ...this.lastGateways,
+      ...MOCK_INTEGRATIONS.map((name) => ({
+        id: `integration:${name}`,
+        intervalMs: PROBE_INTEGRATION_MS,
+        run: async () =>
+          name === "leanix" && leanixReal(this.app) ? this.checkLeanIx() : this.checkIntegration(name),
+      })),
     ];
+  }
+
+  private gatewayProbes(): ProbeDef[] {
+    const defs: ProbeDef[] = [];
     for (const environment of this.app.config.promotionChain) {
       for (const gateway of gatewaysIn(this.app.db, environment)) {
         defs.push({
@@ -119,14 +128,6 @@ export class UptimeMonitor {
           run: () => this.checkGatewayAddress(environment, gateway.name),
         });
       }
-    }
-    for (const name of MOCK_INTEGRATIONS) {
-      defs.push({
-        id: `integration:${name}`,
-        intervalMs: PROBE_INTEGRATION_MS,
-        run: async () =>
-          name === "leanix" && leanixReal(this.app) ? this.checkLeanIx() : this.checkIntegration(name),
-      });
     }
     return defs;
   }
@@ -257,8 +258,10 @@ export class UptimeMonitor {
    *
    * Different question from the one above, and the difference is the whole reason both are on the
    * matrix: the replicas can be healthy and polling while the proxy in front of them is refusing
-   * connections, and only an outside request finds that. **Any** HTTP answer counts as up — a 404
-   * from a gateway that has no route at `/` still proves the address is being served.
+   * connections, and only an outside request finds that. **Any** HTTP answer counts as up, and it says
+   * no more than that the address is served: the shipped ingress answers `/` with a 404 of its own, so
+   * the message claims nothing of the gateway behind it (review 2027-01-01). Whether a route works end
+   * to end is a saved check's question.
    */
   private async checkGatewayAddress(environment: string, gateway: string): Promise<HealthItem> {
     const base = {
@@ -298,7 +301,7 @@ export class UptimeMonitor {
         status: "up",
         latencyMs: Date.now() - started,
         checkedAt: nowIso(),
-        message: `HTTP ${response.status}`,
+        message: `the address answers (HTTP ${response.status}); no route was called`,
         tag,
       };
     } catch (err) {

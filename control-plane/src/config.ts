@@ -398,6 +398,9 @@ function readKafkaEnvironments(chain: readonly string[]): string[] {
   return named;
 }
 
+/** The longest `setInterval` keeps, in whole seconds: 2^31 - 1 milliseconds. */
+const MAX_TIMER_SEC = 2_147_483;
+
 function intFromEnv(name: string, fallback: number): number {
   const raw = process.env[name];
   if (raw === undefined || raw === "") return fallback;
@@ -828,6 +831,15 @@ export function loadConfig(overrides: Partial<CpConfig> = {}): CpConfig {
   if (config.backupReplicaDir && !config.backupDir) throw new Error("BACKUP_REPLICA_DIR requires BACKUP_DIR");
   if (config.backupIntervalSec < 60 || config.backupIntervalSec > 86400) {
     throw new Error("BACKUP_INTERVAL_SEC must be between 60 and 86400");
+  }
+  // A timer of zero, or of more milliseconds than 32 bits hold, runs every millisecond (review 2027-01-01).
+  for (const [name, seconds] of [
+    ["TELEMETRY_FLUSH_INTERVAL_SEC", config.telemetryFlushIntervalSec],
+    ["USAGE_FLUSH_INTERVAL_SEC", config.usageFlushIntervalSec],
+  ] as const) {
+    if (seconds < 1 || seconds > MAX_TIMER_SEC) {
+      throw new Error(`${name} must be between 1 and ${MAX_TIMER_SEC}; outside it the flush would run without a pause`);
+    }
   }
   if (config.revisionKeepCount < 1) {
     throw new Error("REVISION_KEEP_COUNT: expected at least 1 — retention keeps the newest N revisions");

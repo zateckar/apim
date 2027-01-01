@@ -535,6 +535,7 @@ export interface WireRecord {
   timestamp: number;
   key: Buffer | null;
   value: Buffer | null;
+  /** In order, and a key may be there twice: Kafka's headers are a list, never a map. */
   headers: Array<{ key: string; value: Buffer | null }>;
 }
 
@@ -669,14 +670,16 @@ function controlType(payload: Buffer): number | null {
 }
 
 /** One uncompressed magic-2 batch of one record — what a produce sends. */
-export function encodeRecordBatch(record: { key: Buffer | null; value: Buffer; headers: Array<{ key: string; value: Buffer }> }, now = Date.now()): Buffer {
+export function encodeRecordBatch(record: { key: Buffer | null; value: Buffer; headers: WireRecord["headers"] }, now = Date.now()): Buffer {
   const body = new Writer().int8(0).varlong(0n).varint(0);
   if (record.key === null) body.varint(-1);
   else body.varint(record.key.length).raw(record.key);
   body.varint(record.value.length).raw(record.value).varint(record.headers.length);
   for (const h of record.headers) {
     const k = Buffer.from(h.key, "utf8");
-    body.varint(k.length).raw(k).varint(h.value.length).raw(h.value);
+    body.varint(k.length).raw(k);
+    if (h.value === null) body.varint(-1);
+    else body.varint(h.value.length).raw(h.value);
   }
   const encoded = body.done();
   const records = new Writer().varint(encoded.length).raw(encoded).done();
@@ -1035,10 +1038,34 @@ export interface WireMessage {
   offset: number;
   timestamp: number;
   key: string | null;
-  headers: Record<string, string>;
+  headers: MessageHeader[];
   value: string;
   valueEncoding: "utf8" | "base64";
   valueTruncated: boolean;
+}
+
+/** One header as the console carries it: `null` is a header with no value, which is not an empty one. */
+export interface MessageHeader {
+  key: string;
+  value: string | null;
+  /** Only where the value's bytes are not text. */
+  valueEncoding?: "base64";
+}
+
+/**
+ * A record's headers as a read answers with them, in order and with every repeat. They went through an object
+ * before, which kept the last of a repeated key and made a null value an empty one (review 2027-01-01).
+ */
+export function headersOf(headers: WireRecord["headers"]): MessageHeader[] {
+  return headers.map(({ key, value }) =>
+    value === null ? { key, value }
+      : value.includes(0) || !isUtf8(value) ? { key, value: value.toString("base64"), valueEncoding: "base64" }
+        : { key, value: value.toString("utf8") });
+}
+
+/** The headers of a write, as the batch has them. */
+export function wireHeaders(headers: readonly Omit<MessageHeader, "valueEncoding">[]): WireRecord["headers"] {
+  return headers.map(({ key, value }) => ({ key, value: value === null ? null : Buffer.from(value, "utf8") }));
 }
 
 export const VALUE_PREVIEW_BYTES = 64 * 1024;
@@ -1169,7 +1196,7 @@ export async function readMessages(
         offset: r.offset,
         timestamp: r.timestamp,
         key: r.key ? r.key.toString("utf8") : null,
-        headers: Object.fromEntries(r.headers.map((h) => [h.key, h.value ? h.value.toString("utf8") : ""])),
+        headers: headersOf(r.headers),
         ...previewValue(r.value),
       })),
       partitionsRead: [...want.keys(), ...partitions.map((p) => p.partition)].filter((v, i, a) => a.indexOf(v) === i).sort((a, b) => a - b),
@@ -1183,7 +1210,7 @@ export async function readMessages(
 export async function produceMessage(
   target: WireTarget,
   topic: string,
-  opts: { key: string | null; headers: Record<string, string>; value: string; partition: number | null },
+  opts: { key: string | null; headers: readonly Omit<MessageHeader, "valueEncoding">[]; value: string; partition: number | null },
 ): Promise<{ partition: number; offset: number; durationMs: number }> {
   const started = Date.now();
   const client = new WireClient(target);
@@ -1198,7 +1225,7 @@ export async function produceMessage(
     const batch = encodeRecordBatch({
       key,
       value: Buffer.from(opts.value, "utf8"),
-      headers: Object.entries(opts.headers).map(([k, v]) => ({ key: k, value: Buffer.from(v, "utf8") })),
+      headers: wireHeaders(opts.headers),
     });
     const offset = await client.produce(topic, index, meta.leader, batch, Math.max(1, target.deadline - Date.now()));
     return { partition: index, offset, durationMs: Date.now() - started };

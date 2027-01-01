@@ -5,7 +5,7 @@ import type { TargetDef } from "../control-plane/src/config.ts";
 import { prunePlaygroundHistory } from "../control-plane/src/retention.ts";
 import { FIXTURE_ORIGIN } from "./fixtures.ts";
 import { dueChecks } from "../control-plane/src/checks.ts";
-import { validExpectations } from "../shared/checks.ts";
+import { evaluate, validExpectations } from "../shared/checks.ts";
 import { keyException, makeCp, publishApi, type TestCp } from "./helpers.ts";
 
 /**
@@ -1279,6 +1279,20 @@ describe("the form the console draws", () => {
 test("saved equality assertions must survive JSON storage without changing meaning", () => {
   expect(validExpectations(JSON.parse('{"status":200,"equals":{"/sample":1e309}}'))).toBe(false);
   expect(validExpectations({status:200, equals:{"/sample":null}})).toBe(true);
+});
+
+test("a number JSON cannot hold exactly never passes for its neighbour", () => {
+  const valid = (id: unknown) => validExpectations({ status: 200, equals: { "/id": id } });
+  expect([valid(9007199254740991), valid(-9007199254740991), valid(0.5), valid("9007199254740993")]).toEqual([true, true, true, true]);
+  expect([valid(9007199254740992), valid(-9007199254740992)]).toEqual([false, false]);
+  const failures = (id: string | number, body: string) =>
+    evaluate({ status: 200, equals: { "/id": id } }, 200, {}, `{"id":${body}}`, false);
+  expect(failures(9007199254740991, "9007199254740991")).toEqual([]);
+  expect(failures("9007199254740993", '"9007199254740993"')).toEqual([]);
+  expect(failures("9007199254740992", '"9007199254740993"')).toEqual(["Value at /id"]);
+  expect(failures(1, "2")).toEqual(["Value at /id"]);
+  // The expectation of a check saved before it was refused.
+  expect(failures(9007199254740992, "9007199254740993")).toEqual(["Number too large to compare at /id"]);
 });
 
 test("saved GET checks isolate the owner, run once per interval, and refuse writes and revoked access", async () => {

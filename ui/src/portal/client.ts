@@ -6,29 +6,35 @@ async function bodyOf(response: Response): Promise<unknown> {
   return answer(response, text) ?? undefined;
 }
 
-const pendingKeys = new Map<string, string>();
+/**
+ * The last write to each address that has not succeeded, and the key it was sent with. One for each address:
+ * an edited draft replaces the one before it, which were all kept until the page closed, definition and all
+ * (review 2027-01-01).
+ */
+const pending = new Map<string, { fingerprint: string; id: string }>();
 /** A write's answer. The caller names the shape it reads; the control plane answers every write with one. */
 export async function command<T = void>(
   path: string,
   body: unknown,
   etag?: string,
 ): Promise<T> {
-  const fingerprint = JSON.stringify([path, body, etag]);
-  const id = pendingKeys.get(fingerprint) ?? crypto.randomUUID();
-  pendingKeys.set(fingerprint, id);
+  const fingerprint = JSON.stringify([body, etag]);
+  const last = pending.get(path);
+  const attempt = last?.fingerprint === fingerprint ? last : { fingerprint, id: crypto.randomUUID() };
+  pending.set(path, attempt);
   const response = await fetch(path, {
     method: "POST",
     credentials: "same-origin",
     headers: {
       "content-type": "application/json",
-      "idempotency-key": id,
+      "idempotency-key": attempt.id,
       ...(etag ? { "if-match": etag } : {}),
     },
     body: JSON.stringify(body),
   });
   // The key is kept on every failure, so a retry of a write that did land is recognised as one.
   const value = await bodyOf(response);
-  pendingKeys.delete(fingerprint);
+  if (pending.get(path) === attempt) pending.delete(path);
   return value as T;
 }
 export async function listAll<T>(path: string): Promise<{ items: T[] }> {

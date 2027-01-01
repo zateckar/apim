@@ -29,7 +29,7 @@ function Collection({ resourceId, environment, operationId, subscriptionId, path
       event.preventDefault();
       void action.run(async () => {
         const expected = JSON.parse(rules);
-        if (!validExpectations(expected)) throw new Error("Check the expected status, header or JSON fields.");
+        if (!validExpectations(expected)) throw new Error("Check the expected status, header or JSON fields. Numbers beyond 9007199254740991 cannot be compared exactly.");
         await api.post(path, { resourceId, environment, subscriptionId: subscriptionId || null, operationId, collection, name, schedule, expected, pathParams });
         list.reload();
       }, "Check saved.");

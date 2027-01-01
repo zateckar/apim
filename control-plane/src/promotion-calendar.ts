@@ -125,9 +125,23 @@ export function registerCalendar(router: Router) {
   });
 }
 
+/**
+ * When a promotion that met a passing failure is tried again: after as long as it is overdue, from 15 seconds
+ * to two minutes, so the wait doubles without a count to keep. Never past the grace period, so the pass that
+ * closes it is not put off.
+ */
+function nextAttempt(job: Schedule, now: number) {
+  const due = Date.parse(job.due_at);
+  return new Date(Math.min(now + Math.min(Math.max(now - due, 15_000), 120_000), due + graceMs)).toISOString();
+}
+
 export async function duePromotions(app: App, now = Date.now()) {
-  const due = app.db.query<Schedule,string[]>("SELECT * FROM promotion_schedule WHERE state='pending' AND due_at<=? ORDER BY due_at LIMIT 10")
-    .all(new Date(now).toISOString());
+  // What was never tried goes first (NULL sorts first), then what has waited longest. By due time alone, ten that
+  // kept failing filled every pass, and the eleventh's grace ended before its first attempt (review 2027-01-01).
+  const due = app.db.query<Schedule,[string,string]>(`SELECT * FROM promotion_schedule
+    WHERE state='pending' AND due_at<=? AND (next_attempt_at IS NULL OR next_attempt_at<=?)
+    ORDER BY next_attempt_at,due_at,id LIMIT 10`)
+    .all(new Date(now).toISOString(), new Date(now).toISOString());
   for (const job of due) {
     try {
       const user = userFor(app.db,job.actor);
@@ -161,6 +175,8 @@ export async function duePromotions(app: App, now = Date.now()) {
       if (error instanceof HttpError && error.status < 500 && error.status !== 429 && !error.extra.retryable) {
         app.db.transaction(() => finish(app,job,"refused",job.actor))();
       } else {
+        app.db.run("UPDATE promotion_schedule SET next_attempt_at=? WHERE id=? AND state='pending'",
+          [nextAttempt(job, Math.max(now, Date.now())), job.id]);
         console.warn(`[cp] scheduled promotion ${job.id} will be tried again: ${String(error)}`);
       }
     }

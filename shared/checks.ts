@@ -26,6 +26,14 @@ export interface CheckOutcome {
   failures: string[];
 }
 
+/**
+ * A number past 2^53 - 1 is not the one that was written: JSON.parse gives its neighbours the same value, so
+ * 9007199254740993 passed for 9007199254740992 (review 2027-01-01). Neither side of a comparison may be one.
+ */
+function exact(value: number): boolean {
+  return Math.abs(value) <= Number.MAX_SAFE_INTEGER;
+}
+
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -43,7 +51,7 @@ export function validExpectations(value: unknown): value is Expectations {
       if (kind === "fields") {
         if (typeof expected !== "string" || !["boolean","string","number","null","array","object"].includes(expected)) return false;
       } else if (expected !== null && typeof expected !== "string" && typeof expected !== "boolean" &&
-                 !Number.isFinite(expected)) return false;
+                 !(typeof expected === "number" && exact(expected))) return false;
     }
   }
   return true;
@@ -74,7 +82,10 @@ export function evaluate(expected: Expectations, status: number | null, headers:
       if ((Array.isArray(actual) ? "array" : actual === null ? "null" : typeof actual) !== type) failures.push("Type at " + (path || "root"));
     }
     for (const [path, value] of Object.entries(expected.equals ?? {})) {
-      if (read(json, path) !== value) failures.push("Value at " + (path || "root"));
+      const actual = read(json, path);
+      if (typeof value === "number" && typeof actual === "number" && !exact(actual)) {
+        failures.push("Number too large to compare at " + (path || "root"));
+      } else if (actual !== value) failures.push("Value at " + (path || "root"));
     }
   }
   return failures;

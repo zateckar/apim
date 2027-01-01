@@ -568,7 +568,7 @@ Tables, by the capability that owns them:
 - **Simulated Kafka** — `kafka_partition_offset` (schema-034) holds the next offset per topic partition and counts automatic unkeyed writes. Their sum modulo the partition count chooses the next automatic partition independently of message eviction. Upgrades seed offsets from surviving records and start a fresh rotation.
 - **Kafka value previews** — the wire client checks the complete value for NUL and invalid UTF-8 before taking a 64 KiB preview. Binary previews use base64 and text ends on a character boundary.
 - **Poll rollout** — `poll_rollout` stores the environment’s revision, mode and paused membership (schema-033).
-- **Promotion calendar** — `promotion_schedule` stores a reviewed fingerprint and encrypted command until cancellation or execution (schema-032).
+- **Promotion calendar** — `promotion_schedule` stores a reviewed fingerprint and encrypted command until cancellation or execution (schema-032), and when one that met a passing failure is tried again (`next_attempt_at`, schema-046).
 - **Playground checks** — `saved_check` stores personal checks with encrypted assertions and the most recent result (schema-031).
 - **Integration operations** — `quality_profile`, `migration_notice` and `migration_receipt` (schema-030).
 - **Everything else** — `audit`, `integration_event`, `playground_call`, `schema_version`.
@@ -1104,7 +1104,7 @@ variable, never a silent downgrade.
 | `SUBSCRIPTION_KEY_WARN_DAYS` | `365` | key age at which the portal starts asking for a rotation; clamped to the expiry |
 | `SUBSCRIPTION_KEY_EXPIRE_DAYS` | `600` | key age at which the slot leaves the configuration document and the gateway refuses it |
 | `MAX_SPEC_BYTES` | `5 MiB` | |
-| `TELEMETRY_FLUSH_INTERVAL_SEC` | `10` | |
+| `TELEMETRY_FLUSH_INTERVAL_SEC` | `10` | 1 to 2147483 |
 | `TELEMETRY_RETENTION_HOURS` | `48` | Minute detail for dashboards, including subscriptions and replicas |
 | `TELEMETRY_HOURLY_RETENTION_HOURS` | `0` | Total age of optional hourly API history. Set above minute retention to enable |
 | `TELEMETRY_BUDGET_MIB` | `0` | SQLite main file growth limit in MiB, zero disables. Reserve space separately for WAL |
@@ -1120,7 +1120,7 @@ variable, never a silent downgrade.
 | `INACTIVITY_WARNING_DAYS` | `30` | Minimum warning before suspension |
 | `INACTIVITY_SUSPENDED_DAYS` | `90` | Time suspended before final API notice |
 | `INACTIVITY_FINAL_DAYS` | `30` | Minimum final notice before an administrator can confirm API deletion |
-| `USAGE_FLUSH_INTERVAL_SEC` | `10` | consolidates acknowledged inbox rows and legacy pending usage |
+| `USAGE_FLUSH_INTERVAL_SEC` | `10` | consolidates acknowledged inbox rows and legacy pending usage, 1 to 2147483 |
 | `MAX_QUOTA_ENTRIES` | *(see `shared/quota.ts`)* | live counters per environment, 200,000 by default and at most (100,000 for legacy polls), with an explicit incomplete flag above the entry limit or 64 MiB of decoded quota JSON |
 | `CATALOG_PAGE_SIZE` | `24` | |
 | `PLAYGROUND_MAX_BODY_BYTES` | `256 KiB` | |

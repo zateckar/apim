@@ -14,10 +14,15 @@ PROJECT = os.environ.get("RW_PROJECT", "apim")
 ENGINE = shutil.which("podman") or shutil.which("docker")
 MB = 1 << 20
 HOUR = 3600
+UNITS = "/etc/systemd/system/multi-user.target.wants"
 
 
 def run(*args, timeout=20):
-    return subprocess.run(args, capture_output=True, text=True, timeout=timeout).stdout
+    """What a command said. One that failed is an error: its empty answer read as a host with nothing wrong (review 2027-01-01)."""
+    done = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    if done.returncode:
+        raise OSError(f"{os.path.basename(args[0])} {args[1]} ended with {done.returncode}: {done.stderr.strip()[-200:]}")
+    return done.stdout
 
 
 def read(path, default=""):
@@ -63,11 +68,45 @@ def container(name):
             "mb": round(int(anon.group(1)) / MB, 1) if anon else None, "fds": fds}
     if "/data-plane:" in state["Config"]["Image"]:
         h = health(state)
+        # One that has just started answers before it has a configuration, and has no digest; the access log may be off.
         look["gateway"] = h and {"stale": h["stale"], "lastError": h["lastError"], "inFlight": h["process"]["inFlight"], "peak": h["process"]["peakInFlight"],
                                  "served": h["process"]["served"], "streams": h["streams"]["open"], "reserved": h["validationBufferUsage"]["reservedBytes"],
-                                 "logErrors": h["accessLog"]["errors"], "cacheWriteFailed": h["cacheWriteFailed"], "unsupported": h.get("unsupportedRoutes", 0),
-                                 "digest": h["configDigest"][7:19]}
+                                 "logErrors": (h.get("accessLog") or {}).get("errors", 0), "cacheWriteFailed": h["cacheWriteFailed"], "unsupported": h.get("unsupportedRoutes", 0),
+                                 "digest": h["configDigest"][7:19] if h.get("configDigest") else None}
     return look
+
+
+def required():
+    """The containers this host has to have: every service of the project compose-estate.sh wrote here, and the drivers whose unit is enabled."""
+    portal, second = f"{LAB}/estate.yml", f"{LAB}/gateways.yml"
+    services = read(second if os.environ.get("RW_GATEWAYS") or not os.path.exists(portal) else portal).partition("services:\n")[2]
+    services = re.split(r"^\S", services, maxsplit=1, flags=re.M)[0]
+    names = {f"{PROJECT}-{s}-1" for s in re.findall(r"^  ([a-z0-9-]+):\s*$", services, re.M)}
+    # `systemctl disable` is how a driver is left out.
+    for unit, containers in {"rw-soak": ("rw-soak", "rw-browser"), "rw-heavy": ("rw-heavy",)}.items():
+        if os.path.lexists(f"{UNITS}/{unit}.service"):
+            names.update(containers)
+    return names
+
+
+def inventory():
+    """Every container of the soak here, and what could not be seen: one that cannot be read does not hide the others."""
+    found, alarms = {}, []
+    try:
+        # Compose on podman leaves a replaced container the name "<old id>_apim-gateway-1".
+        names = {re.sub(r"^[0-9a-f]{12}_", "", n): n for n in run(ENGINE, "ps", "-a", "--format", "{{.Names}}").split()}
+    except (OSError, TypeError, subprocess.SubprocessError) as error:
+        return found, [f"the containers cannot be listed: {error if ENGINE else 'there is no container engine'}"], []
+    for name, full in names.items():
+        if name.startswith(f"{PROJECT}-") or name in ("rw-soak", "rw-heavy", "rw-browser"):
+            try:
+                found[name] = container(full)
+            except Exception as error:  # whatever it is, it is this container's alone
+                alarms.append(f"{name} cannot be read: {type(error).__name__}: {error}")
+    wanted = required()
+    if not wanted:
+        alarms.append("what has to run here is not known: .secrets/rw has neither estate.yml nor gateways.yml")
+    return found, alarms, [f"{name} is not there" for name in sorted(wanted - set(names))]
 
 
 def grown(samples, name, key, now, slack):
@@ -112,9 +151,8 @@ def driver(now, file, who):
 def main():
     os.makedirs(OUT, exist_ok=True)
     now = dt.datetime.now(dt.timezone.utc).timestamp()
-    # Compose on podman leaves a replaced container the name "<old id>_apim-gateway-1".
-    names = {re.sub(r"^[0-9a-f]{12}_", "", n): n for n in run(ENGINE, "ps", "-a", "--format", "{{.Names}}").split()}
-    look = {"t": round(now), "containers": {n: container(full) for n, full in names.items() if n.startswith(f"{PROJECT}-") or n in ("rw-soak", "rw-heavy", "rw-browser")}, "diskPct": round(100 * (1 - shutil.disk_usage("/").free / shutil.disk_usage("/").total), 1)}
+    containers, alarms, missing = inventory()
+    look = {"t": round(now), "containers": containers, "diskPct": round(100 * (1 - shutil.disk_usage("/").free / shutil.disk_usage("/").total), 1)}
 
     path = f"{OUT}/samples.jsonl"
     samples = [json.loads(l) for l in read(path).splitlines() if l.startswith("{")]
@@ -128,9 +166,10 @@ def main():
         os.replace(path + ".new", path)
     samples = kept
 
-    alarms = []
     night = dt.datetime.now(dt.timezone.utc).strftime("%H:%M")
     quiet = "02:00" <= night <= "03:20"
+    if not quiet:
+        alarms += missing
     for n, c in look["containers"].items():
         if not c["running"]:
             if not quiet:
@@ -149,7 +188,9 @@ def main():
         if g is None:
             alarms.append(f"{n} does not answer /healthz")
             continue
-        if g["stale"] or g["lastError"]:
+        if g["digest"] is None:
+            alarms.append(f"{n} waits for its first configuration{': ' + g['lastError'] if g['lastError'] else ''}")
+        elif g["stale"] or g["lastError"]:
             alarms.append(f"{n} does not follow the portal: {g['lastError'] or 'its configuration is stale'}")
         if g["cacheWriteFailed"] or g["logErrors"] or g["unsupported"]:
             alarms.append(f"{n}: cacheWriteFailed={g['cacheWriteFailed']} accessLog.errors={g['logErrors']} unsupportedRoutes={g['unsupported']}")
@@ -158,7 +199,12 @@ def main():
             alarms.append(f"{n} is idle and still holds {g['reserved']} bytes of its body budget")
     if look["diskPct"] > 94:
         alarms.append(f"the disk is {look['diskPct']} % full")
-    left = run("openssl", "x509", "-in", f"{LAB}/tls/tls.crt", "-noout", "-enddate").strip().split("=")[-1]
+    left = None
+    if os.path.exists(f"{LAB}/tls/tls.crt"):
+        try:
+            left = run("openssl", "x509", "-in", f"{LAB}/tls/tls.crt", "-noout", "-enddate").strip().split("=")[-1]
+        except (OSError, subprocess.SubprocessError) as error:
+            alarms.append(f"the certificate of the ingress cannot be read: {error}")
     if left and dt.datetime.strptime(left, "%b %d %H:%M:%S %Y %Z").timestamp() < now + 14 * 24 * HOUR:
         alarms.append(f"the certificate of the ingress ends {left}")
     daily = json.loads(read(f"{OUT}/daily.json") or "null")
@@ -176,4 +222,5 @@ def main():
     print("\n".join(alarms) or "no alarm")
 
 
-main()
+if __name__ == "__main__":
+    main()

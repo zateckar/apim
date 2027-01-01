@@ -889,6 +889,14 @@ query and configured request headers. Every activated snapshot SHALL own a separ
 - **THEN** a repeat within the TTL SHALL be served from the cache with Age and X-Cache
 - **AND** private credentials, range requests, conditional requests and responses with cookies or no-store SHALL bypass the cache
 
+#### Scenario: A cached answer was already old when it came
+
+- **GIVEN** an origin's answer with an `Age`, kept under a policy whose `downstream` is unset or `none`
+- **WHEN** it is served from the cache
+- **THEN** its `Age` SHALL be the origin's plus the seconds it was kept, because the caller reads it against the origin's own `Cache-Control`
+- **AND** under a `downstream` profile the `Age` SHALL count from when the gateway stored the answer, because the `max-age` the caller reads is then the policy's own
+- **AND** how long the gateway keeps the answer SHALL be the policy's TTL in both cases, whatever the origin's freshness
+
 #### Scenario: An authenticated subscriber uses a response cache
 
 - **GIVEN** a cache policy varies by subscription and the request has an authorized subscription

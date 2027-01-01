@@ -90,6 +90,22 @@ The platform SHALL probe each component on its own timer.
 - AND the honest thing for a safety net to do SHALL be to leave the last real observation alone
   rather than invent a verdict
 
+#### Scenario: The database cannot be read when the monitor starts
+
+- GIVEN a monitor that has not yet found the estate's gateways
+- WHEN the database cannot be read
+- THEN the database SHALL be reported `down` with the reason from the first round, because which fixed
+  components are probed SHALL NOT depend on finding the gateways
+- AND the gateways found last SHALL be kept while they cannot be read, and SHALL appear in the first
+  round after the database answers again
+
+#### Scenario: A gateway's published address answers
+
+- GIVEN a gateway with a published address
+- WHEN the address gives any HTTP answer
+- THEN it SHALL be `up`, and the message SHALL say that the address answers, with the status, and that no
+  route was called, because an ingress can answer by itself while the gateway behind it is unavailable
+
 #### Scenario: A manual refresh is requested
 
 - GIVEN the Refresh action

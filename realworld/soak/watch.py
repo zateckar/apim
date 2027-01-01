@@ -5,7 +5,7 @@ Written to .secrets/rw/watch: samples.jsonl keeps the looks (thirty days), watch
 which the second host's NGINX serves as /watch.json, so rw-soak-status on the first shows both. An alarm is a line of
 text; there is none for a restart or a loss that was planned.
 """
-import datetime as dt, glob, json, os, re, shutil, ssl, statistics, subprocess, sys, urllib.request
+import datetime as dt, glob, http.client, json, os, re, shutil, ssl, statistics, subprocess, sys, urllib.request
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 LAB = f"{ROOT}/.secrets/rw"
@@ -40,7 +40,8 @@ def health(state):
             # Its certificate has another name, and the answer says nothing that has to be kept from anybody here.
             with urllib.request.urlopen(f"{scheme}://{at}:8081/healthz", timeout=5, context=ssl._create_unverified_context()) as answer:
                 return json.load(answer)
-        except (OSError, ValueError):
+        # Asked in plain HTTP, one with its own TLS listener answers what is no HTTP at all.
+        except (OSError, ValueError, http.client.HTTPException):
             pass
     return None
 
@@ -138,7 +139,8 @@ def main():
         if c["restarts"]:
             alarms.append(f"{n} ended by itself and was started again, {c['restarts']} times since it was created")
         # A browser is as large as the page that is open in it, and is started anew for each change (churn.ts).
-        for key, slack, unit in () if n == "rw-browser" else (("mb", 40, "MB"), ("fds", 60, "open files")):
+        # rw-origin-a remembers its last calls for the audit, which is 300-370 MB when full, days later at a light load.
+        for key, slack, unit in () if n == "rw-browser" else (("mb", 400 if n.endswith("rw-origin-a-1") else 40, "MB"), ("fds", 60, "open files")):
             if more := grown(samples, n, key, now, slack):
                 alarms.append(f"{n} holds {more[1]:.0f} {unit}, {more[0]:.0f} in its first hours")
         if "gateway" not in c or quiet:

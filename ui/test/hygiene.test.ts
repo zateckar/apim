@@ -432,6 +432,21 @@ describe("interaction hygiene", () => {
     expect(offenders).toEqual([]);
   });
 
+  test("a revision's definition is replaced only with the digest of the one it replaces", () => {
+    // The server answers 428 without it, and the one form that corrects a revision sent none: no correction made on the
+    // screen was ever taken (found by the soak's browser, 2027-01-01).
+    const offenders: string[] = [];
+    let found = 0;
+    for (const file of sources) {
+      for (const call of readFileSync(file, "utf8").matchAll(/api\.put\(`\/api\/revisions\/\$\{[^}]+\}\/spec`.*/g)) {
+        found++;
+        if (!call[0].includes("versionDigest")) offenders.push(`${relative(SRC, file)}: ${call[0]}`);
+      }
+    }
+    expect(found).toBeGreaterThan(0);
+    expect(offenders).toEqual([]);
+  });
+
   test("key rotation is never advised in a fixed order", () => {
     // Subscriptions said "rotate the secondary first, move your callers to it, then rotate the
     // primary" while the keys panel below it said "rotate the key your callers are not using". For a

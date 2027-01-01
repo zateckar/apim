@@ -153,6 +153,9 @@ The platform SHALL point releases at immutable revisions.
 - WHEN a definition has been pasted into it
 - THEN leaving the workspace SHALL ask first, because the pasted document is an unsaved edit
 - AND its submit control SHALL say why it is disabled while nothing has been pasted
+- AND what it sends SHALL name the digest of the definition it replaces, as the control plane requires: without it every
+  correction made on the screen was refused with `428`, while the same through the API went well
+- AND a correction that somebody else's overtook SHALL be refused with the reason drawn in the form
 - AND when every revision has been released the form SHALL be absent, because there is nothing it could
   correct (ui-review D21); a reader who may not change the API SHALL still see it with the reason
 

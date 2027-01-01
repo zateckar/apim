@@ -736,7 +736,8 @@ function Correct({
               disabled={action.busy || spec.trim().length === 0}
               onClick={async () => {
                 const ok = await action.run(
-                  () => api.put(`/api/revisions/${draft.id}/spec`, { spec: parse(spec) }),
+                  // What is replaced is the definition this panel showed: the server refuses without saying which.
+                  () => api.put(`/api/revisions/${draft.id}/spec`, { spec: parse(spec) }, `"${draft.versionDigest}"`),
                   `Revision ${draft.rev} now carries the definition you pasted.`,
                 );
                 if (ok) {

@@ -241,7 +241,8 @@ export function UserView({ userId, me }: { userId: string; me: User }) {
   // tabs of "Account" could not be told apart by.
   usePageTitle(detail.data?.displayName);
 
-  if (detail.loading) return <Skeleton rows={6} />;
+  // Only while there is nothing to show: a refresh after a change drew the page anew, and what had just been said of it was gone.
+  if (detail.loading && !detail.data) return <Skeleton rows={6} />;
   if (!detail.data) return <Unread read={detail} />;
 
   const row = detail.data;

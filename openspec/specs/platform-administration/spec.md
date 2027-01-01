@@ -50,6 +50,12 @@ The platform SHALL keep administration actions consistent with their prerequisit
 - THEN self-demotion SHALL be disabled with its reason
 - AND password reset inputs SHALL mask the draft password
 
+#### Scenario: A change is made on an account's page
+
+- GIVEN an administrator who sets a password, or changes something else, on the page of an account
+- WHEN the change succeeds and the page reads the account again
+- THEN the page SHALL stay as it is while it reads, and what it said of the change SHALL stay readable
+
 #### Scenario: Directory or audit reads fail
 
 - GIVEN an unsuccessful read

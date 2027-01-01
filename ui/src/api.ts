@@ -183,7 +183,7 @@ export const api = {
   get: <T,>(path: string) => request<T>("GET", path),
   getText: (path: string) => request<string>("GET", path, { raw: true }),
   post: <T,>(path: string, body?: unknown) => request<T>("POST", path, { body }),
-  put: <T,>(path: string, body?: unknown) => request<T>("PUT", path, { body }),
+  put: <T,>(path: string, body?: unknown, ifMatch?: string) => request<T>("PUT", path, { body, ifMatch }),
   patch: <T,>(path: string, body: unknown, ifMatch?: string) =>
     request<T>("PATCH", path, { body, ifMatch }),
   del: <T,>(path: string) => request<T>("DELETE", path),

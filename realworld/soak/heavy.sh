@@ -41,7 +41,8 @@ drive() { # name calls-a-second seconds more-variables...
   local name=$1; export RW_RPS=$2 RW_DURATION_SEC=$3; shift 3
   export RW_WEIGHTED=1 RW_LARGE_SHARE=${RW_HEAVY_LARGE:-1} RW_MAX_IN_FLIGHT=3000 RW_STATE=/rw/heavy.json RW_PLANNED=/rw/heavy-planned.json \
     RW_GATEWAY_URL=$RW_HEAVY_GATEWAY RW_RUN_NETWORK=${RW_PROJECT:-apim}_apim "$@"
-  export RW_RUN_ARGS="--name $name --memory ${RW_HEAVY_MEMORY:-1g} --cpu-shares ${RW_HEAVY_SHARES:-512}${RW_HEAVY_CPUS:+ --cpus $RW_HEAVY_CPUS}${here:+ --add-host $at:$here}"
+  # Bun sends 256 requests at a time and keeps the others waiting, unseen: at 600 calls/s of the full mix 2,900 stood there (2027-01-01).
+  export RW_RUN_ARGS="--name $name -e BUN_CONFIG_MAX_HTTP_REQUESTS=$RW_MAX_IN_FLIGHT --memory ${RW_HEAVY_MEMORY:-3g} --cpu-shares ${RW_HEAVY_SHARES:-512}${RW_HEAVY_CPUS:+ --cpus $RW_HEAVY_CPUS}${here:+ --add-host $at:$here}"
   bash realworld/compose-estate.sh run realworld/load.ts
 }
 

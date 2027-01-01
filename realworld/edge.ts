@@ -65,11 +65,14 @@ class Context {
   partnerKey(api: EstateApi) { return this.state.partner![api.productId!]!.primaryKey; }
   path(api: EstateApi, path: string) { return `${this.t.prefix}${api.basePath}${path}`; }
 
-  async ask(api: EstateApi, path: string, init: RequestInit & { headers?: Record<string, string> } = {}) {
-    const started = Date.now();
+  /** An answer whose head has come, and whose body is the caller's to read. */
+  async begin(api: EstateApi, path: string, init: RequestInit & { headers?: Record<string, string> } = {}) {
     // The gateway's own listener ends a connection that idled for ten seconds, and a call that meets that end is lost with
     // it: any HTTP/1.1 client has to live with it, and http/reused-and-idle looks at it alone.
-    const response = await tlsFetch(`${this.t.base}${api.basePath}${path}`, { ...(this.t.way === "direct" ? { keepalive: false } : {}), ...init, headers: { [KEY_HEADER]: this.key(api), "x-rw-id": this.id, ...init.headers } });
+    return tlsFetch(`${this.t.base}${api.basePath}${path}`, { ...(this.t.way === "direct" ? { keepalive: false } : {}), ...init, headers: { [KEY_HEADER]: this.key(api), "x-rw-id": this.id, ...init.headers } });
+  }
+  async ask(api: EstateApi, path: string, init: RequestInit & { headers?: Record<string, string> } = {}) {
+    const started = Date.now(), response = await this.begin(api, path, init);
     return { status: response.status, headers: response.headers, text: await response.text(), ms: Date.now() - started };
   }
   wire(more: { cert?: string; key?: string } = {}) { return Wire.open({ host: this.t.host, port: this.t.port, ...more }); }
@@ -837,11 +840,13 @@ export const CASES: Case[] = [
     name: "policy/stream-count", everySec: 180,
     run: async (c) => {
       const api = c.api("stream-count"), accept = { accept: "text/event-stream" };
-      const open = [0, 1].map((i) => c.ask(api, "/sse?events=20&gap=150", { headers: { ...accept, "x-rw-id": `${c.id}-${i}` } }));
-      await Bun.sleep(1200);
+      // A place is taken when the backend begins to answer, and one with little CPU may need seconds for that: after a fixed
+      // wait the third was now and then before the second (2026-12-31).
+      const open = await Promise.all([0, 1].map((i) => c.begin(api, "/sse?events=40&gap=150", { headers: { ...accept, "x-rw-id": `${c.id}-${i}` } })));
       const third = await c.ask(api, "/sse?events=1&gap=1", { headers: accept });
       expect(turnedAway(third) && /concurrent-connection ceiling/.test(third.text), `a third stream of two → ${third.status} ${short(third.text)}`);
-      expect((await Promise.all(open)).every((a) => a.status === 200 && a.text.includes("event: end")), "a stream did not arrive whole beside the one that was refused");
+      const whole = await Promise.all(open.map((a) => a.text()));
+      expect(open.every((a) => a.status === 200) && whole.every((text) => text.includes("event: end")), "a stream did not arrive whole beside the one that was refused");
       expect((await c.ask(api, "/sse?events=1&gap=1", { headers: accept })).status === 200, "a freed place was not given to the next stream");
     },
   },

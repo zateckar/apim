@@ -375,14 +375,18 @@ export async function subscribeOne(publisher: Client, consumer: Client, productI
 
 type Exception = { id: string; resourceId: string; environment: string; live: boolean; expiresInDays: number };
 export const exceptionsOf = async (root: Client, id: string) => (await root.get<{ items: Exception[] }>("/api/trust/exceptions")).items.filter((e) => e.resourceId === id && e.environment === "dev" && e.live);
+/** What is relaxed for an API in front of one of servers.ts, where anything is. */
+export function relaxed(api: EstateApi): { mode: string; pinThumbprint?: string } | undefined {
+  const wanted = ["server", "exception"].includes(api.profile) ? serverOf(api.units?.[0])?.except : undefined;
+  return wanted && { mode: wanted.mode, ...(wanted.cert ? { pinThumbprint: new X509Certificate(readFileSync(`${PKI}/servers/${wanted.cert}.pem`)).fingerprint256 } : {}) };
+}
 /** Gives an API in front of one of servers.ts the exception from verifying its backend that it is there to show, or a new one where the last ends within `days`. */
 export async function except(root: Client, api: EstateApi, days = 15) {
-  const wanted = ["server", "exception"].includes(api.profile) ? serverOf(api.units?.[0])?.except : undefined;
+  const wanted = relaxed(api);
   if (!wanted) return;
   const there = await exceptionsOf(root, api.id);
   if (there.some((e) => e.expiresInDays > days)) return;
-  const pin = wanted.cert ? { pinThumbprint: new X509Certificate(readFileSync(`${PKI}/servers/${wanted.cert}.pem`)).fingerprint256 } : {};
-  await root.post("/api/trust/exceptions", { resourceId: api.id, environment: "dev", mode: wanted.mode, ...pin, reason: "the soak shows what an exception lets through", days: 30 });
+  await root.post("/api/trust/exceptions", { resourceId: api.id, environment: "dev", ...wanted, reason: "the soak shows what an exception lets through", days: 30 });
   for (const { id } of there) await root.del(`/api/trust/exceptions/${id}`);
 }
 

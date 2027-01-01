@@ -4,7 +4,8 @@
  *   "rest-jwt"        the calls of that profile (profiles.ts, edge-profiles.ts) that are owed an answer nobody else names
  *   "rest-jwt:401"    those of its calls that are owed exactly this answer
  *   "edge/tls/1.0"    an edge case (edge.ts)
- *   "churn/rotate"    a change to the estate (churn.ts)
+ *   "churn/rotate"    a change to the estate (churn.ts, manage.ts) through the management API
+ *   "churn/screen:rotate" the same change made by a browser at the portal's screens
  *
  *   "policy/cors:any" the calls to the API that has this one policy option (options.ts)
  *
@@ -13,6 +14,7 @@
  * test/soak-usecases.test.ts holds it against the three: whatever runs is in one use case, once.
  */
 import { UNIT_CATALOGUE } from "../../shared/policy.ts";
+import { ORDER } from "../features.ts";
 import { FAMILIES, optionOf, OPTIONS, pairOf, placeIn, POSSIBLE } from "../options.ts";
 import { SERVERS } from "../servers.ts";
 
@@ -27,7 +29,8 @@ const refusals = (profile: string, ...of: number[]) => (of.length ? of : [400, 4
 /** A policy by the name the portal gives it. */
 const nameOf = (family: string) => UNIT_CATALOGUE.find(({ key }) => key === family)?.title ?? "Switched off";
 
-export const GROUPS: UseCaseGroup[] = [
+const MANAGED = "Everything else people manage";
+const ALL: UseCaseGroup[] = [
   {
     title: "Who may call",
     cases: [
@@ -138,6 +141,7 @@ export const GROUPS: UseCaseGroup[] = [
       use("TLS 1.0 and 1.1", "Refused", ...edge("tls", "1.0", "1.1")),
       use("Weak ciphers", "CBC and static RSA: refused", ...edge("tls", "cbc", "static-rsa")),
       use("Post-quantum key exchange", "", "edge/tls/post-quantum"),
+      use("Caller without post-quantum", "Key exchange P-384", "edge/tls/p384"),
       use("Other modern choices", "ChaCha20, X25519, P-256", ...edge("tls", "chacha", "x25519", "p256")),
       use("Name nobody configured", "Not served", "edge/tls/unknown-name"),
       use("No encryption, or half a handshake", "Turned away; others are not held up", "edge/http/plain-text-to-tls", "edge/leave/half-a-handshake"),
@@ -251,6 +255,24 @@ export const GROUPS: UseCaseGroup[] = [
       use("Every screen of the portal", "Read, and its count of calls held against the driver's", "churn/reads"),
     ],
   },
+  {
+    title: MANAGED,
+    cases: [
+      use("Product", "Made, changed, asked for, refused, allowed, used, given back, deleted", "churn/product"),
+      use("Secret and certificate", "Added, replaced, deleted", "churn/secret"),
+      use("Account and application", "Made, given and refused rights, signed out, shut out, let in again", "churn/people"),
+      use("Trusted authority and blocked host", "Previewed, added, copied, in force, deleted", "churn/trust"),
+      use("Gateway beside the others", "Added, paused, resumed, given a token, removed", "churn/fleet"),
+      use("Whole life of an API", "Published, corrected, a second version, promotion planned and called off, given away, deleted", "churn/life"),
+      use("Change called off, and limits put back", "", "churn/undo"),
+      use("Playground", "A call, its history and a saved check", "churn/tryout"),
+      use("Bodies recorded for an hour", "Begun and ended", "churn/capture"),
+      use("Order of the rules for every API", "Changed, and copied to the next environment", "churn/rules"),
+      use("Kafka topic", "Made, staged, access given and taken, a message sent, its HTTP proxy, deleted", "churn/topic"),
+      use("Messages", "One read, then all of them", "churn/messages"),
+      use("Estate as a whole", "Quality checks, a migration announced, a call explained, the roll-out paused", "churn/estate"),
+    ],
+  },
   ...[...new Set(SERVERS.map((server) => server.group))].map((group): UseCaseGroup => ({
     title: group,
     cases: [
@@ -263,6 +285,10 @@ export const GROUPS: UseCaseGroup[] = [
     cases: OPTIONS.filter((option) => placeIn(option) === family).map((option) => use(option.title, option.how, `policy/${option.id}`)),
   })),
 ];
+
+/** The changes that are also made by hand, in a real browser at the portal's screens (../features.ts, `screen:`), each under the words it has above. */
+const byHand = ALL.flatMap((group) => group.cases).flatMap(({ title, how, of }) => of.filter((name) => ORDER.split(",").includes(name.replace("churn/", "screen:"))).map((name) => use(`${title}, by hand`, how, name.replace("churn/", "churn/screen:"))));
+export const GROUPS: UseCaseGroup[] = ALL.flatMap((group) => (group.title === MANAGED ? [group, { title: "The same by hand, at the portal's screens", cases: byHand }] : [group]));
 
 /** The use case of each name in it, as "group/case". */
 const PLACES = new Map(GROUPS.flatMap((group, g) => group.cases.flatMap((c, i) => c.of.map((name) => [name, `${g}/${i}`] as const))));

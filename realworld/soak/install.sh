@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The endless soak on this host, from a clone whose estate stands (../compose-estate.sh) and /root/rw.env with its
-# variables: the watcher, the daily checks and the nightly interruptions, and where RW_GATEWAYS is not set the driver
-# and rw-soak-status as well. Run again after a pull.
+# variables: the watcher, the daily checks and the nightly interruptions, and where RW_GATEWAYS is not set the driver,
+# its browser and rw-soak-status as well. Run again after a pull.
 #
 #   bash realworld/soak/install.sh          all of it
 #   bash realworld/soak/install.sh watch    the watcher alone: a host with a gateway or a heavy driver that nothing interrupts by plan
@@ -41,6 +41,8 @@ fi
 if [[ ${1:-} != watch && -z ${RW_GATEWAYS:-} ]]; then
   bash realworld/soak/night.sh plan
   ln -sf "$PWD/realworld/soak/status.sh" /usr/local/bin/rw-soak-status
+  # Half of what the driver changes, it changes at the portal's screens.
+  bash realworld/compose-estate.sh browser
   unit rw-soak.service <<EOF
 [Unit]
 Description=Real-world soak of the API gateways: the load driver ($PWD/realworld)
@@ -49,7 +51,7 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 [Service]
 WorkingDirectory=$PWD
-Environment=RW_RPS=8 RW_EDGE_RPS=1 RW_DURATION_SEC=0 RW_LOG=/rw/soak.jsonl RW_LIVE=/rw/live.json RW_WINDOW_SEC=300 RW_CHURN_INTERVAL_MS=60000 RW_PLANNED=/rw/planned.json "RW_RUN_ARGS=--name rw-soak --replace --memory 900m"
+Environment=RW_RPS=8 RW_EDGE_RPS=1 RW_DURATION_SEC=0 RW_LOG=/rw/soak.jsonl RW_LIVE=/rw/live.json RW_WINDOW_SEC=300 RW_CHURN_INTERVAL_MS=60000 RW_PLANNED=/rw/planned.json RW_BROWSER=ws://rw-browser:3000/ RW_PLAYWRIGHT=/rw/browser/node_modules/playwright-core RW_PICTURES=/rw/pictures "RW_RUN_ARGS=--name rw-soak --replace --memory 900m"
 ExecStart=/bin/bash -c '. /root/rw.env; exec bash realworld/compose-estate.sh run realworld/load.ts --churn'
 ExecStop=/usr/bin/podman stop -t 60 rw-soak
 Restart=always

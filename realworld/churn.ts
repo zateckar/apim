@@ -31,15 +31,24 @@
  *   mcp         the REST API behind a generated MCP server gains a parameter; the server is
  *               regenerated and released, and tools/list then carries it
  *
+ * Who uses the portal uses its screens as well as its API, so most of these have a second way: `screen:policy` is `policy` with the
+ * change made by hand in a real browser (hands.ts), and only the change; what is checked at the gateway is the same. What is
+ * managed beside the life of a live API (products, people, trust, gateways, Kafka topics, …) is in manage.ts, in both ways too.
+ * Which route of the control plane is used by which, or by none and why, is in features.ts, and is held against what was sent.
+ *
  * policy and backend pick their API from every kind the estate holds — REST, SOAP, SSE, an NDJSON
  * token stream and MCP passthrough — and probe it with that profile's own request, so a change is
  * seen through the protocol the API speaks rather than through a REST GET.
  */
 import { readFileSync } from "node:fs";
 import { Client, Histogram } from "./client.ts";
-import { admin, context, ENVIRONMENTS, except, exceptionsOf, person, PKI, publishOne, release, saveState, replaceUnits, setUnits, subscribeOne, unitsAt, type EstateApi, type State } from "./estate.ts";
+import { admin, context, ENVIRONMENTS, except, exceptionsOf, person, PKI, publishOne, relaxed, release, saveState, replaceUnits, setUnits, subscribeOne, unitsAt, type EstateApi, type State } from "./estate.ts";
 import { anyOptions, optionsIn, policyOf } from "./options.ts";
 import { openSocket } from "./edge.ts";
+import { before, FEATURES, ORDER, routeOf } from "./features.ts";
+import { Hands } from "./hands.ts";
+import { manage } from "./manage.ts";
+import { BROWSER } from "./screens.ts";
 import { SOAP_NS } from "./origin.ts";
 import { live } from "./live.ts";
 import { planned } from "./planned.ts";
@@ -56,6 +65,7 @@ const GATEWAY_BASE = process.env.RW_GATEWAY_BASE ?? GATEWAY.replace(/\/[a-z]+$/,
 const CA = process.env.RW_CA_FILE ? readFileSync(process.env.RW_CA_FILE, "utf8") : undefined;
 const INTERVAL = Number(process.env.RW_CHURN_INTERVAL_MS ?? 4000);
 const PROPAGATION_TIMEOUT = Number(process.env.RW_PROPAGATION_TIMEOUT_MS ?? 90_000);
+
 
 export interface Flux {
   enter(apiId: string): void;
@@ -191,6 +201,12 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
   // the operation "served before its release" had been served since round 3 (2026-12-08).
   const salt = Date.now().toString(36);
   let n = 0;
+  const hands = new Hands();
+  /** Set while an action is done at the screens. */
+  let hand = false;
+  /** An API's own units as the workspace holds them, whole. */
+  const whole = async (api: EstateApi) => (await publisher.get<{ settings: { policy: Record<string, unknown> } }>(`/api/resources/${api.id}/editor?environment=dev`)).settings.policy;
+  const liveRev = async (api: EstateApi) => (await publisher.get<{ live: Record<string, number> }>(`/api/resources/${api.id}/revisions`)).live.dev!;
   const actions: Record<string, () => Promise<Omit<ActionResult, "action" | "ok" | "apiMs"> & { apiMs: number }>> = {
     async policy() {
       const api = anyOf("rest-plain", "soap-plain", "sse", "rest-ndjson", "mcp-passthrough");
@@ -207,10 +223,13 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
           ["circuitBreaker", { failures: 50, windowSec: 30, openSec: 5, halfOpenProbes: 1 }],
         ] as Array<[string, unknown]>).filter(([unit]) => !(unit in own));
         const [unit, value] = extras[n % extras.length]!;
-        await setUnits(publisher, api.id, "dev", { [unit]: value, "headers.response": { set: { "x-rw-churn": marker } } });
+        const before = hand ? await whole(api) : {};
+        const added = { [unit]: value, "headers.response": { set: { "x-rw-churn": marker } } };
+        if (hand) await hands.policy(publisher, api.id, { ...before, ...added }); else await setUnits(publisher, api.id, "dev", added);
         const apiMs = Date.now() - t0;
         const propagationMs = await propagated(`header ${marker} on ${api.name}`, () => speak(api), (r) => r.headers.get("x-rw-churn") === marker);
-        for (const name of [unit, "headers.response"]) await publisher.del(`/api/resources/${api.id}/policy/units/${encodeURIComponent(name)}?environment=dev`);
+        if (hand) await hands.policy(publisher, api.id, Object.fromEntries(Object.entries(before).filter(([name]) => name !== unit && name !== "headers.response")));
+        else for (const name of [unit, "headers.response"]) await publisher.del(`/api/resources/${api.id}/policy/units/${encodeURIComponent(name)}?environment=dev`);
         await propagated(`${unit} and the header removed from ${api.name}`, () => speak(api), (r) => r.status < 300 && !r.headers.has("x-rw-churn"));
         return { api: api.name, apiMs, propagationMs };
       } finally {
@@ -225,34 +244,40 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
         const spec = restSpec("Real-world enterprise REST", api.operations) as { paths: Record<string, unknown> };
         const path = `/fast/churn-${salt}-${++n}`;
         spec.paths[path] = { get: { operationId: `churn${n}`, responses: { "200": { description: "OK" } } } };
-        const revision = await publisher.post<{ rev: number }>(`/api/resources/${api.id}/revisions`, { spec });
+        // The workspace saves and releases at once; the API has a step between the two.
+        const rev = hand ? 0 : (await publisher.post<{ rev: number }>(`/api/resources/${api.id}/revisions`, { spec })).rev;
         // Not yet released: the new operation must not be served.
         const before = await gw(api, path);
         await before.arrayBuffer();
-        await release(publisher, api.id, revision.rev, "dev");
-        api.released.dev = revision.rev;
+        if (hand) await hands.definition(publisher, api.id, spec); else await release(publisher, api.id, rev, "dev");
+        api.released.dev = rev || await liveRev(api);
         const apiMs = Date.now() - t0;
-        if (before.status === 200) throw new Error(`r${revision.rev}'s operation was served before its release`);
-        const propagationMs = await propagated(`r${revision.rev} of ${api.name}`, () => gw(api, path), (r) => r.status === 200);
+        if (before.status === 200) throw new Error(`r${api.released.dev}'s operation was served before its release`);
+        const propagationMs = await propagated(`r${api.released.dev} of ${api.name}`, () => gw(api, path), (r) => r.status === 200);
         return { api: api.name, apiMs, propagationMs };
       } finally {
         flux.leave(api.id);
       }
     },
     async backend() {
-      const api = anyOf("rest-roundrobin", "soap-plain", "mcp-passthrough", "sse-llm");
+      // By hand one that has one backend: the first field is then all there is to change.
+      const api = hand ? anyOf("soap-plain", "mcp-passthrough", "sse-llm") : anyOf("rest-roundrobin", "soap-plain", "mcp-passthrough", "sse-llm");
       const profile = PROFILES.find((p) => p.name === api.profile)!;
       // The same behaviour on the other origin: a SOAP or MCP binding carries the origin's path.
       const suffix = api.kind === "soap" ? "/soap" : api.profile === "mcp-passthrough" ? "/mcp" : "";
       flux.enter(api.id);
       try {
         const t0 = Date.now();
-        await publisher.put(`/api/resources/${api.id}/binding`, { environment: "dev", ...placed(api.name, profile, { urls: [`${ORIGIN_B}${suffix}`] }) });
-        await publisher.post(`/api/resources/${api.id}/releases`, { revision: api.released.dev, environment: "dev" }).catch(() => {});
+        const bind = async (binding: Record<string, unknown>) => {
+          const there = placed(api.name, profile, binding), url = (there as { urls?: string[] }).urls?.[0];
+          if (hand && url) return void await hands.backend(publisher, api.id, url);
+          await publisher.put(`/api/resources/${api.id}/binding`, { environment: "dev", ...there });
+          await publisher.post(`/api/resources/${api.id}/releases`, { revision: api.released.dev, environment: "dev" }).catch(() => {});
+        };
+        await bind({ urls: [`${ORIGIN_B}${suffix}`] });
         const apiMs = Date.now() - t0;
         const propagationMs = await propagated(`${api.name} moved to b`, () => speak(api), (r) => r.status < 300 && r.headers.get("x-rw-origin") === "rw-origin-b", 8);
-        await publisher.put(`/api/resources/${api.id}/binding`, { environment: "dev", ...placed(api.name, profile, profile.binding(context(state, "dev"))) });
-        await publisher.post(`/api/resources/${api.id}/releases`, { revision: api.released.dev, environment: "dev" }).catch(() => {});
+        await bind(profile.binding(context(state, "dev")));
         const back = profile.name === "rest-roundrobin" ? () => true : (r: Response) => r.headers.get("x-rw-origin") !== "rw-origin-b";
         await propagated(`${api.name} restored`, () => speak(api), back, profile.name === "rest-roundrobin" ? 1 : 4);
         return { api: api.name, apiMs, propagationMs };
@@ -378,7 +403,8 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       try {
         const t0 = Date.now();
         const old = keys.primaryKey;
-        const rotated = await consumer.post<{ primaryKey: string; secondaryKey: string }>(`/api/subscriptions/${keys.subscriptionId}/rotate`, { which: "primary" });
+        const shown = hand ? await hands.key(consumer, keys.subscriptionId, true) : undefined;
+        const rotated = hand ? { primaryKey: shown!, secondaryKey: keys.secondaryKey } : await consumer.post<{ primaryKey: string; secondaryKey: string }>(`/api/subscriptions/${keys.subscriptionId}/rotate`, { which: "primary" });
         const fresh = rotated.primaryKey ?? (await consumer.post<{ primaryKey: string }>(`/api/subscriptions/${keys.subscriptionId}/reveal`)).primaryKey;
         state.keys[product.id]!.dev = { ...keys, primaryKey: fresh, secondaryKey: rotated.secondaryKey ?? keys.secondaryKey };
         saveState(state);
@@ -425,7 +451,8 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       flux.enter(api.id);
       try {
         const t0 = Date.now();
-        const revision = await publisher.post<{ rev: number }>(`/api/resources/${api.id}/revisions`, { spec: wsdl(api.operations, `${ORIGIN_A}/soap`, [operation]) });
+        const document = wsdl(api.operations, `${ORIGIN_A}/soap`, [operation]);
+        const made = hand ? 0 : (await publisher.post<{ rev: number }>(`/api/resources/${api.id}/revisions`, { spec: document })).rev;
         const invoke = () =>
           call(`${devGateway()}${api.basePath}`, {
             method: "POST",
@@ -434,10 +461,10 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
           });
         const before = await invoke();
         await before.arrayBuffer();
-        await release(publisher, api.id, revision.rev, "dev");
-        api.released.dev = revision.rev;
+        if (hand) await hands.definition(publisher, api.id, document); else await release(publisher, api.id, made, "dev");
+        api.released.dev = made || await liveRev(api);
         const apiMs = Date.now() - t0;
-        if (before.status === 200) throw new Error(`${operation} answered 200 before r${revision.rev} was released`);
+        if (before.status === 200) throw new Error(`${operation} answered 200 before r${api.released.dev} was released`);
         const propagationMs = await propagated(`${operation} on ${api.name}`, invoke, (r, body) => r.status === 200 && body.includes(`${operation}Response`));
         return { api: api.name, apiMs, propagationMs };
       } finally {
@@ -446,7 +473,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
     },
     async mcp() {
       const api = pick("mcp-from-rest");
-      if (!api) return { apiMs: 0 };
+      if (!api) return { apiMs: 0, skipped: true };
       const server = await publisher.get<{ generatedFrom?: { resourceId: string } }>(`/api/resources/${api.id}`);
       const restId = server.generatedFrom?.resourceId;
       if (!restId) throw new Error(`${api.name} does not say which REST API it was generated from`);
@@ -488,7 +515,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
         const revision = await publisher.post<{ rev: number }>(`/api/resources/${api.id}/revisions`, { spec });
         await release(publisher, api.id, revision.rev, "dev");
         await propagated(`r${revision.rev} of ${api.name}`, () => gw(api, path), (r) => r.status === 200);
-        await release(publisher, api.id, before, "dev");
+        if (hand) await hands.rollback(publisher, api.id, before); else await release(publisher, api.id, before, "dev");
         const apiMs = Date.now() - t0;
         const propagationMs = await propagated(`${api.name} back at r${before}`, () => gw(api, path), (r) => r.status === 404);
         await propagated(`${api.name} served at r${before}`, () => gw(api, "/fast"), (r) => r.status === 200);
@@ -514,7 +541,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       try {
         const t0 = Date.now();
         // From what the portal has, not from what the last exchange meant it to have.
-        await replaceUnits(publisher, api.id, policy);
+        if (hand) await hands.policy(publisher, api.id, policy); else await replaceUnits(publisher, api.id, policy);
         const apiMs = Date.now() - t0;
         const profile = PROFILES.find((p) => p.name === "combo")!;
         const probe = () => {
@@ -550,7 +577,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
         const all = wire.next({ timeoutMs: 170_000 }).then(() => Date.now() - started, () => 170_000);
         return async () => { const ms = await Promise.race([all, Bun.sleep(1)]); return typeof ms === "number" && ms < 140_000; };
       }));
-      await partner.del(`/api/subscriptions/${subscriptionId}`);
+      if (hand) await hands.withdraw(partner, subscriptionId, "RW Partner"); else await partner.del(`/api/subscriptions/${subscriptionId}`);
       const propagationMs = await propagated(`the revocation on ${api.name}`, probe, (r) => r.status === 401);
       for (const until = Date.now() + 30_000; ; await Bun.sleep(500)) {
         if ((await Promise.all(open.map((ended) => ended()))).every(Boolean)) break;
@@ -564,7 +591,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       const t0 = Date.now();
       const id = state.credentials["dev:rw-backend"];
       if (!id) throw new Error("the state file does not say which credential rw-backend is");
-      await publisher.post(`/api/credentials/${id}/rotate`, { secret });
+      if (hand) await hands.renew(publisher, "rw-backend", [[/^New/, secret]]); else await publisher.post(`/api/credentials/${id}/rotate`, { secret });
       const apiMs = Date.now() - t0;
       const propagationMs = await propagated(`the backend key of ${api.name}`, () => gw(api, "/credential"), (r) => r.status === 200 && r.headers.get("x-rw-saw-x-rw-backend-key") === secret);
       return { api: api.name, apiMs, propagationMs };
@@ -573,7 +600,8 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       const api = pick("rest-backend-mtls")!;
       const { certPem, keyPem, serial } = await mint(PKI, "apim-gateway-client");
       const t0 = Date.now();
-      await publisher.post(`/api/certificates/${state.certificates.dev}/renew`, { certPem, keyPem });
+      if (hand) await hands.renew(publisher, "rw-backend-client", [[/^Certificate \(PEM\)/, certPem], [/^Private key/, keyPem]]);
+      else await publisher.post(`/api/certificates/${state.certificates.dev}/renew`, { certPem, keyPem });
       const apiMs = Date.now() - t0;
       const propagationMs = await propagated(`the renewed certificate at ${api.name}'s backend`, () => gw(api, "/mtls-only"), (r) => r.status === 200 && r.headers.get("x-rw-client-serial")?.toUpperCase() === serial);
       return { api: api.name, apiMs, propagationMs };
@@ -585,25 +613,30 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       const [unit, name, shown] = n % 2 ? ["headers.response", "x-rw-global", "x-rw-global"] as const : ["headers.request", "x-rw-set-global", "x-rw-saw-x-rw-set-global"] as const;
       const seen = async (what: string, on: boolean, at = sample) => Math.max(...(await Promise.all(at.map((api) => propagated(`${what} on ${api.name}`, () => speak(api), (r) => (r.headers.get(shown) === marker) === on)))));
       const t0 = Date.now();
-      const { rule } = await root.post<{ rule: { id: string } }>("/api/policy/global/rules?environment=dev", { unit, value: { set: { [name]: marker } }, confirm: true });
+      if (hand) await hands.addRule(root, unit, name, marker);
+      const rule = hand
+        ? (await root.get<{ rules: Array<{ id: string; value: unknown }> }>("/api/policy/global?environment=dev")).rules.find((r) => JSON.stringify(r.value).includes(marker))!
+        : (await root.post<{ rule: { id: string } }>("/api/policy/global/rules?environment=dev", { unit, value: { set: { [name]: marker } }, confirm: true })).rule;
       const apiMs = Date.now() - t0;
       const address = `/api/policy/global/rules/${rule.id}?environment=dev`;
       try {
         const propagationMs = await seen("the global header", true);
-        await root.put(address, { enabled: false, confirm: true });
+        const turned = (on: boolean) => hand ? hands.turnRule(root, unit, on) : root.put(address, { enabled: on, confirm: true });
+        await turned(false);
         await seen("the global header turned off", false);
-        await root.put(address, { enabled: true, confirm: true });
+        await turned(true);
         await seen("the global header turned on again", true);
         const [other, ...rest] = sample;
         const exception = `/api/policy/global/rules/${rule.id}/exceptions/${other!.id}?environment=dev`;
-        await root.put(exception, { kind: "off", reason: "the soak excepts one API", confirm: true });
+        if (hand) await hands.exceptRule(root, other!.id, unit, true); else await root.put(exception, { kind: "off", reason: "the soak excepts one API", confirm: true });
         await seen("the exception from the global header", false, [other!]);
         await seen("the global header beside an exception", true, rest);
-        await root.del(`${exception}&confirm=1`);
+        if (hand) await hands.exceptRule(root, other!.id, unit, false); else await root.del(`${exception}&confirm=1`);
         await seen("the exception withdrawn", true, [other!]);
+        if (hand) await hands.removeRule(root, unit);
         return { apiMs, propagationMs };
       } finally {
-        await root.del(`${address}&confirm=1`);
+        await root.request("DELETE", `${address}&confirm=1`);
         await seen("the global header removed", false);
       }
     },
@@ -612,17 +645,20 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
       for (const other of state.apis.filter((a) => a.profile === "server" && !a.gone)) await except(root, other);
       const api = pick("exception")!;
       const t0 = Date.now();
+      // One that an earlier round was stopped before giving back is made first, so that there is one to take away.
+      if (!(await exceptionsOf(root, api.id)).length) await except(root, api);
       const there = await exceptionsOf(root, api.id);
-      for (const { id } of there) await root.del(`/api/trust/exceptions/${id}`);
+      if (hand) for (const _ of there) await hands.endException(root, api.name); else for (const { id } of there) { await root.post(`/api/trust/exceptions/${id}/check`, {}); await root.del(`/api/trust/exceptions/${id}`); }
       const apiMs = Date.now() - t0;
       const propagationMs = await propagated(`the exception withdrawn from ${api.name}`, () => gw(api, "/tls"), (r) => r.status === 502);
-      await except(root, api);
+      if (hand) { const { mode, pinThumbprint } = relaxed(api)!; await hands.exception(root, api, mode, pinThumbprint); } else await except(root, api);
       await propagated(`the exception for ${api.name}`, () => gw(api, "/tls"), (r) => r.status === 200);
       return { api: api.name, apiMs, propagationMs };
     },
     async refused() {
       const api = pick("rest-plain")!;
       const t0 = Date.now();
+      if (hand) { await hands.trespass(partner, api.id); return { api: api.name, apiMs: Date.now() - t0 }; }
       const at = `/api/resources/${api.id}`;
       const unit = (name: string) => `${at}/policy/units/${encodeURIComponent(name)}?environment=dev`;
       /** One operation's own validation, on an API that streams it: `says` is what tells this refusal from any other. */
@@ -658,6 +694,7 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
     async reads() {
       const api = pick("rest-plain")!;
       const t0 = Date.now();
+      if (hand) { const opened = await hands.everyScreen(publisher, root, api.id); return { apiMs: Math.round((Date.now() - t0) / opened), api: `${opened} screens` }; }
       let slowest = 0;
       for (const path of ["/api/dashboard", "/api/resources?limit=100", `/api/resources/${api.id}`, `/api/resources/${api.id}/revisions`, `/api/resources/${api.id}/policy/effective?environment=dev`, "/api/catalog?q=rw", "/api/catalog/facets",
         "/api/products", "/api/subscriptions", "/api/gateways", "/api/gateway-settings", "/api/targets/dev/health", "/api/telemetry/resources?environment=dev", "/api/telemetry/consumers?environment=dev", "/api/telemetry/instances?environment=dev",
@@ -681,35 +718,57 @@ export async function runChurn(state: State, flux: Flux, stop: { stopped: boolea
     async settings() {
       const api = pick("rest-plain")!;
       const t0 = Date.now();
-      await root.patch("/api/gateway-settings", { scope: "environment", scopeId: "dev", values: { serverTiming: true } });
+      const timing = (on: boolean) => hand ? hands.serverTiming(root, on) : root.patch("/api/gateway-settings", { scope: "environment", scopeId: "dev", values: { serverTiming: on } });
+      await timing(true);
       const apiMs = Date.now() - t0;
       try {
         const propagationMs = await propagated("Server-Timing on", () => gw(api, "/fast"), (r) => r.headers.has("server-timing"));
         return { api: api.name, apiMs, propagationMs };
       } finally {
-        await root.patch("/api/gateway-settings", { scope: "environment", scopeId: "dev", values: { serverTiming: false } });
+        await timing(false);
       }
     },
   };
 
+  const both = manage({ state, publisher, partner, consumer, root, hands, salt, propagated, pick,
+    reach: (path, key, environment = "dev") => call(`${environment === "dev" ? devGateway() : `${GATEWAY_BASE}/${environment}`}${path}`, { headers: key ? { [KEY_HEADER]: key } : {} }) });
+  /** The routes that were used and answered well since the action began, and those a browser asked for. */
+  const used = { api: new Set<string>(), screen: new Set<string>() };
+  const heard = (way: "api" | "screen") => (method: string, path: string, status: number) => { if (status < 400) used[way].add(routeOf(method, path) ?? `${method} ${path}`); };
+  Client.sent = heard("api");
+  hands.screens.sent = heard("screen");
+
   // As many retired as added: with one fewer, twenty extra APIs were soon reached and `version` never ran again.
-  const order = (process.env.RW_CHURN_ACTIONS ?? "policy,publish,revision,mix,backend,outage,soap,rotate,credential,mcp,refused,policy,settings,mix,publish,promote,rollback,version,backend,reads,retire,outage,retire,revoke,mix,renewcert,retire,globalrule,exception").split(",");
+  const order = (process.env.RW_CHURN_ACTIONS ?? ORDER).split(",").filter((name) => BROWSER || !name.startsWith("screen:"));
   let i = 0;
   while (!stop.stopped) {
     const action = order[i++ % order.length]!;
     const t0 = Date.now();
     live.begins(action);
+    const name = action.replace(/^screen:/, "");
+    hand = name !== action;
+    hands.action = name;
+    used.api.clear();
+    used.screen.clear();
     try {
-      const outcome = await actions[action]!();
+      const outcome = await (both[name] ? both[name](hand) : actions[name]!());
+      // Done another way than features.ts says is not done: a feature nobody tries any more would otherwise go unnoticed.
+      const way = hand ? "screen" : "api";
+      const unused = outcome.skipped ? [] : FEATURES.filter((f) => f[way] === name && !used[way].has(f.route) && !(hand && f.since && before(hands.screens.release, f.since)));
+      if (unused.length) throw new Error(`done without ${unused.map((f) => f.route).join(", ")}`);
+      const strange = [...used.screen].filter((route) => { const f = FEATURES.find((f) => f.route === route); return !f || typeof f.screen !== "string"; });
+      if (strange.length) throw new Error(`a screen uses ${strange.join(", ")}, which features.ts says none does`);
       note({ action, ok: true, ...outcome });
     } catch (err) {
       const was = planned("portal", t0) ?? GATEWAYS.map((gateway) => planned(gateway, t0)).find(Boolean);
       note({ action, ok: Boolean(was), skipped: Boolean(was), apiMs: Date.now() - t0, error: (err as Error).message.slice(0, 400) });
     }
+    // A browser of its own for each: one that runs for weeks only grows.
+    if (hand) await hands.screens.close()?.catch(() => {});
     const wait = INTERVAL - (Date.now() - t0);
     if (wait > 0) await Bun.sleep(wait);
   }
+  await hands.screens.close();
   void PUBLISHER_APP;
-  void Client;
   return summary();
 }

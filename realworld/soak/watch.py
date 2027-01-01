@@ -106,7 +106,7 @@ def main():
     now = dt.datetime.now(dt.timezone.utc).timestamp()
     # Compose on podman leaves a replaced container the name "<old id>_apim-gateway-1".
     names = {re.sub(r"^[0-9a-f]{12}_", "", n): n for n in run(ENGINE, "ps", "-a", "--format", "{{.Names}}").split()}
-    look = {"t": round(now), "containers": {n: container(full) for n, full in names.items() if n.startswith(f"{PROJECT}-") or n in ("rw-soak", "rw-heavy")}, "diskPct": round(100 * (1 - shutil.disk_usage("/").free / shutil.disk_usage("/").total), 1)}
+    look = {"t": round(now), "containers": {n: container(full) for n, full in names.items() if n.startswith(f"{PROJECT}-") or n in ("rw-soak", "rw-heavy", "rw-browser")}, "diskPct": round(100 * (1 - shutil.disk_usage("/").free / shutil.disk_usage("/").total), 1)}
 
     path = f"{OUT}/samples.jsonl"
     samples = [json.loads(l) for l in read(path).splitlines() if l.startswith("{")]
@@ -130,7 +130,8 @@ def main():
             continue
         if c["restarts"]:
             alarms.append(f"{n} ended by itself and was started again, {c['restarts']} times since it was created")
-        for key, slack, unit in (("mb", 40, "MB"), ("fds", 60, "open files")):
+        # A browser is as large as the page that is open in it, and is started anew for each change (churn.ts).
+        for key, slack, unit in () if n == "rw-browser" else (("mb", 40, "MB"), ("fds", 60, "open files")):
             if more := grown(samples, n, key, now, slack):
                 alarms.append(f"{n} holds {more[1]:.0f} {unit}, {more[0]:.0f} in its first hours")
         if "gateway" not in c or quiet:

@@ -50,14 +50,22 @@ export class ApiError extends Error {
 
 export class Client {
   private cookie = "";
+  /** Told of every change somebody asked for, with the answer: which routes the churn really uses (features.ts). */
+  static sent: (method: string, path: string, status: number) => void = () => {};
   /** Every call's latency by route shape, so the report can say which management call is slow. */
   readonly timings = new Map<string, number[]>();
 
   constructor(
     readonly endpoint: Endpoint,
     readonly username: string,
-    private password: string,
+    /** Set anew where somebody else changed it, at a screen. */
+    public password: string,
   ) {}
+
+  /** Who this is, for the same person at the portal's screens (screens.ts). */
+  get person() {
+    return { username: this.username, password: this.password };
+  }
 
   static async signIn(endpoint: Endpoint, username: string, password: string): Promise<Client> {
     const client = new Client(endpoint, username, password);
@@ -78,6 +86,11 @@ export class Client {
   async changePassword(next: string): Promise<void> {
     await this.ok("POST", "/api/auth/password", { currentPassword: this.password, newPassword: next });
     this.password = next;
+  }
+
+  /** Whether its session is still one: asked without signing in again. */
+  async alive(): Promise<boolean> {
+    return (await this.raw("GET", "/api/my/sessions")).status === 200;
   }
 
   private async raw(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Reply> {
@@ -107,6 +120,7 @@ export class Client {
     if (list.length >= 1000) list.shift();
     list.push(ms);
     this.timings.set(shape, list);
+    if (method !== "GET") Client.sent(method, path.replace(/\?.*$/, ""), response.status);
     return { status: response.status, headers: response.headers, body: parsed, text, ms };
   }
 

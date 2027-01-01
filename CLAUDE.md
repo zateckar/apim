@@ -70,7 +70,8 @@ ui/test/        bun test — the parts of the interface that are decisions rathe
 lifecycle/       bun test in a container — every lifecycle step through the management API, on the
                 gateway behind NGINX (`bash scripts/lifecycle.sh`)
 realworld/      the 1310-API estate on a test VM — deploy, publish, subscribe, verifying load, churn and
-                gateway-management checks, all through the management API (`realworld/deploy-estate.sh`);
+                gateway-management checks, through the management API and at the portal's screens in a real browser
+                (`realworld/features.ts` says which way each route is tried; `realworld/deploy-estate.sh`);
                 `realworld/soak/` keeps it running for good: planned restarts, a watcher and its alarms;
                 `realworld/console/` is the page that shows it: the machines, the traffic between them, the results
 e2e/            Playwright — read-only smoke tests against a running stack

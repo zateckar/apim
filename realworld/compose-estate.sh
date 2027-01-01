@@ -12,7 +12,11 @@
 #                                                      replaced, as podman replaces every one of them at each `gateways`
 #   bash realworld/compose-estate.sh console           replaces the console's container and no other
 #   bash realworld/compose-estate.sh servers           replaces the backends of realworld/servers.ts and no other container
-#   bash realworld/compose-estate.sh run <bun args…>   the harness, on the deployment's network
+#   bash realworld/compose-estate.sh browser           the browser the driver works the portal's screens with (screens.ts), on the
+#                                                      deployment's network; one that runs the version package.json names is left alone
+#   bash realworld/compose-estate.sh run <bun args…>   the harness, on the deployment's network; with RW_BROWSER=ws://rw-browser:3000/,
+#                                                      RW_PLAYWRIGHT=/rw/browser/node_modules/playwright-core and RW_PICTURES=/rw/pictures
+#                                                      its churn also makes its changes by hand, at the portal's screens
 #   bash realworld/compose-estate.sh compose <args…>   docker compose with the portal project's files
 #
 # On a host of gateways one NGINX on RW_PORT answers /<gateway name without its number>/ for test and prod, /dev-2/ as
@@ -476,6 +480,21 @@ servers)
   docker compose "${second[@]}" up -d --no-deps --force-recreate "${names[@]}"
   sleep 2
   docker compose "${second[@]}" logs --tail 5 "${names[@]}" ;;
+# Chromium under Playwright's own server, which the driver tells what to press: the driver's image has no browser, and this one no driver.
+browser)
+  version=$(sed -n 's/.*"@playwright\/test": "\([0-9.]*\)".*/\1/p' package.json)
+  image=mcr.microsoft.com/playwright:v$version-noble
+  [[ $(docker inspect rw-browser --format '{{.State.Running}} {{.Config.Image}}' 2>/dev/null) != "true $image" ]] || { echo "rw-browser $version runs"; exit 0; }
+  mkdir -p "$lab/browser" "$lab/pictures"
+  printf '{ "private": true, "dependencies": { "playwright-core": "%s" } }\n' "$version" >"$lab/browser/package.json"
+  docker run --rm -v "$lab/browser:/b" -w /b docker.io/oven/bun:1.5.0 bun install --silent
+  docker rm -f rw-browser >/dev/null 2>&1 || true
+  # Inside the network the portal's name is the ingress, on 443 alone. A page has to be at PUBLIC_URL, port and all, or its changes are refused.
+  at=()
+  [[ -z $port ]] || at=(--add-host "$PORTAL_HOST:${INGRESS_BIND_ADDRESS:-host-gateway}")
+  docker run -d --name rw-browser --restart always --init --shm-size 256m --memory 900m --memory-swap 1500m --cpus "${RW_BROWSER_CPUS:-1}" --network "${RW_RUN_NETWORK:-apim_apim}" "${at[@]}" \
+    -v "$lab/browser:/b:ro" "$image" node /b/node_modules/playwright-core/cli.js run-server --port 3000 --host 0.0.0.0 >/dev/null
+  echo "rw-browser $version started" ;;
 compose) shift; docker compose "${files[@]}" "$@" ;;
 run)
   shift
@@ -485,5 +504,5 @@ run)
     -e RW_PUBLIC_URL="https://$PORTAL_HOST$port" -e RW_CP_URL="https://$PORTAL_HOST" \
     $(env | grep -E '^RW_[A-Z_]+=' | grep -vE '^RW_(RUN_ARGS|RUN_NETWORK|CPUS|REST_CPUS|PORT|MINT|GATEWAYS|SERVERS)=' | sed 's/^/-e /') \
     -e RW_GATEWAY_URL="${RW_GATEWAY_URL:-https://$API_HOST}" docker.io/oven/bun:1.5.0 bun "$@" ;;
-*) sed -n '2,39p' "$0"; exit 2 ;;
+*) sed -n '2,45p' "$0"; exit 2 ;;
 esac

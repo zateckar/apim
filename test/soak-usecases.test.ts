@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { BOUNDS, bucketOf, GROUPS, overview, pairsOf, placeOf, timeFrom, type Counted } from "../realworld/console/usecases.ts";
 import { CASES } from "../realworld/edge.ts";
 import { OPTIONS, SETS } from "../realworld/options.ts";
+import { ORDER } from "../realworld/features.ts";
 import { PROFILES, type Credentials } from "../realworld/profiles.ts";
 import { SERVERS } from "../realworld/servers.ts";
 import "../realworld/edge-profiles.ts";
@@ -11,8 +12,10 @@ import "../realworld/edge-profiles.ts";
 const named = GROUPS.flatMap((g) => g.cases.flatMap((c) => c.of));
 // A call to an API with one policy option goes by the option's name, and one to a server of its own by the server's.
 const steady = [...PROFILES.filter((p) => !p.edgeOnly && !["policy", "server"].includes(p.name)).map((p) => p.name), ...OPTIONS.map((o) => `policy/${o.id}`), ...SERVERS.map((s) => `server/${s.id}`)];
-const churn = readFileSync(`${import.meta.dir}/../realworld/churn.ts`, "utf8");
-const actions = [...churn.matchAll(/^    async (\w+)\(\) \{$/gm)].map((m) => m[1]!);
+const source = (file: string) => readFileSync(`${import.meta.dir}/../realworld/${file}`, "utf8");
+const made = [...source("churn.ts").matchAll(/^    async (\w+)\(\) \{$/gm), ...source("manage.ts").matchAll(/^    async (\w+)\(hand\) \{$/gm)].map((m) => m[1]!);
+// What is made by hand as well is in the order as `screen:`.
+const actions = [...made, ...new Set(ORDER.split(",").filter((name) => name.startsWith("screen:")))];
 
 describe("every use case is one the soak runs, and the other way round", () => {
   test("nothing that runs is missing", () => {

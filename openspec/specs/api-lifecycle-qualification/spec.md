@@ -37,6 +37,32 @@ The nightly qualification SHALL exercise the disposable database, control and da
 - WHEN the publisher simulates a call to a protected operation using the management API
 - THEN a converged replica SHALL identify the missing key and its policy origin without a backend request
 
+### Requirement: Manage the running estate both ways
+
+The endless soak (`realworld/`) SHALL make its changes while calls go on both through the management API and at the
+portal's own screens in a real browser, since people manage the product in both ways and either can fail alone.
+
+#### Scenario: A change is made at the screens
+
+- GIVEN an action of the soak whose name begins with `screen:`
+- WHEN its turn comes
+- THEN a browser SHALL sign in as the person whose action it is, press what that person would press, and log out
+- AND what follows SHALL be checked at the portal and at every gateway exactly as for the same action through the API
+- AND a page that throws, or says in red why it refused, SHALL fail the action with a picture of the page
+
+#### Scenario: A route that changes something is added
+
+- GIVEN the table in `realworld/features.ts`
+- WHEN the router has a changing route the table does not name, or the table names one the router does not have
+- THEN a test SHALL fail
+- AND each route SHALL name the action that uses it in each of the two ways, or say why none does
+
+#### Scenario: An action stops using its route
+
+- GIVEN an action the table names for a route in one of the two ways
+- WHEN it ends without having sent that request with success in that way, or a browser sent one the table says no screen sends
+- THEN the action SHALL fail, unless the portal is of a release from before its screen could do so
+
 ### Requirement: Qualify both image candidates by digest
 
 The images workflow SHALL promote only the digests whose containers passed smoke checks and whose payloads passed the lifecycle together. The control plane under test SHALL be the compiled program copied out of the candidate, not the sources.

@@ -1,0 +1,11 @@
+{
+  "$comment": "Copy this to .data/apim-migration/dev/decisions.json and fill it in there. README.md, \"Decisions\", says what each field does. The names here are made up.",
+  "environment": "dev",
+  "gateways": { "managed": "managed", "gw-onprem-dev": "onprem" },
+  "issuers": {},
+  "applications": {},
+  "accept": {},
+  "apis": {},
+  "products": {},
+  "subscriptions": {}
+}

@@ -5,8 +5,8 @@
 #
 #   bash realworld/pki.sh .data/rw-pki <origin-host> <gateway-host>
 #
-# ECDSA P-256 throughout: what the gateway's rustls and NGINX both accept, and small enough that the
-# handshake cost measured is the key exchange's, not an RSA signature's.
+# ECDSA P-384 for every certificate: an origin with TLS 1.2 alone is not reached with a P-256 one, because the gateway
+# does not offer that curve (data-plane/src/key_exchange.rs). The token issuer's key is P-256, which is what ES256 means.
 set -euo pipefail
 out=${1:?output directory}
 origin_host=${2:?origin host name (the remote backend)}
@@ -14,7 +14,7 @@ gateway_host=${3:?gateway host name (the ingress)}
 mkdir -p "$out"
 cd "$out"
 
-key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1" 2>/dev/null; }
+key() { openssl genpkey -algorithm EC -pkeyopt "ec_paramgen_curve:${2:-P-384}" -out "$1" 2>/dev/null; }
 
 if [[ ! -f ca.pem ]]; then
   key ca.key
@@ -51,6 +51,6 @@ DAYS=25 leaf backend-client-renewed "apim-gateway-client" clientAuth
 # Signed by the same CA, with a subject no auth.mtls unit allows: the negative case.
 leaf stranger-client "rw-stranger" clientAuth
 # The token issuer's signing key: the driver signs ES256 JWTs with it, the origin serves its JWKS.
-[[ -f jwt.key ]] || key jwt.key
+[[ -f jwt.key ]] || key jwt.key P-256
 chmod 600 ./*.key
 ls -1

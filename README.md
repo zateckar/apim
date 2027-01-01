@@ -296,6 +296,10 @@ forwarded headers of that one container. When you add it to a deployment that al
 once first (volumes stay). NGINX answers nothing under any other name, and `/healthz` and `/readyz` of the
 gateway answer 404 through it. After renewing the certificate, run `nginx -s reload` in the container.
 
+The gateway's name answers only paths that begin with a domain or `/kafka-proxy`; NGINX answers 404 to the rest, so
+scanners do not reach the gateway. Anything published elsewhere needs its first segments in `INGRESS_EXTRA_PATHS`, as in
+`legacy|old-api`. Addresses that `migration/` rewrites need nothing.
+
 Podman runs the same files with `docker-compose` v2 on its socket (`systemctl enable --now podman.socket`,
 `DOCKER_HOST=unix:///run/podman/podman.sock`). The network needs netavark with aardvark-dns, not the older CNI
 plugins. Netavark before 1.5 (Ubuntu 24.04 and Debian 12 have 1.4) publishes on `0.0.0.0` without ever forwarding
@@ -1179,6 +1183,28 @@ compose file and roll the gateway. A stored override for either is deleted by th
 the migration strips them from stored policies and no route changes behaviour. An
 `INTEGRATIONS_FILE` that still declares `validationCeilings.maxConcurrent` or
 `maxIncludeBodyExcerptBytes` is refused at boot; delete those keys.
+
+**Upgrading past 1.6.4: TLS takes only what NIST accepts through 2028, and the ingress only known paths.** The ingress
+and the gateway no longer take X25519 or P-256 alone, or ChaCha20-Poly1305
+([NIST's list](https://csrc.nist.gov/csrc/media/Projects/crypto-transitions/data/crypto-status.csv)). Before you roll them:
+
+1. Check each HTTPS backend from a gateway's network with what the gateway falls back to. `New, TLSv1…` is good.
+   `New, (NONE)` is a backend the gateway will answer 502 for, unless it takes X25519MLKEM768:
+
+   ```bash
+   openssl s_client -connect backend.example.com:443 -servername backend.example.com -groups P-384 \
+     -cipher ECDHE+AESGCM -ciphersuites TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256 </dev/null 2>/dev/null | grep ^New
+   ```
+
+   The usual causes are a server set to P-256 alone, and TLS 1.2 alone with an ECDSA certificate on P-256. Allow P-384
+   or TLS 1.3 there, or replace the certificate by one with an RSA or P-384 key.
+2. Callers need P-384 or a hybrid with ML-KEM. Current browsers, Java, .NET, Go and OpenSSL have it unless someone
+   narrowed their settings.
+3. Look for published paths outside the domains, and put their first segments in `INGRESS_EXTRA_PATHS`:
+   `SELECT DISTINCT environment, base_path FROM route` on a copy of the database.
+
+Certificates are not checked for this. NIST ends ECDSA on P-256 for signing in 2028, so renew such certificates with RSA
+of at least 2048 bits or P-384 before then.
 
 **Upgrading to 1.5: the TLS key exchange is a gateway setting, and `APIM_RUST_TLS_KEY_EXCHANGE` is a
 startup failure.** The groups the direct TLS listener and the origin connections offer are the

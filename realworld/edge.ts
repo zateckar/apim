@@ -219,10 +219,11 @@ const OFFERS: Array<{ name: string; args: string[]; taken: Way[] }> = [
   { name: "1.0", args: ["-tls1", "-cipher", "ALL:@SECLEVEL=0"], taken: [] },
   { name: "cbc", args: ["-tls1_2", "-cipher", "ECDHE-ECDSA-AES128-SHA256:ECDHE-RSA-AES128-SHA256:ECDHE-ECDSA-AES256-SHA:@SECLEVEL=0"], taken: [] },
   { name: "static-rsa", args: ["-tls1_2", "-cipher", "AES128-GCM-SHA256:AES128-SHA:@SECLEVEL=0"], taken: [] },
-  { name: "chacha", args: ["-tls1_3", "-ciphersuites", "TLS_CHACHA20_POLY1305_SHA256"], taken: ["ingress", "edge", "direct"] },
+  { name: "chacha", args: ["-tls1_3", "-ciphersuites", "TLS_CHACHA20_POLY1305_SHA256"], taken: [] },
   { name: "post-quantum", args: ["-tls1_3", "-groups", "X25519MLKEM768"], taken: ["ingress", "edge", "direct"] },
-  { name: "x25519", args: ["-tls1_3", "-groups", "X25519"], taken: ["ingress", "edge", "direct"] },
-  { name: "p256", args: ["-tls1_3", "-groups", "P-256"], taken: ["ingress", "edge", "direct"] },
+  { name: "p384", args: ["-tls1_3", "-groups", "P-384"], taken: ["ingress", "edge", "direct"] },
+  { name: "x25519", args: ["-tls1_3", "-groups", "X25519"], taken: [] },
+  { name: "p256", args: ["-tls1_3", "-groups", "P-256"], taken: [] },
 ];
 
 // ---------------------------------------------------------------------------------------------------------- cases

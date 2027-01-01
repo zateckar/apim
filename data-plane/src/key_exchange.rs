@@ -5,6 +5,11 @@
 //! confidential against a future quantum computer, and the X25519 half keeps it as strong as
 //! X25519 is today. It exists only in TLS 1.3.
 //!
+//! What is offered is what NIST accepts through 2028 (SP 800-131A Rev. 3, crypto-status.csv), and first what it
+//! accepts after 2032: AES-GCM, and ML-KEM in a hybrid. X25519 and P-256 alone and ChaCha20-Poly1305 are not on
+//! that list, so the one classical group is P-384. In TLS 1.2 the groups also say which ECDSA certificates are
+//! understood, so an origin with TLS 1.2 alone and a P-256 certificate is not reached either.
+//!
 //! Two sources, split by what each leg can depend on (gateway-settings, "A candidate value must be
 //! known before the first poll"). The listener and the origins follow the `tlsKeyExchange` setting
 //! of the active document, so the control plane decides it for the fleet and a change needs no
@@ -17,7 +22,7 @@
 
 use crate::BoxError;
 use rustls::{
-    NamedGroup,
+    CipherSuite, NamedGroup,
     crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs, aws_lc_rs::kx_group},
 };
 use serde::Deserialize;
@@ -38,10 +43,10 @@ pub const VARIABLE: &str = "GATEWAY_CP_TLS_KEY_EXCHANGE";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Policy {
-    /// X25519MLKEM768 first, then the classical groups for peers that do not speak it. The default.
+    /// X25519MLKEM768 first, then P-384 for peers that do not speak it. The default.
     #[default]
     HybridPreferred,
-    /// The classical groups only. For a peer or a build that cannot take the larger hybrid share.
+    /// P-384 only. For a peer or a build that cannot take the larger hybrid share.
     Classical,
     /// X25519MLKEM768 only. A peer without it fails the handshake instead of being downgraded.
     HybridOnly,
@@ -80,35 +85,29 @@ impl Policy {
 
     fn groups(self) -> Vec<&'static dyn SupportedKxGroup> {
         match self {
-            Self::HybridPreferred => vec![
-                kx_group::X25519MLKEM768,
-                kx_group::X25519,
-                kx_group::SECP256R1,
-                kx_group::SECP384R1,
-            ],
-            Self::Classical => vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+            Self::HybridPreferred => vec![kx_group::X25519MLKEM768, kx_group::SECP384R1],
+            Self::Classical => vec![kx_group::SECP384R1],
             Self::HybridOnly => vec![kx_group::X25519MLKEM768],
         }
     }
 
-    /// The aws-lc-rs provider with this policy's key-exchange groups in preference order. Its
-    /// cipher suites and signature algorithms are unchanged from rustls' default.
+    /// The aws-lc-rs provider with this policy's key-exchange groups in preference order, and of rustls'
+    /// default cipher suites those with AES-GCM. Its signature algorithms are unchanged.
     pub fn provider(self) -> Arc<CryptoProvider> {
+        use CipherSuite::*;
         let mut provider = aws_lc_rs::default_provider();
         provider.kx_groups = self.groups();
-        Arc::new(provider)
-    }
-
-    /// The provider for a client that offers a group this policy puts before secp384r1. A rustls server
-    /// takes secp384r1 over X25519 and secp256r1 wherever both sides have it, whatever the order here
-    /// (0.23.49), and a client that sent an X25519 share then pays a retry for the slower curve. Leaving
-    /// it out is the only way to keep this policy's order; `edge_tls::Acceptors` decides which to use.
-    pub fn listener_provider(self) -> Arc<CryptoProvider> {
-        let mut provider = aws_lc_rs::default_provider();
-        provider.kx_groups = self.groups();
-        provider
-            .kx_groups
-            .retain(|group| group.name() != NamedGroup::secp384r1);
+        provider.cipher_suites.retain(|suite| {
+            matches!(
+                suite.suite(),
+                TLS13_AES_256_GCM_SHA384
+                    | TLS13_AES_128_GCM_SHA256
+                    | TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+                    | TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                    | TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+                    | TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            )
+        });
         Arc::new(provider)
     }
 }
@@ -162,7 +161,8 @@ pub fn reported() -> Option<Value> {
 }
 
 /// Labels for the groups the gateway reports, in the order the counters are kept. `other` holds
-/// any group the policy could not have offered, so the set of keys stays fixed.
+/// any group the policy could not have offered, so the set of keys stays fixed. X25519 and secp256r1
+/// are not offered any more; their keys stay for whoever reads the counts of several versions.
 pub const GROUP_LABELS: [&str; 5] = [
     "X25519MLKEM768",
     "X25519",
@@ -256,6 +256,28 @@ mod tests {
                 error.contains("hybrid-preferred, classical or hybrid-only"),
                 "{error}"
             );
+        }
+    }
+
+    #[test]
+    fn nothing_is_offered_that_nist_does_not_accept_through_2028() {
+        for policy in Policy::ALL {
+            let provider = policy.provider();
+            assert_eq!(provider.cipher_suites.len(), 6);
+            for suite in &provider.cipher_suites {
+                let name = format!("{:?}", suite.suite());
+                assert!(name.contains("_GCM_"), "{name}");
+            }
+            for group in &provider.kx_groups {
+                assert!(
+                    matches!(
+                        group.name(),
+                        NamedGroup::X25519MLKEM768 | NamedGroup::secp384r1
+                    ),
+                    "{:?}",
+                    group.name()
+                );
+            }
         }
     }
 

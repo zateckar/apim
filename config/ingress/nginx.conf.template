@@ -46,8 +46,12 @@ http {
   ssl_certificate     /etc/nginx/tls/tls.crt;
   ssl_certificate_key /etc/nginx/tls/tls.key;
   ssl_protocols TLSv1.2 TLSv1.3;
-  ssl_ciphers ECDHE+AESGCM:ECDHE+CHACHA20;
-  ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;
+  # Only what NIST accepts through 2028, and first what it accepts after 2032 (SP 800-131A Rev. 3, crypto-status.csv):
+  # AES-GCM, and the hybrids with ML-KEM. P-384 and P-521 are for clients without ML-KEM, and for TLS 1.2, which has no
+  # hybrid. X25519 and P-256 alone and ChaCha20-Poly1305 are not accepted.
+  ssl_ciphers ECDHE+AESGCM;
+  ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256;
+  ssl_ecdh_curve X25519MLKEM768:SecP384r1MLKEM1024:SecP256r1MLKEM768:secp384r1:secp521r1;
   ssl_session_cache shared:TLS:10m;
   http2 on;
 
@@ -116,7 +120,17 @@ http {
     server_name ${INGRESS_GATEWAY_HOST};
     # Readiness and process gauges are for the private network.
     location ~ ^/(healthz|readyz)$ { return 404; }
-    location / { js_header_filter server_header.name; proxy_pass http://gateway; }
+    # An API's address begins with its domain (shared/domains.ts; test/domains.test.ts compares the two), a topic's with
+    # /kafka-proxy. Nothing else can be published, so a scanner's guesses end here. INGRESS_EXTRA_PATHS adds to the list.
+    location ~ ^/(aftersales|business-support|connectivity|finances|hr|it|marketing|product|production|quality|rd|sales|kafka-proxy${INGRESS_EXTRA_PATHS})(/|$) {
+      js_header_filter server_header.name;
+      proxy_pass http://gateway;
+    }
+    location / {
+      js_header_filter server_header.name;
+      default_type application/problem+json;
+      return 404 '{"type":"about:blank","title":"Not Found","status":404,"detail":"no published route matches this host and path","requestId":"$request_id"}';
+    }
 
     # NGINX's own refusals, in the form of the gateway's: a client that reads JSON cannot read an HTML page. What
     # the gateway answers passes as it is (proxy_intercept_errors is off).

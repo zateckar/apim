@@ -290,8 +290,9 @@ $([[ $RW_PORT == 443 ]] || echo "    listen $RW_PORT ssl;   # the same address f
     ssl_certificate_key $2;
     # As config/ingress/nginx.conf.template.
     ssl_protocols TLSv1.2 TLSv1.3;
-    ssl_ciphers ECDHE+AESGCM:ECDHE+CHACHA20;
-    ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;
+    ssl_ciphers ECDHE+AESGCM;
+    ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256;
+    ssl_ecdh_curve X25519MLKEM768:SecP384r1MLKEM1024:SecP256r1MLKEM768:secp384r1:secp521r1;
     # As data-plane/README.md, "Client certificates from several authorities".
     ssl_client_certificate /pki/ca.pem;
     ssl_verify_client optional;

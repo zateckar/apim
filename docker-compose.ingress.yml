@@ -19,6 +19,8 @@ services:
       INGRESS_GATEWAY_HOST: ${INGRESS_GATEWAY_HOST:?required. The name callers reach the gateway under, as in its publicUrl}
       INGRESS_PORTAL: ${INGRESS_PORTAL:-control-plane:8080}
       INGRESS_GATEWAY: ${INGRESS_GATEWAY:-gateway:8081}
+      # First segments the gateway's name answers beside the domains and /kafka-proxy, as in "legacy|old-api".
+      INGRESS_EXTRA_PATHS: ${INGRESS_EXTRA_PATHS:+|${INGRESS_EXTRA_PATHS}}
       NGINX_ENVSUBST_OUTPUT_DIR: /etc/nginx
       # The image reads the resolver's address from resolv.conf.
       NGINX_ENTRYPOINT_LOCAL_RESOLVERS: "1"

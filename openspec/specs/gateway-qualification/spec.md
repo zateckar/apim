@@ -72,8 +72,10 @@ The gateway SHALL offer direct TLS when supplied local server credentials and re
 
 - **GIVEN** a key-exchange policy of `hybrid-preferred`, `classical` or `hybrid-only`
 - **WHEN** a TLS leg is built with it
-- **THEN** it SHALL be built on the aws-lc-rs provider offering the groups of that policy in this order: `hybrid-preferred` X25519MLKEM768, X25519, secp256r1, secp384r1; `classical` X25519, secp256r1, secp384r1; `hybrid-only` X25519MLKEM768 alone
-- **AND** a listener SHALL choose the first group of that order the client offers, so secp384r1 only for a client that offers none before it
+- **THEN** it SHALL be built on the aws-lc-rs provider offering the groups of that policy in this order: `hybrid-preferred` X25519MLKEM768, secp384r1; `classical` secp384r1; `hybrid-only` X25519MLKEM768 alone
+- **AND** it SHALL offer no cipher suite but those with AES-GCM and, in TLS 1.2, an ephemeral elliptic-curve exchange
+- **AND** the reason SHALL be that only what NIST accepts through 2028 is offered (SP 800-131A Rev. 3, `crypto-status.csv`), and first what it accepts after 2032: X25519 and P-256 alone and ChaCha20-Poly1305 are not accepted, and ML-KEM makes the hybrid acceptable
+- **AND** a listener SHALL choose the first group of that order the client offers, whatever order the client has
 - **AND** the direct TLS listener and every origin connection SHALL take the policy from the active document's `tlsKeyExchange` setting (`gateway-settings`), and `hybrid-preferred` while no document is active
 - **AND** the control-plane connection SHALL take it from `GATEWAY_CP_TLS_KEY_EXCHANGE`, `hybrid-preferred` when unset, because the poll that delivers the setting cannot depend on it
 - **AND** a `GATEWAY_CP_TLS_KEY_EXCHANGE` of any other value, including an empty or non-UTF-8 one, SHALL fail startup with a message that names the variable and its three legal values
@@ -92,7 +94,7 @@ The gateway SHALL offer direct TLS when supplied local server credentials and re
 - **WHEN** a handshake completes and its request is logged
 - **THEN** the terminal access line SHALL carry `tls.kxGroup` naming the negotiated group, one of `X25519MLKEM768`, `X25519`, `secp256r1`, `secp384r1`, or `other`
 - **AND** a line for a request that did not arrive over direct TLS SHALL omit `tls`
-- **AND** `/healthz` SHALL report `tlsKeyExchange.policy` (the active document's), `tlsKeyExchange.controlPlane`, the completed handshakes per group under the same five keys, and the handshakes that did not complete, so the key set stays fixed whatever clients send
+- **AND** `/healthz` SHALL report `tlsKeyExchange.policy` (the active document's), `tlsKeyExchange.controlPlane`, the completed handshakes per group under the same five keys, of which `X25519` and `secp256r1` stay at zero because no policy offers them, and the handshakes that did not complete, so the key set stays fixed whatever clients send
 - **AND** with direct TLS on, every poll SHALL carry the same handshake counts in `instance.process.tlsHandshakes`, cumulative since the process started, so the fleet view can show which groups a replica's clients use before an administrator chooses `hybrid-only`
 
 #### Scenario: A hybrid-only listener refuses a classical client
@@ -315,6 +317,22 @@ The gateway SHALL bound blocking request and response buffers and validate suppo
 - **THEN** NGINX SHALL answer in `application/problem+json`: 503 when the request never reached a gateway, and 502 when it may have been processed
 - **AND** `Retry-After: 1` SHALL be sent with every 503 of this kind, and with the 502 only when the method is GET, HEAD or OPTIONS
 - **AND** a body or request target larger than the ingress accepts SHALL be refused with 413 or 414 in the same format
+
+#### Scenario: The ingress takes only what NIST accepts through 2028
+
+- **WHEN** a client opens a TLS connection to the shipped NGINX ingress
+- **THEN** NGINX SHALL accept TLS 1.2 and 1.3 with AES-GCM suites alone, and the groups X25519MLKEM768, SecP384r1MLKEM1024, SecP256r1MLKEM768, secp384r1 and secp521r1, the hybrids first
+- **AND** a client that offers only other groups or suites, such as X25519, P-256 or ChaCha20-Poly1305, SHALL be refused at the handshake
+- **AND** a client SHALL be able to resume its session in both versions
+
+#### Scenario: The ingress is asked for an address no API can have
+
+- **GIVEN** every API's address begins with its domain, and a topic's with `/kafka-proxy`
+- **WHEN** a request to the gateway's name has any other first segment
+- **THEN** the shipped NGINX ingress SHALL answer 404 in `application/problem+json` itself and SHALL NOT contact the gateway
+- **AND** the list SHALL hold every domain of `shared/domains.ts`, and a test SHALL compare the two
+- **AND** an operator SHALL be able to add first segments with `INGRESS_EXTRA_PATHS`, for an API published before domains existed
+- **AND** the portal's name SHALL answer every path as before
 
 #### Scenario: The ingress does not say what it runs on
 
@@ -643,6 +661,7 @@ The candidate SHALL build a dedicated verified backend transport for each client
 - **AND** a document whose setting differs SHALL compile its origin clients afresh, so the next connection to an origin uses the new groups
 - **AND** `hybrid-only` SHALL fail a connection to an origin that does not accept X25519MLKEM768, and the failure SHALL surface as a transport failure
 - **AND** the gateway SHALL NOT downgrade a `hybrid-only` connection to a classical group
+- **AND** an origin that accepts none of the groups or suites of the policy SHALL fail as a transport failure, and so SHALL one with TLS 1.2 alone and an ECDSA certificate on P-256, because in TLS 1.2 the offered groups are also the certificate curves a server may use
 
 ### Requirement: Forward explicitly unvalidated REST streams
 

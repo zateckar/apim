@@ -857,13 +857,20 @@ written, or whose host went away without closing it, SHALL NOT cost a caller a r
 
 ### Requirement: Reach a backend by its last known address while DNS does not answer
 
-The gateway SHALL look a name up for every new connection, so a backend that moves is followed at once. A DNS service
-that is slow or failing SHALL NOT cost a caller a request to a backend whose address was known within the last hour.
+The gateway SHALL use what DNS answered for a name for five seconds, and SHALL look the name up again for the first new
+connection after that, so a backend that moves is followed within seconds and one that closes its connections does not
+cost a lookup for each. A DNS service that is slow or failing SHALL NOT cost a caller a request to a backend whose address was known within the last hour.
 Connections that need the same name at the same time SHALL share one lookup.
+
+#### Scenario: A name was resolved a moment ago
+
+- GIVEN a name that DNS resolved less than five seconds ago
+- WHEN a new connection needs it
+- THEN the gateway SHALL connect to those addresses without asking DNS
 
 #### Scenario: DNS is silent or fails
 
-- GIVEN a name that DNS resolved within the last hour
+- GIVEN a name that DNS resolved within the last hour, and not within the last five seconds
 - WHEN a new connection needs it and the lookup fails, or has not answered 500 ms after it began
 - THEN the gateway SHALL connect to the addresses DNS last gave
 - AND the lookup SHALL go on, and its answer SHALL be used from then on
@@ -871,7 +878,7 @@ Connections that need the same name at the same time SHALL share one lookup.
 
 #### Scenario: DNS says the name is gone
 
-- GIVEN a name that DNS resolved before
+- GIVEN a name that DNS resolved more than five seconds ago
 - WHEN DNS answers that the name does not exist or has no address
 - THEN the connection SHALL fail, and the old addresses SHALL be forgotten, because they may be somebody else's by now
 

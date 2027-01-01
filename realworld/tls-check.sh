@@ -59,7 +59,7 @@ edge() { # key-exchange policy, or inherit
 origin_tls() {
   local conf=$RW/config/origin-nginx.conf
   if [[ $1 == classical ]]; then
-    sed 's/ssl_protocols/ssl_ecdh_curve X25519:prime256v1;\n    ssl_protocols/' "$RW/config/origin-nginx.conf" > "$RW/config/origin-nginx-classical.conf"
+    sed 's/ssl_protocols/ssl_ecdh_curve secp384r1;\n    ssl_protocols/' "$RW/config/origin-nginx.conf" > "$RW/config/origin-nginx-classical.conf"
     conf=$RW/config/origin-nginx-classical.conf
   fi
   podman rm -f rw-origin-a-tls >/dev/null 2>&1
@@ -71,20 +71,23 @@ echo "--- hybrid-preferred (the default)"
 edge hybrid-preferred
 out=$(hello -groups X25519MLKEM768); g=$(group_of "$out")
 [[ $g == X25519MLKEM768 ]]; check "a post-quantum client negotiates X25519MLKEM768" $? "$out"
-out=$(hello -groups X25519); g=$(group_of "$out")
-[[ $g == X25519 ]]; check "a classical client still connects, on X25519" $? "$out"
-out=$(hello -groups P-256); g=$(group_of "$out")
-[[ $g =~ ^(secp256r1|prime256v1|P-256)$ ]]; check "a P-256-only client connects" $? "$out"
-out=$(hello -groups X25519MLKEM768:X25519); g=$(group_of "$out")
+out=$(hello -groups P-384); g=$(group_of "$out")
+[[ $g == secp384r1 ]]; check "a classical client still connects, on P-384" $? "$out"
+for group in X25519 P-256; do
+  out=$(hello -groups $group); ! grep -q 'Ciphersuite' <<<"$out"; check "a client with $group alone is refused" $? "$out"
+done
+out=$(hello -groups P-384:X25519MLKEM768); g=$(group_of "$out")
 [[ $g == X25519MLKEM768 ]]; check "offered both, the hybrid group is preferred" $? "$out"
 # The listener is TLS 1.3 only (gateway-qualification, "The gateway owns the public TLS
 # connection"), so no TLS 1.2 suite — CBC, static RSA or otherwise — can be negotiated at all.
 out=$(hello -tls1_2); grep -q 'protocol version' <<<"$out"; check "TLS 1.2 is refused with protocol_version" $? "$out"
 out=$(hello -tls1_1); ! grep -q 'Ciphersuite' <<<"$out"; check "TLS 1.1 is refused" $? "$out"
-for suite in TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305_SHA256; do
+for suite in TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384; do
   out=$(hello -ciphersuites $suite); grep -q "Ciphersuite: $suite" <<<"$out"; check "TLS 1.3 suite $suite is offered" $? "$out"
 done
-out=$(hello -ciphersuites TLS_AES_128_CCM_SHA256); ! grep -q 'Ciphersuite' <<<"$out"; check "TLS_AES_128_CCM_SHA256 is not" $? "$out"
+for suite in TLS_AES_128_CCM_SHA256 TLS_CHACHA20_POLY1305_SHA256; do
+  out=$(hello -ciphersuites $suite); ! grep -q 'Ciphersuite' <<<"$out"; check "$suite is not" $? "$out"
+done
 status=$(http X25519MLKEM768 "$PLAIN/fast" "$KEY")
 [[ $status == 200 ]]; check "an API call over X25519MLKEM768" $? "HTTP $status"
 sleep 1
@@ -98,7 +101,7 @@ edge hybrid-only
 h=$(health); grep -q '"policy": "hybrid-only"' <<<"$h"; check "/healthz reports the policy the document chose" $? "$h"
 failed() { grep -oE '"failed": [0-9]+' <<<"$1" | grep -oE '[0-9]+'; }
 before=$(failed "$h")
-out=$(hello -groups X25519); ! grep -q 'Ciphersuite' <<<"$out"; check "a classical client is refused" $? "$out"
+out=$(hello -groups P-384); ! grep -q 'Ciphersuite' <<<"$out"; check "a classical client is refused" $? "$out"
 out=$(hello -groups X25519MLKEM768); [[ $(group_of "$out") == X25519MLKEM768 ]]; check "a post-quantum client connects" $? "$out"
 # The counters run for the life of the process, across policy changes, so the refusal is the rise.
 h=$(health); after=$(failed "$h"); (( ${after:-0} > ${before:-0} )); check "the refused handshake is counted as failed" $? "failed $before → $after"
@@ -116,14 +119,14 @@ status=$(http X25519MLKEM768 "$PLAIN/fast" "$KEY")
 echo "--- classical"
 edge classical
 out=$(hello -groups X25519MLKEM768); ! grep -q 'Ciphersuite' <<<"$out"; check "a post-quantum-only client is refused" $? "$out"
-out=$(hello -groups X25519MLKEM768:X25519); [[ $(group_of "$out") == X25519 ]]; check "offered both, X25519 is chosen" $? "$out"
-status=$(http X25519 "$TLSAPI/tls" "$TLSKEY")
+out=$(hello -groups X25519MLKEM768:P-384); [[ $(group_of "$out") == secp384r1 ]]; check "offered both, P-384 is chosen" $? "$out"
+status=$(http P-384 "$TLSAPI/tls" "$TLSKEY")
 [[ $status == 200 ]]; check "the classical-only TLS backend is reached classically" $? "HTTP $status"
 
 echo "--- back to the default"
 origin_tls default
 edge inherit
-out=$(hello -groups X25519MLKEM768:X25519); [[ $(group_of "$out") == X25519MLKEM768 ]]; check "cleared, the inherited default prefers the hybrid group again" $? "$out"
+out=$(hello -groups X25519MLKEM768:P-384); [[ $(group_of "$out") == X25519MLKEM768 ]]; check "cleared, the inherited default prefers the hybrid group again" $? "$out"
 now=$(podman inspect rw-gw-edge-1 --format '{{.State.StartedAt}}')
 [[ $now == "$STARTED" ]]; check "every policy change applied without restarting the edge" $? "started $STARTED, now $now"
 echo

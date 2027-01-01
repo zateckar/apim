@@ -299,7 +299,7 @@ export const GATEWAY_SETTING_DEFS: {
     purpose:
       "The key exchange of the direct TLS listener and of every TLS origin connection. " +
       "Post-quantum (hybrid X25519MLKEM768) keeps recorded traffic confidential against a future " +
-      "quantum computer. Preferred falls back to classical for a peer that cannot offer it; " +
+      "quantum computer. Preferred falls back to classical (P-384) for a peer that cannot offer it; " +
       "post-quantum only refuses that peer — check the classical share on Health Status first.",
   },
 };

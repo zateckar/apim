@@ -40,7 +40,7 @@ test("a backend is reached at its last known address while DNS is silent, and no
     },
   });
   writeFileSync(RESOLV, "nameserver 127.0.0.1\n");
-  // Every answer ends its connection, so every call needs the address again.
+  // Every answer ends its connection, so every call needs an address, known or asked for.
   const origin = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response('{"ok":true}', { headers: { "content-type": "application/json", connection: "close" } }) });
   const world = await startWorld();
   try {
@@ -59,6 +59,10 @@ test("a backend is reached at its last known address while DNS is silent, and no
 
     mode = "silent";
     asked = 0;
+    // An answer is used for five seconds, so the silence is not even noticed at first.
+    expect((await call()).status).toBe(200);
+    expect(asked).toBe(0);
+    await Bun.sleep(5000);
     for (let i = 0; i < 3; i++) {
       const calls = await Promise.all(Array.from({ length: 10 }, call));
       expect(calls.map((one) => one.status)).toEqual(Array(10).fill(200));

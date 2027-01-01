@@ -1,8 +1,10 @@
 //! The addresses of the names this gateway connects to, with the last known ones for when DNS does not answer.
 //!
-//! Every new connection asks DNS, so a backend that moves is followed at once. But a DNS service that says nothing
-//! for three seconds cost 42 calls to a backend that was well: each waited for it until its own deadline (soak,
-//! 2026-12-29). An address DNS gave within the last hour is used instead when it does not answer in time or fails.
+//! An answer is used for five seconds, so a backend that closes its connections does not cost a lookup for each, and
+//! one that moves is followed almost at once. The resolver does not say how long its answer is good for. After that
+//! a new connection asks DNS again. But a DNS service that says nothing for three seconds cost 42 calls to a backend
+//! that was well: each waited for it until its own deadline (soak, 2026-12-29). An address DNS gave within the last
+//! hour is used instead when it does not answer in time or fails.
 //! A name DNS says is not there is not reached at its old address: that may be somebody else's by now.
 use std::{
     collections::HashMap,
@@ -18,6 +20,8 @@ use std::{
 use hyper_util::client::legacy::connect::dns::Name;
 use tokio::{sync::watch, time::Instant};
 
+/// How long an answer is used without asking again.
+const FRESH: Duration = Duration::from_secs(5);
 /// How long a lookup is waited for while an earlier answer is at hand.
 const PATIENCE: Duration = Duration::from_millis(500);
 /// How long an answer may stand in for one DNS does not give.
@@ -78,6 +82,11 @@ impl Names {
         let (since, mut asking, last) = {
             let mut known = self.known();
             let entry = known.entry(name.clone()).or_default();
+            if let Some((found, at)) = &entry.found
+                && at.elapsed() < FRESH
+            {
+                return Ok(found.clone());
+            }
             let under_way = entry
                 .asking
                 .clone()
@@ -248,10 +257,14 @@ mod tests {
     const GONE: Dns = Dns::Fails("failed to lookup address information: Name or service not known");
 
     #[tokio::test(start_paused = true)]
-    async fn every_connection_asks_and_follows_a_name_that_moves() {
+    async fn an_answer_is_used_for_five_seconds_and_then_a_name_that_moved_is_followed() {
         let (names, dns, asked) = table();
         assert_eq!(find(&names).await, Ok(1));
         *dns.lock().unwrap() = Dns::Gives(2);
+        tokio::time::sleep(FRESH - Duration::from_millis(1)).await;
+        assert_eq!(find(&names).await, Ok(1));
+        assert_eq!(asked.load(Relaxed), 1);
+        tokio::time::sleep(Duration::from_millis(1)).await;
         assert_eq!(find(&names).await, Ok(2));
         assert_eq!(asked.load(Relaxed), 2);
     }
@@ -260,6 +273,7 @@ mod tests {
     async fn the_last_address_stands_in_while_dns_fails_or_is_silent() {
         let (names, dns, _) = table();
         assert_eq!(find(&names).await, Ok(1));
+        tokio::time::sleep(FRESH).await;
         *dns.lock().unwrap() = FAILS;
         assert_eq!(find(&names).await, Ok(1));
         *dns.lock().unwrap() = Dns::Hangs;
@@ -280,6 +294,7 @@ mod tests {
     async fn a_name_that_is_gone_is_not_reached_at_its_old_address() {
         let (names, dns, _) = table();
         assert_eq!(find(&names).await, Ok(1));
+        tokio::time::sleep(FRESH).await;
         *dns.lock().unwrap() = GONE;
         assert!(find(&names).await.unwrap_err().contains("not known"));
         *dns.lock().unwrap() = FAILS;

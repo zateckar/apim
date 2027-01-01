@@ -90,7 +90,8 @@ stream {
         ssl_certificate     /etc/nginx/gateway.pem;
         ssl_certificate_key /etc/nginx/gateway.key;
         ssl_protocols TLSv1.3;
-        ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;
+        ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256;
+        ssl_ecdh_curve X25519MLKEM768:SecP384r1MLKEM1024:SecP256r1MLKEM768:secp384r1:secp521r1;
         ssl_alpn h2 http/1.1;
         ssl_session_cache shared:TLS:10m;
         proxy_pass 127.0.0.1:8081;
@@ -155,7 +156,8 @@ http {
         ssl_certificate     /etc/nginx/gateway.pem;
         ssl_certificate_key /etc/nginx/gateway.key;
         ssl_protocols TLSv1.3;
-        ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;
+        ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256;
+        ssl_ecdh_curve X25519MLKEM768:SecP384r1MLKEM1024:SecP256r1MLKEM768:secp384r1:secp521r1;
         ssl_session_cache shared:TLS:10m;
         keepalive_min_timeout 1s;       # requires NGINX 1.27.4 or newer
         client_max_body_size 48m;       # at least the largest route body limit
@@ -206,6 +208,9 @@ may be sent again. Copy its `error_page` lines, the three locations they name an
 NGINX cannot leave the query out of its errors about requests, so those are off, here and in the template. The template
 writes a line of its own instead for each request NGINX answers itself, without the query, to standard output: copy its
 `log_format`, `access_log` and the `map`s of `$target` and `$answered_here`. `requestId` is the one the caller was sent.
+
+The template forwards only the paths an API can have, which begin with a domain or `/kafka-proxy`, and answers 404 to the
+rest itself. Copy its `location` with the domains and the one after it, and keep the list with `shared/domains.ts`.
 
 NGINX names itself in the `Server` header and on its error pages, and `server_tokens off` hides only the version.
 The template answers `Server: APIM` instead, with the `njs` module of the official image and
@@ -292,7 +297,7 @@ without the file. After that, alert on a failed `client-crl.service`:
 - Two authorities with one name, as after a key change, share one list of revoked serial numbers, and
   each needs its own CRL.
 
-Both layouts above terminate client TLS in NGINX, so post-quantum key exchange with clients is NGINX's. The `ssl_ecdh_curve` line offers X25519MLKEM768 first and the classical groups after it. It needs NGINX built against OpenSSL 3.5 or later, such as an nginx image on Debian trixie. An NGINX built against an older OpenSSL fails its configuration test on that line; remove the line on such a build, and clients then get the classical groups only. The hop from NGINX to the gateway is clear HTTP on loopback, so no key exchange happens there. The **TLS key exchange** setting governs the gateway's origin legs and direct TLS, and `GATEWAY_CP_TLS_KEY_EXCHANGE` its control-plane leg; neither governs NGINX. The gateway's `tls.kxGroup` field is absent for these layouts because the gateway never sees the client's handshake.
+Both layouts above terminate client TLS in NGINX, so post-quantum key exchange with clients is NGINX's. The `ssl_ecdh_curve` line offers the hybrids with ML-KEM first and P-384 and P-521 after them: what NIST accepts through 2028. It needs NGINX built against OpenSSL 3.5 or later, such as the official nginx images. An NGINX built against an older OpenSSL fails its configuration test on that line; write `ssl_ecdh_curve secp384r1:secp521r1;` on such a build. With TLS 1.2 on as well, add `ssl_ciphers ECDHE+AESGCM;`. The hop from NGINX to the gateway is clear HTTP on loopback, so no key exchange happens there. The **TLS key exchange** setting governs the gateway's origin legs and direct TLS, and `GATEWAY_CP_TLS_KEY_EXCHANGE` its control-plane leg; neither governs NGINX. The gateway's `tls.kxGroup` field is absent for these layouts because the gateway never sees the client's handshake.
 
 ### The gateway alone on the internet
 
@@ -301,7 +306,7 @@ topology. Exposing that listener to the internet directly needs the following fi
 
 What it already has:
 
-- TLS 1.3 only, through rustls on the aws-lc-rs provider, with a 10 s handshake timeout. X25519MLKEM768 is offered and preferred by default (the **TLS key exchange** gateway setting).
+- TLS 1.3 only, through rustls on the aws-lc-rs provider, with a 10 s handshake timeout. X25519MLKEM768 is offered and preferred by default (the **TLS key exchange** gateway setting), P-384 is the one other group, and the suites are AES-GCM alone.
 - A 10 s timeout for an HTTP/1.1 request head, a 400 KB head buffer and 100 headers.
 - An HTTP/2 header list limit of 16 KiB.
 - Protection against HTTP/2 rapid-reset (20 pending remote resets) and MadeYouReset (1,024 local

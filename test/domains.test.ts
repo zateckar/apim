@@ -7,6 +7,7 @@ import {
   publishedPath,
   slugifyPath,
 } from "../shared/domains.ts";
+import { KAFKA_PROXY_PATH_PREFIX } from "../shared/kafka-proxy.ts";
 
 /**
  * Every catalog item belongs to a domain, and for anything with an address the domain is the first
@@ -15,6 +16,12 @@ import {
  * the address cannot drift apart — you cannot publish outside your domain, and you cannot
  * reclassify an API out from under a route that is already serving.
  */
+
+test("the ingress forwards every domain and the Kafka proxies, and nothing else", async () => {
+  const template = await Bun.file(`${import.meta.dir}/../config/ingress/nginx.conf.template`).text();
+  const listed = template.match(/location ~ \^\/\(([a-z|-]+)\$\{INGRESS_EXTRA_PATHS\}\)/)?.[1]?.split("|");
+  expect(listed).toEqual([...DOMAINS.map((domain) => domainPrefix(domain.name).slice(1)), KAFKA_PROXY_PATH_PREFIX.slice(1)]);
+});
 
 let cp: TestCp;
 beforeEach(() => {

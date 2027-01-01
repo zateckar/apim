@@ -7,7 +7,7 @@ use rustls::{
 };
 use std::{env, ffi::OsStr, fs::File, io::BufReader, net::IpAddr, sync::Arc};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_rustls::{LazyConfigAcceptor, server::TlsStream};
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use x509_parser::{
     certificate::X509Certificate,
     extensions::GeneralName,
@@ -33,16 +33,7 @@ pub enum ClientCertMode {
 /// `tlsKeyExchange` changes which one the next handshake uses and nothing else: there is no
 /// configuration to build at activation, so the setting can never be why a document is refused.
 #[derive(Clone)]
-pub struct Acceptors([Listener; 3]);
-
-/// One policy's configurations. Which one a handshake gets depends on what the client offers
-/// (`Policy::listener_provider`).
-#[derive(Clone)]
-struct Listener {
-    preferred: Arc<ServerConfig>,
-    /// With secp384r1, for a client that offers none of the groups before it.
-    every_group: Arc<ServerConfig>,
-}
+pub struct Acceptors([TlsAcceptor; 3]);
 
 impl Acceptors {
     pub fn new(
@@ -50,13 +41,14 @@ impl Acceptors {
         key: PrivateKeyDer<'static>,
         client: Option<(RootCertStore, ClientCertMode)>,
     ) -> Result<Self, BoxError> {
-        let build = |policy: Policy| -> Result<Listener, BoxError> {
-            let config =
-                |provider| server_config(provider, chain.clone(), key.clone_key(), client.clone());
-            Ok(Listener {
-                preferred: Arc::new(config(policy.listener_provider())?),
-                every_group: Arc::new(config(policy.provider())?),
-            })
+        let build = |policy: Policy| -> Result<TlsAcceptor, BoxError> {
+            let config = server_config(
+                policy.provider(),
+                chain.clone(),
+                key.clone_key(),
+                client.clone(),
+            )?;
+            Ok(Arc::new(config).into())
         };
         let [first, second, third] = Policy::ALL;
         Ok(Self([build(first)?, build(second)?, build(third)?]))
@@ -67,20 +59,7 @@ impl Acceptors {
     where
         IO: AsyncRead + AsyncWrite + Unpin,
     {
-        let start = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io).await?;
-        let listener = &self.0[policy.index()];
-        let own = &listener.preferred.crypto_provider().kx_groups;
-        let preferred = start.client_hello().named_groups().is_some_and(|offered| {
-            offered
-                .iter()
-                .any(|group| own.iter().any(|accepted| accepted.name() == *group))
-        });
-        let config = if preferred {
-            &listener.preferred
-        } else {
-            &listener.every_group
-        };
-        start.into_stream(config.clone()).await
+        self.0[policy.index()].accept(io).await
     }
 }
 
@@ -451,7 +430,7 @@ mod tests {
     ) -> (ServerConfig, RootCertStore) {
         let (chain, key, roots) = identity();
         let server = server_config(
-            Policy::HybridPreferred.listener_provider(),
+            Policy::HybridPreferred.provider(),
             chain,
             key,
             Some((authority.roots.clone(), mode)),
@@ -502,13 +481,7 @@ mod tests {
     #[tokio::test]
     async fn default_policy_negotiates_the_hybrid_group() {
         let (chain, key, roots) = identity();
-        let server = server_config(
-            Policy::HybridPreferred.listener_provider(),
-            chain,
-            key,
-            None,
-        )
-        .unwrap();
+        let server = server_config(Policy::HybridPreferred.provider(), chain, key, None).unwrap();
         let client = client_config(Policy::HybridPreferred, roots);
         assert_eq!(
             handshake(server, client).await,
@@ -517,22 +490,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn classical_server_negotiates_x25519_with_a_hybrid_capable_client() {
+    async fn classical_server_negotiates_p384_with_a_hybrid_capable_client() {
         let (chain, key, roots) = identity();
-        let server =
-            server_config(Policy::Classical.listener_provider(), chain, key, None).unwrap();
+        let server = server_config(Policy::Classical.provider(), chain, key, None).unwrap();
         let client = client_config(Policy::HybridPreferred, roots);
         assert_eq!(
             handshake(server, client).await,
-            Ok(Some(NamedGroup::X25519))
+            Ok(Some(NamedGroup::secp384r1))
         );
     }
 
     #[tokio::test]
     async fn hybrid_only_server_refuses_a_classical_client() {
         let (chain, key, roots) = identity();
-        let server =
-            server_config(Policy::HybridOnly.listener_provider(), chain, key, None).unwrap();
+        let server = server_config(Policy::HybridOnly.provider(), chain, key, None).unwrap();
         let client = client_config(Policy::Classical, roots);
         assert!(handshake(server, client).await.is_err());
     }
@@ -540,8 +511,7 @@ mod tests {
     #[tokio::test]
     async fn hybrid_only_server_accepts_a_hybrid_client() {
         let (chain, key, roots) = identity();
-        let server =
-            server_config(Policy::HybridOnly.listener_provider(), chain, key, None).unwrap();
+        let server = server_config(Policy::HybridOnly.provider(), chain, key, None).unwrap();
         let client = client_config(Policy::HybridOnly, roots);
         assert_eq!(
             handshake(server, client).await,
@@ -593,7 +563,7 @@ mod tests {
         );
         assert_eq!(
             handshake_with(&acceptors, Policy::HybridPreferred, classical()).await,
-            Ok(Some(NamedGroup::X25519))
+            Ok(Some(NamedGroup::secp384r1))
         );
         assert!(
             handshake_with(&acceptors, Policy::HybridOnly, classical())
@@ -606,12 +576,12 @@ mod tests {
         );
         assert_eq!(
             handshake_with(&acceptors, Policy::Classical, hybrid()).await,
-            Ok(Some(NamedGroup::X25519))
+            Ok(Some(NamedGroup::secp384r1))
         );
     }
 
     #[tokio::test]
-    async fn secp384r1_is_taken_only_when_the_client_offers_nothing_before_it() {
+    async fn the_hybrid_comes_before_p384_and_nothing_else_is_taken() {
         let (chain, key, roots) = identity();
         let acceptors = Acceptors::new(chain, key, None).unwrap();
         let offering = |groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>| {
@@ -625,18 +595,18 @@ mod tests {
         };
         use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
         for (policy, groups, expected) in [
-            // What OpenSSL 3.0 and Java offer. rustls alone would answer secp384r1 after a retry.
+            // What OpenSSL 3.0 and Java offer: P-384, after a retry.
             (
                 Policy::HybridPreferred,
                 vec![X25519, SECP256R1, SECP384R1],
-                NamedGroup::X25519,
+                NamedGroup::secp384r1,
             ),
+            // Whatever the client puts first.
             (
-                Policy::Classical,
-                vec![SECP256R1, SECP384R1],
-                NamedGroup::secp256r1,
+                Policy::HybridPreferred,
+                vec![SECP384R1, X25519MLKEM768],
+                NamedGroup::X25519MLKEM768,
             ),
-            (Policy::Classical, vec![SECP384R1], NamedGroup::secp384r1),
             (
                 Policy::Classical,
                 vec![X25519MLKEM768, SECP384R1],
@@ -649,8 +619,14 @@ mod tests {
                 "{policy:?}"
             );
         }
-        let refused = handshake_with(&acceptors, Policy::HybridOnly, offering(vec![SECP384R1]));
-        assert!(refused.await.is_err());
+        for (policy, groups) in [
+            (Policy::HybridOnly, vec![SECP384R1]),
+            (Policy::HybridPreferred, vec![X25519, SECP256R1]),
+            (Policy::Classical, vec![X25519, SECP256R1]),
+        ] {
+            let refused = handshake_with(&acceptors, policy, offering(groups));
+            assert!(refused.await.is_err(), "{policy:?}");
+        }
     }
 
     #[tokio::test]
@@ -658,7 +634,7 @@ mod tests {
         // One certificate for both origins, so the client's trust store is the same in each case.
         let (chain, key, roots) = identity();
         let origin = server_config(
-            Policy::HybridPreferred.listener_provider(),
+            Policy::HybridPreferred.provider(),
             chain.clone(),
             key.clone_key(),
             None,
@@ -673,7 +649,7 @@ mod tests {
             Ok(Some(NamedGroup::X25519MLKEM768))
         );
         let classical_origin =
-            server_config(Policy::Classical.listener_provider(), chain, key, None).unwrap();
+            server_config(Policy::Classical.provider(), chain, key, None).unwrap();
         assert!(
             handshake(classical_origin, client_config(Policy::HybridOnly, roots))
                 .await

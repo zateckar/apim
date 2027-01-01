@@ -142,7 +142,7 @@ const ALL: UseCaseGroup[] = [
       use("Weak ciphers", "CBC and static RSA: refused", ...edge("tls", "cbc", "static-rsa")),
       use("Post-quantum key exchange", "", "edge/tls/post-quantum"),
       use("Caller without post-quantum", "Key exchange P-384", "edge/tls/p384"),
-      use("Other modern choices", "ChaCha20, X25519, P-256", ...edge("tls", "chacha", "x25519", "p256")),
+      use("What NIST does not accept in 2028", "ChaCha20, X25519 and P-256: refused", ...edge("tls", "chacha", "x25519", "p256")),
       use("Name nobody configured", "Not served", "edge/tls/unknown-name"),
       use("No encryption, or half a handshake", "Turned away; others are not held up", "edge/http/plain-text-to-tls", "edge/leave/half-a-handshake"),
     ],

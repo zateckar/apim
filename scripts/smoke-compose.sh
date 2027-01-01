@@ -87,7 +87,7 @@ fi
 echo "--- the ingress answers for a gateway that is gone"
 "${compose[@]}" stop gateway
 answer=$(curl -sk --max-time 20 --resolve api.apim.test:18443:127.0.0.1 -X POST -d '{}' \
-  -w ' %{http_code} %{content_type} %header{retry-after}' https://api.apim.test:18443/any)
+  -w ' %{http_code} %{content_type} %header{retry-after}' https://api.apim.test:18443/it/any)
 echo "$answer"
 [[ $answer == '{"type":'*'"status":503,'*' 503 application/problem+json 1' ]]
 echo OK

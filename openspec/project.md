@@ -1257,7 +1257,7 @@ of its options is refused on write and read as the default.
 | `accessLogMaxBytes` | `DP_ACCESS_LOG_MAX_BYTES` | `128 MiB` | 1 MiB – 8 GiB |
 | `accessLogKeep` | `DP_ACCESS_LOG_KEEP` | `5` | 0 – 1000; the log's disk is `(max(keep, 1) + 1) × maxBytes`; at `0` one rotated generation is still kept |
 | `serverTiming` | `DP_SERVER_TIMING` | `off` | flag; answers every request with `Server-Timing: gw;dur=…, backend;dur=…`. Off by default because it discloses a backend's timing to a caller, but **not sensitive**: it exists to be switched on for the length of a measurement and off again |
-| `tlsKeyExchange` | `APIM_RUST_TLS_KEY_EXCHANGE` | `hybrid-preferred` | choice of `hybrid-preferred`, `classical`, `hybrid-only`: the key-exchange groups of the direct TLS listener and of every TLS origin connection. Not the control-plane connection, which is `GATEWAY_CP_TLS_KEY_EXCHANGE` |
+| `tlsKeyExchange` | `APIM_RUST_TLS_KEY_EXCHANGE` | `hybrid-preferred` | choice of `hybrid-preferred`, `classical`, `hybrid-only`: the key-exchange groups of the direct TLS listener and of every TLS origin connection: X25519MLKEM768 then P-384, P-384, or X25519MLKEM768. Not the control-plane connection, which is `GATEWAY_CP_TLS_KEY_EXCHANGE` |
 
 ## Configuration Files
 

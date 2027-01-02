@@ -913,7 +913,8 @@ export function manage(g: Ground): Record<string, Way> {
       const day = new Date(Date.now() + (60 + Math.floor(Math.random() * 600)) * 86_400_000).toISOString().slice(0, 10);
       const at = (application: string) => `/api/management/applications/${application}/resources/${from.id}`;
       interface Integration { id: string; name: string; notice: { id: string } | null }
-      const map = (v: Visit) => v.page.locator("details.integration-resource", { hasText: from.name }).first();
+      // By its id: another version has the same name, and one that is released nowhere is answered by no gateway.
+      const map = (v: Visit) => v.page.locator(`details.integration-resource:has(.integration-path a[href*="${from.id}"])`).first();
       const explore = async (v: Visit, application: string) => {
         await v.open(`/${application}/dashboard`);
         await v.press("Explore dependencies and migrations");

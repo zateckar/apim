@@ -62,11 +62,15 @@ export class Visit {
     await zone.getByRole("textbox").fill(name);
     await zone.getByRole("button").last().click();
   }
-  /** Replaces all that a code editor holds: it draws only the lines on screen, so there is no value to set. */
+  /**
+   * Replaces all that a code editor holds: it draws only the lines on screen, so there is no value to set. Pasted, as people do:
+   * text put in by the browser's own insertion is laid out line by line, and 73 kB of it held the page for minutes.
+   */
   async write(text: string, within: Page | Locator = this.page): Promise<void> {
     await within.locator(".cm-content").first().click();
     await this.page.keyboard.press("ControlOrMeta+a");
-    await this.page.keyboard.insertText(text);
+    await this.page.evaluate((all) => navigator.clipboard.writeText(all), text);
+    await this.page.keyboard.press("ControlOrMeta+v");
   }
   async leave(): Promise<void> {
     // An open dialog, or an edit that was not saved, holds the page: a fresh one has neither.

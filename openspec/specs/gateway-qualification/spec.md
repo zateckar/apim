@@ -373,7 +373,8 @@ The gateway SHALL bound blocking request and response buffers and validate suppo
 - **GIVEN** a blocking response whose wire body ends before its coding does, or whose decoded or wire body exceeds the route's cap
 - **WHEN** the gateway reads it for validation
 - **THEN** a body that ends inside its coding SHALL be a `502` whose detail is "the backend's response body ended before it was complete", with outcome `upstream-error`
-- **AND** a response larger than the cap SHALL be a `502` whose detail is "the backend's response is larger than N bytes, so it could not be validated", with N the cap in bytes
+- **AND** a response larger than the cap SHALL be a `502` whose detail is "the backend's response is larger than N bytes, so it could not be validated", with N the cap in bytes, and outcome `response-too-large`
+- **AND** the validation counters SHALL count it as `responseTooLarge` and not as `budgetShed`, because a larger buffering budget would not admit it
 - **AND** a body whose read exceeds the route's deadline SHALL be a `504` whose detail is "the backend response body exceeded the deadline"
 
 #### Scenario: A client stops reading a response

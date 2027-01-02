@@ -51,6 +51,11 @@ export const OUTCOMES = [
   "validation-unavailable",
   /** Blocking validation would have exceeded the instance's buffer budget, so the request was shed. */
   "validate-budget",
+  /**
+   * The backend's answer is larger than the route's body limit, so it could not be validated. Not
+   * `validate-budget`: a larger budget would not help, only a larger limit or a smaller answer.
+   */
+  "response-too-large",
   /** The fleet quota for this subscription is exhausted (design section 5.7). */
   "quota-exceeded",
   /** Every backend in the pool is open at the circuit breaker (goal G7). */
@@ -273,6 +278,8 @@ export interface ValidationCounters {
   sampleDropped: number;
   unavailable: number;
   budgetShed: number;
+  /** Absent from a gateway older than this counter, which counted these in `budgetShed`. */
+  responseTooLarge?: number;
 }
 
 export interface TelemetryReport {

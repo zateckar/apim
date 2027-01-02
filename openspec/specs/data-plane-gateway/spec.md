@@ -336,7 +336,7 @@ The platform SHALL serve exactly two paths of its own.
   `requestsTotal` SHALL count only the requests telemetry records, so it is zero with telemetry
   switched off
 - AND the body SHALL carry `trustAnchors` (the anchors the document carries whose `notAfter` is still ahead)
-  and `validation` with `rejected`, `observed`, `sampleDropped`, `unavailable` and `budgetShed` (the counts
+  and `validation` with `rejected`, `observed`, `sampleDropped`, `unavailable`, `budgetShed` and `responseTooLarge` (the counts
   the next poll would carry, not yet accepted), `blockingBytesInUse` and `blockingBudgetBytes`
 - AND a field with no counterpart in this runtime (the heap and DNS cache, the concurrency gauge,
   the artifact cache, and the validation `queueDepth` and `poolDropped`, which the gateway has no

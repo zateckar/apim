@@ -1195,6 +1195,7 @@ impl Gateway {
             "sampleDropped": counted.sample_dropped,
             "unavailable": counted.unavailable,
             "budgetShed": counted.budget_shed,
+            "responseTooLarge": counted.response_too_large,
             "blockingBytesInUse": self.bytes.used(),
             "blockingBudgetBytes": snapshot.map_or(0, |cfg| cfg.settings.blocking_buffer_budget_bytes),
         });
@@ -2938,8 +2939,9 @@ impl Gateway {
                 if matches!(cause, Failure::Budget) {
                     return response_budget_shed(&errors, observed, repeatable);
                 }
+                // Not the buffer ceiling: a larger one would change nothing, so the two are counted apart.
                 if matches!(cause, Failure::Buffer) {
-                    observed.outcome("validate-budget");
+                    observed.outcome("response-too-large");
                     return errors.problem(
                         Status::BAD_GATEWAY,
                         &format!(

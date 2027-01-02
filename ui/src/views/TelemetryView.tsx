@@ -449,7 +449,7 @@ export function TelemetryView({ meta, environment }: { meta: Meta; environment: 
 export function uncheckedLine(unchecked: number, reporting: number): string {
   return (
     `${unchecked.toLocaleString()} request${unchecked === 1 ? "" : "s"} went unchecked — not sampled, ` +
-    `shed at the budget or without a compiled schema — across ${reporting} reporting ` +
+    `shed at the budget, too large or without a compiled schema — across ${reporting} reporting ` +
     `replica${reporting === 1 ? "" : "s"}.`
   );
 }
@@ -462,7 +462,7 @@ export function uncheckedLine(unchecked: number, reporting: number): string {
  * are per instance and not windowed, so they are summed across the fleet rather than charted — and
  * the panel says it is not governed by the window above, because every other figure here is.
  * `rejected` is enforcement working, `observed` is warning mode finding things nobody is acting on,
- * and `sampleDropped`, `budgetShed` and `unavailable` are the ways a request goes unchecked without
+ * and `sampleDropped`, `budgetShed`, `responseTooLarge` and `unavailable` are the ways a request goes unchecked without
  * anybody being told — which is the number this panel exists to surface.
  */
 function ValidationHealth({
@@ -472,12 +472,13 @@ function ValidationHealth({
   environment: string;
   health: Async<FleetHealth>;
 }) {
-  const totals: ValidationCounters = {
+  const totals: Required<ValidationCounters> = {
     rejected: 0,
     observed: 0,
     sampleDropped: 0,
     unavailable: 0,
     budgetShed: 0,
+    responseTooLarge: 0,
   };
   let reporting = 0;
   for (const instance of health.data?.instances ?? []) {
@@ -488,7 +489,7 @@ function ValidationHealth({
       totals[key] += counters[key] ?? 0;
     }
   }
-  const unchecked = totals.sampleDropped + totals.budgetShed + totals.unavailable;
+  const unchecked = totals.sampleDropped + totals.budgetShed + totals.responseTooLarge + totals.unavailable;
 
   return (
     <Panel
@@ -522,6 +523,10 @@ function ValidationHealth({
               <span className="label">Shed at the memory budget</span>
             </div>
             <div className="stat">
+              <span className="value">{totals.responseTooLarge.toLocaleString()}</span>
+              <span className="label">Answer over the body limit</span>
+            </div>
+            <div className="stat">
               <span className={totals.unavailable > 0 ? "value upstream" : "value"}>
                 {totals.unavailable.toLocaleString()}
               </span>
@@ -542,6 +547,14 @@ function ValidationHealth({
               refused because the blocking validation budget was full. Raise it on{" "}
               <Link to="/gateway-settings">Gateway settings</Link>, or lower the body limit on the
               routes doing it.
+            </Notice>
+          )}
+          {totals.responseTooLarge > 0 && (
+            <Notice kind="warn">
+              {totals.responseTooLarge.toLocaleString()} answer{totals.responseTooLarge === 1 ? " was" : "s were"}{" "}
+              refused because the backend sent more than the body limit, so it could not be validated. If
+              answers of that size are expected, raise the limit in the API's validation policy and on{" "}
+              <Link to="/gateway-settings">Gateway settings</Link>: the lower of the two applies.
             </Notice>
           )}
           {totals.unavailable > 0 && (

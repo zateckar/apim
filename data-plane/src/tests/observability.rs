@@ -228,6 +228,7 @@ async fn healthz_reports_live_trust_anchors_and_the_validation_gauges_under_heal
         "sampleDropped",
         "unavailable",
         "budgetShed",
+        "responseTooLarge",
         "blockingBytesInUse",
         "blockingBudgetBytes",
     ] {

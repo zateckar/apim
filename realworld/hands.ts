@@ -209,7 +209,8 @@ export class Hands {
         await v.open(address);
         await v.settled();
         const main = v.page.locator("main");
-        // The zip bomb (edge-profiles.ts) is refused as larger than the limit of a body, and is counted as this.
+        // True now and then of zeta's gateway, which is kept near its limits. Gateways up to sha-30ae3dc also say it of the
+        // zip bomb (edge-profiles.ts), which is larger than the limit of a body.
         const wrong = main.locator(".banner.err").filter({ hasNotText: "validation budget was full" });
         if (await wrong.count()) throw new Error(`${address} says: ${(await wrong.first().innerText()).slice(0, 200)}`);
         if ((await main.innerText()).trim().length < 40) throw new Error(`${address} is empty`);

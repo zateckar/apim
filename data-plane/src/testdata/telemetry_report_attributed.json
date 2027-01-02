@@ -82,7 +82,8 @@
       "observed": 0,
       "sampleDropped": 0,
       "unavailable": 0,
-      "budgetShed": 0
+      "budgetShed": 0,
+      "responseTooLarge": 0
     }
   }
 }

@@ -30,6 +30,7 @@ pub struct ValidationTotals {
     pub sample_dropped: u64,
     pub unavailable: u64,
     pub budget_shed: u64,
+    pub response_too_large: u64,
 }
 
 impl ValidationTotals {
@@ -44,6 +45,9 @@ impl ValidationTotals {
                 .saturating_sub(acknowledged.sample_dropped),
             unavailable: self.unavailable.saturating_sub(acknowledged.unavailable),
             budget_shed: self.budget_shed.saturating_sub(acknowledged.budget_shed),
+            response_too_large: self
+                .response_too_large
+                .saturating_sub(acknowledged.response_too_large),
         }
     }
 }
@@ -199,6 +203,7 @@ impl Telemetry {
             "validation-rejected" => state.validation.rejected += 1,
             "validation-unavailable" => state.validation.unavailable += 1,
             "validate-budget" => state.validation.budget_shed += 1,
+            "response-too-large" => state.validation.response_too_large += 1,
             _ => {}
         }
         let at = minute(at).max(state.sealed_before);
@@ -385,6 +390,7 @@ mod tests {
             "validate-budget",
             "validation-unavailable",
             "validate-budget",
+            "response-too-large",
         ] {
             let mut item = sample("route".into());
             item.key.outcome = outcome;
@@ -393,7 +399,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(telemetry.validation(7, 3)).unwrap(),
             json!({
-                "rejected": 1, "observed": 7, "sampleDropped": 3, "unavailable": 1, "budgetShed": 2
+                "rejected": 1, "observed": 7, "sampleDropped": 3, "unavailable": 1, "budgetShed": 2,
+                "responseTooLarge": 1
             })
         );
     }

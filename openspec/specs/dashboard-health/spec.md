@@ -505,11 +505,14 @@ The platform SHALL aggregate telemetry on the control plane, bounded.
 - GIVEN replicas reporting validation counters on their poll
 - WHEN Telemetry renders
 - THEN it SHALL sum them across the environment's replicas: refused in blocking mode, passed with a
-  warning, not sampled, shed at the blocking validation budget and without a compiled schema
+  warning, not sampled, shed at the blocking validation budget, answered by the backend with more than
+  the body limit, and without a compiled schema
 - AND it SHALL say that these are counts since each replica's last report rather than figures for the
   selected window, because every other number on the page is governed by the window
 - AND a shed or schema-less request SHALL be raised as an error naming where to act — Gateway
   settings for the budget, Health Status for a replica's activation
+- AND an answer over the body limit SHALL be a warning that gives that reason and names the limit, not the
+  budget, as what to change
 - AND the reason it lives here rather than on Global policy SHALL be that it is a reading of the
 fleet at run time, and among the global rules it read as one of them
 

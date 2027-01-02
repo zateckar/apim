@@ -207,6 +207,9 @@ async fn a_blocking_response_larger_than_its_cap_is_a_502() {
     );
     assert_eq!(answer.json()["title"], "Bad Gateway");
     assert_eq!(answer.json()["type"], "about:blank");
+    // Counted as what it is: nothing was wrong with the buffer budget.
+    eventually(async || plane.gateway.telemetry.validation(0, 0).response_too_large == 1).await;
+    assert_eq!(plane.gateway.telemetry.validation(0, 0).budget_shed, 0);
 }
 
 /// The response stage: the blocking response the budget cannot hold, worded as the gateway words it. The
@@ -252,6 +255,11 @@ async fn a_blocking_response_the_budget_cannot_hold_is_a_503() {
     );
     // The order may have been placed, so nothing invites the caller to send it again.
     assert_eq!(answer.header("retry-after"), None);
+    eventually(async || plane.gateway.telemetry.validation(0, 0).budget_shed == 1).await;
+    assert_eq!(
+        plane.gateway.telemetry.validation(0, 0).response_too_large,
+        0
+    );
 }
 
 // --------------------------------------------------------------------------------- transport

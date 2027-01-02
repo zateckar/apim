@@ -24,6 +24,7 @@ export const DECISIONS: Record<Outcome, string> = {
   "validation-rejected": "Compare the payload with the schema for this revision.",
   "validation-unavailable": "Check the compiled validator and the replica's activation status.",
   "validate-budget": "Check concurrent buffered payloads and the validation budget.",
+  "response-too-large": "Compare the size of the backend's answer with the route's body limit.",
   "quota-exceeded": "Check the subscription quota and reset window.",
   "pool-open": "Check the health of the backend pool and its circuit breakers.",
   "config-blocked": "Inspect the replica’s wire version and last live confirmation.",

@@ -369,7 +369,7 @@ describe("disabled requires a reason, and the reason reaches the config document
 
 describe("what the instance reports", () => {
   test("the validation counters a poll carries are stored on the instance row", async () => {
-    const validation = { observed: 0, rejected: 2, sampleDropped: 0, unavailable: 0, budgetShed: 0 };
+    const validation = { observed: 0, rejected: 2, sampleDropped: 0, unavailable: 0, budgetShed: 0, responseTooLarge: 1 };
     const { response } = await poll(cp, {
       telemetry: { droppedSeries: 0, droppedWindows: 0, windows: [], validation } as never,
     });

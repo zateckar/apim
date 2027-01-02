@@ -169,7 +169,8 @@ pub async fn decode(
     let mut reader = coding
         .reader(wire.reader())
         .map_err(|_| Failure::Encoding)?;
-    let mut output = crate::body_buffer::Mapped::new(cap.max(1)).ok_or(Failure::Buffer)?;
+    let mut output = crate::body_buffer::Mapped::new(cap.max(1))
+        .ok_or_else(|| pool.reject(Reservation::OtherResponse))?;
     let mut block = vec![0; crate::DECODE_BLOCK];
     let ceiling = cap.next_multiple_of(4096);
     loop {
